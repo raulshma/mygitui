@@ -1,8 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
-import type { DirListing } from "$lib/ipc/types";
+import type { DirListing, FileTransferProgress } from "$lib/ipc/types";
 import { emitUiEvent } from "$lib/palette/events";
+import { contextMenu } from "$lib/components/menu/contextMenuStore.svelte";
+import { fileTransferStore } from "$lib/stores/fileTransfer.svelte";
 import { fileTreePrefs } from "./fileTreePrefs.svelte";
 import FilesPanel from "./FilesPanel.svelte";
 
@@ -65,16 +67,63 @@ const listDirMock = vi.fn(async (_repoId: string, path: string) => {
   return { path, truncated: false, entries: [] };
 });
 
+const checkTransferConflictsMock = vi.fn(async () => [] as string[]);
+const importEntriesMock = vi.fn(async () => ({
+  transfer_id: "tx-import",
+  created_paths: ["app/upload.bin"],
+  files_transferred: 1,
+  bytes_transferred: 1024,
+  cancelled: false,
+}));
+const exportEntriesMock = vi.fn(async () => ({
+  transfer_id: "tx-export",
+  created_paths: ["/tmp/downloads/app"],
+  files_transferred: 2,
+  bytes_transferred: 54,
+  cancelled: false,
+}));
+const copyEntriesMock = vi.fn(async () => ({
+  transfer_id: "tx-copy",
+  created_paths: ["app copy"],
+  files_transferred: 2,
+  bytes_transferred: 54,
+  cancelled: false,
+}));
+const cancelFileTransferMock = vi.fn(async () => true);
+const clipboardReadFilesMock = vi.fn(async () => [] as string[]);
+const clipboardWriteFilesMock = vi.fn(async () => true);
+const pickFolderMock = vi.fn(async () => "/tmp/downloads" as string | null);
+const pickFilesMock = vi.fn(async () => [] as string[]);
+let transferProgressCb: ((ev: FileTransferProgress) => void) | null = null;
+
 vi.mock("$lib/ipc/client", () => ({
   listDir: (repoId: string, path: string, _showIgnored?: boolean) =>
     listDirMock(repoId, path),
   createEntry: vi.fn(),
   deleteEntry: vi.fn(),
   renameEntry: vi.fn(),
+  checkTransferConflicts: (...args: unknown[]) =>
+    checkTransferConflictsMock(...(args as [])),
+  importEntries: (...args: unknown[]) => importEntriesMock(...(args as [])),
+  exportEntries: (...args: unknown[]) => exportEntriesMock(...(args as [])),
+  copyEntries: (...args: unknown[]) => copyEntriesMock(...(args as [])),
+  cancelFileTransfer: (...args: unknown[]) =>
+    cancelFileTransferMock(...(args as [])),
+  clipboardReadFiles: () => clipboardReadFilesMock(),
+  clipboardWriteFiles: (...args: unknown[]) =>
+    clipboardWriteFilesMock(...(args as [])),
+  pickFolder: (...args: unknown[]) => pickFolderMock(...(args as [])),
+  pickFiles: (...args: unknown[]) => pickFilesMock(...(args as [])),
 }));
 
 vi.mock("$lib/events/repoEvents", () => ({
   onRepoChange: () => () => {},
+  onFileTransferProgress: (cb: (ev: FileTransferProgress) => void) => {
+    transferProgressCb = cb;
+    return () => {
+      if (transferProgressCb === cb) transferProgressCb = null;
+    };
+  },
 }));
 
 async function flush(): Promise<void> {
@@ -88,7 +137,24 @@ async function flush(): Promise<void> {
 afterEach(() => {
   cleanup();
   listDirMock.mockClear();
+  checkTransferConflictsMock.mockReset();
+  checkTransferConflictsMock.mockResolvedValue([]);
+  importEntriesMock.mockClear();
+  exportEntriesMock.mockClear();
+  copyEntriesMock.mockClear();
+  cancelFileTransferMock.mockClear();
+  clipboardReadFilesMock.mockReset();
+  clipboardReadFilesMock.mockResolvedValue([]);
+  clipboardWriteFilesMock.mockReset();
+  clipboardWriteFilesMock.mockResolvedValue(true);
+  pickFolderMock.mockReset();
+  pickFolderMock.mockResolvedValue("/tmp/downloads");
+  pickFilesMock.mockReset();
+  pickFilesMock.mockResolvedValue([]);
+  contextMenu.hide();
+  fileTransferStore.reset();
   fileTreePrefs.forget("/repo");
+  fileTreePrefs.forget("ssh://dev-1/srv/repo");
 });
 
 describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () => {
@@ -164,5 +230,114 @@ describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () =>
     await flush();
     expect(screen.getByText("deep.ts")).toBeTruthy();
     expect(collapseAllBtn.disabled).toBe(false);
+  });
+
+  it("copies and pastes files/directories via Ctrl+C / Ctrl+V and OS clipboard on local and remote repos", async () => {
+    const { container } = render(FilesPanel, {
+      props: {
+        repoId: "remote-1",
+        root: "ssh://dev-1/srv/repo",
+        remote: true,
+      },
+    });
+    await flush();
+
+    const treeEl = container.querySelector<HTMLElement>('[role="tree"]')!;
+    const appRow = screen.getByText("app").closest('[role="treeitem"]')!;
+    await fireEvent.click(appRow);
+    await flush();
+
+    // Copy selected directory with Ctrl+C (in-app clipboard; remote does not write OS paths).
+    await fireEvent.keyDown(treeEl, { key: "c", ctrlKey: true });
+    await flush();
+    expect(clipboardWriteFilesMock).not.toHaveBeenCalled();
+    expect(fileTransferStore.clipboard?.entries[0]?.path).toBe("app");
+
+    // Paste from OS clipboard into selected dir ("app") when OS clipboard holds external files.
+    clipboardReadFilesMock.mockResolvedValueOnce(["/home/user/large-video.mp4"]);
+    await fireEvent.keyDown(treeEl, { key: "v", ctrlKey: true });
+    await flush();
+    expect(importEntriesMock).toHaveBeenCalledWith(
+      "remote-1",
+      ["/home/user/large-video.mp4"],
+      "app",
+      expect.any(String),
+      "rename",
+    );
+
+    // Context menu -> "Copy to machine…" exports remote directory to user's machine.
+    await fireEvent.contextMenu(appRow);
+    await tick();
+    const exportItem = contextMenu.entries.find(
+      (entry) => !("separator" in entry) && entry.id === "copy-to-machine",
+    );
+    expect(exportItem).toBeTruthy();
+    if (exportItem && !("separator" in exportItem)) {
+      await exportItem.run();
+      await flush();
+    }
+    expect(pickFolderMock).toHaveBeenCalled();
+    expect(exportEntriesMock).toHaveBeenCalledWith(
+      "remote-1",
+      ["app"],
+      "/tmp/downloads",
+      expect.any(String),
+      "rename",
+    );
+  });
+
+  it("renders inline transfer progress indicator with percentage, byte stats, and cancel button", async () => {
+    render(FilesPanel, {
+      props: {
+        repoId: "repo-1",
+        root: "/repo",
+      },
+    });
+    await flush();
+
+    expect(transferProgressCb).not.toBeNull();
+    transferProgressCb!({
+      transfer_id: "tx-large",
+      repo_id: "repo-1",
+      direction: "to_repo",
+      phase: "transferring",
+      current_file: "dataset.tar.gz",
+      bytes_transferred: 42 * 1024 * 1024,
+      total_bytes: 100 * 1024 * 1024,
+      files_completed: 1,
+      total_files: 3,
+      pct: 42,
+      done: false,
+      error: null,
+    });
+    await tick();
+
+    expect(screen.getByText("42%")).toBeTruthy();
+    expect(screen.getByText(/Copying to repo · dataset\.tar\.gz/)).toBeTruthy();
+    expect(screen.getByText(/42\.0 MB \/ 100\.0 MB/)).toBeTruthy();
+    expect(screen.getByText("1 / 3 files")).toBeTruthy();
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel transfer" });
+    await fireEvent.click(cancelBtn);
+    await flush();
+    expect(cancelFileTransferMock).toHaveBeenCalledWith("tx-large");
+
+    // Completing the transfer dismisses the strip cleanly.
+    transferProgressCb!({
+      transfer_id: "tx-large",
+      repo_id: "repo-1",
+      direction: "to_repo",
+      phase: "done",
+      current_file: "dataset.tar.gz",
+      bytes_transferred: 100 * 1024 * 1024,
+      total_bytes: 100 * 1024 * 1024,
+      files_completed: 3,
+      total_files: 3,
+      pct: 100,
+      done: true,
+      error: null,
+    });
+    await tick();
+    expect(screen.queryByText("42%")).toBeNull();
   });
 });

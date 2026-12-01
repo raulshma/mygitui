@@ -48,13 +48,17 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri-plugin-dialog = "2.8.1"
 tauri-plugin-window-state = "2"
-tokio = { version = "1.53.2", features = ["rt", "sync", "macros", "net", "io-util", "time"] }
+tokio = { version = "1.53.2", features = ["rt", "sync", "macros", "net", "io-util", "time", "fs"] }
 portable-pty = "0.9.0"
 uuid = { version = "1.27.0", features = ["v4"] }
 ts-rs = { version = "12.0.1", features = ["serde-compat"] }
 russh-sftp = "3.0.1"
 russh = { version = "0.65.0", default-features = false, features = ["flate2", "ring", "rsa"] }
 futures-util = "0.3.34"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdk = "0.18"
+gtk = "0.18"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 # unwinding (not abort) is required: the op-queue contains panics via

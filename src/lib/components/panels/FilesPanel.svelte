@@ -23,14 +23,33 @@
 -->
 <script lang="ts">
   import { tick } from "svelte";
-  import type { RepoStatus } from "$lib/ipc/types";
+  import type {
+    ConflictPolicy,
+    FileTransferDirection,
+    RepoStatus,
+  } from "$lib/ipc/types";
   import { onRepoChange } from "$lib/events/repoEvents";
   import {
+    checkTransferConflicts,
+    copyEntries,
     createEntry,
     deleteEntry,
+    exportEntries,
+    importEntries,
     listDir,
+    pickFiles,
+    pickFolder,
     renameEntry,
   } from "$lib/ipc/client";
+  import {
+    basenameOf,
+    fileTransferStore,
+    formatTransferBytes,
+    formatTransferPercent,
+    nextTransferId,
+    type FileClipboardState,
+  } from "$lib/stores/fileTransfer.svelte";
+  import { Progress } from "$lib/components/ui/progress/index.js";
   import {
     buildStatusBadges,
     createRoot,
@@ -65,7 +84,7 @@
   import PromptDialog from "$lib/components/safety/PromptDialog.svelte";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import { openPath } from "@tauri-apps/plugin-opener";
-  import { isTauri } from "$lib/entry/dragdrop";
+  import { isTauri, pathsFromDataTransfer } from "$lib/entry/dragdrop";
   import { openTab } from "$lib/stores/tabs.svelte";
   import { toast } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
@@ -76,6 +95,8 @@
     repoId,
     root,
     status = null,
+    /** Whether this repository lives on a remote SSH device. */
+    remote = false,
     /** Path of the file open in the center workspace (reveal button). */
     activeFile = null,
     /** Path to reveal once initial hydration finishes (e.g. first lazy switch with a diff open). */
@@ -85,15 +106,20 @@
     /** Worktree root (absolute; for opening submodules as repo tabs). */
     root: string;
     status?: RepoStatus | null;
+    remote?: boolean;
     activeFile?: string | null;
     initialRevealPath?: string | null;
   } = $props();
+
+  const isRemote = $derived(remote || root.startsWith("ssh://"));
 
   const iconAddFile = $derived(appIcon("post-add")!);
   const iconAddFolder = $derived(appIcon("create-new-folder")!);
   const iconChevronDown = $derived(appIcon("chevron-down")!);
   const iconChevronRight = $derived(appIcon("chevron-right")!);
+  const iconClose = $derived(appIcon("close")!);
   const iconCollapseAll = $derived(appIcon("collapse-all")!);
+  const iconDownload = $derived(appIcon("download")!);
   const iconExpandAll = $derived(appIcon("expand-all")!);
   const iconFolder = $derived(appIcon("folder")!);
   const iconFolderOpen = $derived(appIcon("folder-open")!);
@@ -101,6 +127,7 @@
   const iconReveal = $derived(appIcon("file-open")!);
   const iconSearch = $derived(appIcon("search")!);
   const iconSubmodule = $derived(appIcon("alt-route")!);
+  const iconUpload = $derived(appIcon("upload")!);
 
   // --- Tree state -----------------------------------------------------------
 
@@ -588,14 +615,299 @@
   >(closedDialog());
   /** One file-tree confirm dialog: args travel with open. */
   let confirm = $state<
-    DialogState<{ title: string; message: string; onConfirm: () => void | Promise<void> }>
+    DialogState<{
+      title: string;
+      message: string;
+      confirmLabel?: string;
+      danger?: boolean;
+      onConfirm: () => void | Promise<void>;
+    }>
   >(closedDialog());
   /** Where a pending New File/Folder should land. */
   let newEntryDir = $state("");
+  /** Highlighted drop destination directory (`""` = repo root, `null` = not dragging). */
+  let dropTargetDir = $state<string | null>(null);
+
+  $effect(() => {
+    fileTransferStore.start();
+  });
+
+  const activeTransfers = $derived(fileTransferStore.transfersFor(repoId));
+  const selectedNode = $derived(
+    selectedPath !== "" ? findNode(tree, selectedPath) : null,
+  );
+  const canCopySelected = $derived(
+    selectedNode !== null && selectedNode.kind !== "submodule",
+  );
 
   function parentDirOf(path: string): string {
     const idx = path.lastIndexOf("/");
     return idx === -1 ? "" : path.slice(0, idx);
+  }
+
+  function targetDirForNode(node: FileNode | null): string {
+    if (!node) return "";
+    return node.kind === "dir" ? node.path : parentDirOf(node.path);
+  }
+
+  function targetDirForSelection(): string {
+    return targetDirForNode(selectedNode);
+  }
+
+  function transferVerb(direction: FileTransferDirection): string {
+    switch (direction) {
+      case "to_repo":
+        return "Copying to repo";
+      case "from_repo":
+        return "Copying to machine";
+      case "within_repo":
+        return "Copying";
+    }
+  }
+
+  function countLabel(n: number): string {
+    return `${n} item${n === 1 ? "" : "s"}`;
+  }
+
+  async function refreshAfterRepoTransfer(
+    destDir: string,
+    createdPaths: string[],
+  ): Promise<void> {
+    if (destDir !== "") {
+      const dirNode = findNode(tree, destDir);
+      if (dirNode && dirNode.kind === "dir") {
+        dirNode.expanded = true;
+        fileTreePrefs.setExpanded(root, destDir, true);
+      }
+    }
+    await refreshTree();
+    if (createdPaths.length > 0 && createdPaths[0]) {
+      selectedPath = createdPaths[0];
+    }
+  }
+
+  async function confirmOverwriteIfNeeded(
+    destRepoId: string | null,
+    destDir: string,
+    names: string[],
+    run: (policy: ConflictPolicy) => Promise<void>,
+  ): Promise<void> {
+    let conflicts: string[] = [];
+    try {
+      conflicts = await checkTransferConflicts(destRepoId, destDir, names);
+    } catch {
+      conflicts = [];
+    }
+    if (conflicts.length === 0) {
+      await run("rename");
+      return;
+    }
+    const preview =
+      conflicts.length <= 3
+        ? conflicts.map((c) => `\`${c}\``).join(", ")
+        : `${conflicts
+            .slice(0, 3)
+            .map((c) => `\`${c}\``)
+            .join(", ")} and ${conflicts.length - 3} more`;
+    const destLabel =
+      destRepoId === null
+        ? destDir
+        : destDir === ""
+          ? "repository root"
+          : `\`${destDir}\``;
+    confirm = openDialog({
+      title:
+        conflicts.length === 1
+          ? `Replace ${conflicts[0]}?`
+          : `Replace ${conflicts.length} existing items?`,
+      message: `${preview} already ${conflicts.length === 1 ? "exists" : "exist"} in ${destLabel}. Replace existing files and merge folders?`,
+      confirmLabel: "Replace",
+      danger: true,
+      onConfirm: () => run("overwrite"),
+    });
+  }
+
+  async function copyNode(node: FileNode): Promise<void> {
+    if (node.kind === "submodule") return;
+    await fileTransferStore.copyFromRepo(repoId, root, isRemote, [
+      { path: node.path, name: node.name, kind: node.kind },
+    ]);
+    toast(`Copied ${node.name}`, { kind: "info" });
+  }
+
+  async function runImportFromMachine(
+    sources: string[],
+    destDir: string,
+  ): Promise<void> {
+    if (sources.length === 0) return;
+    const names = sources.map(basenameOf).filter(Boolean);
+    await confirmOverwriteIfNeeded(repoId, destDir, names, async (policy) => {
+      const transferId = nextTransferId();
+      const firstLabel = names[0] ?? "files";
+      fileTransferStore.beginTransfer(transferId, repoId, "to_repo", firstLabel);
+      try {
+        const res = await importEntries(
+          repoId,
+          sources,
+          destDir,
+          transferId,
+          policy,
+        );
+        if (res.cancelled) {
+          toast("Transfer cancelled", { kind: "info" });
+          await refreshTree();
+        } else {
+          await refreshAfterRepoTransfer(destDir, res.created_paths);
+          toast(
+            `Copied ${countLabel(res.created_paths.length || sources.length)} to ${destDir || "repository root"}`,
+            { kind: "success" },
+          );
+        }
+      } catch (err) {
+        toast(`Copy to repository failed: ${String(err)}`, { kind: "error" });
+      } finally {
+        fileTransferStore.finishTransfer(repoId, transferId);
+      }
+    });
+  }
+
+  async function runCopyFromRepo(
+    clip: FileClipboardState,
+    destDir: string,
+  ): Promise<void> {
+    const sourcePaths = clip.entries.map((e) => e.path);
+    const names = clip.entries.map((e) => e.name);
+    const isSameDir =
+      clip.sourceRepoId === repoId &&
+      clip.entries.every((e) => parentDirOf(e.path) === destDir);
+
+    const execute = async (policy: ConflictPolicy): Promise<void> => {
+      const transferId = nextTransferId();
+      fileTransferStore.beginTransfer(
+        transferId,
+        repoId,
+        "within_repo",
+        names[0] ?? "files",
+      );
+      try {
+        const res = await copyEntries(
+          clip.sourceRepoId,
+          sourcePaths,
+          repoId,
+          destDir,
+          transferId,
+          policy,
+        );
+        if (res.cancelled) {
+          toast("Transfer cancelled", { kind: "info" });
+          await refreshTree();
+        } else {
+          await refreshAfterRepoTransfer(destDir, res.created_paths);
+          toast(
+            `Pasted ${countLabel(res.created_paths.length || sourcePaths.length)}`,
+            { kind: "success" },
+          );
+        }
+      } catch (err) {
+        toast(`Paste failed: ${String(err)}`, { kind: "error" });
+      } finally {
+        fileTransferStore.finishTransfer(repoId, transferId);
+      }
+    };
+
+    if (isSameDir) {
+      await execute("rename");
+    } else {
+      await confirmOverwriteIfNeeded(repoId, destDir, names, execute);
+    }
+  }
+
+  async function pasteInto(destDir: string): Promise<void> {
+    const source = await fileTransferStore.resolvePasteSource();
+    if (!source) {
+      toast("No files or folders in clipboard to paste", { kind: "info" });
+      return;
+    }
+    if (source.kind === "os") {
+      await runImportFromMachine(source.paths, destDir);
+    } else {
+      await runCopyFromRepo(source.clipboard, destDir);
+    }
+  }
+
+  async function importFilesFromMachine(destDir: string): Promise<void> {
+    const picked = await pickFiles("Choose files to copy to repository");
+    if (picked.length === 0) return;
+    await runImportFromMachine(picked, destDir);
+  }
+
+  async function importFolderFromMachine(destDir: string): Promise<void> {
+    const picked = await pickFolder("Choose folder to copy to repository");
+    if (!picked) return;
+    await runImportFromMachine([picked], destDir);
+  }
+
+  async function exportNodeToMachine(node: FileNode): Promise<void> {
+    if (node.kind === "submodule") return;
+    const destDir = await pickFolder("Choose destination folder on your machine");
+    if (!destDir) return;
+    await confirmOverwriteIfNeeded(null, destDir, [node.name], async (policy) => {
+      const transferId = nextTransferId();
+      fileTransferStore.beginTransfer(
+        transferId,
+        repoId,
+        "from_repo",
+        node.name,
+      );
+      try {
+        const res = await exportEntries(
+          repoId,
+          [node.path],
+          destDir,
+          transferId,
+          policy,
+        );
+        if (res.cancelled) {
+          toast("Transfer cancelled", { kind: "info" });
+        } else {
+          toast(`Copied ${node.name} to ${destDir}`, { kind: "success" });
+        }
+      } catch (err) {
+        toast(`Copy to machine failed: ${String(err)}`, { kind: "error" });
+      } finally {
+        fileTransferStore.finishTransfer(repoId, transferId);
+      }
+    });
+  }
+
+  function isExternalFileDrag(event: DragEvent): boolean {
+    return event.dataTransfer?.types.includes("Files") ?? false;
+  }
+
+  function onPanelDragOver(event: DragEvent, targetDir = ""): void {
+    if (!isExternalFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    dropTargetDir = targetDir;
+  }
+
+  function onPanelDragLeave(event: DragEvent): void {
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (current && related && current.contains(related)) return;
+    dropTargetDir = null;
+  }
+
+  function onPanelDrop(event: DragEvent, targetDir = ""): void {
+    if (!isExternalFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dropTargetDir = null;
+    const paths = pathsFromDataTransfer(event.dataTransfer);
+    if (paths.length > 0) {
+      void runImportFromMachine(paths, targetDir);
+    }
   }
 
   function startCreate(kind: "file" | "dir"): void {
@@ -742,6 +1054,17 @@
           },
         },
         { separator: true },
+        {
+          id: "import-files",
+          label: "Copy files from machine…",
+          run: () => void importFilesFromMachine(node.path),
+        },
+        {
+          id: "import-folder",
+          label: "Copy folder from machine…",
+          run: () => void importFolderFromMachine(node.path),
+        },
+        { separator: true },
       );
     } else if (node.kind === "submodule") {
       entries.push({
@@ -752,10 +1075,30 @@
     }
     entries.push(
       {
+        id: "copy-entry",
+        label: "Copy",
+        disabled: node.kind === "submodule",
+        run: () => void copyNode(node),
+      },
+      {
+        id: "paste-entry",
+        label: "Paste",
+        disabled: node.kind === "submodule",
+        run: () => void pasteInto(targetDirForNode(node)),
+      },
+      {
+        id: "copy-to-machine",
+        label: "Copy to machine…",
+        disabled: node.kind === "submodule",
+        run: () => void exportNodeToMachine(node),
+      },
+      { separator: true },
+      {
         id: "external",
         label: "Open with system app",
+        disabled: isRemote,
         run: () => {
-          if (!isTauri()) return;
+          if (!isTauri() || isRemote) return;
           openPath(`${root}/${node.path}`).catch((err) =>
             toast(String(err), { kind: "error" }),
           );
@@ -790,6 +1133,46 @@
     showMenuAt(event, entries);
   }
 
+  function treeAreaMenu(event: MouseEvent): void {
+    event.preventDefault();
+    const entries: MenuEntry[] = [
+      {
+        id: "paste-root",
+        label: "Paste",
+        run: () => void pasteInto(""),
+      },
+      { separator: true },
+      {
+        id: "import-files-root",
+        label: "Copy files from machine…",
+        run: () => void importFilesFromMachine(""),
+      },
+      {
+        id: "import-folder-root",
+        label: "Copy folder from machine…",
+        run: () => void importFolderFromMachine(""),
+      },
+      { separator: true },
+      {
+        id: "new-file-root",
+        label: "New file…",
+        run: () => {
+          selectedPath = "";
+          startCreate("file");
+        },
+      },
+      {
+        id: "new-dir-root",
+        label: "New folder…",
+        run: () => {
+          selectedPath = "";
+          startCreate("dir");
+        },
+      },
+    ];
+    showMenuAt(event, entries);
+  }
+
   // --- Keyboard ---------------------------------------------------------------
 
   /** Shows the filter input (if hidden) and focuses it once mounted. */
@@ -818,6 +1201,24 @@
   }
 
   function onTreeKeydown(event: KeyboardEvent): void {
+    const primary = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+    if (primary) {
+      const lower = event.key.toLowerCase();
+      if (lower === "c") {
+        const textSelection =
+          typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
+        if (textSelection === "" && selectedNode && selectedNode.kind !== "submodule") {
+          event.preventDefault();
+          void copyNode(selectedNode);
+        }
+        return;
+      }
+      if (lower === "v") {
+        event.preventDefault();
+        void pasteInto(targetDirForSelection());
+        return;
+      }
+    }
     if (rows.length === 0) return;
     const currentIndex = rows.findIndex((row) => row.node.path === selectedPath);
     const at = currentIndex === -1 ? 0 : currentIndex;
@@ -916,9 +1317,18 @@
     return `${(size / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  const activeFilePath = $derived(selectedPath);</script>
+  const activeFilePath = $derived(selectedPath);
+</script>
 
-<div class="files flex h-full min-h-0 min-w-0 flex-col bg-background text-ui-base text-foreground" bind:this={panelEl}>
+<div
+  class="files flex h-full min-h-0 min-w-0 flex-col bg-background text-ui-base text-foreground {dropTargetDir === '' ? 'ring-1 ring-inset ring-primary/60' : ''}"
+  role="region"
+  aria-label="Files panel"
+  bind:this={panelEl}
+  ondragover={(event) => onPanelDragOver(event, "")}
+  ondragleave={onPanelDragLeave}
+  ondrop={(event) => onPanelDrop(event, "")}
+>
   <!-- Workstream A §5.6: one PanelHeader row (title + filter-match count +
        inline filter + refresh + overflow) replaced the toolbar/filter
        stack. New file/folder + reveal + sizes + icon themes live in the
@@ -1034,6 +1444,47 @@
             </span>
             New folder…
           </DropdownMenu.Item>
+          <DropdownMenu.Separator />
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
+            onclick={() => void importFilesFromMachine(targetDirForSelection())}
+          >
+            <span class="pointer-events-none inline-flex flex-none items-center justify-center">
+              <Icon icon={iconUpload} size={16} />
+            </span>
+            Copy files from machine…
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
+            onclick={() => void importFolderFromMachine(targetDirForSelection())}
+          >
+            <span class="pointer-events-none inline-flex flex-none items-center justify-center">
+              <Icon icon={iconUpload} size={16} />
+            </span>
+            Copy folder from machine…
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
+            disabled={!canCopySelected}
+            onclick={() => {
+              if (selectedNode) void exportNodeToMachine(selectedNode);
+            }}
+          >
+            <span class="pointer-events-none inline-flex flex-none items-center justify-center">
+              <Icon icon={iconDownload} size={16} />
+            </span>
+            Copy selected to machine…
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
+            onclick={() => void pasteInto(targetDirForSelection())}
+          >
+            <span class="pointer-events-none inline-flex flex-none items-center justify-center">
+              <Icon icon={iconAddFile} size={16} />
+            </span>
+            Paste
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator />
           <DropdownMenu.Item
             class="cursor-pointer gap-ui-3"
             disabled={activeFile === null}
@@ -1086,6 +1537,73 @@
     {/snippet}
   </PanelHeader>
 
+  {#if activeTransfers.length > 0}
+    <div
+      class="transfer-strip flex flex-none flex-col gap-1.5 border-b border-border bg-card/80 px-2.5 py-2"
+      role="status"
+      aria-live="polite"
+      aria-label="File transfer progress"
+    >
+      {#each activeTransfers as tx (tx.transfer_id)}
+        {@const pctVal = tx.pct !== null ? Math.round(tx.pct) : 0}
+        <div class="flex flex-col gap-1" data-transfer-id={tx.transfer_id}>
+          <div class="flex items-center gap-1.5 text-ui-meta">
+            <Spinner class="size-3 flex-none text-primary" role="presentation" aria-hidden="true" />
+            <span
+              class="min-w-0 flex-1 truncate font-medium text-foreground"
+              title={tx.current_file}
+            >
+              {transferVerb(tx.direction)}{tx.current_file ? ` · ${tx.current_file}` : ""}
+            </span>
+            <span class="transfer-pct flex-none font-semibold tabular-nums text-foreground">
+              {tx.phase === "scanning" ? "Scanning…" : formatTransferPercent(tx.pct)}
+            </span>
+            <Hint label="Cancel transfer">
+              {#snippet child({ props })}
+                <Button
+                  {...props}
+                  variant="ghost"
+                  size="icon-xs"
+                  type="button"
+                  class="size-4 flex-none p-0 text-muted-foreground hover:text-destructive [&_svg:not([class*='size-'])]:size-3"
+                  aria-label="Cancel transfer"
+                  disabled={tx.cancelling}
+                  onclick={() => void fileTransferStore.cancel(repoId, tx.transfer_id)}
+                >
+                  <Icon icon={iconClose} size={12} />
+                </Button>
+              {/snippet}
+            </Hint>
+          </div>
+          <Progress value={pctVal} max={100} class="h-1.5 w-full bg-muted" />
+          {#if tx.phase === "transferring" && (tx.total_bytes > 0 || tx.total_files > 1)}
+            <div class="flex items-center justify-between text-ui-micro tabular-nums text-muted-foreground">
+              <span>
+                {#if tx.total_bytes > 0}
+                  {formatTransferBytes(tx.bytes_transferred)} / {formatTransferBytes(tx.total_bytes)}
+                {/if}
+              </span>
+              {#if tx.total_files > 1}
+                <span>{tx.files_completed} / {tx.total_files} files</span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if dropTargetDir !== null}
+    <div
+      class="drop-banner flex flex-none items-center gap-1.5 border-b border-primary/30 bg-primary/10 px-2.5 py-1 text-ui-meta font-medium text-primary"
+    >
+      <Icon icon={iconUpload} size={13} />
+      <span class="truncate">
+        Drop to copy into {dropTargetDir === "" ? "repository root" : `${dropTargetDir}/`}
+      </span>
+    </div>
+  {/if}
+
   {#snippet row(entry: FlatRow, index: number)}
     {@const node = entry.node}
     {@const badge = badges.get(node.path)}
@@ -1095,7 +1613,7 @@
     <!-- aria-activedescendant tree: the container carries focus + keys -->
     <div
       id={`files-row-${index}`}
-      class="row group/row flex h-full cursor-pointer items-center gap-1 whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''}"
+      class="row group/row flex h-full cursor-pointer items-center gap-1 whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''} {node.kind === 'dir' && dropTargetDir === node.path ? 'bg-primary/15 ring-1 ring-inset ring-primary/60' : ''}"
       class:sel={node.path === selectedPath}
       class:disabled={node.kind === "submodule"}
       role="treeitem"
@@ -1106,6 +1624,12 @@
       onclick={() => activate(node)}
       ondblclick={() => node.kind === "file" && openFile(node)}
       oncontextmenu={(event) => rowMenu(event, node)}
+      ondragover={(event) => {
+        if (node.kind === "dir") onPanelDragOver(event, node.path);
+      }}
+      ondrop={(event) => {
+        if (node.kind === "dir") onPanelDrop(event, node.path);
+      }}
     >
       <span class="chev inline-flex w-3.5 flex-none justify-center">
         {#if node.kind === "dir"}
@@ -1217,6 +1741,7 @@
           ? `files-row-${rows.findIndex((r) => r.node.path === selectedPath)}`
           : undefined,
       onkeydown: onTreeKeydown,
+      oncontextmenu: treeAreaMenu,
     }}
     {row}
   >
@@ -1256,8 +1781,8 @@
     }
     title={confirm.open ? confirm.title : ""}
     message={confirm.open ? confirm.message : ""}
-    confirmLabel="Delete"
-    danger
+    confirmLabel={confirm.open ? (confirm.confirmLabel ?? "Delete") : "Delete"}
+    danger={confirm.open ? (confirm.danger ?? true) : true}
     onConfirm={() => {
       if (confirm.open) void confirm.onConfirm();
     }}

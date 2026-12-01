@@ -49,6 +49,7 @@ import type {
   CommitOptions,
   CommitSignature,
   ConflictFile,
+  ConflictPolicy,
   ConflictResolution,
   Contributor,
   DayCount,
@@ -65,6 +66,8 @@ import type {
   FileDiff,
   FileIndex,
   FileMeta,
+  FileTransferProgress,
+  FileTransferResult,
   ForgeContext,
   ForgeFailure,
   ForgeFailureKind,
@@ -751,14 +754,16 @@ export function onCloneProgress(
  * the chosen directory, or `null` when the user cancelled / the picker is
  * unavailable (non-Tauri). Never throws.
  */
-export async function pickFolder(): Promise<string | null> {
+export async function pickFolder(
+  title = "Choose a repository folder",
+): Promise<string | null> {
   if (!isTauri()) return null;
   try {
     const dialog = await import("@tauri-apps/plugin-dialog");
     const selection = await dialog.open({
       directory: true,
       multiple: false,
-      title: "Choose a repository folder",
+      title,
     });
     if (typeof selection === "string") return selection;
     if (Array.isArray(selection)) {
@@ -769,6 +774,34 @@ export async function pickFolder(): Promise<string | null> {
   } catch (err) {
     console.warn("[ipc] folder picker failed:", err);
     return null;
+  }
+}
+
+/**
+ * Opens the native multi-file picker (@tauri-apps/plugin-dialog) and resolves
+ * the chosen file paths, or `[]` when cancelled / outside Tauri. Never throws.
+ */
+export async function pickFiles(
+  title = "Choose files to copy",
+): Promise<string[]> {
+  if (!isTauri()) return [];
+  try {
+    const dialog = await import("@tauri-apps/plugin-dialog");
+    const selection = await dialog.open({
+      directory: false,
+      multiple: true,
+      title,
+    });
+    if (typeof selection === "string") return selection !== "" ? [selection] : [];
+    if (Array.isArray(selection)) {
+      return selection.filter(
+        (entry): entry is string => typeof entry === "string" && entry !== "",
+      );
+    }
+    return [];
+  } catch (err) {
+    console.warn("[ipc] file picker failed:", err);
+    return [];
   }
 }
 
@@ -1677,6 +1710,104 @@ export function deleteEntry(
 /** Flat gitignore-respecting file index for quick-open (capped at 50k). */
 export function fileIndex(repoId: string): Promise<FileIndex> {
   return call<FileIndex>("repo_file_index", { repo_id: repoId });
+}
+
+// ---------------------------------------------------------------------------
+// File clipboard & streaming file/directory transfers (Rust: file_clipboard.rs,
+// file_transfer.rs)
+// ---------------------------------------------------------------------------
+
+/** Reads existing file/directory paths from the OS file clipboard (best-effort). */
+export function clipboardReadFiles(): Promise<string[]> {
+  if (!isTauri()) return Promise.resolve([]);
+  return call<string[]>("clipboard_read_files").catch(() => []);
+}
+
+/** Writes existing local file/directory paths to the OS file clipboard (best-effort). */
+export function clipboardWriteFiles(paths: string[]): Promise<boolean> {
+  if (!isTauri() || paths.length === 0) return Promise.resolve(false);
+  return call<boolean>("clipboard_write_files", { paths }).catch(() => false);
+}
+
+/**
+ * Checks which entry names already exist in `destDir` (either inside `repoId`,
+ * local or remote, or on the user's local machine when `repoId` is `null`).
+ */
+export function checkTransferConflicts(
+  repoId: string | null,
+  destDir: string,
+  names: string[],
+): Promise<string[]> {
+  return call<string[]>("repo_check_transfer_conflicts", {
+    repo_id: repoId,
+    dest_dir: destDir,
+    names,
+  });
+}
+
+/** Copies files/directories from the user's machine into a local or remote repo. */
+export function importEntries(
+  repoId: string,
+  sources: string[],
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy = "rename",
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("repo_import_entries", {
+    repo_id: repoId,
+    sources,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+  });
+}
+
+/** Copies files/directories from a local or remote repo to a folder on the user's machine. */
+export function exportEntries(
+  repoId: string,
+  paths: string[],
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy = "rename",
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("repo_export_entries", {
+    repo_id: repoId,
+    paths,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+  });
+}
+
+/** Copies files/directories within a repo or between two open repos (local or remote). */
+export function copyEntries(
+  sourceRepoId: string,
+  sourcePaths: string[],
+  destRepoId: string,
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy = "rename",
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("repo_copy_entries", {
+    source_repo_id: sourceRepoId,
+    source_paths: sourcePaths,
+    dest_repo_id: destRepoId,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+  });
+}
+
+/** Cooperatively cancels an in-flight file transfer. */
+export function cancelFileTransfer(transferId: string): Promise<boolean> {
+  return call<boolean>("file_transfer_cancel", { transfer_id: transferId });
+}
+
+/** Subscribes to `file-transfer-progress` events emitted during file transfers. */
+export function onFileTransferProgress(
+  cb: (event: FileTransferProgress) => void,
+): Promise<() => void> {
+  return subscribe("file-transfer-progress", cb);
 }
 
 // ---------------------------------------------------------------------------

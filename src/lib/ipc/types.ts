@@ -274,6 +274,11 @@ export type { FileMeta } from "./gen/FileMeta";
 export type { FileIndexEntry } from "./gen/FileIndexEntry";
 export type { FileIndex } from "./gen/FileIndex";
 export type { NewEntryKind } from "./gen/NewEntryKind";
+export type { ConflictPolicy } from "./gen/ConflictPolicy";
+export type { FileTransferDirection } from "./gen/FileTransferDirection";
+export type { FileTransferPhase } from "./gen/FileTransferPhase";
+export type { FileTransferProgress } from "./gen/FileTransferProgress";
+export type { FileTransferResult } from "./gen/FileTransferResult";
 
 // ---------------------------------------------------------------------------
 // Remote devices (SSH) — device registry / prompts (Rust:

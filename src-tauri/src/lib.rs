@@ -13,6 +13,8 @@ mod credential_helper;
 mod diagnostics;
 mod diffcore;
 mod editors;
+mod file_clipboard;
+mod file_transfer;
 mod forge;
 #[cfg(test)]
 mod forge_tests;
@@ -169,6 +171,7 @@ pub fn run() {
         // handle here for `updater_download_and_install` to consume (see
         // `updater.rs` for the flow).
         .manage(updater::PendingUpdate::default())
+        .manage(file_transfer::FileTransferRegistry::default())
         .invoke_handler(tauri::generate_handler![
             keyring_store::secrets_get,
             keyring_store::secrets_set,
@@ -284,6 +287,13 @@ pub fn run() {
             workspace::repo_rename_entry,
             workspace::repo_delete_entry,
             workspace::repo_file_index,
+            file_clipboard::clipboard_read_files,
+            file_clipboard::clipboard_write_files,
+            file_transfer::repo_check_transfer_conflicts,
+            file_transfer::repo_import_entries,
+            file_transfer::repo_export_entries,
+            file_transfer::repo_copy_entries,
+            file_transfer::file_transfer_cancel,
             ipc::branches::submodules,
             ipc::branches::submodule_update,
             ipc::branches::submodule_sync,
