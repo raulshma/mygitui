@@ -34,6 +34,7 @@ import type {
   CloneProgressEvent,
   DeviceAuthRequestEvent,
   DeviceStatusEvent,
+  FileTransferProgress,
   HostKeyRequestEvent,
   OpLog,
   OpProgress,
@@ -234,6 +235,10 @@ const repoWatchStateChannel = new EventChannel<RepoWatchStateEvent>(
   "repo-watch-state",
   (forward) => client.onRepoWatchState(forward),
 );
+const fileTransferProgressChannel = new EventChannel<FileTransferProgress>(
+  "file-transfer-progress",
+  (forward) => client.onFileTransferProgress(forward),
+);
 
 // ---------------------------------------------------------------------------
 // Public registrations (consumers import these; unsubscribe is synchronous)
@@ -334,6 +339,13 @@ export function onRepoWatchState(listener: RepoWatchStateListener): () => void {
   return repoWatchStateChannel.register(listener);
 }
 
+/** Subscribes to `file-transfer-progress`; returns the synchronous unsubscribe. */
+export function onFileTransferProgress(
+  handle: (event: FileTransferProgress) => void,
+): () => void {
+  return fileTransferProgressChannel.register({ handle });
+}
+
 /**
  * Test helper: drops every listener and unsubscribes every backend event,
  * so the next registration starts from a clean module (each event name
@@ -352,4 +364,5 @@ export function resetRepoEvents(): void {
   deviceAuthRequestChannel.reset();
   deviceStatusChannel.reset();
   repoWatchStateChannel.reset();
+  fileTransferProgressChannel.reset();
 }
