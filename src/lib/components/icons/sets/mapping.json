@@ -594,5 +594,19 @@
   },
   "pull-request": {
     "lucide": "git-pull-request"
+  },
+  "collapse-all": {
+    "lucide": "chevrons-down-up",
+    "tabler": "fold",
+    "hugeicons": "unfold-less",
+    "phosphor": "arrows-in-line-vertical",
+    "ri": "contract-up-down-line"
+  },
+  "expand-all": {
+    "lucide": "chevrons-up-down",
+    "tabler": "arrows-maximize",
+    "hugeicons": "unfold-more",
+    "phosphor": "arrows-out-line-vertical",
+    "ri": "expand-up-down-line"
   }
 }

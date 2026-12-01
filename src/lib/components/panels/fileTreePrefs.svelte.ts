@@ -81,6 +81,34 @@ export class FileTreePrefs {
     this.scheduleWrite(root, set);
   }
 
+  /** Flip multiple directories' expanded state in one batched write. */
+  setManyExpanded(root: string, paths: readonly string[], expanded: boolean): void {
+    this.ensure(root);
+    const set = this.expandedSets.get(root)!;
+    let changed = false;
+    for (const path of paths) {
+      if (path === "") continue;
+      if (expanded) {
+        if (!set.has(path)) {
+          set.add(path);
+          changed = true;
+        }
+      } else if (set.delete(path)) {
+        changed = true;
+      }
+    }
+    if (changed) this.scheduleWrite(root, set);
+  }
+
+  /** Clear every persisted expanded directory for `root` (Collapse all). */
+  clearExpanded(root: string): void {
+    this.ensure(root);
+    const set = this.expandedSets.get(root)!;
+    if (set.size === 0) return;
+    set.clear();
+    this.scheduleWrite(root, set);
+  }
+
   /** Drop every per-repo cache (tab closed; nothing persisted). */
   forget(root: string): void {
     const timer = this.timers.get(root);

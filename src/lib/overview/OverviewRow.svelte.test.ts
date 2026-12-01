@@ -169,8 +169,8 @@ describe("OverviewRow header", () => {
     expect(screen.getByTitle("1 staged")).toBeTruthy();
     expect(screen.getByTitle("2 unstaged")).toBeTruthy();
     expect(screen.getByTitle("3 untracked")).toBeTruthy();
-    // The header chip + the always-visible PR row both carry the number.
-    expect(screen.getAllByText("#7").length).toBe(2);
+    // Collapsed row shows the PR chip in the header without expanding the detail list.
+    expect(screen.getAllByText("#7").length).toBe(1);
     expect(screen.getByTitle("Failing CI checks on the branch head")).toBeTruthy();
     expect(screen.getByText("updated 30s ago")).toBeTruthy();
   });
@@ -222,23 +222,40 @@ describe("OverviewRow header", () => {
   });
 });
 
-describe("OverviewRow files + PRs (always visible)", () => {
-  it("groups files staged/changed/untracked with kind letters", () => {
-    render(OverviewRow, {
+describe("OverviewRow files + PRs (expanded on click)", () => {
+  it("hides changed files when collapsed and shows grouped files when expanded", () => {
+    const dirtyRow = row({
+      counts: { staged: 1, unstaged: 1, untracked: 1, conflicts: 1 },
+      entries: [
+        entry("src/staged.ts", "modified", "unmodified"),
+        entry("dirty.ts", "unmodified", "modified"),
+        entry("new.ts", "unmodified", "untracked"),
+        entry("conflict.ts", "conflicted", "modified"),
+      ],
+    });
+    const { rerender } = render(OverviewRow, {
       props: {
-        row: row({
-          entries: [
-            entry("src/staged.ts", "modified", "unmodified"),
-            entry("dirty.ts", "unmodified", "modified"),
-            entry("new.ts", "unmodified", "untracked"),
-            entry("conflict.ts", "conflicted", "modified"),
-          ],
-        }),
+        row: dirtyRow,
+        expanded: false,
         now: NOW,
         onToggle: () => {},
         onOpen: () => {},
         onRemove: () => {},
       },
+    });
+    // Header counts show, but file list stays collapsed until clicked.
+    expect(screen.getByTitle("1 staged")).toBeTruthy();
+    expect(screen.queryByLabelText("Staged files")).toBeNull();
+    expect(screen.queryByLabelText("Changed files")).toBeNull();
+    expect(screen.queryByLabelText("Untracked files")).toBeNull();
+
+    rerender({
+      row: dirtyRow,
+      expanded: true,
+      now: NOW,
+      onToggle: () => {},
+      onOpen: () => {},
+      onRemove: () => {},
     });
     expect(screen.getByLabelText("Staged files")).toBeTruthy();
     expect(screen.getByLabelText("Changed files")).toBeTruthy();
@@ -282,6 +299,7 @@ describe("OverviewRow files + PRs (always visible)", () => {
 
     rerender({
       row: row({ prs: [pr(7, { is_draft: true }), pr(8, { review_decision: "APPROVED" })] }),
+      expanded: true,
       now: NOW,
       onToggle: () => {},
       onOpen: () => {},
@@ -445,6 +463,7 @@ describe("OverviewRow summary tier", () => {
           counts: { staged: 1, unstaged: 0, untracked: 0, conflicts: 0 },
           entries: [entry("s.ts", "modified", "unmodified")],
         }),
+        expanded: false,
         now: NOW,
         onToggle: () => {},
         onOpen: () => {},
@@ -452,7 +471,7 @@ describe("OverviewRow summary tier", () => {
       },
     });
     expect(screen.getByTitle("1 staged")).toBeTruthy();
-    expect(screen.getByLabelText("Staged files")).toBeTruthy();
+    expect(screen.queryByLabelText("Staged files")).toBeNull();
   });
 
   it("unloaded rows show skeletons, not fake data", () => {

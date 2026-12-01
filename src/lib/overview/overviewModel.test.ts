@@ -540,8 +540,9 @@ describe("totals + stamps", () => {
   it("row helpers: dirty, default expansion, short sha", () => {
     expect(rowDirty(row())).toBe(false);
     expect(rowDirty(row({ counts: { staged: 0, unstaged: 0, untracked: 1, conflicts: 0 } }))).toBe(true);
-    expect(defaultExpanded(row({ ahead: 1 }))).toBe(true);
-    expect(defaultExpanded(row({ counts: { staged: 0, unstaged: 0, untracked: 0, conflicts: 1 } }))).toBe(true);
+    // Rows start collapsed by default (counts are on the header; click to expand).
+    expect(defaultExpanded(row({ ahead: 1 }))).toBe(false);
+    expect(defaultExpanded(row({ counts: { staged: 0, unstaged: 0, untracked: 0, conflicts: 1 } }))).toBe(false);
     expect(defaultExpanded(row())).toBe(false);
     expect(shortSha("abcdefghij")).toBe("abcdefg");
   });

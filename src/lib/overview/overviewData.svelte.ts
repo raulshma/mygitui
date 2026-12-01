@@ -35,7 +35,7 @@ import {
   isGithubFeatureEnabled,
 } from "$lib/state/githubGate";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
-import { parseSshUri, recentRepos, tabStore } from "$lib/stores/tabs.svelte";
+import { parseSshUri, recentRepos, refreshStatus, tabStore } from "$lib/stores/tabs.svelte";
 import {
   applyLiveStatus,
   applySummary,
@@ -492,6 +492,36 @@ export class OverviewData {
       row.failingChecks = failingChecksFor(repoId);
     } catch (err) {
       console.warn(`[overview] status refresh failed for ${root}:`, err);
+    }
+  }
+
+  /**
+   * Refreshes one repo row regardless of tier (open tab, warmed, or summary),
+   * e.g. right after a batch action completes on that repository.
+   */
+  async refreshRow(root: string): Promise<void> {
+    const row = this.rowFor(root);
+    if (!row) return;
+    if (row.open && row.repoId) {
+      await refreshStatus(row.repoId);
+      this.#applyTabData();
+      return;
+    }
+    if (this.#warmer.isWarmed(root)) {
+      await this.refreshWarmedRow(root);
+      return;
+    }
+    if (row.isRemoteDevice || row.root.startsWith("ssh://")) {
+      return;
+    }
+    row.refreshing = true;
+    try {
+      const summary = await this.#summarize(root);
+      Object.assign(row, applySummary(row, summary, this.#now()));
+      row.prs = prsForRepo(row.repoId);
+      row.failingChecks = failingChecksFor(row.repoId);
+    } catch {
+      Object.assign(row, markMissing(row, this.#now()));
     }
   }
 

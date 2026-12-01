@@ -24,6 +24,7 @@ import iconClose from "@ktibow/iconset-material-symbols/close";
 import iconCloud from "@ktibow/iconset-material-symbols/cloud";
 import iconCloudDownload from "@ktibow/iconset-material-symbols/cloud-download";
 import iconCloudUpload from "@ktibow/iconset-material-symbols/cloud-upload";
+import iconCollapseAll from "@ktibow/iconset-material-symbols/collapse-all";
 import iconCompareArrows from "@ktibow/iconset-material-symbols/compare-arrows";
 import iconCreateNewFolder from "@ktibow/iconset-material-symbols/create-new-folder";
 import iconDarkMode from "@ktibow/iconset-material-symbols/dark-mode";
@@ -36,6 +37,7 @@ import iconDoneAll from "@ktibow/iconset-material-symbols/done-all";
 import iconDownload from "@ktibow/iconset-material-symbols/download";
 import iconEdit from "@ktibow/iconset-material-symbols/edit";
 import iconError from "@ktibow/iconset-material-symbols/error";
+import iconExpandAll from "@ktibow/iconset-material-symbols/expand-all";
 import iconExpandLess from "@ktibow/iconset-material-symbols/expand-less";
 import iconExpandMore from "@ktibow/iconset-material-symbols/expand-more";
 import iconFileOpen from "@ktibow/iconset-material-symbols/file-open";
@@ -111,6 +113,7 @@ export const MATERIAL_SYMBOLS_ICONS: Record<string, IconifyIcon> = {
 	"cloud": iconCloud,
 	"cloud-download": iconCloudDownload,
 	"cloud-upload": iconCloudUpload,
+	"collapse-all": iconCollapseAll,
 	"compare-arrows": iconCompareArrows,
 	"create-new-folder": iconCreateNewFolder,
 	"dark-mode": iconDarkMode,
@@ -123,6 +126,7 @@ export const MATERIAL_SYMBOLS_ICONS: Record<string, IconifyIcon> = {
 	"download": iconDownload,
 	"edit": iconEdit,
 	"error": iconError,
+	"expand-all": iconExpandAll,
 	"file-open": iconFileOpen,
 	"filter-list": iconFilterList,
 	"filter-list-off": iconFilterListOff,
