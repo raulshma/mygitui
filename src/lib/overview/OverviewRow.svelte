@@ -17,13 +17,16 @@
   import type { PrInfo, StatusEntry } from "$lib/ipc/types";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
+  import { Checkbox } from "$lib/components/ui/checkbox/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
+  import { Spinner } from "$lib/components/ui/spinner/index.js";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
   import { formatRelativeTime } from "$lib/git/format";
   import { openExternal } from "$lib/stores/forge.svelte";
   import { showMenuAt, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
+  import type { BatchItemStatus } from "./overviewBatch";
   import {
     groupStatusEntries,
     kindLetter,
@@ -43,19 +46,30 @@
   let {
     row,
     expanded = false,
+    selectable = false,
+    selected = false,
+    batchStatus = null,
     now,
     onToggle,
     onOpen,
     onRemove,
+    onSelectChange = undefined,
   }: {
     row: OverviewRowData;
-    /** The row's diffs are mounted (parent decides; conflicts default on). */
+    /** The row's files + diffs are mounted when expanded. */
     expanded?: boolean;
+    /** Show multi-select checkbox for batch actions. */
+    selectable?: boolean;
+    /** Whether this row is currently selected for batch actions. */
+    selected?: boolean;
+    /** Live status of this row in an active batch run (null = idle). */
+    batchStatus?: BatchItemStatus | null;
     /** Wall-clock ms (the View's lightweight ticker) for the stamps. */
     now: number;
     onToggle: (root: string) => void;
     onOpen: (root: string) => void;
     onRemove: (root: string) => void;
+    onSelectChange?: (root: string, selected: boolean) => void;
   } = $props();
 
   const iconChevron = $derived(appIcon("chevron-down")!);
@@ -85,13 +99,9 @@
   const updatedLabel = $derived(refreshedAgo(row.refreshedAt, now));
   const openPrs = $derived<PrInfo[]>(row.prs ?? []);
 
-  /** True when the repo has attention items (dirty files, conflicts, PRs, failing CI) */
-  const hasAttention = $derived(
-    row.counts.conflicts > 0 || isDirty || openPrs.length > 0 || (row.failingChecks ?? 0) > 0
-  );
-
-  /** Show details section if expanded, missing, or attention is needed */
-  const shouldShowDetails = $derived(expanded || hasAttention || row.missing);
+  /** Show details section (files, PRs, missing note) only when expanded or missing.
+   *  The header already carries change counts, sync status, and PR chips. */
+  const shouldShowDetails = $derived(expanded || row.missing);
 
   /** First changed file is the default diff selection; keeps a user pick
    *  while that file still exists in the entries. */
@@ -146,7 +156,9 @@
 </script>
 
 <article
-  class="overview-row group flex min-w-0 flex-col overflow-hidden rounded-lg border border-border/80 bg-card/90 shadow-2xs transition-all duration-150 hover:border-border hover:shadow-xs {row.missing
+  class="overview-row group flex min-w-0 flex-col overflow-hidden rounded-lg border bg-card/90 shadow-2xs transition-all duration-150 hover:border-border hover:shadow-xs {selected
+    ? 'border-primary/50 bg-primary/[0.02]'
+    : 'border-border/80'} {row.missing
     ? 'border-dashed opacity-60'
     : ''}"
   data-root={row.root}
@@ -169,8 +181,24 @@
     }}
     oncontextmenu={rowMenu}
   >
-    <!-- Left Section: Expand icon, Provider icon, Repo Name, Badges, Branch -->
+    <!-- Left Section: Selection checkbox, Expand icon, Provider icon, Repo Name, Badges, Branch -->
     <div class="flex min-w-0 flex-wrap items-center gap-2">
+      {#if selectable}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <span
+          class="inline-flex flex-none items-center"
+          onclick={(event) => event.stopPropagation()}
+          onkeydown={(event) => event.stopPropagation()}
+        >
+          <Checkbox
+            checked={selected}
+            disabled={row.missing}
+            aria-label={`Select ${row.name}`}
+            onCheckedChange={(next) => onSelectChange?.(row.root, next === true)}
+          />
+        </span>
+      {/if}
       <span
         class="inline-flex flex-none text-muted-foreground transition-transform duration-200 {expanded
           ? 'rotate-180'
@@ -252,8 +280,14 @@
       {/if}
     </div>
 
-    <!-- Middle Section: Sync Status, Changes, PRs, CI -->
+    <!-- Middle Section: Batch status, Sync Status, Changes, PRs, CI -->
     <div class="flex flex-wrap items-center gap-2">
+      {#if batchStatus === "running"}
+        <span class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-ui-micro font-medium text-primary-ink">
+          <Spinner class="size-3" role="presentation" aria-hidden="true" />
+          Running…
+        </span>
+      {/if}
       <!-- Remote Sync Status pill -->
       {#if row.loaded && !row.missing}
         {#if (row.ahead > 0 && row.behind > 0) || syncInfo.status === "diverged"}

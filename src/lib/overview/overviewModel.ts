@@ -709,9 +709,9 @@ export function refreshedAgo(refreshedAt: number | null, now: number): string | 
   return `updated ${Math.floor(hours / 24)}d ago`;
 }
 
-/** True when a row should render expanded by default (conflicts/sync debt). */
-export function defaultExpanded(row: OverviewRowData): boolean {
-  return row.counts.conflicts > 0 || rowSyncDebt(row);
+/** Rows start collapsed by default (header already displays change counts). */
+export function defaultExpanded(_row: OverviewRowData): boolean {
+  return false;
 }
 
 /** Short sha for row/diff headers (7 chars, the git-log convention). */

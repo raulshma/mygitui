@@ -2809,6 +2809,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       {root}
       {status}
       activeFile={filesMode ? activeFile : null}
+      initialRevealPath={diffEntry?.path ?? (filesMode ? activeFile : null)}
     />
   {/await}
 {/snippet}

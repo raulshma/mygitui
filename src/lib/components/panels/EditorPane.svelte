@@ -326,6 +326,16 @@
       scope: tab.scope,
     })),
   );
+
+  /** Closes only the currently shown diff tab when multi-diff tab handling
+   *  is wired, falling back to `onClose` when single-diff/popout. */
+  function closeActiveDiff(): void {
+    if (entry && onCloseDiffTab) {
+      onCloseDiffTab(entry.path);
+      return;
+    }
+    onClose?.();
+  }
 </script>
 
 <div
@@ -529,33 +539,35 @@
           </UnifiedTabStrip>
           <div class="dtactions flex flex-none items-center gap-0.5 border-l border-border bg-card px-1">
             {#if onClose}
-              <OverflowMenu label="More diff actions">
-                {#snippet content()}
-                  <DropdownMenu.Item
-                    class="cursor-pointer gap-ui-3"
+              <Hint label="Close all diffs">
+                {#snippet child({ props })}
+                  <Button
+                    {...props}
+                    type="button"
+                    class="tact text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Close all diffs"
                     onclick={onClose}
                   >
-                    <span class="pointer-events-none inline-flex flex-none items-center justify-center">
-                      <Icon icon={iconClose} size={16} />
-                    </span>
-                    Close all diffs
-                  </DropdownMenu.Item>
+                    <Icon icon={iconClose} size={14} />
+                  </Button>
                 {/snippet}
-              </OverflowMenu>
+              </Hint>
             {/if}
           </div>
         </div>
       {/if}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <!-- Middle-click anywhere on the header row closes the editor (the
-           CommitDetail header idiom); the buttons inside keep their own
+      <!-- Middle-click anywhere on the header row closes the active diff
+           (the CommitDetail header idiom); the buttons inside keep their own
            click flow — their events simply bubble up through this row. -->
       <header
         class="ehead flex min-h-7 flex-none items-center gap-ui-4 border-b border-border bg-popover px-2.5 py-0.5 text-ui-base"
         onauxclick={(event) => {
-          if (event.button === 1 && onClose) {
+          if (event.button === 1 && (onCloseDiffTab || onClose)) {
             event.preventDefault();
-            onClose();
+            closeActiveDiff();
           }
         }}
         onmousedown={(event) => {
@@ -710,7 +722,7 @@
             {/snippet}
           </OverflowMenu>
         {/if}
-        {#if onClose}
+        {#if onCloseDiffTab || onClose}
           <Hint label="Close diff">
             {#snippet child({ props })}
               <Button
@@ -719,7 +731,7 @@
                 type="button"
                 {...props}
                 aria-label="Close diff"
-                onclick={onClose}
+                onclick={closeActiveDiff}
               >
                 <Icon icon={iconClose} size={12} />
               </Button>

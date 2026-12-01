@@ -40,10 +40,20 @@
   import { overviewStore } from "./overviewStore.svelte";
   import { defaultExpanded, refreshedAgo, repoName, type OverviewRowData } from "./overviewModel";
   import OverviewStrip from "./OverviewStrip.svelte";
+  import OverviewBatchBar, { type ActiveBatchState } from "./OverviewBatchBar.svelte";
   import OverviewSortHeader from "./OverviewSortHeader.svelte";
   import OverviewRow from "./OverviewRow.svelte";
   import OverviewChatRail from "./OverviewChatRail.svelte";
   import OverviewToggle from "./OverviewToggle.svelte";
+  import {
+    runBatchAction,
+    specLabel,
+    type BatchActionSpec,
+    type BatchItemResult,
+    type BatchItemStatus,
+    type BatchRunHandle,
+    type BatchTarget,
+  } from "./overviewBatch";
 
   let {
     onOpenSettings,
@@ -85,12 +95,106 @@
     refreshedAgo(overviewData.lastRefreshAt, now),
   );
 
-  // Expansion: user overrides win; otherwise conflicts / sync-debt rows
-  // render expanded by default.
+  // Expansion: rows start collapsed by default (the header already shows file
+  // change counts); clicking a repo header toggles its file list and diff.
   let overrides = $state<Record<string, boolean>>({});
 
   function isExpanded(row: OverviewRowData): boolean {
     return overrides[row.root] ?? defaultExpanded(row);
+  }
+
+  // Batch selection + active run state
+  let selectedRoots = $state<Record<string, boolean>>({});
+  let activeRun = $state<ActiveBatchState | null>(null);
+  let activeHandle: BatchRunHandle | null = null;
+
+  const selectableVisible = $derived(visible.filter((row) => !row.missing));
+  const selectedVisible = $derived(
+    selectableVisible.filter((row) => Boolean(selectedRoots[row.root])),
+  );
+  const batchStatusByRoot = $derived.by(() => {
+    const map = new Map<string, BatchItemStatus>();
+    if (!activeRun) return map;
+    for (const item of activeRun.items) {
+      map.set(item.root, item.status);
+    }
+    return map;
+  });
+
+  function onSelectRow(root: string, selected: boolean): void {
+    selectedRoots = { ...selectedRoots, [root]: selected };
+  }
+
+  function onToggleSelectAll(): void {
+    if (selectedVisible.length === selectableVisible.length && selectableVisible.length > 0) {
+      const next = { ...selectedRoots };
+      for (const row of selectableVisible) delete next[row.root];
+      selectedRoots = next;
+      return;
+    }
+    const next = { ...selectedRoots };
+    for (const row of selectableVisible) next[row.root] = true;
+    selectedRoots = next;
+  }
+
+  function onClearSelection(): void {
+    selectedRoots = {};
+  }
+
+  function startBatchAction(spec: BatchActionSpec): void {
+    if (activeRun?.running) return;
+    const chosen = selectedVisible.length > 0 ? selectedVisible : selectableVisible;
+    if (chosen.length === 0) return;
+
+    const targets: BatchTarget[] = chosen.map((row) => ({
+      root: row.root,
+      name: row.name,
+      repoId: row.repoId,
+      branch: row.branch,
+      ahead: row.ahead,
+      behind: row.behind,
+    }));
+
+    const itemsByRoot = new Map<string, BatchItemResult>();
+    activeRun = { spec, running: true, items: [] };
+
+    const handle = runBatchAction(targets, spec, {
+      onItemUpdate(item) {
+        itemsByRoot.set(item.root, item);
+        const ordered = targets
+          .map((t) => itemsByRoot.get(t.root))
+          .filter((entry): entry is BatchItemResult => entry !== undefined);
+        if (activeRun) {
+          activeRun = { ...activeRun, items: ordered };
+        }
+      },
+      onRepoSettled(root) {
+        return overviewData.refreshRow(root);
+      },
+    });
+    activeHandle = handle;
+
+    void handle.promise.then((summary) => {
+      if (activeHandle === handle) activeHandle = null;
+      if (activeRun) activeRun = { ...activeRun, running: false };
+      const parts: string[] = [];
+      if (summary.succeeded > 0) parts.push(`${summary.succeeded} ok`);
+      if (summary.skipped > 0) parts.push(`${summary.skipped} skipped`);
+      if (summary.failed > 0) parts.push(`${summary.failed} failed`);
+      if (summary.cancelled > 0) parts.push(`${summary.cancelled} cancelled`);
+      toast(`${specLabel(spec)}: ${parts.join(", ") || "done"}`, {
+        kind: summary.failed > 0 ? "error" : "success",
+      });
+    });
+  }
+
+  function cancelBatchAction(): void {
+    activeHandle?.cancel();
+  }
+
+  function dismissBatchRun(): void {
+    if (activeRun?.running) return;
+    activeRun = null;
   }
 
   /** The chat target: the (first) expanded row in display order — sorted
@@ -164,6 +268,8 @@
     // warmed-session teardown on the way out.
     void overviewData.activate();
     cleanups.push(() => {
+      activeHandle?.cancel();
+      activeHandle = null;
       void overviewData.deactivate();
     });
 
@@ -286,6 +392,16 @@
           />
         </div>
       {:else}
+        <OverviewBatchBar
+          selectableCount={selectableVisible.length}
+          selectedCount={selectedVisible.length}
+          {activeRun}
+          onToggleSelectAll={onToggleSelectAll}
+          onClearSelection={onClearSelection}
+          onRunAction={startBatchAction}
+          onCancelRun={cancelBatchAction}
+          onDismissRun={dismissBatchRun}
+        />
         <OverviewSortHeader
           sort={overviewStore.sort}
           sortDir={overviewStore.sortDir}
@@ -300,10 +416,14 @@
               <OverviewRow
                 {row}
                 expanded={isExpanded(row)}
+                selectable
+                selected={Boolean(selectedRoots[row.root])}
+                batchStatus={batchStatusByRoot.get(row.root) ?? null}
                 {now}
                 onToggle={onToggleRow}
                 onOpen={(root) => void openRepo(root)}
                 onRemove={removeRow}
+                onSelectChange={onSelectRow}
               />
             </li>
           {/each}

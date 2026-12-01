@@ -78,19 +78,25 @@
     status = null,
     /** Path of the file open in the center workspace (reveal button). */
     activeFile = null,
+    /** Path to reveal once initial hydration finishes (e.g. first lazy switch with a diff open). */
+    initialRevealPath = null,
   }: {
     repoId: string;
     /** Worktree root (absolute; for opening submodules as repo tabs). */
     root: string;
     status?: RepoStatus | null;
     activeFile?: string | null;
+    initialRevealPath?: string | null;
   } = $props();
 
   const iconAddFile = $derived(appIcon("post-add")!);
   const iconAddFolder = $derived(appIcon("create-new-folder")!);
   const iconChevronDown = $derived(appIcon("chevron-down")!);
   const iconChevronRight = $derived(appIcon("chevron-right")!);
+  const iconCollapseAll = $derived(appIcon("collapse-all")!);
+  const iconExpandAll = $derived(appIcon("expand-all")!);
   const iconFolder = $derived(appIcon("folder")!);
+  const iconFolderOpen = $derived(appIcon("folder-open")!);
   const iconRefresh = $derived(appIcon("refresh")!);
   const iconReveal = $derived(appIcon("file-open")!);
   const iconSearch = $derived(appIcon("search")!);
@@ -101,6 +107,9 @@
   const FILE_ROW_HEIGHT = 24;
   const ROW_OVERSCAN = 12;
   const INDENT_PX = 12;
+  /** Safety caps for recursive Expand all / Expand subtree on huge repos. */
+  const MAX_EXPAND_DIRS = 200;
+  const MAX_EXPAND_DEPTH = 10;
 
   let tree = $state<FileNode>(createRoot());
   /** Local filter query ("" = plain tree view). */
@@ -110,16 +119,21 @@
    * in the PanelHeader row on toggle instead of squatting in the toolbar.
    */
   let filterOn = $state(false);
-  /** The filter input element (focus hand-off from Ctrl+F / typed keys). */
-  let filterInputEl: HTMLInputElement | undefined = $state(undefined);
+  // null, not undefined: bound via bind:ref on ui Input, whose ref prop has
+  // a fallback (`$bindable(null)`) — Svelte 5 throws `props_invalid_value`
+  // when a parent binds an undefined variable to it.
+  let filterInputEl: HTMLInputElement | null = $state(null);
   /** The panel root (Ctrl+F routing: only the focused panel reacts). */
   let panelEl: HTMLElement | undefined = $state(undefined);
   let rootLoading = $state(false);
+  let expandingAll = $state(false);
   let loadError = $state<string | null>(null);
   /** Path of the single selected row (selection model = one). */
   let selectedPath = $state("");
   /** Flash highlight target for reveal actions (cleared after a beat). */
   let revealHighlight = $state<string | null>(null);
+  /** Queued reveal target if a reveal arrived before the initial root listing landed. */
+  let pendingRevealPath: string | null = null;
 
   /** Status badges per path/dir — one build per status snapshot. */
   const badges = $derived(buildStatusBadges(status?.entries ?? []));
@@ -148,6 +162,143 @@
 
   let list = $state<VirtualListApi | undefined>(undefined);
 
+  // --- Expand / collapse all & per-subtree ----------------------------------
+
+  /** Every directory node beneath `node` (optionally including `node`). */
+  function collectDirs(node: FileNode, includeSelf = false, out: FileNode[] = []): FileNode[] {
+    if (includeSelf && node.kind === "dir" && node.path !== "") {
+      out.push(node);
+    }
+    if (node.children === null) return out;
+    for (const child of node.children) {
+      if (child.kind === "dir") {
+        out.push(child);
+        collectDirs(child, false, out);
+      }
+    }
+    return out;
+  }
+
+  /** Whether any directory under root is currently expanded. */
+  const anyExpanded = $derived.by(() => {
+    function walk(node: FileNode): boolean {
+      if (node.children === null) return false;
+      for (const child of node.children) {
+        if (child.kind === "dir" && child.expanded) return true;
+        if (child.kind === "dir" && child.children !== null && walk(child)) return true;
+      }
+      return false;
+    }
+    return walk(tree);
+  });
+
+  /** Collapses every directory in the tree and clears persisted expansion. */
+  function collapseAll(): void {
+    for (const dir of collectDirs(tree)) {
+      dir.expanded = false;
+    }
+    fileTreePrefs.clearExpanded(root);
+    if (selectedPath !== "" && !rows.some((r) => r.node.path === selectedPath)) {
+      selectedPath = "";
+    }
+  }
+
+  /** Collapses a directory and all of its expanded descendants. */
+  function collapseSubtree(target: FileNode): void {
+    if (target.kind !== "dir") return;
+    const collapsedPaths: string[] = [];
+    for (const dir of collectDirs(target, true)) {
+      if (dir.expanded) {
+        dir.expanded = false;
+        collapsedPaths.push(dir.path);
+      }
+    }
+    if (collapsedPaths.length > 0) {
+      fileTreePrefs.setManyExpanded(root, collapsedPaths, false);
+    }
+  }
+
+  /**
+   * Expands directories breadth-first starting from `scope` (root for Expand
+   * all, or a single folder for Expand subtree), listing unloaded directories
+   * in parallel per level up to `MAX_EXPAND_DIRS` / `MAX_EXPAND_DEPTH`.
+   */
+  async function expandSubtree(scope: FileNode): Promise<void> {
+    if (scope.kind !== "dir") return;
+    const token = ++listToken;
+    expandingAll = true;
+    const expandedPaths: string[] = [];
+    let count = 0;
+    let capped = false;
+    try {
+      let frontier: FileNode[] =
+        scope.path === ""
+          ? (scope.children ?? []).filter((c) => c.kind === "dir")
+          : [scope];
+      for (let depth = 0; depth < MAX_EXPAND_DEPTH && frontier.length > 0; depth++) {
+        if (token !== listToken) return;
+        const batch: FileNode[] = [];
+        for (const dir of frontier) {
+          if (count >= MAX_EXPAND_DIRS) {
+            capped = true;
+            break;
+          }
+          count += 1;
+          batch.push(dir);
+        }
+        if (batch.length === 0) break;
+
+        const unlisted = batch.filter((d) => d.children === null);
+        if (unlisted.length > 0) {
+          const listings = await Promise.all(
+            unlisted.map(async (dir) => {
+              try {
+                return { dir, result: await listDir(repoId, dir.path, fileTreePrefs.showIgnored) };
+              } catch {
+                return { dir, result: null };
+              }
+            }),
+          );
+          if (token !== listToken) return;
+          for (const entry of listings) {
+            if (entry.result !== null) {
+              insertListing(tree, entry.result);
+            }
+          }
+        }
+
+        const nextFrontier: FileNode[] = [];
+        for (const dir of batch) {
+          const live = findNode(tree, dir.path);
+          if (!live || live.kind !== "dir") continue;
+          if (!live.expanded) {
+            live.expanded = true;
+            expandedPaths.push(live.path);
+          }
+          if (live.children !== null) {
+            for (const child of live.children) {
+              if (child.kind === "dir") nextFrontier.push(child);
+            }
+          }
+        }
+        frontier = nextFrontier;
+        if (capped) break;
+      }
+      if (expandedPaths.length > 0) {
+        fileTreePrefs.setManyExpanded(root, expandedPaths, true);
+      }
+      if (capped) {
+        toast(`Expanded first ${MAX_EXPAND_DIRS} folders`, { kind: "info" });
+      }
+    } finally {
+      if (token === listToken) expandingAll = false;
+    }
+  }
+
+  function expandAll(): Promise<void> {
+    return expandSubtree(tree);
+  }
+
   // --- Listing --------------------------------------------------------------
 
   /** Stale-response guard: listings from an older repo (or a superseded
@@ -174,6 +325,8 @@
   /** Re-list the root and every already-listed expanded dir (refresh). */
   async function refreshTree(): Promise<void> {
     const token = ++listToken;
+    // Snapshot expanded dirs BEFORE insertListing replaces tree.children.
+    const expandedPaths = collectExpanded(tree);
     rootLoading = true;
     try {
       const result = await listDir(repoId, "", fileTreePrefs.showIgnored);
@@ -189,10 +342,10 @@
     // Expanded dirs refresh in parallel after the root lands: a deep tree
     // used to pay 1 sequential IPC round-trip per dir per refresh. Errors
     // are silent (a dir may have been deleted externally — it disappears
-    // on collapse/expand). One mutation pass afterwards keeps the rows
-    // derivation from re-running once per dir.
-    const expandedPaths = collectExpanded(tree);
+    // on collapse/expand). Sort parents before children so inserting a
+    // parent listing never overwrites a child's children.
     if (expandedPaths.length === 0) return;
+    expandedPaths.sort((a, b) => a.split("/").length - b.split("/").length);
     const results = await Promise.all(
       expandedPaths.map(async (path) => {
         try {
@@ -207,7 +360,8 @@
       if (entry.result === null) {
         removeEntry(tree, entry.path);
       } else {
-        insertListing(tree, entry.result);
+        const node = insertListing(tree, entry.result);
+        if (node) node.expanded = true;
       }
     }
   }
@@ -293,6 +447,10 @@
         },
         () => token !== listToken,
       );
+      if (token !== listToken) return;
+      const queued = pendingRevealPath ?? initialRevealPath;
+      pendingRevealPath = null;
+      if (queued) void revealPath(queued);
     })();
   });
 
@@ -355,6 +513,10 @@
 
   /** Reveal + flash-highlight a path (palette command / status menus). */
   async function revealPath(path: string): Promise<void> {
+    if (tree.children === null) {
+      pendingRevealPath = path;
+      return;
+    }
     if (filter.trim() !== "") filter = "";
     const segments = path.split("/");
     for (let i = 1; i < segments.length; i++) {
@@ -369,19 +531,27 @@
       }
     }
     selectedPath = path;
-    const index = rows.findIndex((row) => row.node.path === path);
-    if (index !== -1 && list) {
-      const target = index * FILE_ROW_HEIGHT;
-      const viewTop = list.viewportScrollTop();
-      const viewBottom = viewTop + list.viewportSize();
-      if (target < viewTop || target + FILE_ROW_HEIGHT > viewBottom) {
-        list.scrollToIndex(index, "center");
-      }
-    }
     revealHighlight = path;
     setTimeout(() => {
       if (revealHighlight === path) revealHighlight = null;
     }, 1600);
+
+    // Wait for Svelte to flush newly-expanded rows into VirtualList's spacer
+    // before computing scrollTop; retry once on the next frame if the panel
+    // was just revealed and hasn't been laid out yet.
+    const scrollToRevealed = (): boolean => {
+      const index = rows.findIndex((row) => row.node.path === path);
+      if (index === -1 || !list) return false;
+      const viewHeight = list.viewportSize();
+      list.scrollToIndex(index, "center");
+      return viewHeight > 0;
+    };
+    await tick();
+    if (!scrollToRevealed() && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        scrollToRevealed();
+      });
+    }
   }
 
   $effect(() => {
@@ -544,6 +714,18 @@
     } else if (node.kind === "dir") {
       entries.push(
         {
+          id: "toggle-dir",
+          label: node.expanded ? "Collapse" : "Expand",
+          run: () => toggleDir(node),
+        },
+        {
+          id: "toggle-subtree",
+          label: node.expanded ? "Collapse all inside" : "Expand all inside",
+          run: () =>
+            node.expanded ? collapseSubtree(node) : void expandSubtree(node),
+        },
+        { separator: true },
+        {
           id: "new-file",
           label: "New file…",
           run: () => {
@@ -661,6 +843,7 @@
         break;
       case "PageUp":
         move(at - Math.floor((list?.viewportSize() ?? 0) / FILE_ROW_HEIGHT));
+        break;
       case "ArrowRight": {
         const row = rows[at]!;
         if (row.node.kind === "dir" && !row.node.expanded) toggleDir(row.node);
@@ -784,6 +967,38 @@
       {/if}
     {/snippet}
     {#snippet trailing()}
+      <Hint label="Expand all folders">
+        {#snippet child({ props })}
+          <Button
+            class="text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
+            variant="ghost"
+            size="icon-xs"
+            type="button"
+            {...props}
+            aria-label="Expand all"
+            disabled={rootLoading || expandingAll || (tree.children?.length ?? 0) === 0}
+            onclick={() => void expandAll()}
+          >
+            <Icon icon={iconExpandAll} size={14} />
+          </Button>
+        {/snippet}
+      </Hint>
+      <Hint label="Collapse all folders">
+        {#snippet child({ props })}
+          <Button
+            class="text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
+            variant="ghost"
+            size="icon-xs"
+            type="button"
+            {...props}
+            aria-label="Collapse all"
+            disabled={!anyExpanded}
+            onclick={collapseAll}
+          >
+            <Icon icon={iconCollapseAll} size={14} />
+          </Button>
+        {/snippet}
+      </Hint>
       <Hint label="Refresh tree">
         {#snippet child({ props })}
           <Button
@@ -880,7 +1095,7 @@
     <!-- aria-activedescendant tree: the container carries focus + keys -->
     <div
       id={`files-row-${index}`}
-      class="row flex h-full cursor-pointer items-center gap-1 whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''}"
+      class="row group/row flex h-full cursor-pointer items-center gap-1 whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''}"
       class:sel={node.path === selectedPath}
       class:disabled={node.kind === "submodule"}
       role="treeitem"
@@ -894,19 +1109,24 @@
     >
       <span class="chev inline-flex w-3.5 flex-none justify-center">
         {#if node.kind === "dir"}
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            class="chev-btn size-3.5 rounded-none p-0 text-muted-foreground hover:bg-transparent hover:text-foreground dark:hover:bg-transparent [&_svg:not([class*='size-'])]:size-3.5"
-            tabindex={-1}
-            aria-label={node.expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
-            onclick={(event) => {
-              event.stopPropagation();
-              toggleDir(node);
-            }}
-          >
-            <Icon icon={node.expanded ? iconChevronDown : iconChevronRight} size={14} />
-          </Button>
+          <Hint label={node.expanded ? "Collapse" : "Expand"}>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="ghost"
+                size="icon-xs"
+                class="chev-btn size-3.5 rounded-none p-0 text-muted-foreground hover:bg-transparent hover:text-foreground dark:hover:bg-transparent [&_svg:not([class*='size-'])]:size-3.5"
+                tabindex={-1}
+                aria-label={node.expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+                onclick={(event) => {
+                  event.stopPropagation();
+                  toggleDir(node);
+                }}
+              >
+                <Icon icon={node.expanded ? iconChevronDown : iconChevronRight} size={14} />
+              </Button>
+            {/snippet}
+          </Hint>
         {/if}
       </span>
       <span
@@ -914,7 +1134,11 @@
         style={`color:${node.kind === "dir" || node.kind === "submodule" ? "var(--primary)" : fileIconColorForPath(node.path, fileIconPreferences.theme)}`}
       >
         <Icon
-          icon={node.kind === "dir" || node.kind === "submodule" ? (node.kind === "submodule" ? iconSubmodule : iconFolder) : fileIconForPath(node.path, fileIconPreferences.theme)}
+          icon={node.kind === "dir"
+            ? (node.expanded ? iconFolderOpen : iconFolder)
+            : node.kind === "submodule"
+              ? iconSubmodule
+              : fileIconForPath(node.path, fileIconPreferences.theme)}
           size={14}
         />
       </span>
@@ -924,6 +1148,31 @@
           <span class="name min-w-0 flex-1 overflow-hidden text-ellipsis" {...props} tabindex={-1}>{node.name}</span>
         {/snippet}
       </Hint>
+      {#if node.kind === "dir"}
+        <Hint label={node.expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              variant="ghost"
+              size="icon-xs"
+              type="button"
+              class="dir-toggle size-4 flex-none rounded-sm p-0 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:opacity-100 focus-visible:opacity-100 [&_svg:not([class*='size-'])]:size-3"
+              tabindex={-1}
+              aria-label={node.expanded ? `Collapse ${node.name} tree` : `Expand ${node.name} tree`}
+              onclick={(event) => {
+                event.stopPropagation();
+                if (node.expanded) {
+                  collapseSubtree(node);
+                } else {
+                  void expandSubtree(node);
+                }
+              }}
+            >
+              <Icon icon={node.expanded ? iconCollapseAll : iconExpandAll} size={12} />
+            </Button>
+          {/snippet}
+        </Hint>
+      {/if}
       {#if node.kind === "file" && node.size !== null && !isDir && fileTreePrefs.showSizes}
         <!-- Sizes are opt-in (§5.6: per-row sizes are noise; the toggle
              lives in the panel header's overflow, persisted). -->
@@ -954,6 +1203,7 @@
   {/snippet}
 
   <VirtualList
+    bind:this={list}
     items={rows}
     rowHeight={FILE_ROW_HEIGHT}
     overscan={ROW_OVERSCAN}

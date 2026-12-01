@@ -209,7 +209,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    * turning it off drops the query.
    */
   let filterOn = $state(false);
-  let filterInputEl: HTMLInputElement | undefined = $state(undefined);
+  // null, not undefined: bound via bind:ref on ui Input, whose ref prop has
+  // a fallback (`$bindable(null)`).
+  let filterInputEl: HTMLInputElement | null = $state(null);
   /** The panel root (Ctrl+F routing: only the focused panel reacts). */
   let panelEl: HTMLElement | undefined = $state(undefined);
   let collapsed = $state<Record<SectionId, boolean>>({
