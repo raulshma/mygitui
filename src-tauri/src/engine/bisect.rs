@@ -461,7 +461,12 @@ mod tests {
         engine.bisect_reset_impl(&repo).unwrap();
         assert!(!repo.head_detached().unwrap(), "re-attached to branch");
         assert_eq!(repo.head().unwrap().target().unwrap().to_string(), shas[5]);
-        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "5\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("n.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "5\n"
+        );
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);
@@ -481,7 +486,12 @@ mod tests {
 
         assert!(repo.head_detached().unwrap(), "remains detached");
         assert_eq!(repo.head().unwrap().target().unwrap().to_string(), shas[3]);
-        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "3\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("n.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "3\n"
+        );
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);

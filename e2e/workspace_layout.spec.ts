@@ -202,8 +202,13 @@ async function openTextEditor(page: Page) {
   await expect(page.locator(".editor .file-editor .epath")).toHaveText("src/app.ts");
   await expect(page.locator(".workspace")).toHaveCount(0);
   await openPanel(page, "Files");
-  await page.getByRole("button", { name: "Expand src" }).click();
-  await page.getByRole("treeitem", { name: /^app\.ts/ }).click();
+  const appItem = page.getByRole("treeitem", { name: /^app\.ts/ });
+  const expandSrc = page.getByRole("button", { name: "Expand src", exact: true });
+  await expect(appItem.or(expandSrc)).toBeVisible();
+  if (!(await appItem.isVisible())) {
+    await expandSrc.click();
+  }
+  await appItem.click();
   const content = page.locator(".cm-content");
   await expect(content).toHaveText("export const app = 1;", { timeout: 30_000 });
   return { mock, content, tracked };

@@ -1522,7 +1522,9 @@ mod tests {
 
         // Matching tracked/staged/untracked paths were reset; non-matching files stayed intact.
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            std::fs::read_to_string(dir.path().join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "a-base\n"
         );
         assert!(!dir.path().join("staged.txt").exists());

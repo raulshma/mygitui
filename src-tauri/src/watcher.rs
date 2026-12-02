@@ -2119,7 +2119,7 @@ mod tests {
         std::fs::write(&outside, b"x").expect("write outside");
         assert_eq!(rz.relativize(&outside), relativize(&root, &outside));
         assert!(
-            rz.relativize(&outside).starts_with('/'),
+            Path::new(&rz.relativize(&outside)).is_absolute(),
             "absolute fallback"
         );
 
