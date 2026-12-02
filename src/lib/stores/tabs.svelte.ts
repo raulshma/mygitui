@@ -70,26 +70,76 @@ export interface Tab {
  * is never wrapped in deep `$state` proxies (writers always swap in a fresh
  * reference from `repo_status`). Keeping {@link Tab} as an interface lets
  * tests pass plain-object tab fixtures unchanged.
+ *
+ * Svelte 5 compiles public class rune fields into non-enumerable prototype
+ * accessors, which `{ ...tab }` silently omits (`TabStrip`'s `stripTabs` and
+ * `issueSubscriptions` spread tabs). Backing the reactive fields with private
+ * runes exposed via own enumerable `Object.defineProperties` accessors keeps
+ * both guarantees:
+ *   1. `TabEntry` is a class instance, so `tabs: Tab[] = $state([])` never
+ *      deep-proxies `tab.status`.
+ *   2. `{ ...tab }` copies every field (`status`, `statusError`, `generation`,
+ *      `openError`) and subscribes to their signals inside `$derived`.
  */
 class TabEntry implements Tab {
   id: RepoId;
   name: string;
   root: string;
-  status: RepoStatus | null = $state.raw(null);
-  statusError: string | null = $state(null);
-  generation: number = $state(0);
   deviceId: string | null;
-  openError: string | null = $state(null);
+  declare status: RepoStatus | null;
+  declare statusError: string | null;
+  declare generation: number;
+  declare openError: string | null;
+
+  #status: RepoStatus | null = $state.raw(null);
+  #statusError: string | null = $state(null);
+  #generation: number = $state(0);
+  #openError: string | null = $state(null);
 
   constructor(init: Tab) {
     this.id = init.id;
     this.name = init.name;
     this.root = init.root;
-    this.status = init.status;
-    this.statusError = init.statusError;
-    this.generation = init.generation;
     this.deviceId = init.deviceId;
-    this.openError = init.openError;
+    this.#status = init.status;
+    this.#statusError = init.statusError;
+    this.#generation = init.generation;
+    this.#openError = init.openError;
+
+    Object.defineProperties(this, {
+      status: {
+        enumerable: true,
+        configurable: true,
+        get: () => this.#status,
+        set: (value: RepoStatus | null) => {
+          this.#status = value;
+        },
+      },
+      statusError: {
+        enumerable: true,
+        configurable: true,
+        get: () => this.#statusError,
+        set: (value: string | null) => {
+          this.#statusError = value;
+        },
+      },
+      generation: {
+        enumerable: true,
+        configurable: true,
+        get: () => this.#generation,
+        set: (value: number) => {
+          this.#generation = value;
+        },
+      },
+      openError: {
+        enumerable: true,
+        configurable: true,
+        get: () => this.#openError,
+        set: (value: string | null) => {
+          this.#openError = value;
+        },
+      },
+    });
   }
 }
 

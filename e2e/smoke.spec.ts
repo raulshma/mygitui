@@ -19,6 +19,7 @@ import {
 import { expectFullyVisible } from "./visible";
 
 const RECENT_REPOS_KEY = "mygitui.recent-repos";
+const SESSION_KEY = "mygitui.session";
 
 /** Boot the app with the Tauri mock (and optional pre-boot page setup). */
 async function boot(
@@ -49,6 +50,32 @@ test("app boots to the Overview without console errors", async ({
     .poll(() => mock.callsOf("cli_args_initial"))
     .toHaveLength(1);
 
+  expect(tracked.errors, tracked.errors.join("\n")).toEqual([]);
+  await tracked.attach(testInfo);
+});
+
+test("startup session restore opens saved tab and renders badges without errors", async ({
+  page,
+}, testInfo) => {
+  const tracked = trackErrors(page);
+  await boot(page, {
+    [SESSION_KEY]: JSON.stringify({
+      roots: ["/tmp/repo"],
+      activeRoot: "/tmp/repo",
+    }),
+  });
+
+  await page.goto("/");
+
+  // Restored tab mounts cleanly into the workspace with its status entries and
+  // tab strip badge (regression guard for TabEntry spread + Hint null-label).
+  const tab = page.getByRole("tab", { name: /repo — \/tmp\/repo/ });
+  await expect(tab).toBeVisible();
+  await expect(tab).toHaveAttribute("aria-label", /2 changed/);
+  await expect(page.getByRole("treeitem", { name: "src/app.ts" })).toBeVisible();
+  await expect(page.locator("#runtime-error-banner")).toHaveCount(0);
+
+  await tab.hover();
   expect(tracked.errors, tracked.errors.join("\n")).toEqual([]);
   await tracked.attach(testInfo);
 });
@@ -150,11 +177,14 @@ test("files panel: browse tree, open a file in the workspace", async ({
   const readmeRow = page.getByRole("treeitem", { name: /README\.md/ });
   await expect(readmeRow).toBeVisible({ timeout: 15_000 });
 
-  // 3. Expand the src dir (lazy list_dir invoke).
-  await page
-    .getByRole("button", { name: "Expand src" })
-    .click();
+  // 3. `src` auto-expands to reveal the active diff file (`src/app.ts`) via
+  //    initialRevealPath; collapsing and re-expanding still triggers lazy
+  //    dir listing and keeps `app.ts` reachable.
   const appRow = page.getByRole("treeitem", { name: /^app\.ts/ });
+  await expect(appRow).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Collapse src", exact: true }).click();
+  await expect(appRow).toHaveCount(0);
+  await page.getByRole("button", { name: "Expand src", exact: true }).click();
   await expect(appRow).toBeVisible({ timeout: 15_000 });
   await expect
     .poll(async () => (await mockCalls(page, "repo_list_dir")).length)

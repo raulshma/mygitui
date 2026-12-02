@@ -21,9 +21,9 @@ export interface TabBadge {
   behind: number;
 }
 
-/** Derives the strip badge inputs from a tab's status (null-safe). */
-export function tabBadge(status: RepoStatus | null): TabBadge {
-  if (status === null) return { changed: 0, ahead: 0, behind: 0 };
+/** Derives the strip badge inputs from a tab's status (null/undefined-safe). */
+export function tabBadge(status: RepoStatus | null | undefined): TabBadge {
+  if (status == null) return { changed: 0, ahead: 0, behind: 0 };
   return {
     changed: new Set(status.entries.map((entry) => entry.path)).size,
     ahead: status.ahead,

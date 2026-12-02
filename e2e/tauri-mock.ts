@@ -1501,7 +1501,16 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         ) {
           return Promise.reject(mockRejection(value));
         }
-        return Promise.resolve(value === undefined ? null : value);
+        // Match real Tauri JSON deserialization for stateful mocks (e.g.
+        // `repo_status` mutated by `applyStage`), so `$state.raw` sees a fresh
+        // object reference just as real IPC produces.
+        const result =
+          value === undefined
+            ? null
+            : cmd === "repo_status" && value !== null && typeof value === "object"
+              ? cloneWire(value)
+              : value;
+        return Promise.resolve(result);
       }
 
       if (ISSUE_COMMANDS.has(cmd)) {

@@ -55,10 +55,13 @@ test("launch lands on the Overview with the seeded recents scanned", async ({
     page.getByRole("article", { name: "Repository repo" }),
   ).toContainText("last commit of repo");
 
-  // Dirty row shows its grouped files; ahead row shows the sync count.
-  await expect(
-    page.getByRole("article", { name: "Repository dirty-one" }),
-  ).toContainText("dirty.ts");
+  // Dirty row shows its scan-tier change counts in the collapsed header
+  // (file list stays hidden until expanded); ahead row shows the sync count.
+  const dirtyRow = page.getByRole("article", { name: "Repository dirty-one" });
+  await expect(dirtyRow).toContainText("+1");
+  await expect(dirtyRow).toContainText("~1");
+  await expect(dirtyRow).toContainText("?1");
+  await expect(dirtyRow).not.toContainText("dirty.ts");
   await expect(
     page.getByRole("article", { name: "Repository ahead-one" }),
   ).toContainText("↑2");
