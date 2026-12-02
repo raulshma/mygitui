@@ -60,7 +60,7 @@
 </script>
 
 <header
-  class="overview-top flex flex-none flex-col gap-3 border-b border-border bg-card/75 backdrop-blur-sm px-4 py-3"
+  class="overview-top flex flex-none flex-col gap-3 border-b border-border bg-card/95 px-4 py-3"
 >
   <!-- Top row: Heading, timestamp, and actions -->
   <div class="flex flex-wrap items-center justify-between gap-3">

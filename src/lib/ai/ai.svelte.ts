@@ -90,12 +90,41 @@ export function localServeCwd(root: string | null | undefined): string | undefin
 }
 
 /**
+ * Idle timeout before automatically stopping the managed `opencode serve`
+ * child process to reclaim its ~85 MB Bun runtime memory when AI is not in use.
+ */
+const MANAGED_SERVE_IDLE_MS = 5 * 60 * 1000;
+let managedServeIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function touchManagedServeIdleTimer(): void {
+  if (managedServeIdleTimer !== null) {
+    clearTimeout(managedServeIdleTimer);
+  }
+  managedServeIdleTimer = setTimeout(() => {
+    managedServeIdleTimer = null;
+    if (Object.keys(ai.jobs.active).length > 0) {
+      touchManagedServeIdleTimer();
+      return;
+    }
+    void opencodeServeStop().catch(() => {});
+  }, MANAGED_SERVE_IDLE_MS);
+}
+
+/**
  * Managed opencode serve bridge (Rust IPC). The provider only receives it
  * inside a Tauri webview; everywhere else managed mode degrades to attach.
  */
 const managedServeBridge: ManagedServe = {
-  status: () => opencodeServeStatus(),
-  start: (cwd) => opencodeServeStart(localServeCwd(cwd ?? tabStore.active?.root)),
+  status: async () => {
+    const state = await opencodeServeStatus();
+    if (state.running) touchManagedServeIdleTimer();
+    return state;
+  },
+  start: async (cwd) => {
+    const state = await opencodeServeStart(localServeCwd(cwd ?? tabStore.active?.root));
+    if (state.running) touchManagedServeIdleTimer();
+    return state;
+  },
 };
 
 function opencodeDirectory(sessionKey?: string): string | undefined {
