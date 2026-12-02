@@ -67,27 +67,28 @@
 		eager = false,
 		child: children,
 		...restProps
-	}: TooltipPrimitive.RootProps & {
-		/** Tooltip text; also merged into the trigger as `aria-label`. */
-		label: string;
-		/** Which side of the trigger the pill appears on. */
-		side?: "top" | "bottom" | "left" | "right";
-		/** Hover delay in ms (default: the provider's ~300ms). */
-		delayDuration?: number | undefined;
-		/**
-		 * Mount the tooltip stack up front instead of swapping the trigger
-		 * on the dwell. Required when the child opens a bits-ui floating
-		 * layer (select/menu/popover): those anchor to the trigger element
-		 * they first saw, and the lazy swap would leave them pointing at a
-		 * detached node (the layer never shows).
-		 */
-		eager?: boolean;
-		/** Your element becomes the trigger — spread `props` onto it. */
-		child: Snippet<[ { props: Record<string, unknown> } ]>;
-	} = $props();
+		}: TooltipPrimitive.RootProps & {
+			/** Tooltip text; also merged into the trigger as `aria-label`. */
+			label: string | null | undefined;
+			/** Which side of the trigger the pill appears on. */
+			side?: "top" | "bottom" | "left" | "right";
+			/** Hover delay in ms (default: the provider's ~300ms). */
+			delayDuration?: number | undefined;
+			/**
+			 * Mount the tooltip stack up front instead of swapping the trigger
+			 * on the dwell. Required when the child opens a bits-ui floating
+			 * layer (select/menu/popover): those anchor to the trigger element
+			 * they first saw, and the lazy swap would leave them pointing at a
+			 * detached node (the layer never shows).
+			 */
+			eager?: boolean;
+			/** Your element becomes the trigger — spread `props` onto it. */
+			child: Snippet<[ { props: Record<string, unknown> } ]>;
+		} = $props();
 
-	/** Blank label → no pill and no aria-label (dynamic labels can be empty). */
-	const empty = $derived(label.trim() === "");
+		const text = $derived(typeof label === "string" ? label : "");
+		/** Blank or nullish label → no pill and no aria-label (dynamic labels can clear). */
+		const empty = $derived(text.trim() === "");
 
 	const HOVER_DELAY_MS = $derived(delayDuration ?? 300);
 	/** How long a closed tooltip's machinery stays mounted (fade-out room). */
@@ -311,32 +312,32 @@
 	function syncName(): void {
 		const el = triggerEl;
 		if (!el || !("dataset" in el)) return;
-		if (el.dataset.hintNamed === "1") {
-			// Ours from a previous sync — follow dynamic label changes.
-			if (empty) {
-				el.removeAttribute("aria-label");
-				delete el.dataset.hintNamed;
-			} else {
-				el.setAttribute("aria-label", label);
+			if (el.dataset.hintNamed === "1") {
+				// Ours from a previous sync — follow dynamic label changes.
+				if (empty) {
+					el.removeAttribute("aria-label");
+					delete el.dataset.hintNamed;
+				} else {
+					el.setAttribute("aria-label", text);
+				}
+				return;
 			}
-			return;
+			if (empty || el.hasAttribute("aria-label")) return; // consumer named it
+			if (/[\p{L}\p{N}]/u.test(el.textContent ?? "")) return; // text names it
+			// Icon-only and unnamed: the hint doubles as the accessible name.
+			el.setAttribute("aria-label", text);
+			el.dataset.hintNamed = "1";
 		}
-		if (empty || el.hasAttribute("aria-label")) return; // consumer named it
-		if (/[\p{L}\p{N}]/u.test(el.textContent ?? "")) return; // text names it
-		// Icon-only and unnamed: the hint doubles as the accessible name.
-		el.setAttribute("aria-label", label);
-		el.dataset.hintNamed = "1";
-	}
 
-	function captureTrigger(el: HTMLElement): void {
-		triggerEl = el.firstElementChild as HTMLElement | null;
-		syncName();
-	}
+		function captureTrigger(el: HTMLElement): void {
+			triggerEl = el.firstElementChild as HTMLElement | null;
+			syncName();
+		}
 
-	$effect(() => {
-		void label; // track: a dynamic hint re-evaluates the injected name
-		syncName();
-	});
+		$effect(() => {
+			void text; // track: a dynamic hint re-evaluates the injected name
+			syncName();
+		});
 
 	/**
 	 * Boundary-event artifact guard, shared by the idle and armed trigger
@@ -501,7 +502,7 @@
 					</span>
 				{/snippet}
 			</TooltipPrimitive.Trigger>
-			<Content {side} sideOffset={6}>{label}</Content>
+				<Content {side} sideOffset={6}>{text}</Content>
 		</TooltipPrimitive.Root>
 	</Provider>
 {:else}

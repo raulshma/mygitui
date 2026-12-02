@@ -802,7 +802,7 @@
           Opening {restoreName ?? "your last workspace"}…
         </span>
         {#if tabStore.restoreRoot}
-          <Hint label={tabStore.restoreRoot} side="bottom">
+          <Hint label={tabStore.restoreRoot ?? ""} side="bottom">
             {#snippet child({ props })}
               <span
                 class="launch-sub max-w-[min(32rem,80vw)] overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs opacity-75"

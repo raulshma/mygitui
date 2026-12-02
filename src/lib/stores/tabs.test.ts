@@ -1357,6 +1357,27 @@ describe("Tab.status raw reactivity & batched restoreSession", () => {
     expect(store.tabs[0]?.status?.entries).toBe(rawStatus.entries);
   });
 
+  it("tab records spread every field (strip/issues lane copy tabs with { ...tab })", async () => {
+    const store = freshStore();
+    const rawStatus = status("main", 1, 0);
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(rawStatus);
+
+    const tab = await store.openTab("C:/repos/alpha");
+    // Before the first status lands: null must survive the copy, not become undefined.
+    expect({ ...tab }).toMatchObject({ status: null, statusError: null, openError: null });
+
+    await vi.waitFor(() => expect(store.tabs[0]?.status).not.toBeNull());
+    await flushAsync();
+
+    const copy = { ...store.tabs[0]! };
+    expect(copy.status).toBe(rawStatus);
+    expect(copy.id).toBe(ALPHA.repo_id);
+    expect(copy.generation).toBe(0);
+    // Readers that only guard `null` (tabBadge, RepoView) must never see undefined.
+    expect(copy.status).not.toBeUndefined();
+  });
+
   it("restoreSession persists session storage once in finally and skips per-tab writes", async () => {
     const sessionWrites: string[] = [];
     const recentsWrites: string[] = [];

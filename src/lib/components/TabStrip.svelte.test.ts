@@ -8,7 +8,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetTabStore, setActive, tabStore, type Tab } from "$lib/stores/tabs.svelte";
+import { openTab, resetTabStore, setActive, tabStore, type Tab } from "$lib/stores/tabs.svelte";
+import { tabBadge } from "./tabBadge";
 import { resetTransport, setTransport } from "$lib/ipc/client";
 import type { RepoStatus } from "$lib/ipc/types";
 import TabStrip from "./TabStrip.svelte";
@@ -411,5 +412,35 @@ describe("TabStrip drag-to-reorder", () => {
     fire(cells[0]!, "drop", dt, 0);
     await tick();
     expect(tabStore.tabs.map((entry) => entry.id)).toEqual(["repo-1", "repo-2", "repo-3", "repo-4"]);
+  });
+});
+
+describe("TabStrip with TabEntry class instances", () => {
+  it("renders badges for tabs opened via openTab without dropping status during spread", async () => {
+    const repoStatusPayload = status({
+      ahead: 2,
+      entries: [
+        { path: "a.ts", old_path: null, index: "modified", worktree: "unmodified" },
+      ],
+    });
+    setTransport(async (cmd) => {
+      if (cmd === "repo_open") {
+        return { repo_id: "real-1", name: "real-repo", root: "/repos/real", device_id: null };
+      }
+      if (cmd === "repo_status") return repoStatusPayload;
+      return null;
+    });
+    resetTabStore();
+    await openTab("/repos/real");
+    render(TabStrip);
+    await tick();
+    // Flush the background refreshStatus microtask so the live badge appears.
+    await Promise.resolve();
+    await tick();
+
+    const tabBtn = screen.getByRole("tab", { name: /real-repo — \/repos\/real/ });
+    expect(tabBtn.getAttribute("aria-label")).toContain("1 changed");
+    expect(tabBtn.getAttribute("aria-label")).toContain("2 ahead");
+    expect(tabBadge(undefined)).toEqual({ changed: 0, ahead: 0, behind: 0 });
   });
 });
