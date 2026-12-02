@@ -1,6 +1,9 @@
 [package]
 name = "mygitui"
-version = "0.1.49"
+# App version is single-sourced in ../package.json (referenced by
+# tauri.conf.json `"version": "../package.json"`). Keeping this placeholder
+# fixed avoids Cargo.lock churn and CI cache invalidation on releases.
+version = "0.0.0"
 description = "Fast, configurable Git GUI with AI-assisted workflows"
 authors = ["raulshma"]
 edition = "2021"

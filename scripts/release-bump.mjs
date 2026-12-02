@@ -1,35 +1,28 @@
 #!/usr/bin/env node
 /**
- * Release version bump (item 65) — patches every file that carries the app
- * version in one pass, so a release never ships with a stale About dialog.
+ * Release version bump — updates `package.json` (the single source of truth)
+ * and mirrors the change in `package-lock.json`.
  *
  * Usage: node scripts/release-bump.mjs --version x.y.z
  *        (without --version the script prompts for one)
  *
- * Files patched:
- *   - package.json                     ("version")
- *   - package-lock.json                (root "version" + packages."".version)
- *   - src-tauri/Cargo.toml             ([package] version = "…")
- *   - src-tauri/Cargo.lock             (the `name = "mygitui"` package section)
- *   - src-tauri/tauri.conf.json        ("version")
- *   - src/lib/components/settings/SettingsDialog.svelte  (FALLBACK_VERSION)
- *   - src/lib/components/AboutDialog.svelte              (FALLBACK_VERSION)
- *
- * The Cargo.lock replace is scoped to the mygitui package block (other
- * crates' versions are left alone; the lockfile fully settles on the next
- * `cargo build`). JSON files are pretty-printed with 2 spaces (matching the
- * existing formatting); TOML/Svelte files get a targeted textual replace.
+ * Every other consumer resolves the version from `package.json` automatically:
+ *   - `src-tauri/tauri.conf.json` (`"version": "../package.json"`, watched by `src-tauri/build.rs`)
+ *   - `src/lib/version.ts` (used by `AboutDialog` and `SettingsDialog`)
+ *   - `e2e/tauri-mock.ts`
+ *   - `src-tauri/Cargo.toml` stays pinned at `0.0.0` so releases do not churn `Cargo.lock`
  *
  * Node-only (no dependencies), like generate-icon-sets.mjs. Prints a
  * per-file summary and hints at the diff review; never commits.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const EXPECTED_TAURI_VERSION_REF = "../package.json";
 
 /** Reads `--version x.y.z` from argv (also accepts `--version=x.y.z`). */
 function versionFromArgv(argv) {
@@ -50,54 +43,7 @@ async function promptVersion() {
 	}
 }
 
-/**
- * Replaces the About fallback constants (`const FALLBACK_VERSION = "…"`,
- * one per dialog). Returns null when nothing matched.
- */
-function replaceFallbackVersion(content, nextVersion) {
-	const out = content.replace(
-		/(const\s+FALLBACK_VERSION\s*=\s*")([^"]+)(")/g,
-		(_match, prefix, _oldValue, suffix) => `${prefix}${nextVersion}${suffix}`,
-	);
-	return out === content ? null : out;
-}
-
-/**
- * Replaces the version inside the `name = "mygitui"` package section of
- * Cargo.lock (scoped: every other crate entry stays untouched).
- */
-function replaceCargoLock(content, nextVersion) {
-	const lines = content.split("\n");
-	let inBlock = false;
-	let replaced = false;
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (line.trim() === "[[package]]") {
-			inBlock = true;
-			continue;
-		}
-		if (line.startsWith("[")) {
-			inBlock = false;
-			continue;
-		}
-		if (inBlock && line.trim() === 'name = "mygitui"') {
-			// The version line follows the name line inside this block.
-			for (let j = i + 1; j < lines.length; j++) {
-				if (lines[j].startsWith("[")) break;
-				const match = lines[j].match(/^(\s*version\s*=\s*")([^"]*)(")\s*$/);
-				if (match) {
-					lines[j] = `${match[1]}${nextVersion}${match[3]}`;
-					replaced = true;
-					break;
-				}
-			}
-			inBlock = false;
-		}
-	}
-	return replaced ? lines.join("\n") : null;
-}
-
-/** Rewrites `file` when `transform` changed it; returns the old version. */
+/** Rewrites `file` when `transform` changed it; returns the previous contents. */
 function patchFile(relative, transform, changed) {
 	const path = resolve(repoRoot, relative);
 	const before = readFileSync(path, "utf8");
@@ -127,18 +73,29 @@ if (!SEMVER.test(version)) {
 	process.exit(1);
 }
 
+// Guard against accidental drift: `tauri.conf.json` must stay pointed at
+// `../package.json` so native bundles, updater manifests, and `getVersion()`
+// pick up the bump automatically.
+const tauriConf = JSON.parse(
+	readFileSync(resolve(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
+);
+if (tauriConf.version !== EXPECTED_TAURI_VERSION_REF) {
+	console.error(
+		`error: src-tauri/tauri.conf.json "version" is ${JSON.stringify(tauriConf.version)}, expected ${JSON.stringify(EXPECTED_TAURI_VERSION_REF)}.`,
+	);
+	process.exit(1);
+}
+
 const changed = [];
 
-// package.json — the source of truth the other files mirror.
+// package.json — the single source of truth.
 const pkgOld = patchFile(
 	"package.json",
 	(content) => {
 		const parsed = JSON.parse(content);
-		const old = parsed.version;
+		if (parsed.version === version) return null;
 		parsed.version = version;
-		return `${JSON.stringify(parsed, null, 2)}\n` !== content
-			? JSON.stringify(parsed, null, 2) + (content.endsWith("\n") ? "\n" : "")
-			: null;
+		return JSON.stringify(parsed, null, 2) + (content.endsWith("\n") ? "\n" : "");
 	},
 	changed,
 );
@@ -167,60 +124,6 @@ patchFile(
 	changed,
 );
 
-// src-tauri/Cargo.toml — the [package] section's version line.
-patchFile(
-	"src-tauri/Cargo.toml",
-	(content) => {
-		const lines = content.split("\n");
-		let inPackage = false;
-		let hit = false;
-		for (let i = 0; i < lines.length; i++) {
-			if (lines[i].trim() === "[package]") {
-				inPackage = true;
-				continue;
-			}
-			if (lines[i].startsWith("[")) {
-				inPackage = false;
-				continue;
-			}
-			if (inPackage && /^\s*version\s*=\s*"/.test(lines[i])) {
-				lines[i] = lines[i].replace(
-					/^(\s*version\s*=\s*")([^"]*)(")/,
-					`$1${version}$3`,
-				);
-				hit = true;
-				break;
-			}
-		}
-		return hit ? lines.join("\n") : null;
-	},
-	changed,
-);
-
-// src-tauri/Cargo.lock — scoped to the mygitui package block.
-patchFile("src-tauri/Cargo.lock", (c) => replaceCargoLock(c, version), changed);
-
-// src-tauri/tauri.conf.json — the app "version" field.
-patchFile(
-	"src-tauri/tauri.conf.json",
-	(content) => {
-		const parsed = JSON.parse(content);
-		if (parsed.version === version) return null;
-		parsed.version = version;
-		return JSON.stringify(parsed, null, 2) + (content.endsWith("\n") ? "\n" : "");
-	},
-	changed,
-);
-
-// The About fallback constants (tolerant: `const FALLBACK_VERSION = "…"` in
-// either dialog — SettingsDialog and AboutDialog each carry one).
-for (const relative of [
-	"src/lib/components/settings/SettingsDialog.svelte",
-	"src/lib/components/AboutDialog.svelte",
-]) {
-	patchFile(relative, (content) => replaceFallbackVersion(content, version), changed);
-}
-
 // -- summary ------------------------------------------------------------------
 
 const pkgBefore =
@@ -240,7 +143,5 @@ if (updated === 0) {
 	console.log(
 		`\n${updated} file(s) updated. Review with:\n  git diff --stat\n  git diff`,
 	);
-	console.log(
-		"next: run the test suite, then build once (cargo settles Cargo.lock) and tag.",
-	);
+	console.log("next: run the test suite, commit, and tag.");
 }
