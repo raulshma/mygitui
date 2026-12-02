@@ -221,6 +221,7 @@ describe("OpStore", () => {
 
     logHandlers[0]!(logEntry({ op_id: "a", repo_id: "repo-1", line: "hook: lint" }));
     logHandlers[0]!(logEntry({ op_id: "a", repo_id: "repo-1", line: "hook: tests" }));
+    store.flushLogBuffer("repo-1");
 
     expect(store.logsFor("repo-1")).toMatchObject({
       op_id: "a",
@@ -235,6 +236,74 @@ describe("OpStore", () => {
     expect(store.logsFor("repo-1")).toMatchObject({ done: true, error: null });
     expect(store.logsFor("repo-2")).toBeNull();
     store.stop();
+  });
+
+  it("coalesces buffered op-log lines into one session write per flush", () => {
+    const store = new OpStore();
+    // Not yet flushed: the lines sit in the repo's buffer.
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "one" }));
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "two" }));
+    expect(store.logsFor("repo-1")).toBeNull();
+
+    store.flushLogBuffer("repo-1");
+    expect(store.logsFor("repo-1")).toMatchObject({
+      op_id: "a",
+      lines: ["one", "two"],
+    });
+
+    // A second batch appends to the landed session.
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "three" }));
+    store.flushLogBuffer("repo-1");
+    expect(store.logsFor("repo-1")?.lines).toEqual(["one", "two", "three"]);
+  });
+
+  it("an op change inside a batch starts the fresh session (newest output wins)", () => {
+    const store = new OpStore();
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "old-a" }));
+    store.applyLogBatch(logEntry({ op_id: "b", repo_id: "repo-1", kind: "push", line: "new-b" }));
+    store.flushLogBuffer("repo-1");
+    expect(store.logsFor("repo-1")).toMatchObject({
+      op_id: "b",
+      kind: "push",
+      lines: ["new-b"],
+    });
+  });
+
+  it("a done progress event flushes the buffer before marking the session done", () => {
+    const store = new OpStore();
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "tail" }));
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", done: true }));
+    expect(store.logsFor("repo-1")).toMatchObject({
+      op_id: "a",
+      lines: ["tail"],
+      done: true,
+    });
+  });
+
+  it("clearLogs drops the pending buffer so a dismissal cannot resurrect", () => {
+    vi.useFakeTimers();
+    try {
+      const store = new OpStore();
+      const logsBefore = store.logs;
+      store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "one" }));
+      store.clearLogs("repo-1");
+      // Only buffered lines existed: this.logs reference must not churn.
+      expect(store.logs).toBe(logsBefore);
+      expect(store.logsFor("repo-1")).toBeNull();
+      // Pending timer was cancelled so advancing timers cannot resurrect it.
+      vi.advanceTimersByTime(1_000);
+      expect(store.logs).toBe(logsBefore);
+      expect(store.logsFor("repo-1")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stop drops pending buffers (nothing flushes after teardown)", () => {
+    const store = new OpStore();
+    store.applyLogBatch(logEntry({ op_id: "a", repo_id: "repo-1", line: "one" }));
+    store.stop();
+    expect(store.logsFor("repo-1")).toBeNull();
   });
 
   it("a new op of the same kind replaces stale output; clear dismisses it", () => {

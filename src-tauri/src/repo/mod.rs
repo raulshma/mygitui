@@ -9,7 +9,7 @@
 //! that consumer's previous one; other consumers are unaffected), and the
 //! full-status snapshot for path-gated incremental status refreshes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -131,8 +131,36 @@ pub struct RepoHandle {
     /// ([`RepoHandle::status`]); keyed by the generation it was taken at,
     /// so any watcher/mutation bump invalidates it.
     status_cache: Mutex<Option<StatusSnapshot>>,
+    /// What the watcher reported as changed SINCE the cached snapshot was
+    /// taken (see [`StatusDirty`]). Lock order: `status_dirty` BEFORE
+    /// `status_cache` everywhere (the watcher callback holds the dirty lock
+    /// and peeks at the snapshot's generation; `status` holds the same
+    /// order — never the reverse, or the two threads could deadlock).
+    status_dirty: Mutex<StatusDirty>,
+    /// Cached gitlink (mode 160000) index paths for `repo_list_dir` and
+    /// incremental status submodule checks, keyed by `generation` so folder
+    /// clicks skip locking `repo` and linearly scanning the index while nothing
+    /// has changed. Leaf lock: never held while acquiring `repo`,
+    /// `status_dirty`, or `status_cache`.
+    gitlinks_cache: Mutex<Option<GitlinksCache>>,
     closed: AtomicBool,
     watcher: Mutex<Option<RepoWatcher>>,
+    /// Test-only probes pinning WHICH engine call a `status` run took
+    /// (incremental merge vs full rescan); never read outside `#[cfg(test)]`
+    /// builds.
+    #[cfg(test)]
+    probe_incremental_calls: AtomicU64,
+    #[cfg(test)]
+    probe_full_calls: AtomicU64,
+    #[cfg(test)]
+    probe_gitlinks_scans: AtomicU64,
+}
+
+/// Cached submodule gitlink paths from the index, valid while the repo
+/// generation is unchanged.
+struct GitlinksCache {
+    generation: u64,
+    paths: Arc<Vec<String>>,
 }
 
 /// A full-status snapshot cached for [`RepoHandle::status`]'s incremental
@@ -140,6 +168,35 @@ pub struct RepoHandle {
 struct StatusSnapshot {
     generation: u64,
     status: RepoStatus,
+}
+
+/// The watcher-reported change set carried forward alongside
+/// [`RepoHandle::status_cache`], so a watcher-driven
+/// `repo_status(id, Some(paths))` can still merge incrementally even though
+/// the batch bumped the generation BEFORE the caller runs: `Paths` says
+/// "everything the watcher saw since the snapshot is in this set", so the
+/// merge scans the caller's paths unioned with it.
+///
+/// `Full` is the safe default for anything the exact-set bookkeeping cannot
+/// describe: head moves, full resyncs, `.git` churn (index writes can
+/// restage every entry), truncated watcher batches (paths beyond the cap
+/// exist), and a skipped generation — which is exactly what a mutation's
+/// generation bump (`enqueue_mutation`, `enqueue_fs_mutation`,
+/// `file_transfer`, manual bumps) produces between two batches, since those
+/// bumps never extend the dirty set.
+enum StatusDirty {
+    /// The snapshot is valid at the current generation (a repopulated
+    /// cache resets to this).
+    Clean,
+    /// Watcher batches since the snapshot unioned into `paths`, last seen
+    /// at generation `last_gen` (every batch advanced the generation by
+    /// exactly 1 over the snapshot / the previous entry).
+    Paths {
+        last_gen: u64,
+        paths: HashSet<String>,
+    },
+    /// Unknown changes: only a full rescan refreshes the cache.
+    Full,
 }
 
 /// Per-kind stream slots: kind name -> (consumer_id, token) pairs in
@@ -159,6 +216,10 @@ pub struct RemoteHandle {
     pub device_name: String,
     /// Absolute POSIX workdir path on the device.
     pub root: String,
+    /// Shared cached absolute `.git` directory on the device, pre-populated
+    /// from discovery so every [`RemoteGitEngine`] created via [`Self::git`]
+    /// hits immediately without an extra SSH exec.
+    pub git_dir: Arc<std::sync::OnceLock<String>>,
     pub session: Arc<crate::remote::transport::DeviceSession>,
     /// Repo-change poller (replaces the local FS watcher).
     pub poller: Mutex<Option<crate::remote::polling::RepoPoller>>,
@@ -169,7 +230,11 @@ pub struct RemoteHandle {
 impl RemoteHandle {
     /// A git engine bound to this repo (cheap: Arc clones).
     pub fn git(&self) -> crate::remote::engine::RemoteGitEngine {
-        crate::remote::engine::RemoteGitEngine::new(self.session.clone(), self.root.clone())
+        crate::remote::engine::RemoteGitEngine::with_git_dir(
+            self.session.clone(),
+            self.root.clone(),
+            Arc::clone(&self.git_dir),
+        )
     }
 
     /// An SFTP workspace bound to this repo.
@@ -239,6 +304,76 @@ impl RepoHandle {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Gitlink (mode 160000) index paths — submodule checkout directories —
+    /// cached by `generation`. Returns immediately on a cache hit without
+    /// locking `self.repo`; on a miss, scans the index once and caches the
+    /// result if the generation did not advance during the scan.
+    pub fn gitlinks(&self) -> Arc<Vec<String>> {
+        let generation = self.generation();
+        if let Some(cached) = self.gitlinks_cache.lock().as_ref() {
+            if cached.generation == generation {
+                return Arc::clone(&cached.paths);
+            }
+        }
+        let Some(repo) = &self.repo else {
+            return Arc::new(Vec::new());
+        };
+        #[cfg(test)]
+        self.probe_gitlinks_scans.fetch_add(1, Ordering::Relaxed);
+        let paths: Arc<Vec<String>> = {
+            let guard = repo.lock();
+            match guard.index() {
+                Ok(index) => Arc::new(
+                    index
+                        .iter()
+                        .filter(|entry| entry.mode == 0o160000)
+                        .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+                        .collect(),
+                ),
+                // Do not poison the cache on transient index read errors.
+                Err(_) => return Arc::new(Vec::new()),
+            }
+        };
+        if self.generation() == generation {
+            *self.gitlinks_cache.lock() = Some(GitlinksCache {
+                generation,
+                paths: Arc::clone(&paths),
+            });
+        }
+        paths
+    }
+
+    /// Cached gitlink paths using an already-borrowed [`git2::Repository`]
+    /// (called from [`Self::status`], which already holds `self.repo`'s lock).
+    /// Returns `None` if reading the index fails so callers can fall back
+    /// conservatively without poisoning the cache.
+    fn gitlinks_with_repo(
+        &self,
+        repo: &git2::Repository,
+        generation: u64,
+    ) -> Option<Arc<Vec<String>>> {
+        if let Some(cached) = self.gitlinks_cache.lock().as_ref() {
+            if cached.generation == generation {
+                return Some(Arc::clone(&cached.paths));
+            }
+        }
+        let index = repo.index().ok()?;
+        let paths = Arc::new(
+            index
+                .iter()
+                .filter(|entry| entry.mode == 0o160000)
+                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+                .collect::<Vec<_>>(),
+        );
+        if self.generation() == generation {
+            *self.gitlinks_cache.lock() = Some(GitlinksCache {
+                generation,
+                paths: Arc::clone(&paths),
+            });
+        }
+        Some(paths)
+    }
+
     /// Current FS-watcher backend (`recommended` | `poll` | `dead`),
     /// mirrored from the debounce thread. `None` for remote repos, which
     /// poll instead of watching (diagnostics: `watch_mode`).
@@ -279,14 +414,21 @@ impl RepoHandle {
     }
 
     /// Status with path-gated incremental merge (contracts.md
-    /// `repo_status`): with `Some(paths)` on a fresh cache, only those
-    /// pathspecs are rescanned and the fresh entries are spliced into the
-    /// cached full snapshot; every other case — no paths, stale or absent
-    /// cache, git-dir paths (index churn can restage everything), or a
-    /// large touched set — falls back to a full rescan, which repopulates
-    /// the cache. The returned [`RepoStatus`] has the same shape and
-    /// path-sorted entries either way. The cache is keyed by the repo
-    /// generation: any watcher batch or mutation bump invalidates it.
+    /// `repo_status`): with `Some(paths)` on a usable cache, only the
+    /// touched pathspecs are rescanned and the fresh entries are spliced
+    /// into the cached full snapshot. The cache is usable when it was taken
+    /// at the current generation, OR when the watcher has carried forward
+    /// an exact dirty-path set to the current generation
+    /// ([`StatusDirty::Paths`], see [`RepoHandle::note_watcher_batch`]) —
+    /// in which case the scan covers the caller's paths UNIONED with the
+    /// dirty set, so a caller that only saw part of the changes still
+    /// rescans all of them. Every other case — no paths (a full scan is
+    /// always served fresh), stale or absent cache, git-dir paths (index
+    /// churn can restage everything), or a touched set over the size
+    /// budget — falls back to a full rescan, which repopulates the cache.
+    /// The returned [`RepoStatus`] has the same shape and path-sorted
+    /// entries either way. The cache is keyed by the repo generation: any
+    /// watcher batch or mutation bump invalidates it.
     pub fn status(
         &self,
         repo: &git2::Repository,
@@ -296,30 +438,101 @@ impl RepoHandle {
         // Incremental eligibility (cheap checks first; conservative
         // fallbacks): a non-empty touched set within the size budget, no
         // git-dir paths (index churn can restage everything), and a cache
-        // snapshot taken at this exact generation.
-        let incremental: Option<(&[String], Vec<StatusEntry>)> = match paths {
+        // snapshot that is either fresh at this exact generation or carried
+        // forward to it by an unbroken watcher dirty-path chain.
+        let incremental: Option<(Vec<String>, Vec<StatusEntry>)> = match paths {
             Some(slice)
                 if !slice.is_empty()
                     && slice.len() <= STATUS_INCREMENTAL_PATH_LIMIT
-                    && !slice.iter().any(|p| p.starts_with(".git/")) =>
+                    && !slice.iter().any(|p| is_incremental_disqualifying_path(p)) =>
             {
+                // Lock order: status_dirty before status_cache (see the
+                // field docs).
+                let dirty = self.status_dirty.lock();
                 let cache = self.status_cache.lock();
                 match cache.as_ref() {
-                    Some(snapshot) if snapshot.generation == generation => {
-                        Some((slice, snapshot.status.entries.clone()))
+                    Some(snapshot)
+                        if snapshot.generation == generation
+                            || matches!(
+                                &*dirty,
+                                StatusDirty::Paths { last_gen, .. } if *last_gen == generation
+                            ) =>
+                    {
+                        // Scan the caller's paths plus everything the
+                        // watcher tracked at this generation.
+                        let mut scan: Vec<String> = match &*dirty {
+                            StatusDirty::Paths { last_gen, paths } if *last_gen == generation => {
+                                paths.iter().cloned().collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        for p in slice {
+                            if !scan.contains(p) {
+                                scan.push(p.clone());
+                            }
+                        }
+                        // The union can outgrow the budget (or start touching
+                        // disqualifying paths) even when the caller's list
+                        // alone fit: over it, splicing costs more than a fresh
+                        // scan and rule/metadata edits need a full rescan.
+                        if scan.len() <= STATUS_INCREMENTAL_PATH_LIMIT
+                            && !scan.iter().any(|p| is_incremental_disqualifying_path(p))
+                        {
+                            Some((scan, snapshot.status.entries.clone()))
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 }
             }
             _ => None,
         };
+        // Refine the incremental candidate after releasing `status_dirty` and
+        // `status_cache`:
+        // - submodule gitlinks: edits inside a submodule affect the
+        //   superproject's gitlink entry, which a nested pathspec misses;
+        // - staged renames: HEAD→Index rename detection requires both sides of
+        //   a rename to be visible, so touching either side forces a full
+        //   rescan instead of corrupting the rename into Added/Deleted.
+        let incremental: Option<(Vec<String>, Vec<StatusEntry>, git2::Pathspec)> = match incremental
+        {
+            Some((scan_paths, cached_entries)) => {
+                let touches_submodule = match self.gitlinks_with_repo(repo, generation) {
+                    Some(gitlinks) => scan_paths.iter().any(|p| {
+                        gitlinks
+                            .iter()
+                            .any(|g| path_is_within(p, g) || path_is_within(g, p))
+                    }),
+                    None => true,
+                };
+                if touches_submodule {
+                    None
+                } else {
+                    // Same pathspec semantics the engine scan uses, so removal
+                    // and insertion cover exactly the same path set.
+                    let spec = git2::Pathspec::new(scan_paths.iter().map(|p| p.as_str()))?;
+                    let touches_rename = cached_entries.iter().any(|entry| {
+                        entry.old_path.as_deref().is_some_and(|old| {
+                            spec.matches_path(Path::new(&entry.path), git2::PathspecFlags::empty())
+                                || spec.matches_path(Path::new(old), git2::PathspecFlags::empty())
+                        })
+                    });
+                    if touches_rename {
+                        None
+                    } else {
+                        Some((scan_paths, cached_entries, spec))
+                    }
+                }
+            }
+            None => None,
+        };
         let status = match incremental {
             // Incremental merge: fresh entries for the touched paths only.
-            Some((paths, cached_entries)) => {
-                let mut fresh = self.engine.status(repo, Some(paths))?;
-                // Same pathspec semantics the engine scan used, so removal
-                // and insertion cover exactly the same path set.
-                let spec = git2::Pathspec::new(paths.iter().map(|p| p.as_str()))?;
+            Some((scan_paths, cached_entries, spec)) => {
+                #[cfg(test)]
+                self.probe_incremental_calls.fetch_add(1, Ordering::Relaxed);
+                let mut fresh = self.engine.status(repo, Some(&scan_paths))?;
                 let mut entries: Vec<StatusEntry> = cached_entries
                     .into_iter()
                     .filter(|entry| {
@@ -341,18 +554,113 @@ impl RepoHandle {
                 fresh
             }
             // Full rescan.
-            None => self.engine.status(repo, None)?,
+            None => {
+                #[cfg(test)]
+                self.probe_full_calls.fetch_add(1, Ordering::Relaxed);
+                self.engine.status(repo, None)?
+            }
         };
         // Repopulate the cache only when the repo stayed still during the
         // scan: a mid-scan generation move means the snapshot is already
-        // stale and the next call must rescan.
+        // stale and the next call must rescan (and the batch's callback —
+        // which runs only after its own bump — keeps the dirty tracker
+        // authoritative).
         if self.generation() == generation {
-            *self.status_cache.lock() = Some(StatusSnapshot {
-                generation,
-                status: status.clone(),
-            });
+            // Lock order: status_dirty before status_cache. Re-check
+            // generation inside `status_dirty` so a watcher callback that
+            // bumped and updated `status_dirty` right before we locked cannot
+            // be overwritten with `Clean`.
+            let mut dirty = self.status_dirty.lock();
+            if self.generation() == generation {
+                *self.status_cache.lock() = Some(StatusSnapshot {
+                    generation,
+                    status: status.clone(),
+                });
+                // The snapshot now describes the current generation exactly.
+                *dirty = StatusDirty::Clean;
+            }
         }
         Ok(status)
+    }
+
+    /// Watcher-side cache bookkeeping, called from `RepoManager::open`'s
+    /// `on_batch` callback AFTER [`watcher`]'s generation bump: a plain
+    /// path batch (no head move, no full resync, no `.git` path, not
+    /// truncated) extends [`StatusDirty::Paths`] when it continues the
+    /// exactly-one-generation chain from the cached snapshot / the previous
+    /// entry; anything else degrades to [`StatusDirty::Full`]. The chain
+    /// gap also covers mutation-driven generation bumps, which never extend
+    /// the dirty set: a batch arriving after one sees a gap of 2+ and falls
+    /// back to Full, and a `repo_status(Some(paths))` racing a mutation
+    /// finds `last_gen` behind the current generation and rescans fully.
+    /// Lock order: `status_dirty` before `status_cache`.
+    fn note_watcher_batch(&self, batch: &watcher::WatcherBatch) {
+        let event = &batch.event;
+        let current = self.generation();
+        let trackable = !batch.truncated
+            && !event.full
+            && !event.head_moved
+            && !event.paths.is_empty()
+            && !event
+                .paths
+                .iter()
+                .any(|p| is_incremental_disqualifying_path(p));
+        if !trackable {
+            *self.status_dirty.lock() = StatusDirty::Full;
+            return;
+        }
+        let mut dirty = self.status_dirty.lock();
+        // The chain continues from the most recent tracked point: the
+        // previous dirty entry, or the cached snapshot when the tracker was
+        // clean. No snapshot (never scanned) means there is nothing to
+        // carry forward.
+        let anchor = match &*dirty {
+            StatusDirty::Paths { last_gen, .. } => Some(*last_gen),
+            StatusDirty::Clean => self
+                .status_cache
+                .lock()
+                .as_ref()
+                .map(|snapshot| snapshot.generation),
+            StatusDirty::Full => None,
+        };
+        if anchor != current.checked_sub(1) {
+            *dirty = StatusDirty::Full;
+            return;
+        }
+        match &mut *dirty {
+            StatusDirty::Paths { last_gen, paths } => {
+                *last_gen = current;
+                // Union: overlapping batches must never drop a path.
+                paths.extend(event.paths.iter().cloned());
+            }
+            _ => {
+                *dirty = StatusDirty::Paths {
+                    last_gen: current,
+                    paths: event.paths.iter().cloned().collect(),
+                };
+            }
+        }
+        // A dirty set over the merge budget can never be consumed
+        // incrementally anyway (the union check in `status` falls back to a
+        // full scan) — degrade to Full and bound the tracker's memory (a
+        // hidden window can coalesce many batches into one refresh).
+        let over_budget = matches!(
+            &*dirty,
+            StatusDirty::Paths { paths, .. } if paths.len() > STATUS_INCREMENTAL_PATH_LIMIT
+        );
+        if over_budget {
+            *dirty = StatusDirty::Full;
+        }
+    }
+
+    /// Test-only: `(incremental merges run, full rescans run)` since open,
+    /// pinning WHICH engine call each `status` took.
+    #[cfg(test)]
+    fn status_path_counts(&self) -> (u64, u64) {
+        (
+            self.probe_incremental_calls.load(Ordering::Relaxed),
+            self.probe_full_calls.load(Ordering::Relaxed),
+        )
     }
 
     /// Tear down: mark closed, cancel streams, stop the watcher (or the
@@ -431,14 +739,22 @@ impl RepoManager {
                 let state_app = app.clone();
                 let revival_app = app.clone();
                 let repo_id_for_revival = handle.id.clone();
+                let handle_for_batches = handle.clone();
                 *slot = Some(RepoWatcher::start(
                     handle.id.clone(),
                     handle.root.clone(),
                     handle.generation_shared(),
                     move |batch| {
-                        if let Err(err) = app.emit(watcher::REPO_CHANGED_EVENT, &batch) {
+                        // Status-cache bookkeeping runs on the watcher
+                        // thread BEFORE the frontend can react to the
+                        // event: `repo_status(id, Some(paths))` arrives
+                        // after this callback and needs the batch folded
+                        // into the dirty tracker (the generation bump in
+                        // `watcher::emit` already happened).
+                        handle_for_batches.note_watcher_batch(&batch);
+                        if let Err(err) = app.emit(watcher::REPO_CHANGED_EVENT, &batch.event) {
                             tracing::warn!(
-                                repo = %batch.repo_id.0,
+                                repo = %batch.event.repo_id.0,
                                 error = %err,
                                 "emit repo-changed failed"
                             );
@@ -518,8 +834,16 @@ impl RepoManager {
             m12: m12_engine(),
             streams: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(None),
+            status_dirty: Mutex::new(StatusDirty::Clean),
+            gitlinks_cache: Mutex::new(None),
             closed: AtomicBool::new(false),
             watcher: Mutex::new(None),
+            #[cfg(test)]
+            probe_incremental_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_full_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_gitlinks_scans: AtomicU64::new(0),
         });
         let info = repo_info_of(&handle);
         self.repos.lock().insert(handle.id.clone(), handle);
@@ -586,10 +910,13 @@ impl RepoManager {
         }
 
         let repo_id = self.next_repo_id();
+        let cached_git_dir = Arc::new(std::sync::OnceLock::new());
+        let _ = cached_git_dir.set(git_dir.clone());
         let remote = Arc::new(RemoteHandle {
             device_id: device_id.to_string(),
             device_name: device_name.to_string(),
             root: root.clone(),
+            git_dir: cached_git_dir,
             session,
             poller: Mutex::new(None),
             poll_secs,
@@ -607,8 +934,16 @@ impl RepoManager {
             m12: m12_engine(),
             streams: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(None),
+            status_dirty: Mutex::new(StatusDirty::Clean),
+            gitlinks_cache: Mutex::new(None),
             closed: AtomicBool::new(false),
             watcher: Mutex::new(None),
+            #[cfg(test)]
+            probe_incremental_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_full_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_gitlinks_scans: AtomicU64::new(0),
         });
         let mut info = repo_info_of(&handle);
         info.device_id = Some(device_id.to_string());
@@ -645,6 +980,36 @@ impl Default for RepoManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a repo-relative path disqualifies incremental status merging and
+/// forces a full rescan:
+/// - `.git` at root or nested inside a submodule (index/HEAD/ref churn can
+///   affect arbitrary entries);
+/// - `.gitignore`, `.gitattributes`, or `.gitmodules` at any depth (rule
+///   changes can change the status of untouched paths across the tree);
+/// - fnmatch glob metacharacters (`*`, `?`, `[`, `]`, `\`) so literal paths
+///   such as `src/routes/[id]/page.svelte` are never misinterpreted as globs
+///   by libgit2 pathspec matching.
+fn is_incremental_disqualifying_path(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        matches!(
+            seg,
+            ".git" | ".gitignore" | ".gitattributes" | ".gitmodules"
+        )
+    }) || path
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\'))
+}
+
+/// Whether repo-relative POSIX `path` equals `dir` or is nested strictly under
+/// `dir`.
+fn path_is_within(path: &str, dir: &str) -> bool {
+    !dir.is_empty()
+        && (path == dir
+            || (path.len() > dir.len()
+                && path.starts_with(dir)
+                && path.as_bytes()[dir.len()] == b'/'))
 }
 
 /// Trim one trailing separator (keeping drive roots like `C:\` intact).
@@ -1014,6 +1379,752 @@ mod tests {
             .unwrap();
         let full_after = handle.status(&repo.lock(), None).unwrap();
         assert_eq!(after_bump.entries, full_after.entries);
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== perf: R1 =====
+    //
+    // Watch-driven cache contract: a watcher batch followed by
+    // `repo_status(id, Some(paths))` must take the incremental hit path on
+    // plain workdir edits, while `.git/index` batches, `head_moved`, `full`
+    // batches, truncated batches, and mutation-style generation bumps all
+    // force a full rescan. Batches are driven directly — the generation
+    // bump + `note_watcher_batch` pair is exactly what `watcher::emit` and
+    // `RepoManager::open`'s `on_batch` closure do — so plain `cargo test`
+    // needs no OS watcher. The observable for "which path ran" is the
+    // test-only probe counters on the engine call sites.
+
+    /// A repo with committed `a.txt` + `b.txt`, opened unwatched so tests
+    /// drive batches themselves.
+    fn committed_two_file_repo(tag: &str) -> (PathBuf, RepoManager, RepoInfo, Arc<RepoHandle>) {
+        let dir = temp_dir(tag);
+        git2::Repository::init(&dir).expect("init repo");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        let repo = git2::Repository::open(&dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.add_path(Path::new("b.txt")).unwrap();
+        let tree_oid = index.write_tree().unwrap();
+        let sig = git2::Signature::now("t", "t@example.test").unwrap();
+        {
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        index.write().unwrap();
+        drop(index);
+        drop(repo);
+
+        let mgr = RepoManager::new();
+        let info = mgr.open_unwatched(&dir).expect("open");
+        let handle = mgr.get(&info.repo_id).expect("handle");
+        (dir, mgr, info, handle)
+    }
+
+    /// Deliver one batch exactly as production does: `watcher::emit` bumps
+    /// the generation BEFORE invoking `on_batch`, and the callback folds
+    /// the batch into the dirty tracker.
+    fn deliver_batch(
+        handle: &RepoHandle,
+        paths: &[&str],
+        head_moved: bool,
+        full: bool,
+        truncated: bool,
+    ) {
+        handle.generation_shared().fetch_add(1, Ordering::Relaxed);
+        handle.note_watcher_batch(&watcher::WatcherBatch {
+            event: watcher::RepoChangedEvent {
+                repo_id: handle.id.clone(),
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                head_moved,
+                full,
+            },
+            truncated,
+        });
+    }
+
+    /// A watch-triggered `repo_status(id, Some(paths))` on a plain workdir
+    /// edit takes the incremental hit path (one incremental engine call,
+    /// zero extra full scans) and matches a full rescan exactly.
+    #[test]
+    fn watch_batch_paths_take_the_incremental_hit_path() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-hit");
+        let repo = handle.repo().unwrap();
+
+        // Baseline full scan populates the cache.
+        let baseline = handle.status(&repo.lock(), None).unwrap();
+        assert!(baseline.entries.is_empty(), "clean baseline");
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        deliver_batch(&handle, &["a.txt"], false, false, false);
+        let incremental = handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (1, 1),
+            "the watch-driven call must take the incremental hit path"
+        );
+        assert_eq!(incremental.entries.len(), 1);
+        assert_eq!(incremental.entries[0].path, "a.txt");
+        assert_eq!(incremental.entries[0].worktree, ChangeKind::Modified);
+        let full = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(
+            incremental.entries, full.entries,
+            "merge equals a full rescan"
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Overlapping watcher batches union into the dirty set: a caller that
+    /// only learned of the LAST batch's paths still rescans every batched
+    /// path.
+    #[test]
+    fn overlapping_watcher_batches_union_never_drops_a_path() {
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-union");
+        let repo = handle.repo().unwrap();
+        handle.status(&repo.lock(), None).unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\nthree\n").unwrap();
+        deliver_batch(&handle, &["a.txt"], false, false, false);
+        deliver_batch(&handle, &["b.txt"], false, false, false);
+
+        // The caller only passes the newest batch's path; the dirty union
+        // must carry a.txt into the scan.
+        let merged = handle
+            .status(&repo.lock(), Some(&["b.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (1, 1),
+            "incremental despite the one-path caller"
+        );
+        let paths: Vec<&str> = merged.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["a.txt", "b.txt"],
+            "both batched paths rescanned"
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.git/index` batch degrades to Full even when the caller passes
+    /// clean workdir paths (index churn can restage every entry), and the
+    /// rescan sees the staged change.
+    #[test]
+    fn git_index_batches_force_a_full_rescan() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-gitindex");
+        let repo = handle.repo().unwrap();
+        handle.status(&repo.lock(), None).unwrap();
+
+        // Modify a.txt in the workdir, then stage it (staging an
+        // unmodified file would record HEAD's content and change nothing).
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let staging = git2::Repository::open(&dir).unwrap();
+        let mut index = staging.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        drop(index);
+        drop(staging);
+
+        deliver_batch(&handle, &[".git/index"], false, false, false);
+        let staged = handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "a .git/ batch must degrade the cache to Full"
+        );
+        assert!(
+            staged
+                .entries
+                .iter()
+                .any(|e| e.path == "a.txt" && e.index != ChangeKind::Unmodified),
+            "the full rescan sees the staged entry"
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `head_moved`, `full`, and truncated batches all transition the
+    /// tracker to Full: each watch-driven refresh rescans fully.
+    #[test]
+    fn head_moved_full_and_truncated_batches_force_a_full_rescan() {
+        enum BatchVariant {
+            HeadMoved,
+            Full,
+            Truncated,
+        }
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-full-variants");
+        let repo = handle.repo().unwrap();
+
+        let variants = [
+            ("head_moved", BatchVariant::HeadMoved),
+            ("full", BatchVariant::Full),
+            ("truncated", BatchVariant::Truncated),
+        ];
+        for (label, variant) in variants {
+            // Fresh cache at the current generation.
+            handle.status(&repo.lock(), None).unwrap();
+            let (incremental_before, full_before) = handle.status_path_counts();
+            std::fs::write(dir.join("a.txt"), format!("edit for {label}\n")).unwrap();
+            match variant {
+                BatchVariant::HeadMoved => {
+                    deliver_batch(&handle, &["src/x.rs"], true, false, false)
+                }
+                BatchVariant::Full => deliver_batch(&handle, &[], false, true, false),
+                BatchVariant::Truncated => {
+                    deliver_batch(&handle, &["src/x.rs"], false, false, true)
+                }
+            }
+            handle
+                .status(&repo.lock(), Some(&["a.txt".to_string()]))
+                .unwrap();
+            let (incremental_after, full_after) = handle.status_path_counts();
+            assert_eq!(
+                incremental_after, incremental_before,
+                "{label} batch must not take an incremental merge"
+            );
+            assert_eq!(
+                full_after,
+                full_before + 1,
+                "{label} batch must force exactly one full rescan"
+            );
+        }
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mutation-style generation bumps (no batch, no dirty update — what
+    /// `enqueue_mutation` / `enqueue_fs_mutation` / `file_transfer` and a
+    /// manual bump do) force a full rescan on the next
+    /// `repo_status(Some(paths))`, and the chain recovers afterwards.
+    #[test]
+    fn mutation_bumps_force_full_then_the_chain_recovers() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-mutation");
+        let repo = handle.repo().unwrap();
+        handle.status(&repo.lock(), None).unwrap();
+
+        // A mutation bumps the generation without extending the dirty set.
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        handle.generation_shared().fetch_add(1, Ordering::Relaxed);
+        handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "a bare generation bump must force a full rescan"
+        );
+        // The rescan repopulated the cache at the new generation: the next
+        // chained batch takes the incremental path again (deltas, since the
+        // verification rescan below also counts as a full).
+        let full_after = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(full_after.entries[0].worktree, ChangeKind::Modified);
+        let (incremental_before, full_before) = handle.status_path_counts();
+        std::fs::write(dir.join("b.txt"), "two\nthree\n").unwrap();
+        deliver_batch(&handle, &["b.txt"], false, false, false);
+        let merged = handle
+            .status(&repo.lock(), Some(&["b.txt".to_string()]))
+            .unwrap();
+        let (incremental_after, full_after) = handle.status_path_counts();
+        assert_eq!(
+            (
+                incremental_after - incremental_before,
+                full_after - full_before
+            ),
+            (1, 0),
+            "the dirty chain rebuilds after the mutation-driven rescan"
+        );
+        assert_eq!(merged.entries.len(), 2);
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A generation skipped BETWEEN batches (a mutation raced between two
+    /// watcher batches) breaks the +1 chain: the next batch degrades to
+    /// Full, and a rescan re-arms the chain.
+    #[test]
+    fn skipped_generation_between_batches_degrades_to_full() {
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-gap");
+        let repo = handle.repo().unwrap();
+        handle.status(&repo.lock(), None).unwrap();
+
+        deliver_batch(&handle, &["a.txt"], false, false, false); // gen 1: Paths{1}
+        handle.generation_shared().fetch_add(1, Ordering::Relaxed); // gen 2: mutation
+        deliver_batch(&handle, &["b.txt"], false, false, false); // gen 3: gap 1→3
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "a skipped generation must degrade the chain to Full"
+        );
+
+        // A rescan re-arms the chain for the next batch (deltas: the
+        // verification rescan itself counts as a full).
+        handle.status(&repo.lock(), None).unwrap();
+        let (incremental_before, full_before) = handle.status_path_counts();
+        std::fs::write(dir.join("b.txt"), "two\nthree\n").unwrap();
+        deliver_batch(&handle, &["b.txt"], false, false, false);
+        handle
+            .status(&repo.lock(), Some(&["b.txt".to_string()]))
+            .unwrap();
+        let (incremental_after, full_after) = handle.status_path_counts();
+        assert_eq!(
+            (
+                incremental_after - incremental_before,
+                full_after - full_before
+            ),
+            (1, 0),
+            "the chain re-arms after the full rescan"
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dirty set over the incremental budget can never be merged: a
+    /// single oversized (but not truncated, not `.git/`) batch degrades to
+    /// Full and the refresh rescans fully.
+    #[test]
+    fn oversized_dirty_set_degrades_to_a_full_rescan() {
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-overbudget");
+        let repo = handle.repo().unwrap();
+        handle.status(&repo.lock(), None).unwrap();
+
+        let oversized: Vec<String> = (0..=STATUS_INCREMENTAL_PATH_LIMIT)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        let refs: Vec<&str> = oversized.iter().map(|s| s.as_str()).collect();
+        deliver_batch(&handle, &refs, false, false, false);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "an over-budget dirty set must fall back to a full rescan"
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== perf: R14 =====
+
+    #[test]
+    fn gitlinks_cache_hits_same_generation_and_invalidates_on_bump() {
+        let (dir, mgr, info, handle) = committed_two_file_repo("r14-gitlinks");
+
+        // First call scans the index (no submodules yet).
+        let first = handle.gitlinks();
+        assert!(first.is_empty());
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 1);
+
+        // Second call at the same generation hits the cache (zero extra index scans).
+        let second = handle.gitlinks();
+        assert!(second.is_empty());
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Add a gitlink (mode 0o160000) entry to the index and bump generation.
+        {
+            let repo = handle.repo().unwrap();
+            let guard = repo.lock();
+            let head_oid = guard.head().unwrap().peel_to_commit().unwrap().id();
+            let mut idx = guard.index().unwrap();
+            idx.add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: head_oid,
+                flags: 0,
+                flags_extended: 0,
+                path: b"vendor/sub".to_vec(),
+            })
+            .unwrap();
+            idx.write().unwrap();
+        }
+        handle.generation_shared().fetch_add(1, Ordering::Relaxed);
+
+        let third = handle.gitlinks();
+        assert_eq!(*third, vec!["vendor/sub".to_string()]);
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 2);
+
+        // Subsequent call at the new generation hits the cache again.
+        let fourth = handle.gitlinks();
+        assert_eq!(*fourth, vec!["vendor/sub".to_string()]);
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 2);
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_gitattributes_and_gitmodules_edits_force_full_rescan() {
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-rule-files");
+        let repo = handle.repo().unwrap();
+
+        // Untracked file that a subsequent `.gitignore` edit will hide.
+        std::fs::write(dir.join("build.log"), "noisy\n").unwrap();
+        let baseline = handle.status(&repo.lock(), None).unwrap();
+        assert!(baseline.entries.iter().any(|e| e.path == "build.log"));
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        // Adding `.gitignore` must degrade to a full rescan so `build.log`
+        // disappears even though only `.gitignore` was reported changed.
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        deliver_batch(&handle, &[".gitignore"], false, false, false);
+        let after = handle
+            .status(&repo.lock(), Some(&[".gitignore".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            ".gitignore edits must force a full rescan"
+        );
+        assert!(
+            after.entries.iter().all(|e| e.path != "build.log"),
+            "ignored file must vanish after full rescan: {:?}",
+            after.entries
+        );
+        assert!(after.entries.iter().any(|e| e.path == ".gitignore"));
+
+        // Nested `.gitignore`, `.gitattributes`, `.gitmodules`, and nested `.git`
+        // segments also disqualify incremental status.
+        for path in [
+            "nested/.gitignore",
+            ".gitattributes",
+            "dir/.gitattributes",
+            ".gitmodules",
+            "sub/.git",
+            "sub/.git/HEAD",
+            ".git",
+        ] {
+            assert!(
+                is_incremental_disqualifying_path(path),
+                "{path} must disqualify incremental status"
+            );
+        }
+        assert!(!is_incremental_disqualifying_path(
+            ".github/workflows/ci.yml"
+        ));
+        assert!(!is_incremental_disqualifying_path("src/main.rs"));
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_rename_touch_forces_full_rescan_and_preserves_rename() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-staged-rename");
+        let repo = handle.repo().unwrap();
+
+        // Stage a rename `a.txt` -> `a_renamed.txt`.
+        std::fs::rename(dir.join("a.txt"), dir.join("a_renamed.txt")).unwrap();
+        {
+            let staging = git2::Repository::open(&dir).unwrap();
+            let mut idx = staging.index().unwrap();
+            idx.remove_path(Path::new("a.txt")).unwrap();
+            idx.add_path(Path::new("a_renamed.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        let baseline = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(baseline.entries.len(), 1);
+        assert_eq!(baseline.entries[0].path, "a_renamed.txt");
+        assert_eq!(baseline.entries[0].old_path.as_deref(), Some("a.txt"));
+        assert_eq!(baseline.entries[0].index, ChangeKind::Renamed);
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        // Touching the new side of the staged rename forces a full rescan so
+        // HEAD→Index rename detection keeps `old_path: Some("a.txt")`.
+        std::fs::write(dir.join("a_renamed.txt"), "one\nedited\n").unwrap();
+        deliver_batch(&handle, &["a_renamed.txt"], false, false, false);
+        let after_new = handle
+            .status(&repo.lock(), Some(&["a_renamed.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "touching a staged rename's new path must fall back to full rescan"
+        );
+        let renamed = after_new
+            .entries
+            .iter()
+            .find(|e| e.path == "a_renamed.txt")
+            .expect("renamed entry preserved");
+        assert_eq!(renamed.old_path.as_deref(), Some("a.txt"));
+        assert_eq!(renamed.index, ChangeKind::Renamed);
+        assert_eq!(renamed.worktree, ChangeKind::Modified);
+
+        // Touching the old side of the staged rename also falls back to full.
+        std::fs::write(dir.join("a.txt"), "brand new file at old path\n").unwrap();
+        deliver_batch(&handle, &["a.txt"], false, false, false);
+        let after_old = handle
+            .status(&repo.lock(), Some(&["a.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 3),
+            "touching a staged rename's old path must fall back to full rescan"
+        );
+        let full_check = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(after_old.entries, full_check.entries);
+
+        // Touching an unrelated file (`b.txt`) still takes the incremental path
+        // while keeping the cached rename intact.
+        let (inc_before, full_before) = handle.status_path_counts();
+        std::fs::write(dir.join("b.txt"), "two\nchanged\n").unwrap();
+        deliver_batch(&handle, &["b.txt"], false, false, false);
+        let after_other = handle
+            .status(&repo.lock(), Some(&["b.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (inc_before + 1, full_before),
+            "unrelated edits still use incremental merge"
+        );
+        assert!(after_other
+            .entries
+            .iter()
+            .any(|e| e.path == "a_renamed.txt" && e.old_path.as_deref() == Some("a.txt")));
+        assert!(after_other
+            .entries
+            .iter()
+            .any(|e| e.path == "b.txt" && e.worktree == ChangeKind::Modified));
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_metacharacter_path_forces_full_rescan() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-glob-path");
+        let repo = handle.repo().unwrap();
+
+        handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        let rel = "src/routes/[id]/page.svelte";
+        let full_path = dir
+            .join("src")
+            .join("routes")
+            .join("[id]")
+            .join("page.svelte");
+        std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+        std::fs::write(&full_path, "<h1>detail</h1>\n").unwrap();
+
+        deliver_batch(&handle, &[rel], false, false, false);
+        let status = handle
+            .status(&repo.lock(), Some(&[rel.to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "glob metacharacter path must fall back to full rescan"
+        );
+        assert!(
+            status
+                .entries
+                .iter()
+                .any(|e| e.path == rel && e.worktree == ChangeKind::Untracked),
+            "literal bracket path must appear in status: {:?}",
+            status.entries
+        );
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submodule_nested_file_edit_updates_superproject_status() {
+        use crate::engine::types::ChangeKind;
+
+        let sandbox = temp_dir("r1-submodule-nested");
+        let child = sandbox.join("child");
+        let parent = sandbox.join("parent");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.test",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&child, &["init", "-b", "main"]);
+        std::fs::write(child.join("lib.txt"), "v1\n").unwrap();
+        run_git(&child, &["add", "-A"]);
+        run_git(&child, &["commit", "-m", "child v1"]);
+
+        run_git(&parent, &["init", "-b", "main"]);
+        std::fs::write(parent.join("README.md"), "super\n").unwrap();
+        run_git(&parent, &["add", "-A"]);
+        run_git(&parent, &["commit", "-m", "parent init"]);
+        run_git(&parent, &["submodule", "add", "../child", "sub"]);
+        run_git(&parent, &["commit", "-m", "add submodule"]);
+
+        let mgr = RepoManager::new();
+        let info = mgr.open_unwatched(&parent).expect("open parent");
+        let handle = mgr.get(&info.repo_id).expect("handle");
+        let repo = handle.repo().unwrap();
+
+        let baseline = handle.status(&repo.lock(), None).unwrap();
+        assert!(baseline.entries.is_empty(), "clean superproject baseline");
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        // Edit a nested file inside the submodule: watcher reports `sub/lib.txt`.
+        std::fs::write(parent.join("sub").join("lib.txt"), "v1\ndirty\n").unwrap();
+        deliver_batch(&handle, &["sub/lib.txt"], false, false, false);
+        let after = handle
+            .status(&repo.lock(), Some(&["sub/lib.txt".to_string()]))
+            .unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "nested submodule edit must fall back to full rescan"
+        );
+        assert!(
+            after
+                .entries
+                .iter()
+                .any(|e| e.path == "sub" && e.worktree == ChangeKind::Modified),
+            "superproject must report dirty submodule `sub`: {:?}",
+            after.entries
+        );
+
+        // Plain edits outside the submodule still use the incremental path.
+        std::fs::write(parent.join("README.md"), "super\nedited\n").unwrap();
+        deliver_batch(&handle, &["README.md"], false, false, false);
+        let after_readme = handle
+            .status(&repo.lock(), Some(&["README.md".to_string()]))
+            .unwrap();
+        assert_eq!(handle.status_path_counts(), (1, 2));
+        assert!(after_readme
+            .entries
+            .iter()
+            .any(|e| e.path == "README.md" && e.worktree == ChangeKind::Modified));
+        assert!(after_readme
+            .entries
+            .iter()
+            .any(|e| e.path == "sub" && e.worktree == ChangeKind::Modified));
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn gitlinks_error_does_not_poison_cache() {
+        let dir = temp_dir("r14-gitlinks-err");
+        git2::Repository::init(&dir).expect("init repo");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        {
+            let setup = git2::Repository::open(&dir).unwrap();
+            let mut idx = setup.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let sig = git2::Signature::now("t", "t@example.test").unwrap();
+            let commit_oid = {
+                let tree = setup.find_tree(tree_oid).unwrap();
+                setup
+                    .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                    .unwrap()
+            };
+            idx.add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: commit_oid,
+                flags: 0,
+                flags_extended: 0,
+                path: b"vendor/sub".to_vec(),
+            })
+            .unwrap();
+            idx.write().unwrap();
+        }
+
+        let mgr = RepoManager::new();
+        let info = mgr.open_unwatched(&dir).expect("open");
+        let handle = mgr.get(&info.repo_id).expect("handle");
+
+        // Temporarily corrupt `.git/index` before the handle opens its index.
+        let index_path = dir.join(".git").join("index");
+        let saved_index = std::fs::read(&index_path).unwrap();
+        std::fs::write(&index_path, b"not-a-valid-git-index").unwrap();
+
+        let failed = handle.gitlinks();
+        assert!(failed.is_empty());
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 1);
+
+        // Restore the valid index WITHOUT bumping generation: a non-poisoned
+        // cache must retry the scan and return the real gitlink.
+        std::fs::write(&index_path, &saved_index).unwrap();
+        let recovered = handle.gitlinks();
+        assert_eq!(*recovered, vec!["vendor/sub".to_string()]);
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 2);
+
+        // Subsequent call at the same generation now hits the populated cache.
+        let cached = handle.gitlinks();
+        assert_eq!(*cached, vec!["vendor/sub".to_string()]);
+        assert_eq!(handle.probe_gitlinks_scans.load(Ordering::Relaxed), 2);
 
         mgr.close(&info.repo_id);
         let _ = std::fs::remove_dir_all(&dir);

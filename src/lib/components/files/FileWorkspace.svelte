@@ -326,9 +326,13 @@
 
   const mdActive = $derived(active !== null && isMarkdownPath(active));
 
-  /** The editor's preview prop: markdown pref mapped, "edit" = no preview. */
+  /**
+   * The editor's preview prop: markdown pref mapped, "edit" = no preview.
+   * Hidden/inactive tabs force "off" so background markdown panes don't
+   * mount or re-highlight previews while not visible.
+   */
   function previewModeFor(path: string): "off" | "split" | "preview" {
-    if (!isMarkdownPath(path)) return "off";
+    if (!visible || path !== active || !isMarkdownPath(path)) return "off";
     const view = editorPrefs.mdView;
     return view === "edit" ? "off" : view;
   }

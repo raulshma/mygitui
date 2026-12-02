@@ -8,6 +8,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  APPEARANCE_CSS_CACHE_KEY,
   APPEARANCE_EVENT,
   APPEARANCE_STORAGE_KEY,
   appearance,
@@ -16,8 +17,8 @@ import {
   buildScaleCss,
 } from "./appearance.svelte";
 import { appSettings } from "$lib/state/appSettings.svelte";
-import { DEFAULT_APPEARANCE, encodeAppearance } from "./preset/codec";
-import { getBaseColor } from "./preset/values";
+import { DEFAULT_APPEARANCE, encodeAppearance, normalizeAppearance } from "./preset/codec";
+import { getBaseColor } from "./preset/themes";
 
 function resetDom() {
   window.localStorage.clear();
@@ -40,19 +41,22 @@ describe("appearance store", () => {
     expect(document.documentElement.classList.contains("style-nova")).toBe(true);
   });
 
-  it("set() writes the token element; reset() drops it again", () => {
+  it("set() writes the token element; reset() drops it again", async () => {
     appearance.set({ baseColor: "taupe" });
+    await appearance.whenReady();
     const style = document.getElementById("mygitui-appearance");
     expect(style).not.toBeNull();
     expect(style!.textContent).toContain("--background:");
     expect(style!.textContent).toContain(".dark");
+    expect(window.localStorage.getItem(APPEARANCE_CSS_CACHE_KEY)).not.toBeNull();
 
     appearance.reset();
     expect(document.getElementById("mygitui-appearance")).toBeNull();
+    expect(window.localStorage.getItem(APPEARANCE_CSS_CACHE_KEY)).toBeNull();
     expect(document.documentElement.classList.contains("style-nova")).toBe(true);
   });
 
-  it("set() normalizes, persists, and applies live", () => {
+  it("set() normalizes, persists, and applies live", async () => {
     const effective = appearance.set({ baseColor: "taupe", theme: "violet" });
     expect(effective.baseColor).toBe("taupe");
     expect(effective.theme).toBe("violet");
@@ -61,6 +65,7 @@ describe("appearance store", () => {
       baseColor: "taupe",
     });
 
+    await appearance.whenReady();
     const css = document.getElementById("mygitui-appearance")!.textContent!;
     const taupe = getBaseColor("taupe")!;
     expect(css).toContain(`--background: ${taupe.cssVars.light.background}`);
@@ -145,8 +150,8 @@ describe("appearance store", () => {
 });
 
 describe("buildCss / buildFontCss", () => {
-  it("buildCss writes only token blocks (font vars live in their own element)", () => {
-    const css = buildCss(DEFAULT_APPEARANCE);
+  it("buildCss writes only token blocks (font vars live in their own element)", async () => {
+    const css = await buildCss(DEFAULT_APPEARANCE);
     expect(css).toMatch(/^:root \{/);
     expect(css).toContain(".dark {");
     expect(css).not.toContain("--font-sans");
@@ -210,5 +215,102 @@ describe("ui scale application (managed style element)", () => {
     appSettings.update({ uiScalePercent: 100 });
     appearance.refresh();
     expect(document.getElementById("mygitui-appearance")).toBeNull();
+  });
+});
+
+describe("lazy composer & CSS cache (cold module boot)", () => {
+  beforeEach(() => {
+    resetDom();
+    appSettings.update({ uiScalePercent: 100 });
+  });
+
+  it("applies cached CSS synchronously on cold init without waiting for the composer", async () => {
+    vi.resetModules();
+    const customConfig = normalizeAppearance({ baseColor: "taupe", theme: "violet" });
+    const code = encodeAppearance(customConfig);
+    const cachedCss = ":root {\n\t--background: oklch(0.99 0 0);\n}\n.dark {\n\t--background: oklch(0.15 0 0);\n}";
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(customConfig));
+    window.localStorage.setItem(
+      APPEARANCE_CSS_CACHE_KEY,
+      JSON.stringify({ v: 1, code, css: cachedCss }),
+    );
+
+    const fresh = await import("./appearance.svelte");
+    fresh.appearance.init();
+
+    // Zero-FOUC invariant: style is in the DOM synchronously and ready is true.
+    expect(fresh.appearance.ready).toBe(true);
+    expect(document.getElementById("mygitui-appearance")?.textContent).toBe(cachedCss);
+  });
+
+  it("falls back to async composer on cold cache, writes style, and populates cache", async () => {
+    vi.resetModules();
+    const customConfig = normalizeAppearance({ baseColor: "taupe" });
+    const code = encodeAppearance(customConfig);
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(customConfig));
+    // Seed a mismatched cache entry to verify stale caches are ignored.
+    window.localStorage.setItem(
+      APPEARANCE_CSS_CACHE_KEY,
+      JSON.stringify({ v: 1, code: "stale-code", css: ":root { --background: red; }" }),
+    );
+
+    const fresh = await import("./appearance.svelte");
+    fresh.appearance.init();
+    expect(fresh.appearance.ready).toBe(false);
+
+    await fresh.appearance.whenReady();
+    expect(fresh.appearance.ready).toBe(true);
+
+    const taupe = getBaseColor("taupe")!;
+    const applied = document.getElementById("mygitui-appearance")?.textContent ?? "";
+    expect(applied).toContain(`--background: ${taupe.cssVars.light.background}`);
+    expect(applied).not.toContain("red");
+
+    const storedCache = JSON.parse(window.localStorage.getItem(APPEARANCE_CSS_CACHE_KEY)!);
+    expect(storedCache.code).toBe(code);
+    expect(storedCache.css).toBe(applied);
+  });
+
+  it("drops stale async apply if reset() runs before the composer resolves", async () => {
+    vi.resetModules();
+    const fresh = await import("./appearance.svelte");
+    fresh.appearance.init();
+
+    fresh.appearance.set({ baseColor: "taupe" });
+    const inFlight = fresh.appearance.whenReady();
+    fresh.appearance.reset();
+
+    await inFlight;
+    expect(document.getElementById("mygitui-appearance")).toBeNull();
+    expect(window.localStorage.getItem(APPEARANCE_CSS_CACHE_KEY)).toBeNull();
+  });
+
+  it("dispatches APPEARANCE_EVENT after the async composer writes <style> on a cold cache", async () => {
+    vi.resetModules();
+    const customConfig = normalizeAppearance({ baseColor: "taupe", theme: "violet" });
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(customConfig));
+
+    const fresh = await import("./appearance.svelte");
+    const observed: Array<{ detail: unknown; styleAtEvent: string | null }> = [];
+    const listener = (event: Event) => {
+      observed.push({
+        detail: (event as CustomEvent).detail,
+        styleAtEvent: document.getElementById("mygitui-appearance")?.textContent ?? null,
+      });
+    };
+    window.addEventListener(APPEARANCE_EVENT, listener);
+    try {
+      fresh.appearance.init();
+      expect(fresh.appearance.ready).toBe(false);
+      expect(observed).toHaveLength(0);
+
+      await fresh.appearance.whenReady();
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.detail).toEqual(customConfig);
+      const taupe = getBaseColor("taupe")!;
+      expect(observed[0]!.styleAtEvent).toContain(`--background: ${taupe.cssVars.light.background}`);
+    } finally {
+      window.removeEventListener(APPEARANCE_EVENT, listener);
+    }
   });
 });

@@ -164,7 +164,14 @@ describe("invalidate / dispose", () => {
     feedback.measure(0, 60);
     feedback.invalidate(); // content changed before the frame ran
     frames.flush();
-    expect(applied).toEqual([{}]);
+    expect(applied).toEqual([]);
+  });
+
+  it("invalidate skips applyOverrides when overrides are already empty", () => {
+    const { feedback, applied } = harness();
+    feedback.invalidate();
+    feedback.invalidate();
+    expect(applied).toEqual([]);
   });
 
   it("dispose cancels the pending frame", () => {
@@ -182,7 +189,7 @@ describe("invalidate / dispose", () => {
     feedback.invalidate();
     feedback.measure(1, 40);
     frames.flush();
-    expect(applied).toEqual([{}, { 1: 40 }]);
+    expect(applied).toEqual([{ 1: 40 }]);
   });
 });
 

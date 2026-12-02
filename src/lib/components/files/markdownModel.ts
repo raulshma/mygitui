@@ -123,14 +123,62 @@ const grammarCache = new Map<
   Promise<import("@codemirror/language").LanguageSupport | null>
 >();
 
+/** Bounded LRU cache of highlighted fence HTML (`${lang}\0${code}` → HTML). */
+export const FENCE_CACHE_MAX = 256;
+const fenceHighlightCache = new Map<string, string | null>();
+
+function getCachedFenceByKey(cacheKey: string): string | null | undefined {
+  const hit = fenceHighlightCache.get(cacheKey);
+  if (hit === undefined) return undefined;
+  // Refresh recency: Map preserves insertion order, oldest entry first.
+  fenceHighlightCache.delete(cacheKey);
+  fenceHighlightCache.set(cacheKey, hit);
+  return hit;
+}
+
+function setCachedFenceByKey(cacheKey: string, value: string | null): void {
+  if (fenceHighlightCache.has(cacheKey)) {
+    fenceHighlightCache.delete(cacheKey);
+  } else if (fenceHighlightCache.size >= FENCE_CACHE_MAX) {
+    const oldest = fenceHighlightCache.keys().next().value;
+    if (oldest !== undefined) fenceHighlightCache.delete(oldest);
+  }
+  fenceHighlightCache.set(cacheKey, value);
+}
+
+/**
+ * Synchronous LRU lookup for an already-highlighted fence (`undefined` on
+ * miss). Refreshes LRU recency on hit so active previews stay warm across
+ * re-renders and tab switches.
+ */
+export function getCachedFenceHighlight(
+  lang: string,
+  code: string,
+): string | null | undefined {
+  const key = lang.toLowerCase();
+  if (key === "" || code.length > MAX_FENCE_CHARS) return undefined;
+  return getCachedFenceByKey(`${key}\0${code}`);
+}
+
+/** Test helper: clears the bounded fence-highlight LRU cache. */
+export function __resetFenceHighlightCacheForTests(): void {
+  fenceHighlightCache.clear();
+}
+
 /**
  * Highlights one fence to `tok-*` class spans (async: grammar loads on
- * demand). Unknown/failed languages resolve to null → caller keeps the
- * plain escaped text.
+ * demand). Results are cached in a 256-entry LRU keyed by normalized lang
+ * and code so re-renders / tab switches skip Lezer re-parsing.
+ * Unknown/failed languages resolve to null → caller keeps the plain
+ * escaped text.
  */
 export function highlightFence(lang: string, code: string): Promise<string | null> {
   if (code.length > MAX_FENCE_CHARS) return Promise.resolve(null);
   const key = lang.toLowerCase();
+  if (key === "") return Promise.resolve(null);
+  const cacheKey = `${key}\0${code}`;
+  const cached = getCachedFenceByKey(cacheKey);
+  if (cached !== undefined) return Promise.resolve(cached);
   let pending = grammarCache.get(key);
   if (pending === undefined) {
     pending = (async () => {
@@ -147,7 +195,14 @@ export function highlightFence(lang: string, code: string): Promise<string | nul
     })();
     grammarCache.set(key, pending);
   }
-  return pending.then((support) => (support === null ? null : highlightWith(support, code)));
+  return pending.then((support) => {
+    if (support === null) return null;
+    const hit = getCachedFenceByKey(cacheKey);
+    if (hit !== undefined) return hit;
+    const rendered = highlightWith(support, code);
+    setCachedFenceByKey(cacheKey, rendered);
+    return rendered;
+  });
 }
 
 /** Finds + loads the Lezer grammar for an info-string lang tag (or null). */

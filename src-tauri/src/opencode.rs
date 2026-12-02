@@ -39,8 +39,14 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// 30s (t3's server timeout): a cold npm-shim start on a slow disk can
 /// easily exceed 10s.
 const SERVE_READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Poll interval for both waits.
+/// Poll interval for managed server readiness wait.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Adaptive poll backoff for short-lived `--version` probes (`5 → 15 → 50 ms`).
+const VERSION_POLL_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(5),
+    Duration::from_millis(15),
+    Duration::from_millis(50),
+];
 const STARTUP_OUTPUT_LINES: usize = 4;
 const STARTUP_OUTPUT_LINE_CHARS: usize = 180;
 
@@ -87,12 +93,16 @@ pub struct OpencodeServeState {
 // Detection
 // ---------------------------------------------------------------------------
 
-/// Pure: candidate paths for `name` across a PATH-style string, ordered by
-/// PATH entry, then (Windows) PATHEXT entry in declared priority order —
-/// matching CreateProcess lookup semantics, so a real `.exe` beats a
-/// `.cmd` npm shim in the same directory. Only existing files are returned,
-/// so the first hit is spawnable.
-pub(crate) fn scan_candidates(path_var: &str, pathext_var: &str, name: &str) -> Vec<PathBuf> {
+/// Visits candidate paths for `name` across a PATH-style string in PATH
+/// order, then (Windows) PATHEXT priority order — matching CreateProcess
+/// lookup semantics, so a real `.exe` beats a `.cmd` npm shim in the same
+/// directory. Stops early as soon as `on_match` returns `false`.
+fn visit_candidates(
+    path_var: &str,
+    pathext_var: &str,
+    name: &str,
+    mut on_match: impl FnMut(PathBuf) -> bool,
+) {
     let separator = if cfg!(windows) { ';' } else { ':' };
     let extensions: Vec<String> = if cfg!(windows) {
         pathext_var
@@ -103,28 +113,63 @@ pub(crate) fn scan_candidates(path_var: &str, pathext_var: &str, name: &str) -> 
     } else {
         Vec::new()
     };
-    let mut out: Vec<PathBuf> = Vec::new();
     for dir in path_var.split(separator) {
         let dir = Path::new(dir.trim());
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let mut candidates = Vec::new();
         // Windows: extensionless files are not executable; elsewhere the
         // bare name is the normal layout.
         if !cfg!(windows) {
-            candidates.push(dir.join(name));
+            let candidate = dir.join(name);
+            if candidate.is_file() && !on_match(candidate) {
+                return;
+            }
         }
         for ext in &extensions {
-            candidates.push(dir.join(format!("{name}.{ext}")));
-        }
-        for candidate in candidates {
-            if candidate.is_file() && !out.contains(&candidate) {
-                out.push(candidate);
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if candidate.is_file() && !on_match(candidate) {
+                return;
             }
         }
     }
+}
+
+/// First existing candidate path for `name` across PATH × PATHEXT,
+/// short-circuiting on the first hit so later PATH directories are not stat'd.
+pub(crate) fn find_first_candidate(
+    path_var: &str,
+    pathext_var: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let mut found = None;
+    visit_candidates(path_var, pathext_var, name, |candidate| {
+        found = Some(candidate);
+        false
+    });
+    found
+}
+
+/// Pure: candidate paths for `name` across a PATH-style string, ordered by
+/// PATH entry, then (Windows) PATHEXT entry in declared priority order —
+/// matching CreateProcess lookup semantics, so a real `.exe` beats a
+/// `.cmd` npm shim in the same directory. Only existing files are returned,
+/// so the first hit is spawnable.
+#[cfg(test)]
+pub(crate) fn scan_candidates(path_var: &str, pathext_var: &str, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    visit_candidates(path_var, pathext_var, name, |candidate| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+        true
+    });
     out
+}
+
+/// Poll interval for `probe_version` step `step` (`5 → 15 → 50 ms`).
+fn version_poll_interval(step: usize) -> Duration {
+    VERSION_POLL_BACKOFF[step.min(VERSION_POLL_BACKOFF.len() - 1)]
 }
 
 /// Extracts `x.y.z` + major from CLI output (`1.18.35`, `opencode v2.0.18`).
@@ -208,11 +253,15 @@ fn probe_version(binary: &Path) -> Option<(String, u32)> {
         let _ = stderr_tx.send(text);
     });
     let deadline = Instant::now() + VERSION_TIMEOUT;
+    let mut poll_step = 0usize;
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => break,
             Ok(None) if Instant::now() >= deadline => break,
-            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                std::thread::sleep(version_poll_interval(poll_step));
+                poll_step = poll_step.saturating_add(1);
+            }
         }
     }
     // Whether it exited or we timed out: kill + reap so the reader hits EOF.
@@ -227,10 +276,7 @@ fn probe_version(binary: &Path) -> Option<(String, u32)> {
 pub(crate) fn detect_binary() -> OpencodeDetection {
     let path_var = std::env::var("PATH").unwrap_or_default();
     let pathext_var = std::env::var("PATHEXT").unwrap_or_default();
-    let Some(binary) = scan_candidates(&path_var, &pathext_var, "opencode")
-        .into_iter()
-        .next()
-    else {
+    let Some(binary) = find_first_candidate(&path_var, &pathext_var, "opencode") else {
         return OpencodeDetection::not_installed();
     };
     let Some((version, major)) = probe_version(&binary) else {
@@ -684,12 +730,22 @@ pub async fn opencode_serve_start(
     Ok(state)
 }
 
-/// Stops the managed opencode server.
+/// Stops the managed opencode server. Async: `kill_child` blocks on `taskkill`
+/// (Windows) and `child.wait()`, which must not run on the main thread. The
+/// `Result` wrapper is a Tauri requirement for async commands with borrowed
+/// `State` params (same pattern as [`opencode_serve_start`]).
 #[tauri::command(rename_all = "snake_case")]
-pub fn opencode_serve_stop(
+pub async fn opencode_serve_stop(
     registry: tauri::State<'_, OpenCodeServerRegistry>,
-) -> OpencodeServeState {
-    registry.stop()
+) -> Result<OpencodeServeState, String> {
+    let registry = registry.inner().clone();
+    let state = tauri::async_runtime::spawn_blocking(move || registry.stop())
+        .await
+        .unwrap_or_else(|e| OpencodeServeState {
+            error: Some(format!("opencode serve stop task failed: {e}")),
+            ..OpencodeServeState::default()
+        });
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -828,6 +884,46 @@ mod tests {
         std::fs::write(dir.join("opencode"), b"").unwrap();
         let found = scan_candidates(&dir.display().to_string(), "", "opencode");
         assert_eq!(found, vec![dir.join("opencode")]);
+    }
+
+    #[test]
+    fn find_first_candidate_short_circuits_on_first_match() {
+        let first = unique_dir("first-hit-1");
+        let second = unique_dir("first-hit-2");
+        let empty = unique_dir("first-hit-empty");
+        let (sep, pathext, file_name) = if cfg!(windows) {
+            (';', ".EXE;.CMD", "opencode.exe")
+        } else {
+            (':', "", "opencode")
+        };
+        std::fs::write(first.join(file_name), b"").unwrap();
+        std::fs::write(second.join(file_name), b"").unwrap();
+
+        let path_var = format!(
+            "{}{sep}{}{sep}{}",
+            empty.display(),
+            first.display(),
+            second.display()
+        );
+        assert_eq!(
+            find_first_candidate(&path_var, pathext, "opencode"),
+            Some(first.join(file_name))
+        );
+        assert_eq!(
+            find_first_candidate(&empty.display().to_string(), pathext, "opencode"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn version_poll_interval_uses_adaptive_backoff() {
+        assert_eq!(version_poll_interval(0), Duration::from_millis(5));
+        assert_eq!(version_poll_interval(1), Duration::from_millis(15));
+        assert_eq!(version_poll_interval(2), Duration::from_millis(50));
+        assert_eq!(version_poll_interval(10), Duration::from_millis(50));
     }
 
     /// Real-CLI integration: resolves the installed opencode and reads its

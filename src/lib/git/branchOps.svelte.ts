@@ -36,11 +36,11 @@ import {
   guardCheckpoint,
   opsPreview,
   pushRepo,
-  remotes,
   stashPush,
 } from "$lib/ipc/client";
 import type { BranchInfo, PreviewInfo } from "$lib/ipc/types";
 import { busy as opBusy } from "$lib/stores/ops.svelte";
+import { remotesFor } from "$lib/stores/refs.svelte";
 import { tabStore } from "$lib/stores/tabs.svelte";
 import { toast } from "$lib/toast";
 import { describeError, describeGitError } from "$lib/errors";
@@ -332,7 +332,7 @@ export class BranchOpsController {
   /** Pushes one branch to its default remote (optionally setting upstream). */
   async push(branch: BranchInfo, setUpstream: boolean): Promise<void> {
     await this.#run(`Push ${branch.name}`, async () => {
-      const remoteList = await remotes(this.#repoId);
+      const remoteList = await remotesFor(this.#repoId);
       const remote =
         remoteList.find((r) => r.name === "origin") ?? remoteList[0];
       if (!remote) {

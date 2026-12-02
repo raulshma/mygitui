@@ -11,7 +11,7 @@ use crate::engine::types::{LfsLock, LfsStatus, RepoHealth, RepoId, SparseInfo};
 use crate::repo::RepoManager;
 
 use super::{
-    enqueue_mutation, enqueue_remote_mutation, enqueue_remote_read, finish_op, get_handle,
+    enqueue_cli_mutation, enqueue_remote_mutation, enqueue_remote_read, finish_op, get_handle,
 };
 
 // ---------- M11: repo health / maintenance / sparse / LFS / archive ----------
@@ -68,52 +68,46 @@ pub async fn maintenance_run(
     }
     let root = handle.root.clone();
     let git_dir = handle.git_dir.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "maintenance",
-        move |_ctx, _repo| {
-            let workdir = std::path::Path::new(&root);
-            let parsed = match op.as_str() {
-                "gc" => crate::maintenance::MaintenanceOp::Gc,
-                "prune" => crate::maintenance::MaintenanceOp::Prune,
-                "commit_graph" => crate::maintenance::MaintenanceOp::CommitGraph,
-                "pack_refs" => crate::maintenance::MaintenanceOp::PackRefs,
-                // Exact object counts (parses count-objects -v into a summary).
-                "count_objects" => {
-                    return crate::maintenance::count_objects(workdir)
-                        .map(|(loose, packed_kib)| {
-                            format!("loose objects: {loose}, packed size: {packed_kib} KiB")
-                        })
-                        .map_err(EngineError::cli);
-                }
-                // M12: dangling-object census — needs stderr capture, so it
-                // bypasses plain `git_run` and writes the fsck.json cache.
-                "fsck" => {
-                    return crate::maintenance::fsck_run(workdir, &git_dir)
-                        .map(|(dangling, samples)| {
-                            format!(
-                                "dangling objects: {dangling}{}",
-                                if samples.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" (e.g. {})", samples.first().unwrap_or(&String::new()))
-                                }
-                            )
-                        })
-                        .map_err(EngineError::cli);
-                }
-                other => {
-                    return Err(EngineError::Invalid(format!(
-                        "unknown maintenance op `{other}`"
-                    )))
-                }
-            };
-            let args = parsed.args();
-            crate::maintenance::git_run(workdir, args).map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "maintenance", move |_ctx| {
+        let workdir = std::path::Path::new(&root);
+        let parsed = match op.as_str() {
+            "gc" => crate::maintenance::MaintenanceOp::Gc,
+            "prune" => crate::maintenance::MaintenanceOp::Prune,
+            "commit_graph" => crate::maintenance::MaintenanceOp::CommitGraph,
+            "pack_refs" => crate::maintenance::MaintenanceOp::PackRefs,
+            // Exact object counts (parses count-objects -v into a summary).
+            "count_objects" => {
+                return crate::maintenance::count_objects(workdir)
+                    .map(|(loose, packed_kib)| {
+                        format!("loose objects: {loose}, packed size: {packed_kib} KiB")
+                    })
+                    .map_err(EngineError::cli);
+            }
+            // M12: dangling-object census — needs stderr capture, so it
+            // bypasses plain `git_run` and writes the fsck.json cache.
+            "fsck" => {
+                return crate::maintenance::fsck_run(workdir, &git_dir)
+                    .map(|(dangling, samples)| {
+                        format!(
+                            "dangling objects: {dangling}{}",
+                            if samples.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (e.g. {})", samples.first().unwrap_or(&String::new()))
+                            }
+                        )
+                    })
+                    .map_err(EngineError::cli);
+            }
+            other => {
+                return Err(EngineError::Invalid(format!(
+                    "unknown maintenance op `{other}`"
+                )))
+            }
+        };
+        let args = parsed.args();
+        crate::maintenance::git_run(workdir, args).map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -155,20 +149,14 @@ pub async fn archive(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "archive",
-        move |_ctx, _repo| {
-            crate::maintenance::git_run(
-                std::path::Path::new(&root),
-                &["archive", "--format", &format, &spec, "-o", &destination],
-            )
-            .map(|_| ())
-            .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "archive", move |_ctx| {
+        crate::maintenance::git_run(
+            std::path::Path::new(&root),
+            &["archive", "--format", &format, &spec, "-o", &destination],
+        )
+        .map(|_| ())
+        .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -204,16 +192,10 @@ pub async fn repo_bundle(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "bundle",
-        move |_ctx, _repo| {
-            crate::maintenance::bundle_create(std::path::Path::new(&root), &out_path, &refs, all)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "bundle", move |_ctx| {
+        crate::maintenance::bundle_create(std::path::Path::new(&root), &out_path, &refs, all)
+            .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -261,16 +243,10 @@ pub async fn sparse_apply(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "sparse",
-        move |_ctx, _repo| {
-            crate::maintenance::sparse_apply(std::path::Path::new(&root), &patterns, add)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "sparse", move |_ctx| {
+        crate::maintenance::sparse_apply(std::path::Path::new(&root), &patterns, add)
+            .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -320,16 +296,10 @@ pub async fn lfs_run(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "lfs",
-        move |_ctx, _repo| {
-            crate::maintenance::lfs_run(std::path::Path::new(&root), &subcommand)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "lfs", move |_ctx| {
+        crate::maintenance::lfs_run(std::path::Path::new(&root), &subcommand)
+            .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -378,16 +348,9 @@ pub async fn lfs_lock(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "lfs",
-        move |_ctx, _repo| {
-            crate::maintenance::lfs_lock(std::path::Path::new(&root), &path)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "lfs", move |_ctx| {
+        crate::maintenance::lfs_lock(std::path::Path::new(&root), &path).map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -409,15 +372,8 @@ pub async fn lfs_unlock(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "lfs",
-        move |_ctx, _repo| {
-            crate::maintenance::lfs_unlock(std::path::Path::new(&root), &path)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "lfs", move |_ctx| {
+        crate::maintenance::lfs_unlock(std::path::Path::new(&root), &path).map_err(EngineError::cli)
+    }))
     .await
 }

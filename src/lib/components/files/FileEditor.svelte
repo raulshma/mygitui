@@ -17,6 +17,174 @@
     the editor theme is built from the app's theme CSS variables so it
     follows the color scheme automatically.
 -->
+<script module lang="ts">
+  import { tags } from "@lezer/highlight";
+
+  // Dynamic CM modules (resolved once per app session, shared across tabs).
+  type Cm = {
+    EditorView: (typeof import("@codemirror/view"))["EditorView"];
+    keymap: (typeof import("@codemirror/view"))["keymap"];
+    basicSetup: import("@codemirror/state").Extension;
+    lineWrapping: import("@codemirror/state").Extension;
+    EditorState: typeof import("@codemirror/state")["EditorState"];
+    Compartment: typeof import("@codemirror/state")["Compartment"];
+    Prec: typeof import("@codemirror/state")["Prec"];
+    HighlightStyle: typeof import("@codemirror/language")["HighlightStyle"];
+    syntaxHighlighting: typeof import("@codemirror/language")["syntaxHighlighting"];
+    LanguageDescription: typeof import("@codemirror/language")["LanguageDescription"];
+    languages: typeof import("@codemirror/language-data")["languages"];
+    searchKeymap: readonly import("@codemirror/view").KeyBinding[];
+    openSearchPanel: typeof import("@codemirror/search")["openSearchPanel"];
+  };
+
+  let cmPromise: Promise<Cm> | null = null;
+
+  function loadCm(): Promise<Cm> {
+    if (cmPromise !== null) return cmPromise;
+    cmPromise = Promise.all([
+      import("codemirror"),
+      import("@codemirror/state"),
+      import("@codemirror/view"),
+      import("@codemirror/language"),
+      import("@codemirror/language-data"),
+      import("@codemirror/search"),
+    ])
+      .then(([core, state, viewMod, language, languageData, search]) => ({
+        EditorView: core.EditorView,
+        keymap: viewMod.keymap,
+        basicSetup: core.basicSetup,
+        lineWrapping: core.EditorView.lineWrapping,
+        EditorState: state.EditorState,
+        Compartment: state.Compartment,
+        Prec: state.Prec,
+        HighlightStyle: language.HighlightStyle,
+        syntaxHighlighting: language.syntaxHighlighting,
+        LanguageDescription: language.LanguageDescription,
+        languages: languageData.languages,
+        searchKeymap: search.searchKeymap,
+        openSearchPanel: search.openSearchPanel,
+      }))
+      .catch((err) => {
+        cmPromise = null;
+        throw err;
+      });
+    return cmPromise;
+  }
+
+  /** Cached app-themed editor + syntax Extension per loaded CM instance. */
+  const themeCache = new WeakMap<Cm, import("@codemirror/state").Extension[]>();
+
+  /** App-themed editor + syntax theme (CSS variables → follows theme). */
+  function buildTheme(c: Cm): import("@codemirror/state").Extension[] {
+    const cached = themeCache.get(c);
+    if (cached !== undefined) return cached;
+    const editorTheme = c.EditorView.theme({
+      "&": {
+        color: "var(--foreground)",
+        backgroundColor: "var(--card)",
+        fontSize: "0.8125rem",
+      },
+      ".cm-content": {
+        caretColor: "var(--primary-ink)",
+        fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)",
+      },
+      ".cm-scroller": {
+        fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)",
+        lineHeight: "1.5",
+      },
+      ".cm-gutters": {
+        backgroundColor: "var(--muted)",
+        color: "var(--muted-foreground)",
+        border: "none",
+        borderRight: "1px solid var(--border)",
+      },
+      ".cm-activeLine": {
+        backgroundColor:
+          "color-mix(in srgb, var(--primary) 7%, transparent)",
+      },
+      ".cm-activeLineGutter": {
+        backgroundColor:
+          "color-mix(in srgb, var(--primary) 12%, transparent)",
+        color: "var(--foreground)",
+      },
+      "&.cm-focused .cm-selectionBackground, .cm-selectionBackground":
+        {
+          backgroundColor:
+            "color-mix(in srgb, var(--primary) 22%, transparent) !important",
+        },
+      ".cm-selectionMatch": {
+        backgroundColor:
+          "color-mix(in srgb, var(--muted) 25%, transparent)",
+      },
+      ".cm-searchMatch": {
+        backgroundColor:
+          "color-mix(in srgb, var(--muted) 30%, transparent)",
+        outline: "1px solid var(--muted)",
+      },
+      ".cm-searchMatch-selected": {
+        backgroundColor:
+          "color-mix(in srgb, var(--primary) 35%, transparent)",
+      },
+      ".cm-panels": {
+        backgroundColor: "var(--muted)",
+        color: "var(--foreground)",
+        borderBottom: "1px solid var(--border)",
+      },
+      ".cm-panel.cm-search input, .cm-panel.cm-search button": {
+        background: "var(--card)",
+        color: "var(--foreground)",
+        border: "1px solid var(--border)",
+        borderRadius: "4px",
+        font: "inherit",
+        padding: "0.05rem 0.3rem",
+      },
+      ".cm-tooltip": {
+        backgroundColor: "var(--accent)",
+        color: "var(--foreground)",
+        border: "1px solid var(--border)",
+      },
+    });
+    const highlight = c.syntaxHighlighting(
+      c.HighlightStyle.define([
+        { tag: tags.keyword, color: "var(--primary-ink)" },
+        { tag: [tags.controlKeyword, tags.moduleKeyword], color: "var(--primary-ink)" },
+        { tag: tags.string, color: "var(--muted)" },
+        { tag: tags.number, color: "var(--muted)" },
+        {
+          tag: tags.comment,
+          color: "var(--muted-foreground)",
+          fontStyle: "italic",
+        },
+        { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "var(--secondary)" },
+        { tag: [tags.typeName, tags.className], color: "var(--secondary)" },
+        { tag: [tags.variableName, tags.propertyName], color: "var(--foreground)" },
+        { tag: tags.heading, color: "var(--primary-ink)", fontWeight: "bold" },
+        { tag: tags.link, color: "var(--muted)", textDecoration: "underline" },
+        { tag: tags.invalid, color: "var(--destructive)" },
+        // Markdown source + general coverage polish.
+        { tag: tags.strong, fontWeight: "600" },
+        { tag: tags.emphasis, fontStyle: "italic" },
+        { tag: tags.strikethrough, textDecoration: "line-through" },
+        { tag: tags.quote, color: "var(--muted-foreground)", fontStyle: "italic" },
+        { tag: tags.contentSeparator, color: "var(--primary-ink)" },
+        { tag: tags.monospace, fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)" },
+        { tag: [tags.escape, tags.regexp], color: "var(--muted)" },
+        { tag: [tags.atom, tags.bool, tags.null], color: "var(--muted)" },
+        { tag: [tags.operator, tags.operatorKeyword], color: "var(--muted-foreground)" },
+        { tag: [tags.punctuation, tags.bracket], color: "var(--muted-foreground)" },
+        { tag: [tags.namespace, tags.labelName], color: "var(--secondary)" },
+        { tag: tags.meta, color: "var(--muted-foreground)", fontStyle: "italic" },
+      ]),
+    );
+    const built = [editorTheme, highlight];
+    themeCache.set(c, built);
+    return built;
+  }
+
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+</script>
+
 <script lang="ts">
   import { untrack } from "svelte";
   import type { FileMeta } from "$lib/ipc/types";
@@ -24,7 +192,6 @@
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { toast } from "$lib/toast";
-  import { tags } from "@lezer/highlight";
   import { editorPrefs } from "./editorPrefs.svelte";
 
   let {
@@ -106,26 +273,6 @@
     syncFromEditor(line: number, fallbackLineHeight: number): void;
   }
 
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-
-  // Dynamic CM modules (resolved once per component lifetime).
-  type Cm = {
-    EditorView: (typeof import("@codemirror/view"))["EditorView"];
-    keymap: (typeof import("@codemirror/view"))["keymap"];
-    basicSetup: import("@codemirror/state").Extension;
-    lineWrapping: import("@codemirror/state").Extension;
-    EditorState: typeof import("@codemirror/state")["EditorState"];
-    Compartment: typeof import("@codemirror/state")["Compartment"];
-    Prec: typeof import("@codemirror/state")["Prec"];
-    HighlightStyle: typeof import("@codemirror/language")["HighlightStyle"];
-    syntaxHighlighting: typeof import("@codemirror/language")["syntaxHighlighting"];
-    LanguageDescription: typeof import("@codemirror/language")["LanguageDescription"];
-    languages: typeof import("@codemirror/language-data")["languages"];
-    searchKeymap: readonly import("@codemirror/view").KeyBinding[];
-    highlightSelectionMatches: typeof import("@codemirror/search")["highlightSelectionMatches"];
-    openSearchPanel: typeof import("@codemirror/search")["openSearchPanel"];
-  };
   let cm: Cm | null = null;
   let wrapCompartment: import("@codemirror/state").Compartment | null = null;
   let languageCompartment: import("@codemirror/state").Compartment | null = null;
@@ -134,137 +281,6 @@
     const idx = path.lastIndexOf("/");
     return idx === -1 ? path : path.slice(idx + 1);
   }
-
-  async function loadCm(): Promise<Cm> {
-    const [core, state, viewMod, language, languageData, search] =
-      await Promise.all([
-        import("codemirror"),
-        import("@codemirror/state"),
-        import("@codemirror/view"),
-        import("@codemirror/language"),
-        import("@codemirror/language-data"),
-        import("@codemirror/search"),
-      ]);
-    return {
-      EditorView: core.EditorView,
-      keymap: viewMod.keymap,
-      basicSetup: core.basicSetup,
-      lineWrapping: core.EditorView.lineWrapping,
-      EditorState: state.EditorState,
-      Compartment: state.Compartment,
-      Prec: state.Prec,
-      HighlightStyle: language.HighlightStyle,
-      syntaxHighlighting: language.syntaxHighlighting,
-      LanguageDescription: language.LanguageDescription,
-      languages: languageData.languages,
-      searchKeymap: search.searchKeymap,
-      highlightSelectionMatches: search.highlightSelectionMatches,
-      openSearchPanel: search.openSearchPanel,
-    };
-  }
-
-  /** App-themed editor + syntax theme (CSS variables → follows theme). */
-  function buildTheme(c: Cm) {
-    const editorTheme = c.EditorView.theme({
-      "&": {
-        color: "var(--foreground)",
-        backgroundColor: "var(--card)",
-        fontSize: "0.8125rem",
-      },
-      ".cm-content": {
-        caretColor: "var(--primary-ink)",
-        fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)",
-      },
-      ".cm-scroller": {
-        fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)",
-        lineHeight: "1.5",
-      },
-      ".cm-gutters": {
-        backgroundColor: "var(--muted)",
-        color: "var(--muted-foreground)",
-        border: "none",
-        borderRight: "1px solid var(--border)",
-      },
-      ".cm-activeLine": {
-        backgroundColor:
-          "color-mix(in srgb, var(--primary) 7%, transparent)",
-      },
-      ".cm-activeLineGutter": {
-        backgroundColor:
-          "color-mix(in srgb, var(--primary) 12%, transparent)",
-        color: "var(--foreground)",
-      },
-      "&.cm-focused .cm-selectionBackground, .cm-selectionBackground":
-        {
-          backgroundColor:
-            "color-mix(in srgb, var(--primary) 22%, transparent) !important",
-        },
-      ".cm-selectionMatch": {
-        backgroundColor:
-          "color-mix(in srgb, var(--muted) 25%, transparent)",
-      },
-      ".cm-searchMatch": {
-        backgroundColor:
-          "color-mix(in srgb, var(--muted) 30%, transparent)",
-        outline: "1px solid var(--muted)",
-      },
-      ".cm-searchMatch-selected": {
-        backgroundColor:
-          "color-mix(in srgb, var(--primary) 35%, transparent)",
-      },
-      ".cm-panels": {
-        backgroundColor: "var(--muted)",
-        color: "var(--foreground)",
-        borderBottom: "1px solid var(--border)",
-      },
-      ".cm-panel.cm-search input, .cm-panel.cm-search button": {
-        background: "var(--card)",
-        color: "var(--foreground)",
-        border: "1px solid var(--border)",
-        borderRadius: "4px",
-        font: "inherit",
-        padding: "0.05rem 0.3rem",
-      },
-      ".cm-tooltip": {
-        backgroundColor: "var(--accent)",
-        color: "var(--foreground)",
-        border: "1px solid var(--border)",
-      },
-    });
-    const highlight = c.syntaxHighlighting(
-      c.HighlightStyle.define([
-        { tag: tags.keyword, color: "var(--primary-ink)" },
-        { tag: [tags.controlKeyword, tags.moduleKeyword], color: "var(--primary-ink)" },
-        { tag: tags.string, color: "var(--muted)" },
-        { tag: tags.number, color: "var(--muted)" },
-        {
-          tag: tags.comment,
-          color: "var(--muted-foreground)",
-          fontStyle: "italic",
-        },
-        { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "var(--secondary)" },
-      { tag: [tags.typeName, tags.className], color: "var(--secondary)" },
-      { tag: [tags.variableName, tags.propertyName], color: "var(--foreground)" },
-      { tag: tags.heading, color: "var(--primary-ink)", fontWeight: "bold" },
-      { tag: tags.link, color: "var(--muted)", textDecoration: "underline" },
-      { tag: tags.invalid, color: "var(--destructive)" },
-      // Markdown source + general coverage polish.
-      { tag: tags.strong, fontWeight: "600" },
-      { tag: tags.emphasis, fontStyle: "italic" },
-      { tag: tags.strikethrough, textDecoration: "line-through" },
-      { tag: tags.quote, color: "var(--muted-foreground)", fontStyle: "italic" },
-      { tag: tags.contentSeparator, color: "var(--primary-ink)" },
-      { tag: tags.monospace, fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)" },
-      { tag: [tags.escape, tags.regexp], color: "var(--muted)" },
-      { tag: [tags.atom, tags.bool, tags.null], color: "var(--muted)" },
-      { tag: [tags.operator, tags.operatorKeyword], color: "var(--muted-foreground)" },
-      { tag: [tags.punctuation, tags.bracket], color: "var(--muted-foreground)" },
-      { tag: [tags.namespace, tags.labelName], color: "var(--secondary)" },
-      { tag: tags.meta, color: "var(--muted-foreground)", fontStyle: "italic" },
-    ]),
-  );
-  return [editorTheme, highlight];
-}
 
   $effect(() => {
     // `host` is read synchronously so the template ref is a tracked
@@ -424,13 +440,13 @@
       c.basicSetup,
       ...buildTheme(c),
       // Search wiring from @codemirror/search (kept lazy: loaded in loadCm
-      // with the rest of the editor chunk). basicSetup carries both today;
-      // the explicit entries pin the dependency (and the Mod-f panel) even
-      // if the basicSetup recipe ever drops it — a duplicate keymap entry
-      // resolves first-match and is harmless.
+      // with the rest of the editor chunk). basicSetup already includes
+      // highlightSelectionMatches(); pinning searchKeymap keeps the Mod-f
+      // panel wired even if basicSetup ever drops it (duplicate keymap
+      // entries resolve first-match and are harmless).
       c.keymap.of(c.searchKeymap),
-      c.highlightSelectionMatches(),
       wrapCompartment.of(editorWrapExt()),
+      languageCompartment.of([]),
       c.EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           dirty = true;
@@ -468,12 +484,13 @@
     // Lazy per-language grammar (async, swapped into its compartment).
     const desc = c.LanguageDescription.matchFilename(c.languages, basename(path));
     if (desc) {
+      const targetCompartment = languageCompartment;
       void desc
         .load()
         .then((support) => {
-          if (tokenAlive() && languageCompartment && view) {
+          if (view === nextView && targetCompartment) {
             nextView.dispatch({
-              effects: languageCompartment.reconfigure(support),
+              effects: targetCompartment.reconfigure(support),
             });
           }
         })
@@ -485,10 +502,6 @@
 
   function editorWrapExt(): import("@codemirror/state").Extension {
     return editorPrefs.wrap ? cm!.lineWrapping : [];
-  }
-
-  function tokenAlive(): boolean {
-    return view !== null;
   }
 
   /** Follows the wrap preference (the toggle lives in the tab strip). */

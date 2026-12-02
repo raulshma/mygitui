@@ -4,7 +4,7 @@
  * summaries, relative/absolute date formatting and date-input conversion.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   authorAvatarColor,
   authorAvatarHue,
@@ -174,6 +174,18 @@ describe("formatDateTime", () => {
   it("formats with pinned locale/timezone options (caller-pinned = deterministic)", () => {
     expect(formatDateTime(NOW, "en", { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" }))
       .toBe("Nov 14, 2023, 10:13 PM");
+  });
+
+  it("fast-paths omitted options without calling JSON.stringify", () => {
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      const formatted = formatDateTime(NOW, "en");
+      expect(formatted).toBeTruthy();
+      expect(formatDateTime(NOW)).toBeTruthy();
+      expect(stringifySpy).not.toHaveBeenCalled();
+    } finally {
+      stringifySpy.mockRestore();
+    }
   });
 });
 

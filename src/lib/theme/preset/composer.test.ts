@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { contrastRatio, parseOklch } from "../contrast";
 import { DEFAULT_APPEARANCE, type AppearanceConfig } from "./codec";
 import { buildFontVars, buildThemeVars } from "./composer";
-import { getBaseColor, getTheme } from "./values";
+import { getBaseColor, getTheme } from "./themes";
 
 function config(overrides: Partial<AppearanceConfig>): AppearanceConfig {
   return { ...DEFAULT_APPEARANCE, ...overrides };

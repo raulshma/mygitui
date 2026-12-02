@@ -9,6 +9,7 @@
 
 use tauri::State;
 
+use crate::engine::git_engine::EngineError;
 use crate::engine::types::{
     BisectLogEntry, BisectMark, BisectState, ConflictFile, ConflictResolution, MergeOptions,
     MergeResult, MergetoolInfo, MergetoolResult, RebaseState, RebaseStep, RepoId, ResetKind,
@@ -16,8 +17,8 @@ use crate::engine::types::{
 use crate::repo::RepoManager;
 
 use super::{
-    emit_checkout_progress, enqueue_mutation, enqueue_read, enqueue_remote_mutation,
-    enqueue_remote_read, finish_op, get_handle,
+    emit_checkout_progress, enqueue_cli_mutation, enqueue_mutation, enqueue_read,
+    enqueue_remote_mutation, enqueue_remote_read, finish_op, get_handle,
 };
 
 /// Configured external merge tools (pure config read).
@@ -316,21 +317,18 @@ pub async fn rebase_start(
         ))
         .await;
     }
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "rebase",
-        move |ctx, repo| {
-            // Cancellation-aware ext path (see fetch): `op_cancel` flips the
-            // ctx token; the rebase loop polls it per step. Deliberate
-            // `Libgit2Engine` exception to the dispatch rule —
-            // `rebase_start_ext` is not on the M3 trait (same reason as
-            // fetch).
-            let engine = crate::engine::libgit2::Libgit2Engine::new();
-            engine.rebase_start_ext(repo, &plan, onto.as_deref(), ctx.cancel_token().as_deref())
-        },
-    ))
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "rebase", move |ctx| {
+        // Cancellation-aware ext path (see fetch): `op_cancel` flips the
+        // ctx token; the rebase loop polls it per step. Fresh handle on the
+        // mutation lane so multi-step rebases and shell `exec` steps never
+        // hold `handle.repo.lock()` and stall concurrent reads. Deliberate
+        // `Libgit2Engine` exception to the dispatch rule — `rebase_start_ext`
+        // is not on the M3 trait (same reason as fetch).
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        let engine = crate::engine::libgit2::Libgit2Engine::new();
+        engine.rebase_start_ext(&repo, &plan, onto.as_deref(), ctx.cancel_token().as_deref())
+    }))
     .await
 }
 

@@ -29,7 +29,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -722,9 +722,13 @@ pub(crate) fn exec_outcome(
 
 /// Run one gh invocation on a device over SSH: `cd '<root>' && gh <args>`
 /// with an optional stdin payload (body files travel as `--body-file -`),
-/// `timeout` as the hard kill (the exec's own deadline). Bridge note: the
-/// caller is a `spawn_blocking`/scoped thread, so `block_on` here follows
-/// the remote engine's sync-bridge idiom.
+/// `timeout` as the hard kill (the exec's own deadline). Acquires a permit from
+/// [`DeviceSession::read_permits`] so parallel fan-out helpers (snapshot,
+/// job logs, issue metadata/activity) share the device's channel cap with git
+/// reads and never exceed the SSH server's session limit. Bridge note: the
+/// caller is a `spawn_blocking`/scoped thread (never inside
+/// `enqueue_remote_read`), so `block_on` here cannot self-deadlock on the
+/// permit pool.
 fn run_remote_gh(
     session: &Arc<DeviceSession>,
     root: &str,
@@ -733,11 +737,16 @@ fn run_remote_gh(
     timeout: Duration,
 ) -> ProcOutcome {
     let cmd = remote_gh_command(root, args);
-    let outcome = tauri::async_runtime::block_on(session.exec_with_stdin(
-        &cmd,
-        stdin.map(Vec::from),
-        timeout,
-    ));
+    let outcome = tauri::async_runtime::block_on(async {
+        let _permit = session
+            .read_permits()
+            .acquire_owned()
+            .await
+            .map_err(|_| "remote read permit pool closed".to_string())?;
+        session
+            .exec_with_stdin(&cmd, stdin.map(Vec::from), timeout)
+            .await
+    });
     exec_outcome(outcome)
 }
 
@@ -1107,35 +1116,43 @@ pub fn parse_pr_list_json(payload: &str) -> Vec<PrInfo> {
         .collect()
 }
 
+/// Parse `gh pr checks <n> --json name,state,bucket` output, returning `None`
+/// when the payload is not a valid JSON array (distinguishing an empty `"[]"`
+/// check list from non-JSON output on older `gh` builds).
+fn try_parse_pr_checks_json(payload: &str) -> Option<Vec<CheckInfo>> {
+    let items = serde_json::from_str::<Vec<serde_json::Value>>(payload).ok()?;
+    Some(
+        items
+            .into_iter()
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str()?.trim().to_owned();
+                if name.is_empty() {
+                    return None;
+                }
+                let state = item
+                    .get("bucket")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(canonical_bucket)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        item.get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .map(check_state_from_state)
+                            .unwrap_or("pending")
+                            .to_owned()
+                    });
+                Some(CheckInfo { name, state })
+            })
+            .collect(),
+    )
+}
+
 /// Parse `gh pr checks <n> --json name,state,bucket` output tolerantly:
 /// `bucket` wins when canonical, `state` maps otherwise, nameless entries
 /// are skipped.
+#[allow(dead_code)]
 pub fn parse_pr_checks_json(payload: &str) -> Vec<CheckInfo> {
-    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(payload) else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?.trim().to_owned();
-            if name.is_empty() {
-                return None;
-            }
-            let state = item
-                .get("bucket")
-                .and_then(serde_json::Value::as_str)
-                .and_then(canonical_bucket)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    item.get("state")
-                        .and_then(serde_json::Value::as_str)
-                        .map(check_state_from_state)
-                        .unwrap_or("pending")
-                        .to_owned()
-                });
-            Some(CheckInfo { name, state })
-        })
-        .collect()
+    try_parse_pr_checks_json(payload).unwrap_or_default()
 }
 
 /// String field of a gh JSON object (`""` when missing/null/non-string).
@@ -1668,43 +1685,121 @@ pub fn status_sync() -> ForgeStatus {
     status_from_probes(probe, auth)
 }
 
+/// One POSIX shell exec probing `gh --version` and `gh auth status` on a
+/// device in a single SSH round-trip. Output is four NUL-delimited fields:
+/// `1\0<version stdout>\0<auth exit code>\0<auth stdout+stderr>`.
+pub(crate) fn remote_status_probe_command(root: &str) -> String {
+    let q_root = shell_quote(root);
+    format!(
+        "cd {q_root} 2>/dev/null || exit 0; \
+         ver=$(gh --version 2>/dev/null) || exit 0; \
+         printf '1\\0%s\\0' \"$ver\"; \
+         auth=$(gh auth status 2>&1); \
+         rc=$?; \
+         printf '%s\\0%s' \"$rc\" \"$auth\""
+    )
+}
+
+/// Parse the output of [`remote_status_probe_command`] into `(ForgeStatus,
+/// authed hosts)`.
+pub(crate) fn parse_remote_status_probe(output: &str) -> (ForgeStatus, Vec<String>) {
+    let mut fields = output.splitn(4, '\0');
+    let ver_ok = fields.next().map(str::trim).unwrap_or("");
+    if ver_ok != "1" {
+        return (ForgeStatus::default(), Vec::new());
+    }
+    let ver_out = fields.next().unwrap_or("");
+    let version = version_from_output(ver_out);
+    if version.is_empty() {
+        return (ForgeStatus::default(), Vec::new());
+    }
+    let auth_rc = fields.next().map(str::trim).unwrap_or("");
+    let auth_out = fields.next().unwrap_or("");
+    let authed = auth_rc == "0";
+    let hosts = gh_auth_hosts(auth_out);
+    (
+        ForgeStatus {
+            available: true,
+            version,
+            authed,
+        },
+        hosts,
+    )
+}
+
+/// Combine the single-round-trip remote status probe with a fast
+/// `gh --version` fallback ONLY when the combined probe times out (e.g. a
+/// hanging `gh auth status` on an offline/firewalled device), so an auth
+/// timeout still reports `available: true, version, authed: false` without
+/// adding a second SSH round-trip on the normal path.
+fn status_from_remote_execs<FCombined, FVersion>(
+    run_combined: FCombined,
+    run_version: FVersion,
+) -> (ForgeStatus, Vec<String>)
+where
+    FCombined: FnOnce() -> Result<crate::remote::transport::ExecOutput, String>,
+    FVersion: FnOnce() -> Result<crate::remote::transport::ExecOutput, String>,
+{
+    match run_combined() {
+        Ok(out) if out.exit_code == 0 => parse_remote_status_probe(&out.stdout_str()),
+        Ok(_) => (ForgeStatus::default(), Vec::new()),
+        Err(err) if err.contains("timed out") => {
+            let Ok(ver_out) = run_version() else {
+                return (ForgeStatus::default(), Vec::new());
+            };
+            if ver_out.exit_code != 0 {
+                return (ForgeStatus::default(), Vec::new());
+            }
+            let version = version_from_output(&ver_out.stdout_str());
+            if version.is_empty() {
+                return (ForgeStatus::default(), Vec::new());
+            }
+            (
+                ForgeStatus {
+                    available: true,
+                    version,
+                    authed: false,
+                },
+                Vec::new(),
+            )
+        }
+        Err(_) => {
+            // Transport failure (device unreachable / channel dead): not "gh
+            // missing", but no usable verdict either — the unavailable default
+            // keeps the panel in its install banner until the device responds.
+            (ForgeStatus::default(), Vec::new())
+        }
+    }
+}
+
 /// Body of `forge_status` for a repository on a device: gh is probed on the
-/// DEVICE (`cd <root>` is irrelevant for the probes but keeps one runner;
+/// DEVICE (`gh --version` + `gh auth status` combined into one SSH exec;
 /// the device's authed hosts merge into the same cache, so GHE remotes
-/// resolved from device repos parse like local ones).
+/// resolved from device repos parse like local ones). If the combined probe
+/// times out (hanging `gh auth status`), falls back to a fast `gh --version`
+/// check so an offline/firewalled device still reports `gh` as installed.
 pub fn status_sync_remote(session: &Arc<DeviceSession>, root: &str) -> ForgeStatus {
     if !github_allows_any() {
         return ForgeStatus::default();
     }
-    let probe = run_remote_gh(
-        session,
-        root,
-        &["--version".to_string()],
-        None,
-        VERSION_TIMEOUT,
+    let cmd = remote_status_probe_command(root);
+    let (status, hosts) = status_from_remote_execs(
+        || tauri::async_runtime::block_on(session.exec(&cmd, VERSION_TIMEOUT + AUTH_TIMEOUT)),
+        || {
+            let ver_cmd = remote_gh_command(root, &["--version".to_string()]);
+            tauri::async_runtime::block_on(session.exec(&ver_cmd, VERSION_TIMEOUT))
+        },
     );
-    if probe.code.is_none() && !probe.timed_out {
-        // Transport failure (device unreachable / channel dead): not "gh
-        // missing", but no usable verdict either — the unavailable default
-        // keeps the panel in its install banner until the device responds.
-        return ForgeStatus::default();
+    if status.available {
+        cache_authed_hosts(hosts);
     }
-    if probe.code != Some(0) || probe.timed_out {
-        return ForgeStatus::default();
-    }
-    let auth = run_remote_gh(
-        session,
-        root,
-        &["auth".to_string(), "status".to_string()],
-        None,
-        AUTH_TIMEOUT,
-    );
-    status_from_probes(probe, auth)
+    status
 }
 
 /// A GitHub remote resolved from one open repository: the owner/repo pair
 /// plus the remote's name and URL (E1 — the snapshot and the remote-override
 /// UI both report what was resolved).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRemote {
     pub remote_name: String,
     pub remote_url: String,
@@ -1712,6 +1807,60 @@ pub struct ResolvedRemote {
     pub host: String,
     pub owner: String,
     pub repo: String,
+}
+
+fn normalize_remote_name(remote_override: Option<&str>) -> String {
+    remote_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("origin")
+        .to_owned()
+}
+
+fn missing_remote_error(remote_name: &str) -> ForgeError {
+    ForgeError {
+        kind: KIND_NOT_REPO.to_string(),
+        message: format!("no `{remote_name}` remote configured — the GitHub flow needs one"),
+        url: None,
+        ..ForgeError::default()
+    }
+}
+
+fn resolve_remote_url_with_hosts(
+    remote_name: String,
+    remote_url: String,
+    allowed_hosts: &[String],
+) -> Result<ResolvedRemote, ForgeError> {
+    let (host, owner, name) = parse_github_remote_location_with_hosts(&remote_url, allowed_hosts)
+        .ok_or_else(|| ForgeError {
+        kind: KIND_NOT_REPO.to_string(),
+        message: format!("`{remote_name}` is not a GitHub remote: {remote_url}"),
+        ..ForgeError::default()
+    })?;
+    Ok(ResolvedRemote {
+        remote_name,
+        remote_url,
+        host,
+        owner,
+        repo: name,
+    })
+}
+
+fn resolve_remote_local(
+    git: &git2::Repository,
+    remote_name: String,
+    allowed_hosts: &[String],
+) -> Result<ResolvedRemote, ForgeError> {
+    let remote = git
+        .find_remote(&remote_name)
+        .map_err(|_| missing_remote_error(&remote_name))?;
+    let remote_url = remote.url().map(str::to_owned).map_err(|_| ForgeError {
+        kind: KIND_NOT_REPO.to_string(),
+        message: format!("`{remote_name}` has no URL"),
+        url: None,
+        ..ForgeError::default()
+    })?;
+    resolve_remote_url_with_hosts(remote_name, remote_url, allowed_hosts)
 }
 
 /// Shared tail of context/snapshot resolution: find `remote` (default
@@ -1725,29 +1874,13 @@ pub fn resolve_remote(
     repo: &ForgeRepo,
     remote_override: Option<&str>,
 ) -> Result<ResolvedRemote, ForgeError> {
-    let remote_name = remote_override
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("origin")
-        .to_owned();
-    let remote_url = match &repo.remote {
+    let remote_name = normalize_remote_name(remote_override);
+    let hosts = cached_hosts();
+    match &repo.remote {
         None => {
             let git = git2::Repository::discover(&repo.root)
                 .map_err(|e| ForgeError::other(format!("not a repository: {e}")))?;
-            let remote = git.find_remote(&remote_name).map_err(|_| ForgeError {
-                kind: KIND_NOT_REPO.to_string(),
-                message: format!(
-                    "no `{remote_name}` remote configured — the GitHub flow needs one"
-                ),
-                url: None,
-                ..ForgeError::default()
-            })?;
-            remote.url().map(str::to_owned).map_err(|_| ForgeError {
-                kind: KIND_NOT_REPO.to_string(),
-                message: format!("`{remote_name}` has no URL"),
-                url: None,
-                ..ForgeError::default()
-            })?
+            resolve_remote_local(&git, remote_name, &hosts)
         }
         Some(_) => {
             // The remote name rides a device shell string: quote the whole
@@ -1762,14 +1895,7 @@ pub fn resolve_remote(
                     Duration::from_secs(15),
                 )
                 .map(|out| out.trim().to_owned())
-                .map_err(|_| ForgeError {
-                    kind: KIND_NOT_REPO.to_string(),
-                    message: format!(
-                        "no `{remote_name}` remote configured — the GitHub flow needs one"
-                    ),
-                    url: None,
-                    ..ForgeError::default()
-                })?;
+                .map_err(|_| missing_remote_error(&remote_name))?;
             if url.is_empty() {
                 return Err(ForgeError {
                     kind: KIND_NOT_REPO.to_string(),
@@ -1778,21 +1904,71 @@ pub fn resolve_remote(
                     ..ForgeError::default()
                 });
             }
-            url
+            resolve_remote_url_with_hosts(remote_name, url, &hosts)
         }
-    };
-    let (host, owner, name) = parse_github_remote_location_with_hosts(&remote_url, &cached_hosts())
-        .ok_or_else(|| ForgeError {
+    }
+}
+
+/// One POSIX shell exec resolving remote URL and current branch for
+/// `context_sync` in a single SSH round-trip. Output is four NUL-delimited
+/// fields: `url_ok\0url\0branch_ok\0branch`.
+pub(crate) fn remote_context_probe_command(root: &str, remote_name: &str) -> String {
+    let q_root = shell_quote(root);
+    let q_url_key = shell_quote(&format!("remote.{remote_name}.url"));
+    format!(
+        "if url=$(git --no-optional-locks -C {q_root} config --get {q_url_key} 2>/dev/null); then \
+           url_ok=1; \
+         else \
+           printf '0\\0\\0%s\\0' 0; exit 0; \
+         fi; \
+         if branch=$(git --no-optional-locks -C {q_root} branch --show-current 2>/dev/null); then \
+           branch_ok=1; \
+         else \
+           branch_ok=0; \
+           branch=$(git --no-optional-locks -C {q_root} branch --show-current 2>&1 >/dev/null); \
+         fi; \
+         printf '%s\\0%s\\0%s\\0%s' \"$url_ok\" \"$url\" \"$branch_ok\" \"$branch\""
+    )
+}
+
+/// Parse the output of [`remote_context_probe_command`] into [`ForgeContext`].
+pub(crate) fn parse_remote_context_probe(
+    output: &str,
+    remote_name: &str,
+    allowed_hosts: &[String],
+) -> Result<ForgeContext, ForgeError> {
+    let mut fields = output.splitn(4, '\0');
+    let url_ok = fields.next().map(str::trim).unwrap_or("");
+    if url_ok != "1" {
+        return Err(missing_remote_error(remote_name));
+    }
+    let url = fields.next().map(str::trim).unwrap_or("").to_owned();
+    if url.is_empty() {
+        return Err(ForgeError {
             kind: KIND_NOT_REPO.to_string(),
-            message: format!("`{remote_name}` is not a GitHub remote: {remote_url}"),
+            message: format!("`{remote_name}` has no URL"),
+            url: None,
             ..ForgeError::default()
-        })?;
-    Ok(ResolvedRemote {
-        remote_name,
-        remote_url,
-        host,
-        owner,
-        repo: name,
+        });
+    }
+    let resolved = resolve_remote_url_with_hosts(remote_name.to_owned(), url, allowed_hosts)?;
+    let branch_ok = fields.next().map(str::trim).unwrap_or("");
+    let branch = fields.next().map(str::trim).unwrap_or("").to_owned();
+    if branch_ok != "1" {
+        return Err(ForgeError::other(format!(
+            "current branch could not be determined: {branch}"
+        )));
+    }
+    if branch.is_empty() || branch == "HEAD" {
+        return Err(ForgeError::other(
+            "detached HEAD — check out a branch to work with pull requests",
+        ));
+    }
+    Ok(ForgeContext {
+        owner: resolved.owner,
+        repo: resolved.repo,
+        branch,
+        remote_url: resolved.remote_url,
     })
 }
 
@@ -1806,11 +1982,13 @@ pub fn context_sync(
     repo: &ForgeRepo,
     remote_override: Option<&str>,
 ) -> Result<ForgeContext, ForgeError> {
-    let resolved = resolve_remote(repo, remote_override)?;
-    let branch = match &repo.remote {
+    let remote_name = normalize_remote_name(remote_override);
+    let hosts = cached_hosts();
+    match &repo.remote {
         None => {
             let git = git2::Repository::discover(&repo.root)
                 .map_err(|e| ForgeError::other(format!("not a repository: {e}")))?;
+            let resolved = resolve_remote_local(&git, remote_name, &hosts)?;
             if git.head_detached().unwrap_or(false) {
                 return Err(ForgeError::other(
                     "detached HEAD — check out a branch to work with pull requests",
@@ -1822,25 +2000,30 @@ pub fn context_sync(
             let shorthand = head.shorthand().map_err(|e| {
                 ForgeError::other(format!("current branch could not be determined: {e}"))
             })?;
-            shorthand.to_owned()
+            let branch = shorthand.to_owned();
+            if branch.is_empty() || branch == "HEAD" {
+                return Err(ForgeError::other(
+                    "detached HEAD — check out a branch to work with pull requests",
+                ));
+            }
+            Ok(ForgeContext {
+                owner: resolved.owner,
+                repo: resolved.repo,
+                branch,
+                remote_url: resolved.remote_url,
+            })
         }
-        Some(_) => repo
-            .remote_git("branch --show-current", Duration::from_secs(15))
-            .map_err(|e| ForgeError::other(format!("current branch could not be determined: {e}")))?
-            .trim()
-            .to_owned(),
-    };
-    if branch.is_empty() || branch == "HEAD" {
-        return Err(ForgeError::other(
-            "detached HEAD — check out a branch to work with pull requests",
-        ));
+        Some(remote) => {
+            let cmd = remote_context_probe_command(&remote.root, &remote_name);
+            let out =
+                tauri::async_runtime::block_on(remote.session.exec(&cmd, Duration::from_secs(15)))
+                    .ok()
+                    .filter(|out| out.exit_code == 0)
+                    .map(|out| out.stdout_str())
+                    .unwrap_or_default();
+            parse_remote_context_probe(&out, &remote_name, &hosts)
+        }
     }
-    Ok(ForgeContext {
-        owner: resolved.owner,
-        repo: resolved.repo,
-        branch,
-        remote_url: resolved.remote_url,
-    })
 }
 
 /// Unique temp file for the PR body (`--body-file`; quoting-proof).
@@ -2247,27 +2430,27 @@ pub fn pr_template_sync(root: &Path) -> Option<String> {
     pick_pr_template(|rel| std::fs::read_to_string(root.join(rel)).ok())
 }
 
-/// Body of `pr_checks`: JSON mode first (`gh pr checks <n> --json
-/// name,state,bucket`); when that invocation fails (older gh, unknown flag),
-/// fall back to table output and parse the ✓/✗/- columns.
-pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, String> {
-    let json_args = vec![
-        "pr".to_string(),
-        "checks".to_string(),
-        number.to_string(),
-        "--json".to_string(),
-        "name,state,bucket".to_string(),
-    ];
-    let outcome = repo.run_gh(&json_args, CHECKS_TIMEOUT);
-    if outcome.spawn_error.is_none() && outcome.code == Some(0) && !outcome.timed_out {
-        let checks = parse_pr_checks_json(&outcome.stdout);
-        if !checks.is_empty() {
+fn pr_checks_with_runners(
+    run_json: impl FnOnce() -> ProcOutcome,
+    run_table: impl FnOnce() -> ProcOutcome,
+) -> Result<Vec<CheckInfo>, String> {
+    let outcome = run_json();
+    if let Some(err) = &outcome.spawn_error {
+        if err == GITHUB_DISABLED_MESSAGE {
+            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+        }
+        return Err(format!("gh CLI not found on PATH ({err})"));
+    }
+    if outcome.code == Some(0) && !outcome.timed_out {
+        // Valid JSON array (including `[]`) means `--json` succeeded and no
+        // second table-mode subprocess is needed.
+        if let Some(checks) = try_parse_pr_checks_json(&outcome.stdout) {
             return Ok(checks);
         }
     }
-    // Fallback: plain table output.
-    let table_args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
-    let outcome = repo.run_gh(&table_args, CHECKS_TIMEOUT);
+    // Fallback: plain table output (older gh without `--json` support, or
+    // non-zero exit / unparseable JSON).
+    let outcome = run_table();
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
             return Err(GITHUB_DISABLED_MESSAGE.to_string());
@@ -2279,6 +2462,24 @@ pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, S
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
     Err(trim_message(&combined))
+}
+
+/// Body of `pr_checks`: JSON mode first (`gh pr checks <n> --json
+/// name,state,bucket`); when that invocation fails (older gh, unknown flag),
+/// fall back to table output and parse the ✓/✗/- columns.
+pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, String> {
+    let json_args = vec![
+        "pr".to_string(),
+        "checks".to_string(),
+        number.to_string(),
+        "--json".to_string(),
+        "name,state,bucket".to_string(),
+    ];
+    let table_args = vec!["pr".to_string(), "checks".to_string(), number.to_string()];
+    pr_checks_with_runners(
+        || repo.run_gh(&json_args, CHECKS_TIMEOUT),
+        || repo.run_gh(&table_args, CHECKS_TIMEOUT),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,14 +2625,14 @@ pub fn workflow_run_detail_sync(
 
 /// Bound huge log payloads at a char boundary.
 pub(crate) fn cap_log(mut text: String) -> String {
-    if text.chars().count() <= MAX_LOG_CHARS {
+    // UTF-8 byte length is always >= char count, so strings within the byte
+    // budget can skip scanning altogether.
+    if text.len() <= MAX_LOG_CHARS {
         return text;
     }
-    let end = text
-        .char_indices()
-        .nth(MAX_LOG_CHARS)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
+    let Some((end, _)) = text.char_indices().nth(MAX_LOG_CHARS) else {
+        return text;
+    };
     text.truncate(end);
     text.push_str("\n… log truncated by mygitui (too large) …\n");
     text
@@ -2446,15 +2647,79 @@ pub(crate) fn strip_log_bom(text: &str) -> String {
 /// The REST job-log payload is plain text. Prefix each line with the job name
 /// in `gh run view --log`'s tab-separated shape so step correlation works.
 pub(crate) fn prefix_job_log(job_name: &str, text: &str) -> String {
-    let mut combined = String::new();
+    if text.is_empty() {
+        return String::new();
+    }
+    let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+        + usize::from(!text.ends_with('\n'));
+    let capacity = text
+        .len()
+        .saturating_add(line_count.saturating_mul(job_name.len() + 3));
+    let mut combined = String::with_capacity(capacity);
     for line in text.lines() {
         combined.push_str(job_name);
-        combined.push('\t');
-        combined.push('\t');
+        combined.push_str("\t\t");
         combined.push_str(line);
         combined.push('\n');
     }
     combined
+}
+
+/// Bounded worker count for parallel completed-job log fetches.
+const JOB_LOG_WORKERS: usize = 4;
+
+/// Fetch completed job logs using at most `max_workers` concurrent workers and
+/// assemble them in the input slice's deterministic job order.
+fn collect_job_logs_bounded<F>(jobs: &[&WorkflowJob], max_workers: usize, fetch: F) -> String
+where
+    F: Fn(u64) -> Option<String> + Sync,
+{
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let worker_count = max_workers.max(1).min(jobs.len());
+    let next_index = AtomicUsize::new(0);
+    let mut parts: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(idx) else {
+                            break;
+                        };
+                        if let Some(log) = fetch(job.database_id) {
+                            local.push((idx, prefix_job_log(&job.name, &log)));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            if let Ok(mut local) = handle.join() {
+                all.append(&mut local);
+            }
+        }
+        all
+    });
+    parts.sort_by_key(|(idx, _)| *idx);
+    let total_len: usize = parts.iter().map(|(_, s)| s.len()).sum();
+    let mut combined = String::with_capacity(total_len);
+    for (_, part) in parts {
+        combined.push_str(&part);
+    }
+    combined
+}
+
+#[cfg(test)]
+fn collect_job_logs<F>(jobs: &[&WorkflowJob], fetch: F) -> String
+where
+    F: Fn(u64) -> Option<String> + Sync,
+{
+    collect_job_logs_bounded(jobs, JOB_LOG_WORKERS, fetch)
 }
 
 /// Fetch one completed job's log archive. `None` while GitHub has not
@@ -2528,20 +2793,20 @@ pub fn workflow_run_logs_sync(
             return Ok(String::new());
         }
     } else if let Some(detail) = detail.as_ref() {
-        let mut combined = String::new();
-        for job in &detail.jobs {
-            // Only completed jobs have a log archive; the next poll picks up
-            // the jobs that finish in the meantime.
-            if job.status != "completed" {
-                continue;
-            }
-            if failed_only && !workflow_job_failed(job) {
-                continue;
-            }
-            if let Some(log) = fetch_job_log(repo, job.database_id) {
-                combined.push_str(&prefix_job_log(&job.name, &log));
-            }
-        }
+        // Only completed jobs have a log archive; the next poll picks up
+        // the jobs that finish in the meantime.
+        let completed_jobs: Vec<&WorkflowJob> = detail
+            .jobs
+            .iter()
+            .filter(|job| job.status == "completed" && (!failed_only || workflow_job_failed(job)))
+            .collect();
+        let max_workers = if repo.remote.is_some() {
+            JOB_LOG_WORKERS.min(DeviceSession::READ_PERMITS)
+        } else {
+            JOB_LOG_WORKERS
+        };
+        let combined =
+            collect_job_logs_bounded(&completed_jobs, max_workers, |id| fetch_job_log(repo, id));
         if !combined.is_empty() {
             return Ok(cap_log(combined));
         }
@@ -3057,39 +3322,93 @@ fn head_pushed(
     }
 }
 
-/// [`head_pushed`] for device repos: the same verdict over three short git
-/// reads (`rev-parse` the tracking ref, `merge-base` when they diverge).
-/// Refname and shas are shell-quoted — a device shell parses the line (see
-/// remote/quoting's invariant).
-fn head_pushed_remote(
-    repo: &ForgeRepo,
+/// Parsed output of [`remote_snapshot_probe_command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteSnapshotProbe {
+    pub remote: ResolvedRemote,
+    pub head_sha: Option<String>,
+    pub branch: Option<String>,
+    pub pushed: Option<bool>,
+}
+
+/// One compound POSIX shell exec that resolves the remote URL, HEAD sha,
+/// current branch, tracking ref, and ancestor push check in a single SSH
+/// round-trip. Every caller-controlled input (`root`, `remote_name`, config
+/// key) passes through [`shell_quote`]. Output is five NUL-delimited fields:
+/// `url_ok\0url\0head\0branch\0pushed`.
+pub(crate) fn remote_snapshot_probe_command(root: &str, remote_name: &str) -> String {
+    let q_root = shell_quote(root);
+    let q_remote = shell_quote(remote_name);
+    let q_url_key = shell_quote(&format!("remote.{remote_name}.url"));
+    format!(
+        "r={q_remote}; \
+         if url=$(git --no-optional-locks -C {q_root} config --get {q_url_key} 2>/dev/null); then \
+           url_ok=1; \
+         else \
+           printf '0\\0\\0\\0\\0'; exit 0; \
+         fi; \
+         head=$(git --no-optional-locks -C {q_root} rev-parse -q --verify HEAD 2>/dev/null || true); \
+         branch=$(git --no-optional-locks -C {q_root} branch --show-current 2>/dev/null || true); \
+         pushed=''; \
+         if [ -n \"$head\" ] && [ -n \"$branch\" ] && [ \"$branch\" != \"HEAD\" ]; then \
+           if rsha=$(git --no-optional-locks -C {q_root} rev-parse -q --verify \"refs/remotes/$r/$branch\" 2>/dev/null) && [ -n \"$rsha\" ]; then \
+             if [ \"$rsha\" = \"$head\" ]; then \
+               pushed=1; \
+             else \
+               git --no-optional-locks -C {q_root} merge-base --is-ancestor \"$head\" \"$rsha\" 2>/dev/null; \
+               rc=$?; \
+               if [ \"$rc\" -eq 0 ]; then pushed=1; elif [ \"$rc\" -eq 1 ]; then pushed=0; fi; \
+             fi; \
+           fi; \
+         fi; \
+         printf '%s\\0%s\\0%s\\0%s\\0%s' \"$url_ok\" \"$url\" \"$head\" \"$branch\" \"$pushed\""
+    )
+}
+
+/// Parse the NUL-delimited output of [`remote_snapshot_probe_command`],
+/// preserving `KIND_NOT_REPO` error messages and `pushed` tri-state semantics.
+pub(crate) fn parse_remote_snapshot_probe(
+    output: &str,
     remote_name: &str,
-    branch: &str,
-    head_sha: &str,
-) -> Option<bool> {
-    let timeout = Duration::from_secs(15);
-    let tracking = shell_quote(&format!("refs/remotes/{remote_name}/{branch}"));
-    let remote_sha = repo
-        .remote_git(&format!("rev-parse -q --verify {tracking}"), timeout)
-        .ok()
-        .map(|out| out.trim().to_owned())
-        .filter(|sha| !sha.is_empty())?;
-    if remote_sha == head_sha {
-        return Some(true);
+    allowed_hosts: &[String],
+) -> Result<RemoteSnapshotProbe, ForgeError> {
+    let mut fields = output.splitn(5, '\0');
+    let url_ok = fields.next().map(str::trim).unwrap_or("");
+    if url_ok != "1" {
+        return Err(missing_remote_error(remote_name));
     }
-    let base = repo
-        .remote_git(
-            &format!(
-                "merge-base {} {}",
-                shell_quote(head_sha),
-                shell_quote(&remote_sha)
-            ),
-            timeout,
-        )
-        .ok()
-        .map(|out| out.trim().to_owned())
-        .filter(|sha| !sha.is_empty())?;
-    Some(base == head_sha)
+    let url = fields.next().map(str::trim).unwrap_or("").to_owned();
+    if url.is_empty() {
+        return Err(ForgeError {
+            kind: KIND_NOT_REPO.to_string(),
+            message: format!("`{remote_name}` has no URL"),
+            url: None,
+            ..ForgeError::default()
+        });
+    }
+    let remote = resolve_remote_url_with_hosts(remote_name.to_owned(), url, allowed_hosts)?;
+    let head_sha = fields
+        .next()
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned);
+    let branch = fields
+        .next()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        .map(str::to_owned);
+    let pushed_raw = fields.next().map(str::trim).unwrap_or("");
+    let pushed = match (&head_sha, &branch, pushed_raw) {
+        (Some(_), Some(_), "1") => Some(true),
+        (Some(_), Some(_), "0") => Some(false),
+        _ => None,
+    };
+    Ok(RemoteSnapshotProbe {
+        remote,
+        head_sha,
+        branch,
+        pushed,
+    })
 }
 
 /// One snapshot gh read classified into [`ForgeError`] (snapshot parts carry
@@ -3160,25 +3479,25 @@ pub fn commit_check_runs_sync(
     Ok(parse_commit_check_runs_json(&stdout))
 }
 
-/// Body of `forge_snapshot`: resolve the remote, read branch/HEAD (git2
-/// locally, short git reads on the device), then fan the GitHub reads out
-/// over at most 4 CONCURRENT gh calls (plan §9.3). Per-repo
-/// `remote_override` selects a non-default remote.
+/// Body of `forge_snapshot`: resolve the remote, read branch/HEAD/push state
+/// (one `git2::Repository::discover` locally, one compound POSIX shell exec
+/// on the device), then fan the GitHub reads out over at most 4 CONCURRENT gh
+/// calls (plan §9.3). Per-repo `remote_override` selects a non-default remote.
 pub fn forge_snapshot_sync(
     repo: &ForgeRepo,
     remote_override: Option<&str>,
 ) -> Result<ForgeSnapshot, ForgeError> {
-    let resolved = resolve_remote(repo, remote_override)?;
-    // HEAD + branch + pushed-state: git2 locally; `rev-parse` /
-    // `branch --show-current` on the device (empty `--show-current` output
-    // = detached, matching the local branch=None case).
-    let (head_sha, branch) = match &repo.remote {
+    let remote_name = normalize_remote_name(remote_override);
+    let hosts = cached_hosts();
+    let (resolved, head_sha, branch, pushed) = match &repo.remote {
         None => {
             let git = git2::Repository::discover(&repo.root)
                 .map_err(|e| ForgeError::other(format!("not a repository: {e}")))?;
+            let resolved = resolve_remote_local(&git, remote_name, &hosts)?;
             let head = git.head().ok();
             let head_commit = head.as_ref().and_then(|h| h.peel_to_commit().ok());
-            let head_sha = head_commit.as_ref().map(|c| c.id().to_string());
+            let head_oid = head_commit.as_ref().map(git2::Commit::id);
+            let head_sha = head_oid.map(|oid| oid.to_string());
             let detached = git.head_detached().unwrap_or(false);
             let branch: Option<String> = if detached {
                 None
@@ -3188,35 +3507,25 @@ pub fn forge_snapshot_sync(
                     .filter(|b| !b.is_empty() && *b != "HEAD")
                     .map(str::to_owned)
             };
-            (head_sha, branch)
+            let pushed = match (head_oid.as_ref(), branch.as_deref()) {
+                (Some(oid), Some(branch_name)) => {
+                    head_pushed(&git, &resolved.remote_name, branch_name, oid)
+                }
+                _ => None,
+            };
+            (resolved, head_sha, branch, pushed)
         }
-        Some(_) => {
-            let timeout = Duration::from_secs(15);
-            let head_sha = repo
-                .remote_git("rev-parse -q --verify HEAD", timeout)
-                .ok()
-                .map(|out| out.trim().to_owned())
-                .filter(|sha| !sha.is_empty());
-            let branch = repo
-                .remote_git("branch --show-current", timeout)
-                .ok()
-                .map(|out| out.trim().to_owned())
-                .filter(|b| !b.is_empty() && b != "HEAD");
-            (head_sha, branch)
+        Some(remote) => {
+            let cmd = remote_snapshot_probe_command(&remote.root, &remote_name);
+            let out =
+                tauri::async_runtime::block_on(remote.session.exec(&cmd, Duration::from_secs(15)))
+                    .ok()
+                    .filter(|out| out.exit_code == 0)
+                    .map(|out| out.stdout_str())
+                    .unwrap_or_default();
+            let probe = parse_remote_snapshot_probe(&out, &remote_name, &hosts)?;
+            (probe.remote, probe.head_sha, probe.branch, probe.pushed)
         }
-    };
-    let pushed = match (&head_sha, &branch) {
-        (Some(sha), Some(branch_name)) => match &repo.remote {
-            None => {
-                let git = git2::Repository::discover(&repo.root)
-                    .map_err(|e| ForgeError::other(format!("not a repository: {e}")))?;
-                let oid = git2::Oid::from_str(sha)
-                    .map_err(|e| ForgeError::other(format!("invalid HEAD sha: {e}")))?;
-                head_pushed(&git, &resolved.remote_name, branch_name, &oid)
-            }
-            Some(_) => head_pushed_remote(repo, &resolved.remote_name, branch_name, sha),
-        },
-        _ => None,
     };
     let slug = format!("{}/{}", resolved.owner, resolved.repo);
     // Feature gates: turning pull requests off skips the branch-PR and
@@ -3381,4 +3690,603 @@ pub fn forge_pr_review_threads_sync(
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
     Err(trim_message(&combined))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_hosts() -> Vec<String> {
+        vec![DEFAULT_GITHUB_HOST.to_string()]
+    }
+
+    #[test]
+    fn remote_snapshot_probe_command_quotes_root_and_remote() {
+        let cmd = remote_snapshot_probe_command("/home/u/my 'repo'", "up'stream");
+        assert!(cmd.contains("'/home/u/my '\\''repo'\\'''"));
+        assert!(cmd.contains("r='up'\\''stream'"));
+        assert!(cmd.contains("'remote.up'\\''stream.url'"));
+    }
+
+    #[test]
+    fn parse_remote_snapshot_probe_handles_tri_state_pushed_and_errors() {
+        let hosts = default_hosts();
+
+        // Pushed = Some(true)
+        let probe = parse_remote_snapshot_probe(
+            "1\0git@github.com:acme/widget.git\0abc123\0main\x001",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.remote.owner, "acme");
+        assert_eq!(probe.remote.repo, "widget");
+        assert_eq!(probe.remote.remote_name, "origin");
+        assert_eq!(probe.head_sha.as_deref(), Some("abc123"));
+        assert_eq!(probe.branch.as_deref(), Some("main"));
+        assert_eq!(probe.pushed, Some(true));
+
+        // Pushed = Some(false) (ahead / diverged / unrelated)
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://github.com/acme/widget\0def456\0feat/x\x000",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.pushed, Some(false));
+        assert_eq!(probe.branch.as_deref(), Some("feat/x"));
+
+        // Pushed = None (no upstream tracking ref)
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://github.com/acme/widget\0def456\0feat/new\0",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.pushed, None);
+
+        // Detached HEAD (empty branch or literal "HEAD"): branch = None, pushed = None
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://github.com/acme/widget\0def456\0\x001",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.branch, None);
+        assert_eq!(probe.pushed, None);
+        assert_eq!(probe.head_sha.as_deref(), Some("def456"));
+
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://github.com/acme/widget\0def456\0HEAD\x001",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.branch, None);
+        assert_eq!(probe.pushed, None);
+
+        // Unborn repo (empty head): head_sha = None, pushed = None
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://github.com/acme/widget\0\0main\x001",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.head_sha, None);
+        assert_eq!(probe.branch.as_deref(), Some("main"));
+        assert_eq!(probe.pushed, None);
+
+        // Missing remote (url_ok = 0) and empty/unreachable output -> exact KIND_NOT_REPO
+        for raw in ["0\0\0\0\0", ""] {
+            let err = parse_remote_snapshot_probe(raw, "origin", &hosts).unwrap_err();
+            assert_eq!(err.kind, KIND_NOT_REPO);
+            assert_eq!(
+                err.message,
+                "no `origin` remote configured — the GitHub flow needs one"
+            );
+        }
+
+        // Empty URL -> exact KIND_NOT_REPO
+        let err = parse_remote_snapshot_probe("1\0\0abc\0main\0", "upstream", &hosts).unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+        assert_eq!(err.message, "`upstream` has no URL");
+
+        // Non-GitHub URL -> exact KIND_NOT_REPO
+        let err = parse_remote_snapshot_probe(
+            "1\0https://gitlab.example.com/acme/widget.git\0abc\0main\0",
+            "origin",
+            &hosts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+        assert_eq!(
+            err.message,
+            "`origin` is not a GitHub remote: https://gitlab.example.com/acme/widget.git"
+        );
+
+        // Enterprise host resolves when present in allowed hosts
+        let ghe_hosts = vec!["github.com".to_string(), "ghe.example.com".to_string()];
+        let probe = parse_remote_snapshot_probe(
+            "1\0https://ghe.example.com/acme/widget.git\0abc\0main\x001",
+            "origin",
+            &ghe_hosts,
+        )
+        .unwrap();
+        assert_eq!(probe.remote.host, "ghe.example.com");
+    }
+
+    #[test]
+    fn parse_remote_context_probe_preserves_errors_and_fields() {
+        let hosts = default_hosts();
+
+        let ctx = parse_remote_context_probe(
+            "1\0https://github.com/acme/widget.git\x001\0main",
+            "origin",
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(ctx.owner, "acme");
+        assert_eq!(ctx.repo, "widget");
+        assert_eq!(ctx.branch, "main");
+        assert_eq!(ctx.remote_url, "https://github.com/acme/widget.git");
+
+        // Detached HEAD
+        let err = parse_remote_context_probe(
+            "1\0https://github.com/acme/widget.git\x001\0",
+            "origin",
+            &hosts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, KIND_OTHER);
+        assert_eq!(
+            err.message,
+            "detached HEAD — check out a branch to work with pull requests"
+        );
+
+        // Branch command failure
+        let err = parse_remote_context_probe(
+            "1\0https://github.com/acme/widget.git\x000\0fatal: not a git repository",
+            "origin",
+            &hosts,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, KIND_OTHER);
+        assert_eq!(
+            err.message,
+            "current branch could not be determined: fatal: not a git repository"
+        );
+
+        // Missing remote / empty URL / non-GitHub URL
+        let err = parse_remote_context_probe("0\0\x000\0", "origin", &hosts).unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+        assert_eq!(
+            err.message,
+            "no `origin` remote configured — the GitHub flow needs one"
+        );
+
+        let err = parse_remote_context_probe("1\0\x001\0main", "origin", &hosts).unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+        assert_eq!(err.message, "`origin` has no URL");
+    }
+
+    #[test]
+    fn remote_context_probe_command_avoids_octal_nul_and_stderr_merge_on_success() {
+        let cmd = remote_context_probe_command("/home/u/my 'repo'", "up'stream");
+        assert!(cmd.contains("'/home/u/my '\\''repo'\\'''"));
+        assert!(cmd.contains("'remote.up'\\''stream.url'"));
+        assert!(
+            cmd.contains("printf '0\\0\\0%s\\0' 0"),
+            "must not emit octal \\00 in POSIX printf: {cmd}"
+        );
+        assert!(
+            !cmd.contains("\\00"),
+            "POSIX printf interprets \\00 as octal NUL: {cmd}"
+        );
+        assert!(
+            cmd.contains("branch --show-current 2>/dev/null"),
+            "success path must not merge stderr into branch stdout: {cmd}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_context_probe_shell_script_emits_four_fields_and_clean_branch() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-forge-ctx-probe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let hosts = default_hosts();
+
+        let run_raw = |remote_name: &str| {
+            let cmd = remote_context_probe_command(&root, remote_name);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let empty_tree = {
+            let tree_id = repo.index().unwrap().write_tree().unwrap();
+            repo.find_tree(tree_id).unwrap()
+        };
+
+        // Missing remote: exact 4 NUL-delimited fields `0\0\00\0`.
+        let raw_missing = run_raw("origin");
+        assert_eq!(
+            raw_missing.as_bytes(),
+            b"0\x00\x000\x00",
+            "POSIX printf must emit 4 NUL-delimited fields"
+        );
+        let err = parse_remote_context_probe(&raw_missing, "origin", &hosts).unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+
+        // Configured GitHub remote + branch `main`.
+        repo.remote("origin", "https://github.com/acme/widget.git")
+            .unwrap();
+        let c1 = repo
+            .commit(Some("refs/heads/main"), &sig, &sig, "c1", &empty_tree, &[])
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let ctx = parse_remote_context_probe(&run_raw("origin"), "origin", &hosts).unwrap();
+        assert_eq!(ctx.owner, "acme");
+        assert_eq!(ctx.repo, "widget");
+        assert_eq!(ctx.branch, "main");
+
+        // Detached HEAD -> KIND_OTHER detached message.
+        repo.set_head_detached(c1).unwrap();
+        let err = parse_remote_context_probe(&run_raw("origin"), "origin", &hosts).unwrap_err();
+        assert_eq!(err.kind, KIND_OTHER);
+        assert!(
+            err.message.contains("detached HEAD"),
+            "got: {}",
+            err.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_from_remote_execs_recovers_version_on_timeout_only() {
+        use crate::remote::transport::ExecOutput;
+
+        // Happy path: combined probe succeeds, version fallback is NOT called.
+        let version_calls = AtomicUsize::new(0);
+        let (status, hosts) = status_from_remote_execs(
+            || {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: b"1\x00gh version 2.63.3 (2024-12-11)\n\x000\x00github.com\n  Logged in to github.com account alice\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+            || {
+                version_calls.fetch_add(1, Ordering::Relaxed);
+                unreachable!("version fallback must not run on happy path")
+            },
+        );
+        assert_eq!(version_calls.load(Ordering::Relaxed), 0);
+        assert!(status.available);
+        assert_eq!(status.version, "2.63.3");
+        assert!(status.authed);
+        assert_eq!(hosts, vec!["github.com".to_string()]);
+
+        // Auth hang / timeout: combined probe times out -> fallback recovers
+        // `available: true, version, authed: false`.
+        let version_calls = AtomicUsize::new(0);
+        let (status, hosts) = status_from_remote_execs(
+            || Err("remote command timed out".to_string()),
+            || {
+                version_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: b"gh version 2.60.1 (2024-10-01)\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(version_calls.load(Ordering::Relaxed), 1);
+        assert!(status.available);
+        assert_eq!(status.version, "2.60.1");
+        assert!(!status.authed);
+        assert!(hosts.is_empty());
+
+        // Non-timeout transport failure: does NOT invoke fallback, returns default.
+        let version_calls = AtomicUsize::new(0);
+        let (status, hosts) = status_from_remote_execs(
+            || Err("device refused the session channel".to_string()),
+            || {
+                version_calls.fetch_add(1, Ordering::Relaxed);
+                unreachable!("version fallback must not run on non-timeout errors")
+            },
+        );
+        assert_eq!(version_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(status, ForgeStatus::default());
+        assert!(hosts.is_empty());
+    }
+
+    #[test]
+    fn parse_remote_status_probe_extracts_version_auth_and_hosts() {
+        let (status, hosts) = parse_remote_status_probe(
+            "1\0gh version 2.63.3 (2024-12-11)\n\x000\0github.com\n  ✓ Logged in to github.com account alice\n  ✓ Logged in to ghe.corp.io account alice\n",
+        );
+        assert!(status.available);
+        assert_eq!(status.version, "2.63.3");
+        assert!(status.authed);
+        assert_eq!(
+            hosts,
+            vec!["github.com".to_string(), "ghe.corp.io".to_string()]
+        );
+
+        // Available but unauthed still parses any host lines
+        let (status, _hosts) = parse_remote_status_probe(
+            "1\0gh version 2.50.0\x001\0You are not logged into any GitHub hosts.",
+        );
+        assert!(status.available);
+        assert_eq!(status.version, "2.50.0");
+        assert!(!status.authed);
+
+        // Missing gh / empty output / bad version -> default unavailable
+        assert_eq!(parse_remote_status_probe("").0, ForgeStatus::default());
+        assert_eq!(
+            parse_remote_status_probe("1\0not a version\x000\0").0,
+            ForgeStatus::default()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_snapshot_probe_shell_script_matches_local_tri_state_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-forge-probe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let hosts = default_hosts();
+
+        let run_probe = |remote_name: &str| {
+            let cmd = remote_snapshot_probe_command(&root, remote_name);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            parse_remote_snapshot_probe(&stdout, remote_name, &hosts)
+        };
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let empty_tree = {
+            let tree_id = repo.index().unwrap().write_tree().unwrap();
+            repo.find_tree(tree_id).unwrap()
+        };
+
+        // Missing origin remote -> KIND_NOT_REPO
+        let err = run_probe("origin").unwrap_err();
+        assert_eq!(err.kind, KIND_NOT_REPO);
+
+        // Configure GitHub origin, first commit on branch `main`, no tracking ref -> pushed: None
+        repo.remote("origin", "https://github.com/acme/widget.git")
+            .unwrap();
+        let c1 = repo
+            .commit(Some("refs/heads/main"), &sig, &sig, "c1", &empty_tree, &[])
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let probe = run_probe("origin").unwrap();
+        assert_eq!(probe.branch.as_deref(), Some("main"));
+        assert_eq!(probe.head_sha.as_deref(), Some(c1.to_string().as_str()));
+        assert_eq!(probe.pushed, None);
+
+        // Tracking ref equals HEAD -> pushed: Some(true)
+        repo.reference("refs/remotes/origin/main", c1, true, "track c1")
+            .unwrap();
+        assert_eq!(run_probe("origin").unwrap().pushed, Some(true));
+
+        // Ahead of tracking ref -> pushed: Some(false)
+        let c1_obj = repo.find_commit(c1).unwrap();
+        let c2 = repo
+            .commit(
+                Some("refs/heads/main"),
+                &sig,
+                &sig,
+                "c2",
+                &empty_tree,
+                &[&c1_obj],
+            )
+            .unwrap();
+        assert_eq!(run_probe("origin").unwrap().pushed, Some(false));
+
+        // HEAD behind tracking ref (ancestor) -> pushed: Some(true)
+        repo.reference("refs/remotes/origin/main", c2, true, "track c2")
+            .unwrap();
+        repo.reference("refs/heads/main", c1, true, "reset to c1")
+            .unwrap();
+        assert_eq!(run_probe("origin").unwrap().pushed, Some(true));
+
+        // Unrelated histories -> pushed: Some(false)
+        let orphan = repo
+            .commit(None, &sig, &sig, "orphan", &empty_tree, &[])
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", orphan, true, "track orphan")
+            .unwrap();
+        assert_eq!(run_probe("origin").unwrap().pushed, Some(false));
+
+        // Detached HEAD -> branch: None, pushed: None
+        repo.set_head_detached(c1).unwrap();
+        let detached = run_probe("origin").unwrap();
+        assert_eq!(detached.branch, None);
+        assert_eq!(detached.pushed, None);
+        assert_eq!(detached.head_sha.as_deref(), Some(c1.to_string().as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_checks_skips_table_fallback_on_valid_empty_json() {
+        let fallback_calls = AtomicUsize::new(0);
+        let checks = pr_checks_with_runners(
+            || ProcOutcome {
+                stdout: "[]\n".to_string(),
+                code: Some(0),
+                ..ProcOutcome::default()
+            },
+            || {
+                fallback_calls.fetch_add(1, Ordering::Relaxed);
+                ProcOutcome::default()
+            },
+        )
+        .unwrap();
+        assert!(checks.is_empty());
+        assert_eq!(
+            fallback_calls.load(Ordering::Relaxed),
+            0,
+            "empty JSON array must not spawn a table fallback"
+        );
+    }
+
+    #[test]
+    fn pr_checks_falls_back_to_table_on_non_zero_or_invalid_json() {
+        // Non-zero exit (older gh rejecting `--json`) -> table fallback runs
+        let fallback_calls = AtomicUsize::new(0);
+        let checks = pr_checks_with_runners(
+            || ProcOutcome {
+                stderr: "unknown flag: --json".to_string(),
+                code: Some(1),
+                ..ProcOutcome::default()
+            },
+            || {
+                fallback_calls.fetch_add(1, Ordering::Relaxed);
+                ProcOutcome {
+                    stdout: "ci\tpass\t10s\thttps://example.com\n".to_string(),
+                    code: Some(0),
+                    ..ProcOutcome::default()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "ci");
+        assert_eq!(checks[0].state, "pass");
+
+        // Exit 0 with non-JSON output -> table fallback runs
+        let fallback_calls = AtomicUsize::new(0);
+        let checks = pr_checks_with_runners(
+            || ProcOutcome {
+                stdout: "not json".to_string(),
+                code: Some(0),
+                ..ProcOutcome::default()
+            },
+            || {
+                fallback_calls.fetch_add(1, Ordering::Relaxed);
+                ProcOutcome {
+                    stdout: "lint\tfail\t5s\n".to_string(),
+                    code: Some(0),
+                    ..ProcOutcome::default()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(checks[0].state, "fail");
+    }
+
+    #[test]
+    fn cap_log_fast_path_and_multibyte_truncation() {
+        // Fast path: well under byte budget
+        let small = "hello\nworld".to_string();
+        assert_eq!(cap_log(small.clone()), small);
+
+        // Multi-byte UTF-8: byte len > MAX_LOG_CHARS, char count <= MAX_LOG_CHARS -> untouched
+        let exact_multibyte = "é".repeat(MAX_LOG_CHARS);
+        assert!(exact_multibyte.len() > MAX_LOG_CHARS);
+        assert_eq!(
+            cap_log(exact_multibyte.clone()).len(),
+            exact_multibyte.len()
+        );
+
+        // Over char limit: truncated on a char boundary with exact suffix
+        let over = "é".repeat(MAX_LOG_CHARS + 5);
+        let capped = cap_log(over);
+        assert!(capped.ends_with("\n… log truncated by mygitui (too large) …\n"));
+        assert_eq!(
+            capped
+                .strip_suffix("\n… log truncated by mygitui (too large) …\n")
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_LOG_CHARS
+        );
+    }
+
+    #[test]
+    fn prefix_job_log_preserves_formatting_for_all_line_endings() {
+        assert_eq!(prefix_job_log("build", ""), "");
+        assert_eq!(prefix_job_log("build", "one"), "build\t\tone\n");
+        assert_eq!(
+            prefix_job_log("build", "one\ntwo\n"),
+            "build\t\tone\nbuild\t\ttwo\n"
+        );
+        assert_eq!(
+            prefix_job_log("build", "one\r\ntwo\r\n"),
+            "build\t\tone\nbuild\t\ttwo\n"
+        );
+    }
+
+    #[test]
+    fn collect_job_logs_bounds_workers_and_preserves_job_order() {
+        let jobs: Vec<WorkflowJob> = (1..=10)
+            .map(|id| WorkflowJob {
+                database_id: id,
+                name: format!("job-{id}"),
+                status: "completed".to_string(),
+                conclusion: "success".to_string(),
+                started_at: None,
+                completed_at: None,
+                url: String::new(),
+                steps: Vec::new(),
+            })
+            .collect();
+        let job_refs: Vec<&WorkflowJob> = jobs.iter().collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let combined = collect_job_logs(&job_refs, |id| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            // Reverse sleep order so later jobs finish before earlier ones.
+            std::thread::sleep(Duration::from_millis((11 - id) * 2));
+            active.fetch_sub(1, Ordering::SeqCst);
+            if id == 5 {
+                None
+            } else {
+                Some(format!("line-{id}"))
+            }
+        });
+
+        assert!(
+            peak.load(Ordering::SeqCst) <= JOB_LOG_WORKERS,
+            "worker pool must stay bounded to {JOB_LOG_WORKERS}"
+        );
+        let expected: String = (1..=10)
+            .filter(|&id| id != 5)
+            .map(|id| format!("job-{id}\t\tline-{id}\n"))
+            .collect();
+        assert_eq!(combined, expected);
+    }
 }

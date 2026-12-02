@@ -94,6 +94,37 @@ export function pointFromEvent(
   };
 }
 
+/** Mounted row window [firstRow, endRow) used to skip offscreen segments. */
+export interface MountedRowRange {
+  firstRow: number;
+  endRow: number;
+}
+
+/**
+ * DOM ranges for all segments within the mounted row window (when provided).
+ * Skipping offscreen rows avoids O(selected rows) `querySelector` scans when
+ * a user selects across thousands of virtualized lines.
+ */
+export function rangesForSegments(
+  viewport: HTMLElement | undefined,
+  segments: readonly Segment[],
+  side: Side,
+  mountedRange?: MountedRowRange,
+): Range[] {
+  const ranges: Range[] = [];
+  for (const seg of segments) {
+    if (
+      mountedRange !== undefined &&
+      (seg.row < mountedRange.firstRow || seg.row >= mountedRange.endRow)
+    ) {
+      continue;
+    }
+    const range = rangeForSegment(viewport, seg, side);
+    if (range) ranges.push(range);
+  }
+  return ranges;
+}
+
 /** A DOM range for one segment, or null when its row isn't mounted. */
 export function rangeForSegment(
   viewport: HTMLElement | undefined,

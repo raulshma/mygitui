@@ -455,7 +455,7 @@
   );
   const issueUnreadByRoot = $derived(issueActivity.unreadCounts());
   $effect(() => {
-    issueActivity.entries(repoRoot);
+    issueActivity.hydrate(repoRoot);
   });
   const issueUnread = $derived(issueUnreadByRoot[normalizeIssueRoot(repoRoot)] ?? 0);
   const checkoutBusy = $derived(

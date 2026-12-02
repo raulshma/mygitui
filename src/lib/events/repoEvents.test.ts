@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
 import {
   isSignificant,
+  onActionOutputBatch,
   onOpProgress,
   onPtyOutput,
   onRepoChange,
@@ -22,6 +23,7 @@ import {
   type RepoChange,
 } from "$lib/events/repoEvents";
 import type {
+  ActionOutputEvent,
   OpProgress,
   PtyOutputEvent,
   RepoChangedEvent,
@@ -205,6 +207,40 @@ describe("per-event channels", () => {
 
     emit("pty-output", { session_id: "s1", data: "hi" });
     expect(output).toEqual([{ session_id: "s1", data: "hi" }]);
+  });
+
+  it("subscribes to action-output-batch and forwards ActionOutputEvent[] batches", async () => {
+    const batches: ActionOutputEvent[][] = [];
+    const unsubscribe = onActionOutputBatch((events) => batches.push(events));
+    await flush();
+
+    expect(listenCalls.map((call) => call.name)).toEqual(["action-output-batch"]);
+    const batch: ActionOutputEvent[] = [
+      {
+        run_id: "r1",
+        repo_id: "repo-1",
+        name: "Build",
+        line: "step 1",
+        done: false,
+        exit_code: null,
+        outcome: null,
+      },
+      {
+        run_id: "r1",
+        repo_id: "repo-1",
+        name: "Build",
+        line: "step 2",
+        done: false,
+        exit_code: null,
+        outcome: null,
+      },
+    ];
+    emit("action-output-batch", batch);
+    expect(batches).toEqual([batch]);
+
+    unsubscribe();
+    emit("action-output-batch", batch);
+    expect(batches).toHaveLength(1);
   });
 });
 

@@ -17,6 +17,7 @@
   import type { ITheme } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
   import { WebLinksAddon } from "@xterm/addon-web-links";
+  import { WebglAddon } from "@xterm/addon-webgl";
   import {
     terminalFontSize,
     terminals,
@@ -39,6 +40,19 @@
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon());
+
+    let webgl: WebglAddon | null = null;
+    const disposeWebgl = (): void => {
+      const current = webgl;
+      if (!current) return;
+      webgl = null;
+      try {
+        current.dispose();
+      } catch {
+        // Already disposed (e.g. terminal torn down or context already lost).
+      }
+    };
+
     return {
       term: term as unknown as TerminalHandle["term"],
       fit: () => {
@@ -53,6 +67,38 @@
       setTheme: (theme) => {
         term.options.theme = theme as ITheme;
       },
+      attachRenderer: () => {
+        // Tear down any previous WebGL context before re-attaching (guards
+        // element re-parenting on tab switch / panel remount).
+        disposeWebgl();
+        if (!term.element || typeof WebGL2RenderingContext === "undefined") {
+          return null;
+        }
+        let addon: WebglAddon | null = null;
+        try {
+          addon = new WebglAddon();
+          term.loadAddon(addon);
+          addon.onContextLoss(() => {
+            if (webgl === addon) disposeWebgl();
+          });
+          webgl = addon;
+          return () => {
+            if (webgl === addon) disposeWebgl();
+          };
+        } catch {
+          // Headless / WebGL2-unavailable environment: remove partial addon
+          // registration and stay on xterm's DOM renderer.
+          if (addon) {
+            try {
+              addon.dispose();
+            } catch {
+              // Not registered or already disposed.
+            }
+          }
+          webgl = null;
+          return null;
+        }
+      },
     };
   });
 
@@ -64,6 +110,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { isTauri } from "$lib/entry/dragdrop";
   import {
     MAX_TERMINALS_PER_REPO,
@@ -122,6 +169,9 @@
     return id.replace(/^t/, "");
   }
 
+  /** Coalesce window for ResizeObserver-driven terminal refits during splitter drags. */
+  const REFIT_COALESCE_MS = 32;
+
   /** Fits the ACTIVE terminal and forwards the new size to the pty (debounced). */
   function refit(): void {
     const dims = terminals.session(repoId)?.fit?.();
@@ -134,12 +184,25 @@
   // disposes all of the repo's terminals from the tabs store).
   $effect(() => {
     if (!supported) return;
-    // Track the active terminal id: switching tabs re-parents its element.
+    // Track host mount, repo/tab identity, and terminal instance replacement
+    // (Restart), without tracking sessionId/status transitions that would
+    // tear down and recreate WebGL + ResizeObserver mid-startup.
     void activeTerminalId;
     const host = hostEl;
     if (!host) return;
-    const term = terminals.ensure(repoId, remote)?.term;
-    if (!term) return;
+    const currentSession = entry;
+    const currentTerm = currentSession?.term ?? null;
+    if (!currentTerm) {
+      // First mount (or after closing the last tab): bootstrap the session
+      // once, then let the resulting reactive update run the attach pass.
+      if (!currentSession) {
+        untrack(() => terminals.ensure(repoId, remote));
+      }
+      return;
+    }
+
+    const session = currentSession!;
+    const term = currentTerm;
     const element = term.element;
     if (element) {
       // Already-opened terminal (panel remount / tab switch): move it into
@@ -152,10 +215,57 @@
         // Opened elsewhere in the same frame — the re-parent path wins.
       }
     }
-    refit();
-    const observer = new ResizeObserver(() => refit());
+    const detachRenderer = untrack(() => session.attachRenderer?.() ?? null);
+    untrack(() => refit());
+
+    let refitTimer: ReturnType<typeof setTimeout> | null = null;
+    let refitRaf: number | null = null;
+
+    const scheduleRefit = (): void => {
+      if (host.clientWidth === 0 || host.clientHeight === 0) return;
+      if (refitTimer !== null || refitRaf !== null) return;
+      refitTimer = setTimeout(() => {
+        refitTimer = null;
+        if (typeof requestAnimationFrame === "function") {
+          refitRaf = requestAnimationFrame(() => {
+            refitRaf = null;
+            if (host.clientWidth === 0 || host.clientHeight === 0) return;
+            refit();
+          });
+        } else {
+          if (host.clientWidth === 0 || host.clientHeight === 0) return;
+          refit();
+        }
+      }, REFIT_COALESCE_MS);
+    };
+
+    const observer = new ResizeObserver(scheduleRefit);
     observer.observe(host);
-    return () => observer.disconnect();
+    return () => {
+      if (refitTimer !== null) {
+        clearTimeout(refitTimer);
+        refitTimer = null;
+      }
+      if (refitRaf !== null) {
+        cancelAnimationFrame(refitRaf);
+        refitRaf = null;
+      }
+      observer.disconnect();
+      detachRenderer?.();
+    };
+  });
+
+  // Once `pty_create` resolves and attaches a backend session id, push the
+  // already-fitted grid dimensions to the pty without re-mounting xterm/WebGL.
+  $effect(() => {
+    const sessionId = entry?.sessionId;
+    if (!supported || !sessionId || !hostEl) return;
+    untrack(() => {
+      const term = terminals.session(repoId)?.term;
+      if (term && term.cols > 0 && term.rows > 0) {
+        terminals.resize(repoId, term.cols, term.rows);
+      }
+    });
   });
 
   // The header's theme toggle: the icon follows the current terminal theme

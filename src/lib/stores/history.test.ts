@@ -794,3 +794,112 @@ describe("resolveRestoredSelection", () => {
     expect(store.resolveRestoredSelection(sha(99_999))).toEqual({ kind: "dropped" });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Restart detach + pendingCount coalescing
+// ---------------------------------------------------------------------------
+
+describe("stream restart detach", () => {
+  it("detaches the rendered snapshot in O(1): flat keeps the old arrays", () => {
+    vi.useFakeTimers();
+    try {
+      const store = new HistoryStore();
+      store.start("repo-1");
+      calls[0]!.deliver(makePage(0, 3, 0));
+      const detachedCommits = store.flat.commits;
+      const detachedRows = store.flat.rows;
+
+      store.restart();
+      // No 50k-element copies on restart: the rendered snapshot keeps the
+      // OLD arrays' identity while the fresh walk appends into a brand-new
+      // index (count already reset — identical timing to reset-in-place).
+      expect(store.flat.commits).toBe(detachedCommits);
+      expect(store.flat.rows).toBe(detachedRows);
+      expect(store.flat.commits).toHaveLength(3); // stale retention renders
+      expect(store.count).toBe(0);
+      expect(store.loading).toBe(true);
+
+      // The fresh walk's first page swaps atomically onto the new arrays.
+      calls[1]!.deliver(makePage(0, 2, 0));
+      expect(store.flat.commits).not.toBe(detachedCommits);
+      expect(store.flat.rows).not.toBe(detachedRows);
+      expect(store.flat.commits).toHaveLength(2);
+      expect(store.pages).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains flat snapshot across back-to-back restarts before page 1 lands", () => {
+    const store = new HistoryStore();
+    store.start("repo-1");
+    calls[0]!.deliver(makePage(0, 3, 0));
+    const detachedCommits = store.flat.commits;
+    const detachedRows = store.flat.rows;
+
+    store.restart();
+    store.restart();
+
+    expect(calls).toHaveLength(3);
+    expect(store.flat.commits).toBe(detachedCommits);
+    expect(store.flat.rows).toBe(detachedRows);
+    expect(store.flat.commits).toHaveLength(3);
+    expect(store.flat.rows).toHaveLength(3);
+    expect(store.pages).toHaveLength(1);
+
+    // First page of the latest restart swaps cleanly onto fresh arrays.
+    calls[2]!.deliver(makePage(10, 2, 0));
+    expect(store.flat.commits).not.toBe(detachedCommits);
+    expect(store.flat.rows).not.toBe(detachedRows);
+    expect(store.flat.commits).toHaveLength(2);
+    expect(store.flat.rows).toHaveLength(2);
+  });
+});
+
+describe("pendingCount coalescing", () => {
+  it("lands on 0→N, on drain via loadMore, and on exhaustion — not per page", () => {
+    vi.useFakeTimers();
+    try {
+      const store = new HistoryStore();
+      store.start("repo-1");
+
+      // Pages releasing straight through (within the release cap) drain to
+      // 0 each time.
+      calls[0]!.deliver({ ...makePage(0, 500, 0), next_cursor: "c1" });
+      calls[0]!.deliver({ ...makePage(500, 500, 0), next_cursor: "c2" });
+      expect(store.pendingCount).toBe(0);
+
+      // Cap reached: the first buffered page lands the 0→1 boundary...
+      calls[0]!.deliver({ ...makePage(1000, 500, 0), next_cursor: "c3" });
+      expect(store.pendingCount).toBe(1);
+      // ...further buffered pages do NOT bump it per page (the stale ≥1
+      // value keeps `hasMore` true; the exact count returns on the next
+      // boundary event).
+      calls[0]!.deliver({ ...makePage(1500, 500, 0), next_cursor: "c4" });
+      calls[0]!.deliver({ ...makePage(2000, 500, 0), next_cursor: "c5" });
+      expect(store.pendingCount).toBe(1);
+      expect(store.hasMore).toBe(true);
+
+      // loadMore releases the next chunk (two of the three pages): the
+      // exact buffered count returns.
+      store.loadMore();
+      expect(store.pendingCount).toBe(1);
+      // One more buffered page within the window: still no per-page write.
+      calls[0]!.deliver({ ...makePage(2000, 500, 0), next_cursor: "c6" });
+      expect(store.pendingCount).toBe(1);
+      // The final loadMore drains: exact again, hasMore false.
+      store.loadMore();
+      expect(store.pendingCount).toBe(0);
+      expect(store.hasMore).toBe(false);
+
+      // The exhaustion page stays buffered (the release cap is full) and
+      // still lands the exact final count and settles loading in the same
+      // tick.
+      calls[0]!.deliver(makePage(2500, 500, 0));
+      expect(store.pendingCount).toBe(1);
+      expect(store.loading).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

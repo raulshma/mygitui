@@ -277,7 +277,7 @@ impl Libgit2Engine {
             hard_checkout(repo, &base_commit)?;
         }
 
-        run_rebase(repo, &mut st, cancel)
+        run_rebase(repo, &mut st, cancel, true)
     }
 
     pub(crate) fn rebase_state_impl(&self, repo: &Repository) -> EngineResult<RebaseState> {
@@ -300,19 +300,21 @@ impl Libgit2Engine {
         let mut st = load_state(repo)?.ok_or_else(|| {
             EngineError::Invalid("no rebase in progress (mygitui/rebase.json missing)".into())
         })?;
+        let mut worktree_verified = false;
         if st.paused_for_edit {
             // `edit` pause done: the next pick force-checkouts over the
             // worktree, so uncommitted edits would be silently discarded.
             // Refuse BEFORE advancing the persisted position (a failed
             // continue must leave the pause exactly where it was).
             ensure_clean_worktree(repo)?;
+            worktree_verified = true;
             // Any user amend/commit made during the pause stays as-is.
             st.paused_for_edit = false;
             st.current += 1;
         }
         // A paused `exec` intentionally does NOT advance: continue re-runs it
         // (the user is expected to fix whatever failed first).
-        run_rebase(repo, &mut st, None)
+        run_rebase(repo, &mut st, None, worktree_verified)
     }
 
     /// `git rebase --skip`: drop the paused step entirely. Valid only while
@@ -332,25 +334,27 @@ impl Libgit2Engine {
                     .into(),
             ));
         }
-        if st.mid_merge {
+        let worktree_verified = if st.mid_merge {
             // The step's merge already sits in the index (and workdir, with
             // markers when conflicted) — discard it: workdir+index back to
             // HEAD, which is exactly the rewritten sequence so far.
             st.mid_merge = false;
             let head = head_commit(repo)?;
             hard_checkout(repo, &head)?;
+            true
         } else if st.paused_for_exec {
             // Skipping an exec advances past it; nothing was recorded.
             st.paused_for_exec = false;
             st.exec_error = None;
+            false
         } else {
             return Err(EngineError::Invalid(
                 "skip is only valid while paused on a conflicted pick or a failed exec".into(),
             ));
-        }
+        };
         st.current += 1;
         save_state(repo, &st)?;
-        run_rebase(repo, &mut st, None)
+        run_rebase(repo, &mut st, None, worktree_verified)
     }
 
     pub(crate) fn rebase_abort_impl(&self, repo: &Repository) -> EngineResult<()> {
@@ -381,6 +385,7 @@ fn run_rebase(
     repo: &Repository,
     st: &mut RebaseFileState,
     cancel: Option<&AtomicBool>,
+    mut worktree_verified: bool,
 ) -> EngineResult<RebaseState> {
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -421,6 +426,9 @@ fn run_rebase(
 
         if step.action == "exec" {
             let command = step.new_message.as_deref().unwrap_or_default();
+            // An exec command runs arbitrary shell code in the workdir and
+            // may leave tracked files dirty; re-check before the next pick.
+            worktree_verified = false;
             match run_exec(repo, command) {
                 Ok(()) => {
                     st.current += 1;
@@ -440,8 +448,12 @@ fn run_rebase(
             // A fresh step force-checkouts the merged tree, so any staged or
             // unstaged edit left behind by an `edit`/`exec` pause would be
             // silently discarded. Git refuses to continue in that state too;
-            // untracked files stay allowed.
-            ensure_clean_worktree(repo)?;
+            // untracked files stay allowed. Consecutive internal steps leave
+            // workdir/index/HEAD aligned, so skip rescanning once verified.
+            if !worktree_verified {
+                ensure_clean_worktree(repo)?;
+                worktree_verified = true;
+            }
             if apply_step(repo, &commit)? {
                 // Fresh apply hit a conflict: park here until the FE resolves.
                 st.mid_merge = true;
@@ -561,11 +573,20 @@ fn apply_step(repo: &Repository, commit: &Commit<'_>) -> EngineResult<bool> {
     repo.checkout_index(Some(&mut merged), Some(&mut checkout))?;
 
     // Mirror the merged index into the persistent one so `rebase_continue`
-    // can commit the exact merge result (plus user resolutions).
+    // can commit the exact merge result (plus user resolutions). On a clean
+    // merge, load the tree in one C-level bulk call instead of O(N log N)
+    // per-entry `disk.add` insertions; retain `merged.iter()` on conflicts so
+    // stages 1/2/3 stay intact.
     let mut disk = repo.index()?;
-    disk.clear()?;
-    for entry in merged.iter() {
-        disk.add(&entry)?;
+    if conflicted {
+        disk.clear()?;
+        for entry in merged.iter() {
+            disk.add(&entry)?;
+        }
+    } else {
+        let tree_oid = merged.write_tree_to(repo)?;
+        let tree = repo.find_tree(tree_oid)?;
+        disk.read_tree(&tree)?;
     }
     disk.write()?;
     Ok(conflicted)
@@ -661,9 +682,9 @@ fn commit_step(
 /// Rebase guard: no index/worktree changes; untracked files are fine.
 fn ensure_clean_worktree(repo: &Repository) -> EngineResult<()> {
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .exclude_submodules(true);
+    // Untracked files are allowed, so omit untracked scanning entirely instead
+    // of walking untracked directory trees only to discard WT_NEW entries.
+    opts.exclude_submodules(true);
     let statuses = repo.statuses(Some(&mut opts))?;
     let dirty = statuses
         .iter()
@@ -762,13 +783,13 @@ impl Libgit2Engine {
         // surface it as a fold onto whatever precedes it, like git's
         // unmatched-autosquash behavior of leaving it in place).
         let mut plan: Vec<Entry> = Vec::with_capacity(entries.len());
-        while let Some(entry) = entries.first() {
+        for entry in entries {
             if entry.action == "pick" {
-                plan.push(entries.remove(0));
+                plan.push(entry);
                 continue;
             }
             // Find the target among the already-placed picks.
-            let target = entry.new_message.clone().unwrap_or_default();
+            let target = entry.new_message.as_deref().unwrap_or_default();
             let position = plan
                 .iter()
                 .position(|placed| placed.action == "pick" && placed.subject == target)
@@ -780,7 +801,6 @@ impl Libgit2Engine {
                     }
                     last + 1
                 });
-            let entry = entries.remove(0);
             match position {
                 Some(at) => plan.insert(at, entry),
                 None => plan.push(entry),
@@ -808,5 +828,180 @@ impl Libgit2Engine {
             Ok(describe) => Ok(describe.format(None)?),
             Err(_) => Ok(commit.id().to_string()[..7].to_owned()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn temp_repo(tag: &str) -> (PathBuf, Repository) {
+        let dir =
+            std::env::temp_dir().join(format!("mygitui-rebase-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let repo = Repository::init(&dir).expect("init repo");
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@example.com").unwrap();
+        (dir, repo)
+    }
+
+    fn commit_file(repo: &Repository, path: &str, body: &str, msg: &str) -> Oid {
+        let full = repo.workdir().unwrap().join(path);
+        if let Some(p) = full.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&full, body).unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new(path)).unwrap();
+        idx.write().unwrap();
+        let tree_oid = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = repo.signature().unwrap();
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&Commit<'_>> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn ensure_clean_worktree_allows_untracked_dirs_and_rejects_dirty_tracked() {
+        let (dir, repo) = temp_repo("clean-check");
+        commit_file(&repo, "a.txt", "one\n", "init");
+
+        // Nested untracked files/dirs must still be permitted.
+        std::fs::create_dir_all(dir.join("untracked/sub")).unwrap();
+        std::fs::write(dir.join("untracked/sub/u.txt"), "hi").unwrap();
+        ensure_clean_worktree(&repo).expect("untracked files are allowed");
+
+        // Dirty tracked file must be rejected with the exact error string.
+        std::fs::write(dir.join("a.txt"), "dirty\n").unwrap();
+        let err = ensure_clean_worktree(&repo).expect_err("dirty tracked file rejected");
+        assert!(
+            matches!(err, EngineError::Invalid(ref m) if m == "rebase requires a clean working tree; stash first"),
+            "unexpected error: {err:?}"
+        );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_rechecks_worktree_after_exec_step_dirties_tracked_file() {
+        let (dir, repo) = temp_repo("exec-dirty");
+        let base = commit_file(&repo, "a.txt", "base\n", "base");
+        let c1 = commit_file(&repo, "b.txt", "b1\n", "add b");
+        let c2 = commit_file(&repo, "c.txt", "c1\n", "add c");
+
+        let engine = Libgit2Engine::new();
+        let plan = vec![
+            RebaseStep {
+                sha: c1.to_string(),
+                action: "pick".into(),
+                new_message: None,
+            },
+            RebaseStep {
+                sha: String::new(),
+                action: "exec".into(),
+                new_message: Some("echo dirty >> a.txt".into()),
+            },
+            RebaseStep {
+                sha: c2.to_string(),
+                action: "pick".into(),
+                new_message: None,
+            },
+        ];
+        let err = engine
+            .rebase_start_impl(&repo, &plan, Some(&base.to_string()))
+            .expect_err("exec dirtied a.txt so the next pick must refuse");
+        assert!(
+            matches!(err, EngineError::Invalid(ref m) if m == "rebase requires a clean working tree; stash first"),
+            "unexpected error: {err:?}"
+        );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_step_handles_clean_tree_load_and_preserves_conflict_stages() {
+        let (dir, repo) = temp_repo("apply-step");
+        let base = commit_file(&repo, "shared.txt", "base\n", "base");
+        let clean_c = commit_file(&repo, "extra.txt", "extra\n", "clean extra");
+        let ours_c = commit_file(&repo, "shared.txt", "ours\n", "ours edit");
+
+        // Create a conflicting commit directly on top of `base`.
+        {
+            let base_commit = repo.find_commit(base).unwrap();
+            repo.set_head_detached(base).unwrap();
+            hard_checkout(&repo, &base_commit).unwrap();
+        }
+        let theirs_c = commit_file(&repo, "shared.txt", "theirs\n", "theirs edit");
+
+        // Clean apply on top of `theirs_c` (`theirs_c` was branched from `base`
+        // so it lacks `extra.txt`; picking `clean_c` adds `extra.txt` cleanly
+        // via `disk.read_tree(&tree)`).
+        {
+            let clean_commit = repo.find_commit(clean_c).unwrap();
+            let conflicted = apply_step(&repo, &clean_commit).unwrap();
+            assert!(!conflicted);
+            let idx = repo.index().unwrap();
+            assert!(!idx.has_conflicts());
+            assert!(idx.get_path(Path::new("extra.txt"), 0).is_some());
+        }
+
+        // Conflicted apply: replay `theirs_c` onto `ours_c` -> must preserve
+        // conflict stages 1/2/3 in the persistent index.
+        {
+            let ours_commit = repo.find_commit(ours_c).unwrap();
+            repo.set_head_detached(ours_c).unwrap();
+            hard_checkout(&repo, &ours_commit).unwrap();
+            let theirs_commit = repo.find_commit(theirs_c).unwrap();
+            let conflicted = apply_step(&repo, &theirs_commit).unwrap();
+            assert!(conflicted);
+            let idx = repo.index().unwrap();
+            assert!(idx.has_conflicts());
+            assert!(idx.get_path(Path::new("shared.txt"), 1).is_some());
+            assert!(idx.get_path(Path::new("shared.txt"), 2).is_some());
+            assert!(idx.get_path(Path::new("shared.txt"), 3).is_some());
+        }
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosquash_plan_reorders_fixups_and_squashes_preserving_order() {
+        let (dir, repo) = temp_repo("autosquash");
+        let base = commit_file(&repo, "f.txt", "0\n", "base");
+        let c1 = commit_file(&repo, "f.txt", "1\n", "feat: alpha");
+        let c2 = commit_file(&repo, "g.txt", "2\n", "feat: beta");
+        let f1 = commit_file(&repo, "f.txt", "3\n", "fixup! feat: alpha");
+        let s1 = commit_file(&repo, "f.txt", "4\n", "squash! feat: alpha");
+        let unmatched = commit_file(&repo, "g.txt", "5\n", "fixup! nonexistent");
+
+        let engine = Libgit2Engine::new();
+        let plan = engine
+            .autosquash_plan_impl(&repo, &base.to_string())
+            .unwrap();
+        let summary: Vec<(&str, &str)> = plan
+            .iter()
+            .map(|s| (s.sha.as_str(), s.action.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (c1.to_string().as_str(), "pick"),
+                (f1.to_string().as_str(), "fixup"),
+                (s1.to_string().as_str(), "squash"),
+                (c2.to_string().as_str(), "pick"),
+                (unmatched.to_string().as_str(), "fixup"),
+            ]
+        );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

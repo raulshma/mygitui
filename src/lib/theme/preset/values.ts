@@ -7,7 +7,7 @@
  * (`shadcn-svelte/preset` + `docs/src/lib/registry/config.ts`). Only append —
  * never reorder — or preset codes from the website decode wrong.
  */
-import { BASE_THEMES, THEMES } from "./themes.js";
+import type { THEMES } from "./themes.js";
 
 // ---------------------------------------------------------------------------
 // Styles (component shapes; each has a vendored style-<name>.css sheet)
@@ -74,14 +74,10 @@ export const BASE_COLORS = [
 
 export type BaseColorName = (typeof BASE_COLORS)[number]["name"];
 
-/** All themes (base colors + colored override sets), keyed like upstream. */
-export const ALL_THEMES = THEMES;
+export type ThemeName = (typeof THEMES)[number]["name"];
 
-export type ThemeName = (typeof ALL_THEMES)[number]["name"];
-
-export const THEMES_BY_NAME: Record<string, (typeof ALL_THEMES)[number]> = Object.fromEntries(
-	ALL_THEMES.map((theme) => [theme.name, theme]),
-);
+/** Set of base color names (ThemeName ⊇ BaseColorName). */
+export const BASE_COLOR_NAMES = new Set<string>(BASE_COLORS.map((base) => base.name));
 
 // ---------------------------------------------------------------------------
 // Chart colors: any theme name (upstream `PRESET_CHART_COLORS`), evaluated
@@ -193,35 +189,3 @@ export const ICON_LIBRARIES = [
 
 export type IconLibraryName = (typeof ICON_LIBRARIES)[number]["name"];
 
-// ---------------------------------------------------------------------------
-// Theme/base-color lookups (mirror upstream config.ts helpers)
-// ---------------------------------------------------------------------------
-
-// Membership checks accept any theme name (ThemeName ⊇ BaseColorName).
-const BASE_COLOR_NAMES = new Set<string>(BASE_COLORS.map((base) => base.name));
-
-/** Themes selectable for a base color: every colored theme + the base itself. */
-export function getThemesForBaseColor(baseColor: BaseColorName) {
-	return ALL_THEMES.filter(
-		(theme) => theme.name === baseColor || !BASE_COLOR_NAMES.has(theme.name),
-	);
-}
-
-export function getBaseColor(name: BaseColorName) {
-	return BASE_THEMES.find((base) => base.name === name);
-}
-
-export function getTheme(name: ThemeName) {
-	return THEMES_BY_NAME[name];
-}
-
-/**
- * Swatch color for pickers, matching the /create pickers: base colors
- * preview `muted-foreground`, colored themes preview `primary`.
- */
-export function getThemeSwatch(name: ThemeName, scheme: "light" | "dark"): string {
-	const theme = getTheme(name);
-	if (!theme) return "transparent";
-	const key = BASE_COLOR_NAMES.has(name) ? "muted-foreground" : "primary";
-	return theme.cssVars[scheme][key] ?? "transparent";
-}

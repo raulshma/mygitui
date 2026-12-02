@@ -197,14 +197,37 @@
 
   /** Grows the message box from one row up to a readable cap. */
   const MAX_MESSAGE_HEIGHT = 176;
+  let lastResizeEl: HTMLTextAreaElement | null = null;
+  let lastResizeText = "";
+  let lastResizeWidth = -1;
 
   function resizeMessage(): void {
     const el = messageEl;
     if (!el) return;
-    el.style.height = "auto";
-    const next = Math.min(el.scrollHeight, MAX_MESSAGE_HEIGHT);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > MAX_MESSAGE_HEIGHT ? "auto" : "hidden";
+    // Pure appends at the same box width can never shrink the textarea, so
+    // skip the `height = "auto"` reset and avoid both a forced reflow and a
+    // redundant style write when the line count didn't change.
+    const width = el.clientWidth;
+    const canGrowOnly =
+      el === lastResizeEl &&
+      width === lastResizeWidth &&
+      message.length >= lastResizeText.length &&
+      message.startsWith(lastResizeText);
+    if (!canGrowOnly) {
+      el.style.height = "auto";
+    }
+    const sh = el.scrollHeight;
+    const nextHeight = `${Math.min(sh, MAX_MESSAGE_HEIGHT)}px`;
+    if (el.style.height !== nextHeight) {
+      el.style.height = nextHeight;
+    }
+    const nextOverflow = sh > MAX_MESSAGE_HEIGHT ? "auto" : "hidden";
+    if (el.style.overflowY !== nextOverflow) {
+      el.style.overflowY = nextOverflow;
+    }
+    lastResizeEl = el;
+    lastResizeText = message;
+    lastResizeWidth = width;
   }
 
   $effect(() => {

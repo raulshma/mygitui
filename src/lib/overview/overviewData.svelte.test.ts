@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { RepoId, RepoStatus, RepoSummary } from "$lib/ipc/types";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RepoChangedEvent, RepoId, RepoStatus, RepoSummary } from "$lib/ipc/types";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
 import { RecentRepoStore, STORAGE_KEY as RECENTS_KEY } from "$lib/entry/recentRepos";
 import { recentRepos, resetTabStore, tabStore } from "$lib/stores/tabs.svelte";
@@ -9,6 +10,7 @@ import {
   prsForRepo,
   SCAN_CONCURRENCY,
   scanRepoSummaries,
+  WARM_CONCURRENCY,
   type OverviewDataOptions,
   type WarmerIpc,
 } from "./overviewData.svelte";
@@ -600,5 +602,191 @@ describe("OverviewData", () => {
     expect(warmed).toContain("ssh://vps-server/srv/repo");
     const row = data.rowFor("ssh://vps-server/srv/repo")!;
     expect(row.missing).toBe(false);
+  });
+
+  it("closeExcept invokes repo evictors for evicted warmed repos and never for keepRoots", async () => {
+    const evicted: string[] = [];
+    const unregister = registerRepoEvictor((id) => evicted.push(id));
+    try {
+      const warmer = new OverviewWarmer({
+        open: async (path) => ({ repo_id: `id-${path}`, root: path }),
+        close: async () => {},
+      });
+      await warmer.warm("/repos/keep");
+      await warmer.warm("/repos/drop");
+
+      await warmer.closeExcept(["/repos/keep"]);
+      expect(evicted).toEqual(["id-/repos/drop"]);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("caps background warming concurrency when scanning many GitHub repos", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const roots = Array.from({ length: 10 }, (_, i) => `/repos/gh-${i}`);
+    const opened: string[] = [];
+
+    const data = new OverviewData({
+      summarize: async (root) =>
+        summary(root, {
+          has_remote: true,
+          remote_url: `https://github.com/org/${root.split("/").pop()}.git`,
+        }),
+      status: async () => status(),
+      onChange: async () => () => {},
+      warmer: new OverviewWarmer({
+        open: async (path) => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          inFlight -= 1;
+          opened.push(path);
+          return { repo_id: `warm-${path}`, root: path };
+        },
+        close: async () => {},
+      }),
+      now: () => 1_000,
+    });
+
+    for (const root of roots) recentRepos.add(root);
+    await data.activate();
+    await expect.poll(() => opened.length).toBe(roots.length);
+    expect(peak).toBeLessThanOrEqual(WARM_CONCURRENCY);
+    expect(peak).toBeGreaterThan(0);
+  });
+
+  it("warmRow skips redundant sync when the row already exists", async () => {
+    const data = makeData();
+    recentRepos.add("/repos/existing");
+    await data.activate();
+
+    const rowsRefBefore = data.rows;
+    const rowRefBefore = data.rowFor("/repos/existing");
+    await data.warmRow("/repos/existing");
+
+    expect(data.rows).toBe(rowsRefBefore);
+    expect(data.rowFor("/repos/existing")).toBe(rowRefBefore);
+  });
+
+  it("coalesces warmed repo-changed bursts per root and forwards change.paths", async () => {
+    let emitChange!: (event: RepoChangedEvent) => void;
+    const calls: Array<{ repoId: string; paths?: string[] }> = [];
+    let releaseFirst!: () => void;
+    let firstGated = true;
+
+    const data = new OverviewData({
+      summarize: async (root) => summary(root),
+      status: async (repoId, paths) => {
+        calls.push({ repoId, paths });
+        if (firstGated) {
+          firstGated = false;
+          await new Promise<void>((resolve) => (releaseFirst = resolve));
+        }
+        return status({ branch: "updated" });
+      },
+      onChange: async (cb) => {
+        emitChange = cb;
+        return () => {};
+      },
+      warmer: new OverviewWarmer({
+        open: async (path) => ({ repo_id: `warm-${path}`, root: path }),
+        close: async () => {},
+      }),
+      now: () => 1_000,
+    });
+
+    recentRepos.add("/repos/watched");
+    await data.activate();
+    // Seed warmed row without triggering the gated status mock first
+    firstGated = false;
+    await data.warmRow("/repos/watched");
+    calls.length = 0;
+
+    // Now gate the first watcher-triggered status call and fire a burst
+    firstGated = true;
+    emitChange({ repo_id: "warm-/repos/watched", paths: ["a.ts"], head_moved: false, full: false });
+    emitChange({ repo_id: "warm-/repos/watched", paths: ["b.ts"], head_moved: false, full: false });
+    emitChange({ repo_id: "warm-/repos/watched", paths: ["c.ts"], head_moved: false, full: false });
+
+    expect(calls).toEqual([{ repoId: "warm-/repos/watched", paths: ["a.ts"] }]);
+    releaseFirst();
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1]!.repoId).toBe("warm-/repos/watched");
+    expect(calls[1]!.paths?.slice().sort()).toEqual(["b.ts", "c.ts"]);
+
+    // Full or head_moved event triggers an incremental-free full status call
+    emitChange({ repo_id: "warm-/repos/watched", paths: ["d.ts"], head_moved: true, full: false });
+    await expect.poll(() => calls.length).toBe(3);
+    expect(calls[2]).toEqual({ repoId: "warm-/repos/watched", paths: undefined });
+  });
+
+  it("drains new-generation warm queue items once stale-generation in-flight warms finish", async () => {
+    const gen1Roots = Array.from({ length: WARM_CONCURRENCY }, (_, i) => `ssh://host/gen1-${i}`);
+    const gen2Extra = "ssh://host/gen2-extra";
+    const pendingOpens: Array<{ path: string; resolve: () => void }> = [];
+    const completedGen2: string[] = [];
+    let phase = 1;
+
+    const data = new OverviewData({
+      summarize: async (root) => summary(root),
+      status: async () => status(),
+      onChange: async () => () => {},
+      warmer: new OverviewWarmer({
+        open: async (path) => {
+          if (phase === 1) {
+            await new Promise<void>((resolve) => {
+              pendingOpens.push({ path, resolve });
+            });
+          } else {
+            completedGen2.push(path);
+          }
+          return { repo_id: `warm-${phase}-${path}`, root: path };
+        },
+        close: async () => {},
+      }),
+      now: () => 1_000,
+    });
+
+    for (const root of gen1Roots) recentRepos.add(root);
+    await data.activate();
+    // All WARM_CONCURRENCY slots are now occupied by gen-1 warms.
+    await expect.poll(() => pendingOpens.length).toBe(WARM_CONCURRENCY);
+
+    // Deactivate + activate bumps generation and queues gen-2 warms (including
+    // re-enqueued roots and a new root) while gen-1 workers are still in flight.
+    await data.deactivate();
+    phase = 2;
+    recentRepos.add(gen2Extra);
+    await data.activate();
+    expect(completedGen2).toEqual([]);
+
+    // Release the stale gen-1 warms: their finally blocks must drain the gen-2 queue
+    // without deleting gen-2 #warmQueued entries.
+    for (const op of pendingOpens) op.resolve();
+
+    const expectedGen2 = [...gen1Roots, gen2Extra].sort();
+    await expect.poll(() => [...completedGen2].sort()).toEqual(expectedGen2);
+    for (const root of expectedGen2) {
+      expect(data.warmer.isWarmed(root)).toBe(true);
+    }
+  });
+
+  it("refreshForgeRow probes gh via forgeStore.ensureStatus", async () => {
+    const ensureStatusSpy = vi
+      .spyOn(forgeStore, "ensureStatus")
+      .mockResolvedValue({ available: false, version: "", authed: false });
+    const ensurePrsSpy = vi.spyOn(forgeStore, "ensurePrs");
+    try {
+      const data = new OverviewData();
+      await data.refreshForgeRow("/repos/a", "repo-a");
+      expect(ensureStatusSpy).toHaveBeenCalledTimes(1);
+      expect(ensureStatusSpy).toHaveBeenCalledWith("repo-a");
+      expect(ensurePrsSpy).not.toHaveBeenCalled();
+    } finally {
+      ensureStatusSpy.mockRestore();
+      ensurePrsSpy.mockRestore();
+    }
   });
 });

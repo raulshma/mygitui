@@ -179,6 +179,61 @@ export function isLineSelected(
 }
 
 /**
+ * Precomputes the set of selected `lineIndex`es for a hunk in one O(n) pass so
+ * per-row rendering can check membership in O(1) instead of rescanning runs.
+ */
+export function selectedLineIndices(
+  hunkLines: readonly DiffLine[],
+  selected: ReadonlySet<number>,
+): Set<number> {
+  const out = new Set<number>();
+  if (selected.size === 0) return out;
+  const n = hunkLines.length;
+  for (let i = 0; i < n; i++) {
+    const line = hunkLines[i];
+    if (line.origin !== "-") {
+      if (line.new_no !== null && selected.has(line.new_no)) out.add(i);
+      continue;
+    }
+    const start = i;
+    let end = i + 1;
+    while (end < n && hunkLines[end].origin === "-") end++;
+    let keep = false;
+    if (end < n && hunkLines[end].origin === "+") {
+      for (let j = end; j < n && hunkLines[j].origin === "+"; j++) {
+        const no = hunkLines[j].new_no;
+        if (no !== null && selected.has(no)) {
+          keep = true;
+          break;
+        }
+      }
+    } else {
+      let anchor: number | null = null;
+      for (let j = end; j < n; j++) {
+        if (hunkLines[j].new_no !== null) {
+          anchor = hunkLines[j].new_no;
+          break;
+        }
+      }
+      if (anchor === null) {
+        for (let j = start - 1; j >= 0; j--) {
+          if (hunkLines[j].new_no !== null) {
+            anchor = hunkLines[j].new_no;
+            break;
+          }
+        }
+      }
+      keep = anchor !== null && selected.has(anchor);
+    }
+    if (keep) {
+      for (let j = start; j < end; j++) out.add(j);
+    }
+    i = end - 1;
+  }
+  return out;
+}
+
+/**
  * The selected rows' text, in hunk order, origin-marked like
  * `formatHunkText` renders them ('+', '-', ' ' for context) — the payload
  * the selection-scoped explain feature grounds its answer in (item 57).

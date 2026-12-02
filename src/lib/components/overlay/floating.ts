@@ -27,6 +27,20 @@ export interface FloatingOptions {
 
 const DEFAULT_GAP = 4;
 const DEFAULT_MARGIN = 8;
+const SCROLL_LISTENER_OPTIONS: AddEventListenerOptions = {
+  capture: true,
+  passive: true,
+};
+
+function optionsEqual(a: FloatingOptions, b: FloatingOptions): boolean {
+  return (
+    a.anchor === b.anchor &&
+    a.above === b.above &&
+    a.alignEnd === b.alignEnd &&
+    a.gap === b.gap &&
+    a.margin === b.margin
+  );
+}
 
 export function floating(node: HTMLElement, options: FloatingOptions) {
   let opts = options;
@@ -77,7 +91,7 @@ export function floating(node: HTMLElement, options: FloatingOptions) {
   observer?.observe(node);
   window.addEventListener("resize", schedule);
   // Capture scrolls from any scroll container between the anchor and <body>.
-  window.addEventListener("scroll", schedule, true);
+  window.addEventListener("scroll", schedule, SCROLL_LISTENER_OPTIONS);
 
   node.style.visibility = "hidden";
   document.body.appendChild(node);
@@ -85,14 +99,15 @@ export function floating(node: HTMLElement, options: FloatingOptions) {
 
   return {
     update(next: FloatingOptions): void {
+      if (optionsEqual(opts, next)) return;
       opts = next;
-      place();
+      schedule();
     },
     destroy(): void {
       cancelAnimationFrame(frame);
       observer?.disconnect();
       window.removeEventListener("resize", schedule);
-      window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("scroll", schedule, SCROLL_LISTENER_OPTIONS);
       node.remove();
     },
   };

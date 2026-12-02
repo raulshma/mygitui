@@ -14,6 +14,7 @@
 import { checkpoints, guardCheckpoint } from "$lib/ipc/client";
 import type { CheckpointInfo, RepoId } from "$lib/ipc/types";
 import { sortNewestFirst } from "$lib/components/safety/safetyModel";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { untrack } from "svelte";
 import { describeError } from "$lib/errors";
 
@@ -37,6 +38,9 @@ const EMPTY: SafetyState = {
 export class SafetyStore {
   /** Undo state keyed by repo id (fresh references per update). */
   states: Record<RepoId, SafetyState> = $state({});
+  /** Monotonic per-repo load sequence (drops stale or post-drop responses). */
+  #nextSeq = 0;
+  #seq = new Map<RepoId, number>();
 
   /** Read-only view of one repo's state (falls back to an empty shape). */
   stateFor(repoId: RepoId): SafetyState {
@@ -45,17 +49,22 @@ export class SafetyStore {
 
   /**
    * (Re)loads the checkpoints list, newest first. Failures land in
-   * `error` — never thrown.
+   * `error` — never thrown. Out-of-order and post-drop completions are
+   * dropped via the per-repo sequence guard.
    */
   async load(repoId: RepoId): Promise<void> {
+    const seq = ++this.#nextSeq;
+    this.#seq.set(repoId, seq);
     this.#patch(repoId, { loading: true, error: null });
     try {
       const list = await checkpoints(repoId);
+      if (this.#seq.get(repoId) !== seq) return;
       this.#patch(repoId, {
         checkpoints: sortNewestFirst(list),
         loading: false,
       });
     } catch (err) {
+      if (this.#seq.get(repoId) !== seq) return;
       this.#patch(repoId, {
         loading: false,
         error: describeError(err),
@@ -81,6 +90,7 @@ export class SafetyStore {
 
   /** Drops a repo's state entirely (repo closed / test teardown). */
   drop(repoId: RepoId): void {
+    this.#seq.delete(repoId);
     if (!(repoId in this.states)) return;
     const next = { ...this.states };
     delete next[repoId];
@@ -101,6 +111,8 @@ export class SafetyStore {
 
 /** The application-wide safety store. */
 export const safetyStore = new SafetyStore();
+
+registerRepoEvictor((repoId) => safetyStore.drop(repoId));
 
 // Standalone function API over the singleton (what components import). --
 

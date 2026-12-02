@@ -62,6 +62,29 @@ function opsNamed(ops: RecordedOp[], op: string): RecordedOp[] {
   return ops.filter((entry) => entry.op === op);
 }
 
+interface StyledOp {
+  op: string;
+  args: unknown[];
+  fillStyle?: unknown;
+  strokeStyle?: unknown;
+  lineWidth?: unknown;
+}
+
+/** Annotates each drawing op with the active canvas style at the moment it ran. */
+function styledOps(ops: RecordedOp[]): StyledOp[] {
+  let fillStyle: unknown;
+  let strokeStyle: unknown;
+  let lineWidth: unknown;
+  const out: StyledOp[] = [];
+  for (const entry of ops) {
+    if (entry.op === "set fillStyle") fillStyle = entry.args[0];
+    else if (entry.op === "set strokeStyle") strokeStyle = entry.args[0];
+    else if (entry.op === "set lineWidth") lineWidth = entry.args[0];
+    else out.push({ ...entry, fillStyle, strokeStyle, lineWidth });
+  }
+  return out;
+}
+
 describe("drawGraph", () => {
   it("clears the viewport and draws nothing for an empty range", () => {
     const { ctx, ops } = createMockContext();
@@ -80,15 +103,24 @@ describe("drawGraph", () => {
     const { ctx, ops } = createMockContext();
     drawGraph(ctx, baseParams({ rows, first: 0, last: rows.length }));
 
-    const arcs = opsNamed(ops, "arc");
+    const arcs = styledOps(ops).filter((entry) => entry.op === "arc");
     expect(arcs).toHaveLength(5);
+    // Sort by row y so assertions verify each row's node regardless of batch order.
+    const byRow = [...arcs].sort((a, b) => (a.args[1] as number) - (b.args[1] as number));
     // Node 0: lane 0 at x=10, y center 12, radius 4.
-    expect(arcs[0]?.args).toEqual([10, 12, 4, 0, Math.PI * 2]);
+    expect(byRow[0]?.args).toEqual([10, 12, 4, 0, Math.PI * 2]);
     // Node 1: lane 1 at x=24.
-    expect(arcs[1]?.args?.[0]).toBe(24);
+    expect(byRow[1]?.args?.[0]).toBe(24);
     // Node 3: lane 4 → palette slot 1.
-    const fills = opsNamed(ops, "set fillStyle").map((entry) => entry.args[0]);
-    expect(fills).toEqual(["#ff0000", "#00ff00", "#0000ff", "#00ff00", "#ff0000"]);
+    expect(byRow.map((entry) => entry.fillStyle)).toEqual([
+      "#ff0000",
+      "#00ff00",
+      "#0000ff",
+      "#00ff00",
+      "#ff0000",
+    ]);
+    // Dots are batched by fillStyle: 3 distinct colors → 3 fill calls.
+    expect(opsNamed(ops, "fill")).toHaveLength(3);
   });
 
   it("draws only rows inside [first, last)", () => {
@@ -119,14 +151,18 @@ describe("drawGraph", () => {
     const { ctx, ops } = createMockContext();
     drawGraph(ctx, baseParams({ rows, first: 0, last: rows.length }));
 
-    const lineTos = opsNamed(ops, "lineTo");
-    expect(lineTos).toHaveLength(3);
+    // Rows 0 and 1 share lane 0 + color + width, so their contiguous verticals
+    // merge into one line (y 12 → 60); row 2 on lane 2 is a second line (60 → 84).
+    const lineTos = styledOps(ops).filter((entry) => entry.op === "lineTo");
+    expect(lineTos).toHaveLength(2);
     expect(opsNamed(ops, "bezierCurveTo")).toHaveLength(0);
-    // Same-lane edge: x stays on the crisp lane column, y spans both rows.
-    const strokeStyles = opsNamed(ops, "set strokeStyle").map((entry) => entry.args[0]);
-    expect(strokeStyles).toEqual(["#ff0000", "#ff0000", "#0000ff"]);
-    const widths = opsNamed(ops, "set lineWidth").map((entry) => entry.args[0]);
-    expect(widths).toEqual([1.5, 1.5, 1.5]);
+    expect(lineTos[0]?.args).toEqual([9.75, 60]);
+    expect(lineTos[0]?.strokeStyle).toBe("#ff0000");
+    expect(lineTos[0]?.lineWidth).toBe(1.5);
+    expect(lineTos[1]?.args).toEqual([37.75, 84]);
+    expect(lineTos[1]?.strokeStyle).toBe("#0000ff");
+    expect(lineTos[1]?.lineWidth).toBe(1.5);
+    expect(opsNamed(ops, "stroke")).toHaveLength(2);
   });
 
   it("renders lane changes as bezier curves with horizontal-midpoint controls", () => {
@@ -254,18 +290,28 @@ describe("drawGraph lane hover emphasis", () => {
   it("keeps the base width for every edge without a hover lane", () => {
     const { ctx, ops } = createMockContext();
     drawGraph(ctx, baseParams({ rows, first: 0, last: rows.length }));
-    // One assignment per edge (4 edges), all at the base width.
-    expect(lineWidths(ops)).toEqual([1.5, 1.5, 1.5, 1.5]);
+    // Batched by color (2 palette slots used), every stroke at the base width.
+    expect(lineWidths(ops)).toEqual([1.5, 1.5]);
+    const edges = styledOps(ops).filter(
+      (entry) => entry.op === "lineTo" || entry.op === "bezierCurveTo",
+    );
+    expect(edges.every((entry) => entry.lineWidth === 1.5)).toBe(true);
   });
 
   it("draws the hovered lane's edges thicker across the visible page", () => {
     const { ctx, ops } = createMockContext();
     drawGraph(ctx, baseParams({ rows, first: 0, last: rows.length, hoverLane: 1 }));
-    // Three edges on lane 1 (rows b ×2 + c) at 2.5, the shared-lane edge
-    // on row b (from lane 0) also emphasized via its `to`, row a's stays 1.5.
+    // Row a's lane-0 edge stays 1.5; lane-1 vertical across rows b+c merges
+    // into one emphasized segment (2.5) and row b's lane 0→1 curve is also
+    // emphasized via its `to` (2.5). Emphasized batches flush after normal
+    // batches so the hovered lane sits on top.
     const widths = lineWidths(ops);
-    expect(widths.filter((w) => w === 2.5)).toHaveLength(3);
-    expect(widths).toContain(1.5);
+    expect(widths).toEqual([1.5, 2.5, 2.5]);
+    const strokes = styledOps(ops).filter((entry) => entry.op === "stroke");
+    expect(strokes.map((s) => s.lineWidth)).toEqual([1.5, 2.5, 2.5]);
+    const beziers = styledOps(ops).filter((entry) => entry.op === "bezierCurveTo");
+    expect(beziers).toHaveLength(1);
+    expect(beziers[0]?.lineWidth).toBe(2.5);
   });
 
   it("paints a translucent halo behind the hovered lane's dots", () => {
@@ -275,6 +321,10 @@ describe("drawGraph lane hover emphasis", () => {
     // rows b + c carry lane-1 dots: halo arc (r = 4 + 3.5) + dot arc each.
     const radii = arcs.map((entry) => entry.args[2]);
     expect(radii.filter((r) => r === 7.5)).toHaveLength(2);
+    // All halos flush before commit dots so halos stay behind nodes.
+    const lastHalo = radii.lastIndexOf(7.5);
+    const firstDot = radii.indexOf(4);
+    expect(lastHalo).toBeLessThan(firstDot);
   });
 
   it("no emphasis without a hover lane", () => {
@@ -284,3 +334,68 @@ describe("drawGraph lane hover emphasis", () => {
     expect(new Set(arcs)).toEqual(new Set([4])); // plain node dots only
   });
 });
+
+describe("drawGraph batching and vertical merging", () => {
+  it("merges contiguous vertical segments and breaks on gaps or color overrides", () => {
+    const rows = [
+      row("r0", 0, 1, [{ from: 0, to: 0 }]),
+      row("r1", 0, 1, [{ from: 0, to: 0 }]),
+      row("r2", 0, 1, [{ from: 0, to: 0 }]), // color override breaks merge
+      row("r3", 0, 1, []), // gap breaks merge
+      row("r4", 0, 1, [{ from: 0, to: 0 }]),
+    ];
+    const { ctx, ops } = createMockContext();
+    drawGraph(
+      ctx,
+      baseParams({
+        rows,
+        first: 0,
+        last: rows.length,
+        colorOverrides: new Map([[2, "#123456"]]),
+      }),
+    );
+
+    const lineOps = styledOps(ops).filter((entry) => entry.op === "lineTo");
+    // 3 vertical lines: r0+r1 merged (#ff0000), r4 after gap (#ff0000), r2 override (#123456).
+    expect(lineOps).toHaveLength(3);
+    expect(lineOps.map((l) => [l.strokeStyle, l.args[1]])).toEqual([
+      ["#ff0000", rowCenter(2)],
+      ["#ff0000", rowCenter(5)],
+      ["#123456", rowCenter(3)],
+    ]);
+    // Preserves round lineCap and batches to 2 stroke calls (2 colors).
+    expect(opsNamed(ops, "set lineCap")[0]?.args[0]).toBe("round");
+    expect(opsNamed(ops, "stroke")).toHaveLength(2);
+  });
+
+  it("caps stroke and fill calls to palette size across many rows and parallel lanes", () => {
+    const rows = Array.from({ length: 40 }, (_, i) =>
+      row(
+        `sha-${i}`,
+        i % 6,
+        6,
+        Array.from({ length: 6 }, (__, lane) => ({ from: lane, to: lane })),
+      ),
+    );
+    const { ctx, ops } = createMockContext();
+    drawGraph(
+      ctx,
+      baseParams({
+        rows,
+        first: 0,
+        last: rows.length,
+        palette: ["#111111", "#222222", "#333333", "#444444", "#555555", "#666666"],
+      }),
+    );
+
+    // 40 rows × 6 parallel lanes = 240 edges → 6 merged lines, 6 stroke calls.
+    expect(opsNamed(ops, "lineTo")).toHaveLength(6);
+    expect(opsNamed(ops, "stroke")).toHaveLength(6);
+    // 40 commit dots across 6 palette colors → 6 fill calls.
+    expect(opsNamed(ops, "fill")).toHaveLength(6);
+  });
+});
+
+function rowCenter(index: number): number {
+  return index * 24 + 12;
+}

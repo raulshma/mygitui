@@ -6,13 +6,18 @@
  * instance's scroll API — snippet props are not buildable from plain JS.
  */
 import { cleanup, render } from "@testing-library/svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { tick } from "svelte";
 import VirtualListHost from "./VirtualList.test.host.svelte";
 import type { TestItem } from "./VirtualList.test.host.svelte";
 
 function items(count: number): TestItem[] {
   return Array.from({ length: count }, (_, i) => ({ id: `item-${i}` }));
+}
+
+async function flushFrame(): Promise<void> {
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  await tick();
 }
 
 /**
@@ -39,6 +44,16 @@ function stubScroller(scroller: HTMLElement, height: number): void {
   scroller.dispatchEvent(new Event("scroll"));
 }
 
+let capturedResizeCb: ResizeObserverCallback | null = null;
+class CapturingResizeObserver {
+  constructor(cb: ResizeObserverCallback) {
+    capturedResizeCb = cb;
+  }
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
 afterEach(cleanup);
 
 describe("VirtualList", () => {
@@ -49,7 +64,7 @@ describe("VirtualList", () => {
       overscan: 2,
     });
     stubScroller(component.scroller() as HTMLElement, 240); // 10 rows visible
-    await tick();
+    await flushFrame();
 
     const scroller = component.scroller() as HTMLElement;
     const rows = scroller.querySelectorAll<HTMLElement>(".vl-row");
@@ -74,7 +89,7 @@ describe("VirtualList", () => {
     const scroller = component.scroller() as HTMLElement;
     stubScroller(scroller, 240);
     scroller.scrollTop = 24 * 100; // scrolled 100 rows down
-    await tick();
+    await flushFrame();
 
     const first = scroller.querySelector<HTMLElement>(".vl-row");
     expect(first!.style.top).toBe(`${24 * 100}px`);
@@ -161,5 +176,125 @@ describe("VirtualList", () => {
     expect(component.viewportSize()).toBe(320);
     expect(component.viewportScrollTop()).toBe(96);
     expect(component.scroller()).toBe(scroller);
+  });
+
+  it("coalesces multiple scroll events in a frame and cancels pending rAF on unmount", async () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        callbacks.push(cb);
+        return callbacks.length;
+      });
+    const cancelSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+    try {
+      const { component, unmount } = render(VirtualListHost, {
+        items: items(1000),
+        rowHeight: 24,
+        overscan: 0,
+      });
+      const scroller = component.scroller() as HTMLElement;
+      stubScroller(scroller, 240);
+      // Multiple scroll events before the frame fires only schedule one rAF.
+      scroller.scrollTop = 24 * 10;
+      scroller.scrollTop = 24 * 50;
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+
+      callbacks[0]!(0);
+      await tick();
+      expect(scroller.querySelector<HTMLElement>(".vl-row")!.textContent).toContain(
+        "item-50",
+      );
+
+      // Schedule another rAF and unmount before it fires.
+      scroller.scrollTop = 24 * 60;
+      expect(rafSpy).toHaveBeenCalledTimes(2);
+      unmount();
+      expect(cancelSpy).toHaveBeenCalledWith(2);
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("scrollToIndex updates the visible window synchronously without waiting for rAF", async () => {
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation(() => 1);
+    const cancelSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+    try {
+      const { component } = render(VirtualListHost, {
+        items: items(1000),
+        rowHeight: 24,
+        overscan: 0,
+      });
+      const scroller = component.scroller() as HTMLElement;
+      stubScroller(scroller, 240);
+      component.scrollToIndex(200, "center");
+      await tick();
+      const first = scroller.querySelector<HTMLElement>(".vl-row");
+      expect(first).not.toBeNull();
+      expect(first!.textContent).toContain("item-195");
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("refreshes scrollTop via ResizeObserver when hide/show resets node.scrollTop to 0", async () => {
+    capturedResizeCb = null;
+    vi.stubGlobal("ResizeObserver", CapturingResizeObserver);
+
+    try {
+      const { component } = render(VirtualListHost, {
+        items: items(1000),
+        rowHeight: 24,
+        overscan: 0,
+      });
+      const scroller = component.scroller() as HTMLElement;
+      let currentScrollTop = 0;
+      let currentClientHeight = 240;
+      Object.defineProperty(scroller, "clientHeight", {
+        configurable: true,
+        get: () => currentClientHeight,
+      });
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: (value: number) => {
+          currentScrollTop = value;
+        },
+      });
+
+      // Scroll deeply into the list.
+      currentScrollTop = 24 * 100;
+      scroller.dispatchEvent(new Event("scroll"));
+      await flushFrame();
+      expect(scroller.querySelector<HTMLElement>(".vl-row")!.textContent).toContain(
+        "item-100",
+      );
+
+      // Simulate display: none → display: block: browser resets scrollTop to 0
+      // without firing a scroll event, and ResizeObserver fires on show.
+      currentClientHeight = 0;
+      currentScrollTop = 0;
+      capturedResizeCb!([], {} as ResizeObserver);
+      await tick();
+
+      currentClientHeight = 240;
+      capturedResizeCb!([], {} as ResizeObserver);
+      await tick();
+
+      const first = scroller.querySelector<HTMLElement>(".vl-row");
+      expect(first).not.toBeNull();
+      expect(first!.style.top).toBe("0px");
+      expect(first!.textContent).toContain("item-0");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -118,7 +118,11 @@ export function createWrapFeedback(deps: WrapFeedbackDeps): WrapFeedback {
     invalidate() {
       pending.clear();
       mutatingRounds = 0;
-      deps.applyOverrides({});
+      const current = deps.overrides();
+      for (const _ in current) {
+        deps.applyOverrides({});
+        return;
+      }
     },
 
     dispose() {

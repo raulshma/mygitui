@@ -8,12 +8,14 @@
 //! engine shares.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use tauri::ipc::Channel;
 use tauri::State;
 
+use crate::engine::git_engine::{EngineError, GitEngine};
 use crate::engine::types::{BlameLine, BlameQuery, DiffQuery, DiffSide, FileDiff, RepoId};
-use crate::repo::{RepoManager, StreamKind};
+use crate::repo::{RepoHandle, RepoManager, StreamHandle, StreamKind};
 
 use super::{engine_err, enqueue_read, enqueue_remote_read, finish_op, get_handle};
 
@@ -47,11 +49,18 @@ pub async fn repo_blame(
         .await;
     }
     let engine = handle.engine();
-    let repo = handle.repo()?;
-    finish_op(enqueue_read(&handle, &repo, "blame", move |_ctx, repo| {
-        engine.blame(repo, &path, &blame)
-    }))
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Fresh read-only handle off the single read-lane worker so heavy
+        // blame walks never head-of-line block status/diff reads or hold
+        // `handle.repo.lock()`.
+        let repo = git2::Repository::open(&git_dir)
+            .map_err(EngineError::from)
+            .map_err(engine_err)?;
+        engine.blame(&repo, &path, &blame).map_err(engine_err)
+    })
     .await
+    .map_err(|e| format!("repo_blame task failed: {e}"))?
 }
 
 /// One-shot diff for small/medium changes; large diffs use
@@ -137,48 +146,74 @@ pub async fn repo_diff_stream(
         return Ok(());
     }
     let engine = handle.engine();
-    let repo = handle.repo()?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let repo = repo.lock();
-        // Page while patches build: the first page ships after
-        // DIFF_PAGE_SIZE files instead of after the whole diff (every
-        // hunk, every line) is materialized; a client that leaves mid-
-        // stream also stops paying for the rest.
-        let mut page: Vec<FileDiff> = Vec::with_capacity(DIFF_PAGE_SIZE);
-        let mut cancelled = false;
-        engine
-            .diff_stream(
-                &repo,
-                &old,
-                &new,
-                paths.as_deref(),
-                ignore_ws,
-                &mut |file| {
-                    // Per-page cancel check (same rule as the log walk): a
-                    // superseded/closed stream stops building patches.
-                    if token.is_cancelled() || handle.is_closed() {
-                        cancelled = true;
-                        return false;
-                    }
-                    page.push(file);
-                    if page.len() < DIFF_PAGE_SIZE {
-                        return true;
-                    }
-                    // Full page: ship it; a failed send = client gone.
-                    on_page.send(std::mem::take(&mut page)).is_ok()
-                },
-            )
-            .map_err(engine_err)?;
-        if cancelled {
-            return Ok(());
-        }
-        if !page.is_empty() {
-            let _ = on_page.send(page);
-        }
-        Ok(())
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        stream_diff_local(
+            &handle,
+            &*engine,
+            &git_dir,
+            &old,
+            &new,
+            paths.as_deref(),
+            ignore_ws,
+            on_page,
+            &token,
+        )
     })
     .await
     .map_err(|e| format!("diff task failed: {e}"))??;
+    Ok(())
+}
+
+/// Local diff-stream body on a dedicated read-only `git2::Repository` opened
+/// from `git_dir` so streaming large diffs never holds `handle.repo.lock()`
+/// across patch construction or `on_page.send(...)`.
+#[allow(clippy::too_many_arguments)]
+fn stream_diff_local(
+    handle: &Arc<RepoHandle>,
+    engine: &dyn GitEngine,
+    git_dir: &Path,
+    old: &DiffSide,
+    new: &DiffSide,
+    paths: Option<&[String]>,
+    ignore_ws: bool,
+    on_page: Channel<Vec<FileDiff>>,
+    token: &Arc<StreamHandle>,
+) -> Result<(), String> {
+    if token.is_cancelled() || handle.is_closed() {
+        return Ok(());
+    }
+    let repo = git2::Repository::open(git_dir)
+        .map_err(EngineError::from)
+        .map_err(engine_err)?;
+    // Page while patches build: the first page ships after DIFF_PAGE_SIZE
+    // files instead of after the whole diff (every hunk, every line) is
+    // materialized; a client that leaves mid-stream also stops paying for the
+    // rest.
+    let mut page: Vec<FileDiff> = Vec::with_capacity(DIFF_PAGE_SIZE);
+    let mut cancelled = false;
+    engine
+        .diff_stream(&repo, old, new, paths, ignore_ws, &mut |file| {
+            // Per-page cancel check (same rule as the log walk): a
+            // superseded/closed stream stops building patches.
+            if token.is_cancelled() || handle.is_closed() {
+                cancelled = true;
+                return false;
+            }
+            page.push(file);
+            if page.len() < DIFF_PAGE_SIZE {
+                return true;
+            }
+            // Full page: ship it; a failed send = client gone.
+            on_page.send(std::mem::take(&mut page)).is_ok()
+        })
+        .map_err(engine_err)?;
+    if cancelled {
+        return Ok(());
+    }
+    if !page.is_empty() {
+        let _ = on_page.send(page);
+    }
     Ok(())
 }
 
@@ -369,5 +404,101 @@ mod tests {
         let pages = chunk_vec(vec![1u8; 50], 50);
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].len(), 50);
+    }
+
+    #[test]
+    fn stream_diff_local_runs_without_holding_shared_repo_lock_and_respects_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-diff-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        {
+            let sig = git2::Signature::now("t", "t@example.test").unwrap();
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        drop(repo);
+
+        let manager = RepoManager::new();
+        let info = manager.open_unwatched(&dir).unwrap();
+        let handle = manager.get(&info.repo_id).unwrap();
+        let engine = handle.engine();
+        let shared = handle.repo().expect("local repo");
+
+        // Hold the shared repo mutex across the entire diff stream — opening a
+        // dedicated read-only Repository must never block on it.
+        let _held = shared.lock();
+        let pages: Arc<parking_lot::Mutex<Vec<Vec<FileDiff>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = pages.clone();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let page: Vec<FileDiff> = serde_json::from_str(&json).unwrap();
+                sink.lock().push(page);
+            }
+            Ok(())
+        });
+        let token = handle.begin_stream(StreamKind::Diff, None);
+        stream_diff_local(
+            &handle,
+            &*engine,
+            &handle.git_dir,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            false,
+            channel,
+            &token,
+        )
+        .expect("diff stream succeeds while shared repo lock is held");
+        let received = pages.lock();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].len(), 1);
+        assert_eq!(received[0][0].path, "a.txt");
+        drop(received);
+
+        // Cancelled token stops immediately without emitting pages.
+        let pages2: Arc<parking_lot::Mutex<Vec<Vec<FileDiff>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink2 = pages2.clone();
+        let channel2 = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let page: Vec<FileDiff> = serde_json::from_str(&json).unwrap();
+                sink2.lock().push(page);
+            }
+            Ok(())
+        });
+        let cancelled_token = handle.begin_stream(StreamKind::Diff, None);
+        cancelled_token.cancel();
+        stream_diff_local(
+            &handle,
+            &*engine,
+            &handle.git_dir,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            false,
+            channel2,
+            &cancelled_token,
+        )
+        .expect("cancelled stream exits cleanly");
+        assert!(pages2.lock().is_empty());
+
+        drop(_held);
+        manager.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

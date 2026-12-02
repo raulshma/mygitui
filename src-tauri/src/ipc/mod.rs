@@ -130,6 +130,30 @@ where
     rx
 }
 
+/// Enqueue a CLI or fresh-handle mutation on the repo's serial queue: same
+/// FIFO mutation lane, `op-progress` events, structured `engine_err` envelope,
+/// and post-op generation bump as [`enqueue_mutation`], WITHOUT locking the
+/// shared `git2::Repository` mutex. Used for long-running CLI subprocesses and
+/// network/exec mutations that open their own handle so concurrent reads stay
+/// unblocked.
+pub(crate) fn enqueue_cli_mutation<T, F>(
+    handle: &RepoHandle,
+    kind: &'static str,
+    f: F,
+) -> oneshot::Receiver<Result<T, String>>
+where
+    T: Send + 'static,
+    F: FnOnce(OpCtx) -> Result<T, EngineError> + Send + 'static,
+{
+    let generation = handle.generation_shared();
+    let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
+        let result = f(ctx);
+        generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        result.map_err(engine_err)
+    });
+    rx
+}
+
 /// Forward checkout/reset workdir progress ([`CheckoutProgress`], libgit2's
 /// per-path callback) onto the op's throttled `op-progress` surface: the
 /// phase is the message, completed/total the percentage. Throttling lives
@@ -169,8 +193,15 @@ where
     rx
 }
 
-/// Remote twin of [`enqueue_read`]: runs a remote-engine read on the repo's
-/// read lane (silent: no progress events) without the git2 lock.
+/// Remote twin of [`enqueue_read`]: runs a remote-engine read (silent: no
+/// progress events) without the git2 lock. Dispatched through the device's
+/// permit pool rather than the single read worker — a remote read's cost is
+/// its SSH round trip, so opening a repo's ~10 parallel reads overlap (up to
+/// [`crate::remote::transport::DeviceSession::READ_PERMITS`] at a time per
+/// device) instead of queueing one behind the other. Mutations keep the
+/// strictly serial lane; the remote read commands run with
+/// `--no-optional-locks`, so overlapping reads never contend on
+/// `.git/index.lock`.
 pub(crate) fn enqueue_remote_read<T, F>(
     handle: &RepoHandle,
     remote: &Arc<crate::repo::RemoteHandle>,
@@ -187,9 +218,12 @@ where
         + 'static,
 {
     let remote = Arc::clone(remote);
-    let (_op_id, rx) = handle
-        .ops()
-        .enqueue_read_lane(kind, move |_ctx| f(&remote.git(), &remote.workspace()));
+    let (_op_id, rx) =
+        handle
+            .ops()
+            .enqueue_read_pool(kind, remote.git().session.read_permits(), move |_ctx| {
+                f(&remote.git(), &remote.workspace())
+            });
     rx
 }
 
@@ -378,6 +412,76 @@ mod m2_tests {
             before + 1,
             "generation bumps after the mutation op, whatever the engine result"
         );
+        manager.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `enqueue_cli_mutation` runs on the serial mutation lane, emits
+    /// `op-progress`, formats errors via `engine_err`, and bumps `generation`
+    /// WITHOUT acquiring `handle.repo.lock()` (so reads remain unblocked).
+    #[test]
+    fn enqueue_cli_mutation_runs_without_locking_repo_and_bumps_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-ipc-cli-mut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git2::Repository::init(&dir).unwrap();
+
+        let manager = RepoManager::new();
+        let info = manager.open_unwatched(&dir).unwrap();
+        let handle = manager.get(&info.repo_id).unwrap();
+        let sink = crate::ops::test_sink::CollectorSink::shared();
+        handle.ops().set_sink(sink.clone());
+
+        let before = handle.generation();
+        let repo = handle.repo().expect("local repo");
+        // Hold the shared repo mutex across the entire CLI mutation — if
+        // `enqueue_cli_mutation` touched `repo.lock()` this would deadlock.
+        let _held = repo.lock();
+        let ok = enqueue_cli_mutation(&handle, "maintenance", move |ctx| {
+            ctx.emit_progress("running gc", None);
+            Ok::<&'static str, EngineError>("ok")
+        })
+        .blocking_recv()
+        .expect("queue alive")
+        .expect("cli mutation succeeds while repo lock is held");
+        assert_eq!(ok, "ok");
+        assert_eq!(handle.generation(), before + 1);
+
+        let err = enqueue_cli_mutation(&handle, "maintenance", move |_ctx| {
+            Err::<(), EngineError>(EngineError::cli("gc failed".to_string()))
+        })
+        .blocking_recv()
+        .expect("queue alive")
+        .unwrap_err();
+        assert!(
+            err.contains("mygitui_error") && err.contains("gc failed"),
+            "errors cross the boundary as structured envelopes: {err}"
+        );
+        assert_eq!(
+            handle.generation(),
+            before + 2,
+            "generation bumps on error too"
+        );
+        drop(_held);
+
+        let events = sink.snapshot();
+        assert!(
+            events.iter().any(|e| !e.done && e.message == "running gc"),
+            "progress emitted: {events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.done).count(),
+            2,
+            "done emitted for both ops: {events:?}"
+        );
+
         manager.close(&info.repo_id);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -148,14 +148,20 @@ export function isModifierName(key: string): boolean {
   return key in MODIFIER_ALIASES;
 }
 
+/** Builds a canonical combo string directly without intermediate allocations. */
+function buildComboString(
+  ctrl: boolean,
+  alt: boolean,
+  shift: boolean,
+  key: string,
+): string {
+  if (!ctrl && !alt && !shift) return key;
+  return `${ctrl ? "ctrl+" : ""}${alt ? "alt+" : ""}${shift ? "shift+" : ""}${key}`;
+}
+
 /** Serializes parts back to the canonical `ctrl+alt+shift+key` form. */
 export function comboToString(parts: ComboParts): string {
-  const tokens: string[] = [];
-  if (parts.ctrl) tokens.push("ctrl");
-  if (parts.alt) tokens.push("alt");
-  if (parts.shift) tokens.push("shift");
-  tokens.push(parts.key);
-  return tokens.join("+");
+  return buildComboString(parts.ctrl, parts.alt, parts.shift, parts.key);
 }
 
 /**
@@ -284,12 +290,12 @@ export function comboFromEvent(
   if (platform !== "mac" && event.metaKey) return null;
   const key = normalizeKey(event.key);
   if (key === "" || isModifierName(key)) return null;
-  return comboToString({
-    ctrl: eventCtrl(event, platform),
-    alt: event.altKey,
-    shift: event.shiftKey,
+  return buildComboString(
+    eventCtrl(event, platform),
+    event.altKey,
+    event.shiftKey,
     key,
-  });
+  );
 }
 
 /**
@@ -402,20 +408,55 @@ export function effectiveBindings(overrides: Record<string, string>): Record<str
 // Module singleton (live bindings + listener)
 // ---------------------------------------------------------------------------
 
-let overrides: Record<string, string> = loadOverrides();/** User overrides currently in memory (what `setBinding` et al. mutate). */
+let overrides: Record<string, string> = loadOverrides();
+/** Cached merged bindings (defaults + overrides); invalidated on mutation. */
+let cachedEffective: Record<string, string> | null = null;
+/** Reverse lookup combo → commandId (first-entry precedence); invalidated on mutation. */
+let comboToCommand: Map<string, string> | null = null;
+/** Cached detected platform (avoiding UA regex per hint / keydown). */
+let detectedPlatform: Platform | null = null;
+
+function invalidateBindingCache(): void {
+  cachedEffective = null;
+  comboToCommand = null;
+}
+
+function ensureEffective(): Record<string, string> {
+  if (cachedEffective === null) {
+    cachedEffective = effectiveBindings(overrides);
+  }
+  return cachedEffective;
+}
+
+function ensureComboToCommand(): Map<string, string> {
+  if (comboToCommand === null) {
+    const bindings = ensureEffective();
+    const map = new Map<string, string>();
+    for (const [commandId, combo] of Object.entries(bindings)) {
+      // First-entry precedence matches matchEvent's Object.entries scan.
+      if (!map.has(combo)) map.set(combo, commandId);
+    }
+    comboToCommand = map;
+  }
+  return comboToCommand;
+}
+
+/** User overrides currently in memory (what `setBinding` et al. mutate). */
 export function getOverrides(): Record<string, string> {
   return { ...overrides };
 }
 
 /** Effective bindings right now (defaults + in-memory overrides). */
 export function currentBindings(): Record<string, string> {
-  return effectiveBindings(overrides);
+  return { ...ensureEffective() };
 }
 
 /** The effective combo for `commandId`, or `null` when unbound. */
 export function getBinding(commandId: string): string | null {
-  const bindings = currentBindings();
-  return commandId in bindings ? bindings[commandId]! : null;
+  const bindings = ensureEffective();
+  return Object.prototype.hasOwnProperty.call(bindings, commandId)
+    ? bindings[commandId]!
+    : null;
 }
 
 /**
@@ -427,10 +468,15 @@ export function setBinding(commandId: string, combo: string): string | null {
   if (canonical === null) return null;
   // An override equal to the default is redundant — drop it instead.
   if (DEFAULT_BINDINGS[commandId] === canonical) {
-    delete overrides[commandId];
+    if (commandId in overrides) {
+      const next = { ...overrides };
+      delete next[commandId];
+      overrides = next;
+    }
   } else {
     overrides = { ...overrides, [commandId]: canonical };
   }
+  invalidateBindingCache();
   saveOverrides(overrides);
   return canonical;
 }
@@ -441,23 +487,27 @@ export function clearBinding(commandId: string): void {
   const next = { ...overrides };
   delete next[commandId];
   overrides = next;
+  invalidateBindingCache();
   saveOverrides(overrides);
 }
 
 /** Clears every override (all commands back to defaults). */
 export function resetBindings(): void {
   overrides = {};
+  invalidateBindingCache();
   saveOverrides(overrides);
 }
 
-/** Detects the matcher platform from the user agent (mac → "mac"). */
+/** Detects the matcher platform from the user agent (mac → "mac"), cached. */
 export function detectPlatform(): Platform {
+  if (detectedPlatform !== null) return detectedPlatform;
   try {
     const ua = globalThis.navigator?.userAgent ?? "";
-    return /mac|iphone|ipad|ipod/i.test(ua) ? "mac" : "pc";
+    detectedPlatform = /mac|iphone|ipad|ipod/i.test(ua) ? "mac" : "pc";
   } catch {
-    return "pc";
+    detectedPlatform = "pc";
   }
+  return detectedPlatform;
 }
 
 /** True when the focus sits in an editable field (see module doc). */
@@ -520,11 +570,17 @@ export function startKeybinds(onAction: (commandId: string) => void): () => void
       captureSink(event);
       return;
     }
-    const combo = comboFromEvent(event, platform);
-    if (combo === null) return;
+    if (platform !== "mac" && event.metaKey) return;
+    const ctrl = eventCtrl(event, platform);
+    const alt = event.altKey;
     const editable = isEditableTarget(event.target);
-    if (editable && !hasCtrlOrAlt(combo)) return;
-    const commandId = matchEvent(event, currentBindings(), platform);
+    // Editable-target rule: skip plain / shift-only typing before normalizing
+    // the key or allocating a combo string.
+    if (editable && !ctrl && !alt) return;
+    const key = normalizeKey(event.key);
+    if (key === "" || isModifierName(key)) return;
+    const combo = buildComboString(ctrl, alt, event.shiftKey, key);
+    const commandId = ensureComboToCommand().get(combo) ?? null;
     if (commandId === null) return;
     // An exempt command never hijacks an editable target (see the doc on
     // EDITABLE_EXEMPT_IDS): match first (so overrides still register), then
@@ -544,11 +600,14 @@ export function startKeybinds(onAction: (commandId: string) => void): () => void
 
 /**
  * Test helper: points the singleton at `storage` (`null` = in-memory only),
- * drops in-memory overrides and any installed listener.
+ * drops in-memory overrides, invalidates cached lookup tables/platform and
+ * detaches any installed listener.
  */
 export function __resetKeybindsForTests(storage: StorageLike | null = null): void {
   cleanup?.();
   cleanup = null;
   storageRef = storage;
   overrides = {};
+  invalidateBindingCache();
+  detectedPlatform = null;
 }

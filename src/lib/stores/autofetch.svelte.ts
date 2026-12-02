@@ -29,8 +29,9 @@
  * scheduler and storage are injectable for tests.
  */
 
-import { branches, fetchRepo, remotes } from "$lib/ipc/client";
+import { fetchRepo } from "$lib/ipc/client";
 import type { BranchInfo, NetStats, RepoId } from "$lib/ipc/types";
+import { branchesFor, invalidateRefs, remotesFor } from "$lib/stores/refs.svelte";
 import { tabStore } from "$lib/stores/tabs.svelte";
 import { toast } from "$lib/toast";
 import { describeError } from "$lib/errors";
@@ -315,7 +316,8 @@ export class AutofetchStore {
   async reportUpstreamMoved(repoId: RepoId): Promise<void> {
     let list: BranchInfo[];
     try {
-      list = await branches(repoId);
+      invalidateRefs(repoId);
+      list = await branchesFor(repoId);
     } catch {
       return;
     }
@@ -337,7 +339,7 @@ export class AutofetchStore {
 
   async #defaultRemote(repoId: RepoId): Promise<string> {
     try {
-      const list = await remotes(repoId);
+      const list = await remotesFor(repoId);
       return list.find((r) => r.name === "origin")?.name ?? list[0]?.name ?? "origin";
     } catch {
       return "origin";

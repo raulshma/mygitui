@@ -137,8 +137,14 @@ pub async fn device_add(
 ) -> Result<DeviceInfo, String> {
     let id = profiles::new_device_id();
     let profile = profile_from_input(&input, id.clone());
-    store_secrets(&id, &input)?;
-    device_store(&app).upsert(profile.clone())?;
+    let store = device_store(&app);
+    let profile_for_save = profile.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store_secrets(&id, &input)?;
+        store.upsert(profile_for_save)
+    })
+    .await
+    .map_err(|e| format!("device add task failed: {e}"))??;
     Ok(device_info(&registry, profile))
 }
 
@@ -153,12 +159,17 @@ pub async fn device_update(
         .clone()
         .ok_or_else(|| "device id is required for updates".to_string())?;
     let store = device_store(&app);
-    if store.get(&id).is_none() {
-        return Err(format!("unknown device: {id}"));
-    }
     let profile = profile_from_input(&input, id.clone());
-    store_secrets(&id, &input)?;
-    store.upsert(profile.clone())?;
+    let profile_for_save = profile.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if store.get(&id).is_none() {
+            return Err(format!("unknown device: {id}"));
+        }
+        store_secrets(&id, &input)?;
+        store.upsert(profile_for_save)
+    })
+    .await
+    .map_err(|e| format!("device update task failed: {e}"))??;
     Ok(device_info(&registry, profile))
 }
 
@@ -174,8 +185,13 @@ pub async fn device_remove(
         super::prompts::cancel_for_device(&device_id);
         session.disconnect().await;
     }
-    device_store(&app).remove(&device_id)?;
-    delete_secrets(&device_id)?;
+    let store = device_store(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.remove(&device_id)?;
+        delete_secrets(&device_id)
+    })
+    .await
+    .map_err(|e| format!("device remove task failed: {e}"))??;
     Ok(())
 }
 
@@ -218,16 +234,20 @@ pub fn device_status(device_id: String, registry: State<'_, DeviceRegistry>) -> 
 /// Probe-only connect (Test connection button). Nothing is persisted.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn device_test(input: DeviceInput, app: tauri::AppHandle) -> Result<String, String> {
+    let is_ephemeral = input.id.is_none();
     let id = input.id.clone().unwrap_or_else(profiles::new_device_id);
     let profile = profile_from_input(&input, id);
     // Secrets for an unsaved device: use what the FE just typed (same
     // store rules as add/update; probe failures ignore write errors).
-    let _ = store_secrets(&profile.id, &input);
+    let secret_id = profile.id.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || store_secrets(&secret_id, &input)).await;
     let result = test_connect(&profile, &host_key_store(&app)).await;
-    if input.id.is_none() {
+    if is_ephemeral {
         // Probe-only device: the throwaway id's secrets must not linger in
         // the keyring — the real add stores them under its own id.
-        let _ = profiles::delete_secrets(&profile.id);
+        let cleanup_id = profile.id.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || profiles::delete_secrets(&cleanup_id))
+            .await;
     }
     result
 }
@@ -314,9 +334,11 @@ pub async fn device_browse_dir(
     // a runtime" and takes the app down (panic = "abort" in release).
     let mut listing = {
         let workspace = crate::remote::workspace::RemoteWorkspace::new(session, dir.clone());
-        tauri::async_runtime::spawn_blocking(move || workspace.list_dir("", false))
-            .await
-            .map_err(|e| format!("device browse failed: {e}"))??
+        tauri::async_runtime::spawn_blocking(move || {
+            workspace.list_dir_with_gitlinks("", false, false)
+        })
+        .await
+        .map_err(|e| format!("device browse failed: {e}"))??
     };
     // Paths in a device browse are ABSOLUTE (unlike repo browsing).
     for entry in listing.entries.iter_mut() {
@@ -330,17 +352,9 @@ pub async fn device_browse_dir(
     Ok(listing)
 }
 
-/// Resolve the device's home directory (`printf '%s' "$HOME"` — no
-/// interpolation into the command, so nothing to quote).
+/// Resolve the device's home directory (cached per [`DeviceSession`]).
 async fn remote_home(session: &super::transport::DeviceSession) -> Result<String, String> {
-    let out = session
-        .exec(
-            "printf '%s' \"$HOME\"",
-            super::transport::DEFAULT_EXEC_TIMEOUT,
-        )
-        .await?;
-    let home = out.stdout_str().trim().to_string();
-    Ok(home)
+    session.home_dir().await
 }
 
 async fn resolve_browse_path(
@@ -392,31 +406,49 @@ pub async fn device_scan_repos(
         }
     };
     let cmd = format!(
-        "find {} -xdev -maxdepth 4 -type d -name .git \
-         -not -path '*/node_modules/*' -not -path '*/target/*' \
-         -not -path '*/dist/*' -not -path '*/build/*' -not -path '*/.cache/*' \
-         2>/dev/null | head -200 | while IFS= read -r g; do dirname \"$g\"; done",
+        "find {} -xdev -maxdepth 4 \
+         \\( -name node_modules -o -name target -o -name dist -o -name build -o -name .cache \\) -prune \
+         -o -type d -name .git -print -prune 2>/dev/null | head -200",
         super::quoting::shell_quote(&base)
     );
     let out = session
         .exec(&cmd, super::transport::LONG_EXEC_TIMEOUT)
         .await?;
     let out = out.checked("scan")?;
-    Ok(out
-        .stdout_str()
-        .lines()
+    Ok(parse_scan_repo_candidates(&out.stdout_str()))
+}
+
+/// Strip trailing `/.git` from `find ... -name .git -print -prune` output
+/// in Rust instead of forking `dirname` per match on the device.
+fn parse_scan_repo_candidates(raw: &str) -> Vec<DeviceRepoCandidate> {
+    raw.lines()
         .filter_map(|line| {
-            let path = line.trim();
-            if path.is_empty() {
+            let trimmed = line.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
                 return None;
             }
-            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            let repo_path = if trimmed == "/.git" {
+                "/"
+            } else if let Some(parent) = trimmed.strip_suffix("/.git") {
+                if parent.is_empty() {
+                    "/"
+                } else {
+                    parent
+                }
+            } else {
+                trimmed
+            };
+            let name = repo_path
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(repo_path)
+                .to_string();
             Some(DeviceRepoCandidate {
-                path: path.to_string(),
+                path: repo_path.to_string(),
                 name,
             })
         })
-        .collect())
+        .collect()
 }
 
 // ---------- repo open ----------
@@ -453,4 +485,34 @@ pub async fn remote_repo_open(
     })
     .await
     .map_err(|e| format!("remote repo open failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_scan_repo_candidates_strips_dot_git() {
+        let raw = "\
+/home/user/proj/.git
+/home/user/nested/app/.git/
+/.git
+/home/user/bare-fallback
+
+";
+        let got = parse_scan_repo_candidates(raw);
+        let pairs: Vec<(&str, &str)> = got
+            .iter()
+            .map(|c| (c.path.as_str(), c.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("/home/user/proj", "proj"),
+                ("/home/user/nested/app", "app"),
+                ("/", "/"),
+                ("/home/user/bare-fallback", "bare-fallback"),
+            ]
+        );
+    }
 }

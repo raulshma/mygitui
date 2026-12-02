@@ -30,6 +30,7 @@
   import { copyText } from "$lib/clipboard";
   import CommitDetail from "./CommitDetail.svelte";
   import SplitPane from "$lib/components/layout/SplitPane.svelte";
+  import VirtualList from "$lib/components/layout/VirtualList.svelte";
   import { readSplitRatio, writeSplitRatio } from "$lib/layout/splitPrefs";
   import {
     aggregateRange,
@@ -53,32 +54,31 @@
     history.setFilter({ path });
     history.start(repoId);
   });
-  onDestroy(() => history.destroy());
 
-  let scrollTop = $state(0);
-  let viewportHeight = $state(600);
+  let loadMoreRaf = 0;
 
+  onDestroy(() => {
+    if (loadMoreRaf !== 0) {
+      cancelAnimationFrame(loadMoreRaf);
+      loadMoreRaf = 0;
+    }
+    history.destroy();
+  });
+
+  /** Infinite-scroll trigger coalesced per animation frame (VirtualList owns windowing). */
   function onScroll(event: Event): void {
     const el = event.currentTarget as HTMLElement;
-    scrollTop = el.scrollTop;
-    viewportHeight = el.clientHeight;
-    if (
-      el.scrollHeight - scrollTop - viewportHeight < 800 &&
-      history.hasMore
-    ) {
-      history.loadMore();
-    }
+    if (loadMoreRaf !== 0 || !history.hasMore) return;
+    loadMoreRaf = requestAnimationFrame(() => {
+      loadMoreRaf = 0;
+      if (
+        el.scrollHeight - el.scrollTop - el.clientHeight < 800 &&
+        history.hasMore
+      ) {
+        history.loadMore();
+      }
+    });
   }
-
-  const firstVisible = $derived(
-    Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN),
-  );
-  const visibleCount = $derived(
-    Math.min(
-      history.flat.commits.length,
-      Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2,
-    ),
-  );
 
   function copySha(sha: string): void {
     void copyText(sha, "commit sha");
@@ -227,83 +227,83 @@
   {/if}
 
   {#snippet listPane()}
-    <div
-      class="rows relative min-h-0 flex-1 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-      onscroll={onScroll}
-      role="listbox"
-      aria-label="Commits touching {path}"
-      tabindex="0"
+    <VirtualList
+      items={commits}
+      rowHeight={ROW_HEIGHT}
+      overscan={OVERSCAN}
+      scrollerClass="rows relative min-h-0 flex-1 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+      scrollerProps={{
+        role: "listbox",
+        "aria-label": `Commits touching ${path}`,
+        tabindex: 0,
+        onscroll: onScroll,
+      }}
     >
-      <div style:height="{commits.length * ROW_HEIGHT}px"></div>
-      <ul class="list absolute inset-x-0 m-0 list-none px-4 py-0" style:top="{firstVisible * ROW_HEIGHT}px">
-        {#each commits.slice(firstVisible, firstVisible + visibleCount) as commit, i (commit.sha)}
-          {@const idx = firstVisible + i}
-          <li
-            class="row flex cursor-pointer select-none items-center justify-between gap-4 border-b border-border py-0.5 {commit.sha ===
-            selectedSha
-              ? 'bg-primary/15 text-foreground'
-              : multiSet.has(idx)
-                ? 'bg-primary/5'
-                : 'hover:bg-muted/50'}"
-            class:selected={commit.sha === selectedSha}
-            class:multisel={commit.sha !== selectedSha && multiSet.has(idx)}
-            style:height="{ROW_HEIGHT}px"
-            role="option"
-            tabindex="-1"
-            aria-selected={commit.sha === selectedSha || multiSet.has(idx)}
-            onclick={(e) => onRowClick(commit, idx, e)}
-            onkeydown={(e) => onRowKeydown(commit, idx, e)}
-          >
-            <div class="main flex min-w-0 flex-col">
-              <!-- Log pages carry only the summary — the hover hint shows the
-                   same first line (the full body lives in the detail pane). -->
-              <Hint label={commit.summary}>
-                {#snippet child({ props })}
-                  <span class="summary overflow-hidden text-ellipsis whitespace-nowrap text-sm" {...props}
-                    >{commit.summary}</span
-                  >
-                {/snippet}
-              </Hint>
-              <span
-                class="meta text-xs {commit.sha === selectedSha ? 'text-inherit' : 'text-muted-foreground'}"
-                >{commit.author.name}<!-- Relative label stays compact; exact timestamp on hover. -->
-                · <Hint label={formatDateTime(commit.committer.time)}>
-                  {#snippet child({ props })}
-                    <span {...props} class="cursor-help tabular-nums">{formatRelativeTime(commit.committer.time)}</span>
-                  {/snippet}
-                </Hint></span
-              >
-            </div>
-            <div class="side flex shrink-0 items-center gap-1.5">
-              {#each commit.refs.slice(0, 2) as ref (ref)}
-                <Badge
-                  variant="outline"
-                  class="ref h-auto rounded-full px-1.5 py-px whitespace-nowrap text-ui-micro"
-                  style="background: hsl({hashHue(ref)} 45% 88%)"
-                  >{ref}</Badge
+      {#snippet row(commit, idx)}
+        <div
+          class="row flex h-full w-full cursor-pointer select-none items-center justify-between gap-4 border-b border-border px-4 py-0.5 {commit.sha ===
+          selectedSha
+            ? 'bg-primary/15 text-foreground'
+            : multiSet.has(idx)
+              ? 'bg-primary/5'
+              : 'hover:bg-muted/50'}"
+          class:selected={commit.sha === selectedSha}
+          class:multisel={commit.sha !== selectedSha && multiSet.has(idx)}
+          role="option"
+          tabindex="-1"
+          aria-selected={commit.sha === selectedSha || multiSet.has(idx)}
+          onclick={(e) => onRowClick(commit, idx, e)}
+          onkeydown={(e) => onRowKeydown(commit, idx, e)}
+        >
+          <div class="main flex min-w-0 flex-col">
+            <!-- Log pages carry only the summary — the hover hint shows the
+                 same first line (the full body lives in the detail pane). -->
+            <Hint label={commit.summary}>
+              {#snippet child({ props })}
+                <span class="summary overflow-hidden text-ellipsis whitespace-nowrap text-sm" {...props}
+                  >{commit.summary}</span
                 >
-              {/each}
-              <span
-                class="sha font-mono text-xs {commit.sha === selectedSha ? 'text-inherit' : 'text-muted-foreground'}"
-                >{commit.sha.slice(0, 8)}</span
-              >
-              <Button
-                class="shrink-0 rounded-lg px-2.5 py-1 text-xs font-normal"
+              {/snippet}
+            </Hint>
+            <span
+              class="meta text-xs {commit.sha === selectedSha ? 'text-inherit' : 'text-muted-foreground'}"
+              >{commit.author.name}<!-- Relative label stays compact; exact timestamp on hover. -->
+              · <Hint label={formatDateTime(commit.committer.time)}>
+                {#snippet child({ props })}
+                  <span {...props} class="cursor-help tabular-nums">{formatRelativeTime(commit.committer.time)}</span>
+                {/snippet}
+              </Hint></span
+            >
+          </div>
+          <div class="side flex shrink-0 items-center gap-1.5">
+            {#each commit.refs.slice(0, 2) as ref (ref)}
+              <Badge
                 variant="outline"
-                type="button"
-                aria-label="Copy sha {commit.sha.slice(0, 8)}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  copySha(commit.sha);
-                }}
+                class="ref h-auto rounded-full px-1.5 py-px whitespace-nowrap text-ui-micro"
+                style="background: hsl({hashHue(ref)} 45% 88%)"
+                >{ref}</Badge
               >
-                Copy
-              </Button>
-            </div>
-          </li>
-        {/each}
-      </ul>
-    </div>
+            {/each}
+            <span
+              class="sha font-mono text-xs {commit.sha === selectedSha ? 'text-inherit' : 'text-muted-foreground'}"
+              >{commit.sha.slice(0, 8)}</span
+            >
+            <Button
+              class="shrink-0 rounded-lg px-2.5 py-1 text-xs font-normal"
+              variant="outline"
+              type="button"
+              aria-label="Copy sha {commit.sha.slice(0, 8)}"
+              onclick={(e) => {
+                e.stopPropagation();
+                copySha(commit.sha);
+              }}
+            >
+              Copy
+            </Button>
+          </div>
+        </div>
+      {/snippet}
+    </VirtualList>
   {/snippet}
 
   {#if detailOpen && (selectedInfo || compare)}

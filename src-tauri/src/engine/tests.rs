@@ -303,6 +303,58 @@ fn log_cached_pages_match_a_single_walk() {
 }
 
 #[test]
+fn log_limit_is_a_single_commit_lookup() {
+    let repo = open_fixture("basic");
+    let (all, _) = ENGINE
+        .log(&repo, &LogFilter::default(), 10, None)
+        .expect("full walk");
+
+    // A parent probe: `refs: [sha]` + `limit: 1` walks one commit and ends
+    // the stream (no cursor), whatever page size the caller asks for.
+    for commit in &all {
+        let filter = LogFilter {
+            refs: vec![commit.sha.clone()],
+            limit: Some(1),
+            ..Default::default()
+        };
+        let (page, next) = ENGINE
+            .log(&repo, &filter, 500, None)
+            .expect("capped lookup");
+        assert_eq!(page.len(), 1, "exactly the probed commit");
+        assert_eq!(page[0].sha, commit.sha);
+        assert_eq!(page[0].summary, commit.summary);
+        assert!(next.is_none(), "a capped stream emits no cursor");
+        // A resumed page can only be a stale continuation: nothing is left.
+        let (rest, next) = ENGINE
+            .log(&repo, &filter, 500, Some(&commit.sha))
+            .expect("stale resume");
+        assert!(rest.is_empty() && next.is_none());
+    }
+
+    // Filters still apply inside a capped lookup: the cap counts MATCHES.
+    let filter = LogFilter {
+        author: Some("nobody".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let (page, next) = ENGINE
+        .log(&repo, &filter, 500, None)
+        .expect("filtered capped lookup");
+    assert!(page.is_empty() && next.is_none());
+
+    // `None` / `0` mean uncapped: pagination is untouched.
+    for limit in [None, Some(0)] {
+        let filter = LogFilter {
+            limit,
+            ..Default::default()
+        };
+        let (page, next) = ENGINE.log(&repo, &filter, 2, None).expect("uncapped page");
+        assert_eq!(page.len(), 2);
+        assert!(next.is_some(), "uncapped streams keep paging");
+    }
+}
+
+#[test]
 fn log_filters_text_author_path_date() {
     let repo = open_fixture("basic");
 
@@ -2443,4 +2495,406 @@ fn scratch_blame_ignore_probe() {
         )
         .unwrap();
     println!("bounded line1 sha: {} (c1={c1})", bounded[0].sha);
+}
+
+// ===== perf: R7 / R6 / R10 / R16 / R9 =====
+// Fixtures and behavior checks for the diff fast path, the follow/path-filter
+// Merkle short-circuits, the cheapest-first log filter order and the ODB
+// header size checks. Explicit commit times keep the date-filter assertions
+// deterministic ("when the test ran" would coalesce commits into one second).
+
+/// Commit the index as-is with an explicit author/committer time (selective
+/// staging variant — see [`commit_all_at_time`]).
+fn commit_index_at_time(repo: &Repository, message: &str, when: i64) -> String {
+    let mut index = repo.index().expect("index");
+    let tree_oid = index.write_tree().expect("write tree");
+    index.write().expect("write index");
+    let tree = repo.find_tree(tree_oid).expect("tree");
+    let sig = git2::Signature::new("Time Test", "time@test.local", &git2::Time::new(when, 0))
+        .expect("signature");
+    let mut parents = Vec::new();
+    if let Ok(head) = repo.head() {
+        parents.push(head.peel_to_commit().expect("head commit"));
+    }
+    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+        .expect("commit")
+        .to_string()
+}
+
+/// Stage everything and commit at an explicit author/committer time.
+fn commit_all_at_time(repo: &Repository, message: &str, when: i64) -> String {
+    let mut index = repo.index().expect("index");
+    index
+        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+        .expect("add all");
+    index.write().expect("write index");
+    commit_index_at_time(repo, message, when)
+}
+
+fn shas_of(commits: &[super::types::CommitInfo]) -> Vec<&str> {
+    commits.iter().map(|c| c.sha.as_str()).collect()
+}
+
+fn assert_same_file_diff(a: &super::types::FileDiff, b: &super::types::FileDiff) {
+    assert_eq!(a.path, b.path);
+    assert_eq!(a.old_path, b.old_path);
+    assert_eq!(a.binary, b.binary);
+    assert_eq!(a.is_image, b.is_image);
+    assert_eq!(a.additions, b.additions);
+    assert_eq!(a.deletions, b.deletions);
+    assert_eq!(a.hunks.len(), b.hunks.len());
+    for (ha, hb) in a.hunks.iter().zip(b.hunks.iter()) {
+        assert_eq!(ha.old_start, hb.old_start);
+        assert_eq!(ha.new_start, hb.new_start);
+        assert_eq!(ha.lines.len(), hb.lines.len());
+        for (la, lb) in ha.lines.iter().zip(hb.lines.iter()) {
+            assert_eq!(
+                (la.origin, la.old_no, la.new_no),
+                (lb.origin, lb.old_no, lb.new_no)
+            );
+            assert_eq!(la.text, lb.text);
+        }
+    }
+}
+
+// ----- perf: R7 — pathspec-restricted diff fast path -----
+
+/// A single-file request returns exactly what the unfiltered diff would for
+/// that file (the restricted diff must be a superset `paths_allow` accepts).
+#[test]
+fn single_file_diff_matches_the_unfiltered_result() {
+    let temp = TempRepo::new("r7-single-file");
+    temp.write("f.txt", "one\ntwo\n");
+    temp.write("g.txt", "alpha\nbeta\n");
+    temp.add_all_and_commit("base");
+
+    temp.write("f.txt", "one\ntwo edited\n");
+    temp.write("g.txt", "alpha\nbeta edited\n");
+
+    let filtered = ENGINE
+        .diff(
+            &temp,
+            &DiffSide::Head,
+            &DiffSide::Worktree,
+            Some(&["f.txt".to_string()]),
+            false,
+        )
+        .expect("filtered diff");
+    assert_eq!(filtered.len(), 1, "only the requested file");
+    let all = ENGINE
+        .diff(&temp, &DiffSide::Head, &DiffSide::Worktree, None, false)
+        .expect("full diff");
+    assert_same_file_diff(&filtered[0], find_by_path(&all, "f.txt"));
+}
+
+/// A requested-but-unchanged file yields nothing (no whole-repo scan, no
+/// rename pass) while other files changed.
+#[test]
+fn unchanged_requested_file_returns_no_entries() {
+    let temp = TempRepo::new("r7-unchanged");
+    temp.write("touched.txt", "one\n");
+    temp.write("requested.txt", "untouched\n");
+    temp.add_all_and_commit("base");
+    temp.write("touched.txt", "one edited\n");
+
+    let files = ENGINE
+        .diff(
+            &temp,
+            &DiffSide::Head,
+            &DiffSide::Worktree,
+            Some(&["requested.txt".to_string()]),
+            false,
+        )
+        .expect("diff");
+    assert!(files.is_empty(), "unchanged file: {:?}", files);
+}
+
+/// Rename detection survives the fast path: asked for by the old name AND
+/// by the new name, the rename still carries its old_path.
+#[test]
+fn renamed_file_detected_by_old_and_new_name() {
+    let temp = TempRepo::new("r7-rename");
+    temp.write("a.txt", "one\ntwo\nthree\nfour\nfive\n");
+    temp.add_all_and_commit("add a");
+    let parent = temp.head_sha();
+
+    temp.write("b.txt", "one\ntwo\nthree\nfour\nfive\n");
+    std::fs::remove_file(temp.workdir().unwrap().join("a.txt")).expect("rm a");
+    temp.stage("b.txt");
+    temp.stage_removal("a.txt");
+    temp.commit_tree("rename a to b");
+    let head = temp.head_sha();
+
+    for queried in ["a.txt", "b.txt"] {
+        let files = ENGINE
+            .diff(
+                &temp,
+                &DiffSide::Commit(parent.clone()),
+                &DiffSide::Commit(head.clone()),
+                Some(&[queried.to_string()]),
+                false,
+            )
+            .expect("renamed diff");
+        assert_eq!(files.len(), 1, "queried by {queried}");
+        assert_eq!(files[0].path, "b.txt");
+        assert_eq!(files[0].old_path.as_deref(), Some("a.txt"));
+    }
+}
+
+/// Glob-like names match literally (no fnmatch): `[id].svelte` must not
+/// act as a character class over `i.svelte`.
+#[test]
+fn glob_like_file_names_match_literally() {
+    let temp = TempRepo::new("r7-glob-literal");
+    temp.write("[id].svelte", "one\n");
+    temp.write("i.svelte", "one\n");
+    temp.add_all_and_commit("base");
+
+    temp.write("[id].svelte", "one edited\n");
+    temp.write("i.svelte", "one edited\n");
+
+    let files = ENGINE
+        .diff(
+            &temp,
+            &DiffSide::Head,
+            &DiffSide::Worktree,
+            Some(&["[id].svelte".to_string()]),
+            false,
+        )
+        .expect("diff");
+    assert_eq!(files.len(), 1, "literal match only: {:?}", files);
+    assert_eq!(files[0].path, "[id].svelte");
+}
+
+// ----- perf: R6 — follow / path-filter Merkle short-circuit -----
+
+/// A rename commit rejected by a date filter must still shift the followed
+/// path to its historical name: follow runs ahead of the metadata filters,
+/// so the original (older, date-passing) commit is found.
+#[test]
+fn log_follow_tracks_renames_even_when_the_rename_commit_is_date_filtered() {
+    let temp = TempRepo::new("r6-follow-date");
+    temp.write(
+        "old.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+    );
+    let c1 = commit_all_at_time(&temp, "add old", 1000);
+
+    temp.write(
+        "new.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+    );
+    std::fs::remove_file(temp.workdir().unwrap().join("old.txt")).expect("rm old");
+    temp.stage("new.txt");
+    temp.stage_removal("old.txt");
+    let c2 = commit_index_at_time(&temp, "rename old to new", 2000);
+
+    temp.write(
+        "new.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+    );
+    temp.stage("new.txt");
+    let c3 = commit_index_at_time(&temp, "edit new", 3000);
+
+    // before_unix rejects the rename (2000) and the edit (3000) but passes
+    // the base commit (1000) — only reachable if the shift happened while
+    // filtering the rename commit.
+    let follow = LogFilter {
+        path: Some("new.txt".into()),
+        follow: true,
+        before_unix: Some(1500),
+        ..Default::default()
+    };
+    let (commits, _) = ENGINE.log(&temp, &follow, 10, None).expect("follow log");
+    assert_eq!(
+        shas_of(&commits),
+        [c1.as_str()],
+        "rename commit date-filtered, base commit still found"
+    );
+
+    // Without the date bound the whole renamed history shows up (this walks
+    // the short-circuit's rename fallback for the added/renamed-in case).
+    let follow_all = LogFilter {
+        path: Some("new.txt".into()),
+        follow: true,
+        ..Default::default()
+    };
+    let (commits, _) = ENGINE
+        .log(&temp, &follow_all, 10, None)
+        .expect("follow log");
+    assert_eq!(shas_of(&commits), [c3.as_str(), c2.as_str(), c1.as_str()]);
+}
+
+/// The plain path filter (no follow) keeps its semantics through the
+/// tree-lookup short-circuit: directory pathspecs match everything below,
+/// glob pathspecs keep the fnmatch behavior.
+#[test]
+fn log_plain_path_filter_keeps_directory_and_glob_semantics() {
+    let temp = TempRepo::new("r6-path-filter");
+    temp.write("dir/a.txt", "one\n");
+    temp.write("other.md", "x\n");
+    temp.add_all_and_commit("c1 touches dir");
+    let c1 = temp.head_sha();
+
+    temp.write("dir/a.txt", "one edited\n");
+    temp.write("dir/b.txt", "new\n");
+    temp.add_all_and_commit("c2 touches dir again");
+    let c2 = temp.head_sha();
+
+    temp.write("other.md", "x edited\n");
+    temp.add_all_and_commit("c3 touches other");
+    let _c3 = temp.head_sha();
+
+    // Directory pathspec (decided by the subtree OID comparison).
+    let (by_dir, _) = ENGINE
+        .log(
+            &temp,
+            &LogFilter {
+                paths: Some(vec!["dir".into()]),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .expect("dir filter");
+    assert_eq!(shas_of(&by_dir), [c2.as_str(), c1.as_str()], "dir/ only");
+
+    // Glob pathspec (falls back to the pathspec diff).
+    let (by_glob, _) = ENGINE
+        .log(
+            &temp,
+            &LogFilter {
+                paths: Some(vec!["*.txt".into()]),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .expect("glob filter");
+    assert_eq!(shas_of(&by_glob), [c2.as_str(), c1.as_str()], "*.txt only");
+
+    // A path the walk never touched yields nothing.
+    let (by_missing, _) = ENGINE
+        .log(
+            &temp,
+            &LogFilter {
+                paths: Some(vec!["nope.txt".into()]),
+                ..Default::default()
+            },
+            10,
+            None,
+        )
+        .expect("missing filter");
+    assert!(by_missing.is_empty());
+}
+
+// ----- perf: R10 — cheapest-first filters, unified pickaxe -----
+
+/// `-S` + `-G` stay intersected (git requires both), and stacking a date
+/// filter on top is conjunctive: the same result set as intersecting the
+/// standalone results.
+#[test]
+fn pickaxe_s_and_g_stay_intersected_under_date_filters() {
+    let temp = TempRepo::new("r10-sg-date");
+    temp.write("f.txt", "one\n");
+    temp.add_all_and_commit("c1 base");
+    temp.write("f.txt", "one\nalpha NEEDLE\n");
+    let c2 = commit_all_at_time(&temp, "c2 add alpha NEEDLE", 2000);
+    temp.write("g.txt", "NEEDLE only\n");
+    commit_all_at_time(&temp, "c3 other file", 3000);
+
+    let sg = LogFilter {
+        pickaxe: Some("NEEDLE".into()),
+        pickaxe_regex: Some("alpha".into()),
+        ..Default::default()
+    };
+    let (commits, _) = ENGINE.log(&temp, &sg, 10, None).expect("S+G");
+    assert_eq!(shas_of(&commits), [c2.as_str()], "c3's patch has no alpha");
+
+    // Date bound that keeps c2: unchanged result (conjunctive).
+    let sg_before = LogFilter {
+        before_unix: Some(2500),
+        ..sg.clone()
+    };
+    let (commits, _) = ENGINE.log(&temp, &sg_before, 10, None).expect("S+G before");
+    assert_eq!(shas_of(&commits), [c2.as_str()]);
+
+    // Date bound that rejects c2: empty (the metadata filter runs first).
+    let sg_after = LogFilter {
+        after_unix: Some(2500),
+        ..sg.clone()
+    };
+    let (commits, _) = ENGINE.log(&temp, &sg_after, 10, None).expect("S+G after");
+    assert!(commits.is_empty(), "c2 date-filtered, c3 fails -G");
+}
+
+// ----- perf: R16 — ODB header size checks -----
+
+/// The index-side blob read checks the ODB header size before materializing
+/// the blob (the Head side is covered by `blob_refuses_oversized_files`).
+#[test]
+fn blob_index_side_refuses_oversized_blob() {
+    let oversized = READ_FILE_MAX_BYTES + 1;
+    let temp = TempRepo::new("r16-index-cap");
+    temp.write("small.txt", "x\n");
+    temp.add_all_and_commit("base");
+    let big = temp.repo.workdir().unwrap().join("big.bin");
+    std::fs::write(&big, vec![b'x'; oversized as usize]).expect("write big file");
+    temp.stage("big.bin"); // staged but uncommitted → Index side
+
+    let err = ENGINE
+        .blob(&temp.repo, &DiffSide::Index, "big.bin")
+        .expect_err("oversized index blob must fail");
+    assert!(err.to_string().contains("read limit"), "{err}");
+}
+
+// ----- perf: R9 — refs served from the ref snapshot -----
+
+/// The cached ref snapshot must keep `refs()` results identical to a peel
+/// per reference: annotated tags peel to their commit, chained symbolic
+/// refs resolve to the final target.
+#[test]
+fn refs_resolves_annotated_and_symbolic_refs_like_a_peel() {
+    let temp = TempRepo::new("r9-refs");
+    temp.write("a.txt", "one\n");
+    temp.add_all_and_commit("c1");
+    let sha = temp.head_sha();
+    let branch = temp
+        .repo
+        .head()
+        .expect("head")
+        .shorthand()
+        .expect("branch name")
+        .to_string();
+
+    // Annotated tag on the tip.
+    let oid = git2::Oid::from_str(&sha).expect("oid");
+    let obj = temp.repo.find_object(oid, None).expect("object");
+    let tagger = git2::Signature::now("Tagger", "tag@test.local").expect("tagger");
+    temp.repo
+        .tag("v1", &obj, &tagger, "release", true)
+        .expect("annotated tag");
+
+    // Chained symbolic ref: origin/HEAD -> the branch.
+    temp.repo
+        .reference_symbolic(
+            "refs/remotes/origin/HEAD",
+            format!("refs/heads/{branch}").as_str(),
+            true,
+            "set origin/HEAD",
+        )
+        .expect("symbolic ref");
+
+    let refs = ENGINE.refs(&temp.repo).expect("refs");
+    let get = |name: &str| {
+        refs.iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("ref {name} missing from {refs:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(get(&branch), sha);
+    assert_eq!(get("v1"), sha, "annotated tag peels to the commit");
+    assert_eq!(get("origin/HEAD"), sha, "chained symbolic ref resolves");
 }

@@ -81,14 +81,18 @@ impl Libgit2Engine {
         max_days: u32,
         author: Option<&str>,
     ) -> EngineResult<Vec<DayCount>> {
-        let mut counts: HashMap<String, u32> = HashMap::new();
+        // Key by `i64` day number during the walk so we format each unique
+        // "YYYY-MM-DD" string once instead of once per commit.
+        let mut counts: HashMap<i64, u32> = HashMap::new();
         for_each_commit_in_window(repo, max_days, author, |commit| {
-            let day = local_day_string(commit);
-            *counts.entry(day).or_default() += 1;
+            *counts.entry(local_day_number(commit)).or_default() += 1;
         })?;
         let mut out: Vec<DayCount> = counts
             .into_iter()
-            .map(|(day, count)| DayCount { day, count })
+            .map(|(day, count)| DayCount {
+                day: day_string(day),
+                count,
+            })
             .collect();
         out.sort_by(|a, b| a.day.cmp(&b.day));
         Ok(out)
@@ -107,33 +111,65 @@ impl Libgit2Engine {
             first: i64,
             last: i64,
         }
-        let mut rollups: HashMap<(String, String), Rollup> = HashMap::new();
+        // Two-level map keyed by borrowed `&str` on lookup (`name -> email ->
+        // Rollup`) so repeat commits by an already-seen author perform zero
+        // String allocations.
+        let mut rollups: HashMap<String, HashMap<String, Rollup>> = HashMap::new();
         for_each_commit_in_window(repo, max_days, None, |commit| {
             let author = commit.author();
-            let key = (
-                author.name().unwrap_or_default().to_owned(),
-                author.email().unwrap_or_default().to_owned(),
-            );
+            let name = author.name().unwrap_or_default();
+            let email = author.email().unwrap_or_default();
             let day = local_day_number(commit);
-            let entry = rollups.entry(key).or_insert(Rollup {
-                count: 0,
-                first: day,
-                last: day,
-            });
-            entry.count += 1;
-            entry.first = entry.first.min(day);
-            entry.last = entry.last.max(day);
+            if let Some(by_email) = rollups.get_mut(name) {
+                if let Some(entry) = by_email.get_mut(email) {
+                    entry.count += 1;
+                    entry.first = entry.first.min(day);
+                    entry.last = entry.last.max(day);
+                    return;
+                }
+                by_email.insert(
+                    email.to_owned(),
+                    Rollup {
+                        count: 1,
+                        first: day,
+                        last: day,
+                    },
+                );
+                return;
+            }
+            let mut by_email = HashMap::new();
+            by_email.insert(
+                email.to_owned(),
+                Rollup {
+                    count: 1,
+                    first: day,
+                    last: day,
+                },
+            );
+            rollups.insert(name.to_owned(), by_email);
         })?;
-        let mut out: Vec<Contributor> = rollups
-            .into_iter()
-            .map(|((name, email), r)| Contributor {
-                name,
-                email,
-                count: r.count,
-                first_day: day_string(r.first),
-                last_day: day_string(r.last),
-            })
-            .collect();
+        let mut out: Vec<Contributor> = Vec::new();
+        for (name, by_email) in rollups {
+            let mut iter = by_email.into_iter();
+            if let Some((first_email, first_r)) = iter.next() {
+                for (email, r) in iter {
+                    out.push(Contributor {
+                        name: name.clone(),
+                        email,
+                        count: r.count,
+                        first_day: day_string(r.first),
+                        last_day: day_string(r.last),
+                    });
+                }
+                out.push(Contributor {
+                    name,
+                    email: first_email,
+                    count: first_r.count,
+                    first_day: day_string(first_r.first),
+                    last_day: day_string(first_r.last),
+                });
+            }
+        }
         out.sort_by(|a, b| {
             b.count
                 .cmp(&a.count)
@@ -217,11 +253,6 @@ fn local_day_number(commit: &git2::Commit<'_>) -> i64 {
     (time.seconds() + i64::from(time.offset_minutes()) * 60).div_euclid(DAY_SECS)
 }
 
-/// Committer local day as "YYYY-MM-DD".
-fn local_day_string(commit: &git2::Commit<'_>) -> String {
-    day_string(local_day_number(commit))
-}
-
 /// Formats days-since-epoch as a civil ISO date (Howard Hinnant's
 /// `civil_from_days`; no chrono dependency). `pub(crate)` so the stats
 /// tests derive expected buckets with the exact same math.
@@ -249,7 +280,7 @@ fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::day_string;
+    use super::{day_string, now_secs, Libgit2Engine, DAY_SECS};
 
     #[test]
     fn day_string_formats_iso_dates() {
@@ -261,5 +292,75 @@ mod tests {
         assert_eq!(day_string(19_723), "2024-01-01");
         assert_eq!(day_string(19_723 + 366), "2025-01-01");
         assert_eq!(day_string(-1), "1969-12-31");
+    }
+
+    #[test]
+    fn stats_group_by_day_and_two_level_author_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-stats-opt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+
+        let now = now_secs();
+        let today = now - 60;
+        let yesterday = now - DAY_SECS - 60;
+        let add = |name: &str, email: &str, ts: i64, msg: &str, parent: Option<git2::Oid>| {
+            let sig = git2::Signature::new(name, email, &git2::Time::new(ts, 0)).unwrap();
+            let parents: Vec<git2::Commit> = parent
+                .map(|o| repo.find_commit(o).unwrap())
+                .into_iter()
+                .collect();
+            let refs: Vec<&git2::Commit> = parents.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &refs)
+                .unwrap()
+        };
+
+        // Same name with two distinct emails must stay distinct entries, while
+        // repeated (name, email) commits aggregate count and first/last day.
+        let c1 = add("Alice", "alice@one.test", yesterday, "c1", None);
+        let c2 = add("Alice", "alice@one.test", today, "c2", Some(c1));
+        let c3 = add("Alice", "alice@two.test", today, "c3", Some(c2));
+        let _c4 = add("Bob", "bob@one.test", today, "c4", Some(c3));
+
+        let engine = Libgit2Engine::new();
+        let activity = engine.commit_activity_impl(&repo, 7, None).unwrap();
+        assert_eq!(activity.len(), 2);
+        assert_eq!(activity[0].day, day_string(yesterday.div_euclid(DAY_SECS)));
+        assert_eq!(activity[0].count, 1);
+        assert_eq!(activity[1].day, day_string(today.div_euclid(DAY_SECS)));
+        assert_eq!(activity[1].count, 3);
+
+        let contribs = engine.contributor_stats_impl(&repo, 7).unwrap();
+        assert_eq!(contribs.len(), 3);
+        // Count descending, tie-broken by name then email.
+        assert_eq!(contribs[0].name, "Alice");
+        assert_eq!(contribs[0].email, "alice@one.test");
+        assert_eq!(contribs[0].count, 2);
+        assert_eq!(
+            contribs[0].first_day,
+            day_string(yesterday.div_euclid(DAY_SECS))
+        );
+        assert_eq!(contribs[0].last_day, day_string(today.div_euclid(DAY_SECS)));
+
+        assert_eq!(contribs[1].name, "Alice");
+        assert_eq!(contribs[1].email, "alice@two.test");
+        assert_eq!(contribs[1].count, 1);
+
+        assert_eq!(contribs[2].name, "Bob");
+        assert_eq!(contribs[2].email, "bob@one.test");
+        assert_eq!(contribs[2].count, 1);
+
+        drop(tree);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

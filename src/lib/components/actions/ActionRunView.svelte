@@ -9,7 +9,7 @@
    * opening ({@link readStashedActionRun}) and live lines keep arriving over
    * the shared `action-output` subscription.
    */
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { toast } from "$lib/toast";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Badge } from "$lib/components/ui/badge/index.js";
@@ -17,6 +17,7 @@
   import { Hint } from "$lib/components/ui/tooltip/index.js";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
+  import VirtualList from "$lib/components/layout/VirtualList.svelte";
 
   const iconClose = $derived(appIcon("close")!);
   import {
@@ -29,7 +30,7 @@
     truncateLines,
     RUN_LINE_CAP,
   } from "./actionsModel";
-  import { actionLogSegments } from "./actionLog";
+  import { actionLogSegments, type ActionLogSegment } from "./actionLog";
   import { readStashedActionRun } from "./runPopout";
   import { ai } from "$lib/ai/ai.svelte";
   import type { AiRunOptions } from "$lib/ai/ai.svelte";
@@ -76,41 +77,139 @@
   const run = $derived(actionsStore.runFor(runId));
 
   /** Display lines (truncation notice included when the cap dropped lines). */
-  const shown = $derived.by(() => {
-    if (!run) return [];
-    const kept = truncateLines(run.lines, RUN_LINE_CAP);
-    return outputDisplayLines(
-      kept.lines,
-      run.dropped + kept.dropped,
-      RUN_LINE_CAP,
-    );
+  const display = $derived.by(() => {
+    if (!run) return { lines: [] as string[], dropped: 0 };
+    const kept =
+      run.lines.length <= RUN_LINE_CAP
+        ? { lines: run.lines, dropped: 0 }
+        : truncateLines(run.lines, RUN_LINE_CAP);
+    const totalDropped = run.dropped + kept.dropped;
+    return {
+      lines:
+        totalDropped > 0
+          ? outputDisplayLines(kept.lines, totalDropped, RUN_LINE_CAP)
+          : kept.lines,
+      dropped: totalDropped,
+    };
   });
+  const shown = $derived(display.lines);
+  const totalDropped = $derived(display.dropped);
 
   const live = $derived(run !== null && !run.done);
 
+  /** Fixed row height (px) matching `text-[0.74rem] leading-[18px]` in `.log-body`. */
+  const LOG_ROW_HEIGHT = 18;
+  const LOG_OVERSCAN = 16;
+
+  /** The VirtualList instance surface driven for auto-follow scrolling. */
+  interface VirtualListApi {
+    scrollToIndex(index: number, align?: "nearest" | "center"): void;
+    viewportSize(): number;
+    viewportScrollTop(): number;
+    element(): HTMLDivElement | null;
+  }
+
   /** Auto-scroll to the tail while the user stays at the bottom. */
   let follow = $state(true);
-  let logEl: HTMLDivElement | undefined = $state();
+  let logList = $state<VirtualListApi | undefined>(undefined);
+  let scrollRaf: number | null = null;
+  /** Clamped scrollTop written by the last programmatic rAF scroll (null = none). */
+  let lastProgrammaticScrollTop: number | null = null;
+  let writingScroll = false;
+
+  function cancelScrollRaf(): void {
+    if (scrollRaf !== null) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = null;
+    }
+  }
 
   function scrollToBottom(): void {
-    requestAnimationFrame(() => {
-      if (logEl) logEl.scrollTop = logEl.scrollHeight;
+    if (scrollRaf !== null) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      const list = logList;
+      if (!list) return;
+      const el = list.element();
+      if (!el) {
+        if (shown.length > 0) list.scrollToIndex(shown.length - 1, "nearest");
+        return;
+      }
+      writingScroll = true;
+      try {
+        if (shown.length > 0) {
+          list.scrollToIndex(shown.length - 1, "nearest");
+        }
+        el.scrollTop = el.scrollHeight;
+        lastProgrammaticScrollTop = el.scrollTop;
+      } finally {
+        writingScroll = false;
+      }
     });
+  }
+
+  onDestroy(cancelScrollRaf);
+
+  /**
+   * Non-reactive segment cache keyed by monotonic line identity
+   * (`totalDropped + (index - 1)` when truncated, `index` otherwise; `-1` for
+   * the truncation notice row). Once a run reaches `RUN_LINE_CAP` and older
+   * lines drop off the front, visible lines retain their monotonic key and
+   * never re-run `actionLogSegments`.
+   */
+  const SEGMENT_CACHE_MAX = 512;
+  const segmentCache = new Map<
+    number,
+    { line: string; segments: ActionLogSegment[] }
+  >();
+  let segmentCacheRunId = "";
+
+  function segmentsForLine(key: number, line: string): ActionLogSegment[] {
+    if (segmentCacheRunId !== runId) {
+      segmentCache.clear();
+      segmentCacheRunId = runId;
+    }
+    const cached = segmentCache.get(key);
+    if (cached && cached.line === line) return cached.segments;
+    const segments = actionLogSegments(line);
+    if (segmentCache.size >= SEGMENT_CACHE_MAX) {
+      // Evict the oldest half (Map keeps insertion order) for O(1) amortized cap.
+      let drop = SEGMENT_CACHE_MAX >> 1;
+      for (const oldKey of segmentCache.keys()) {
+        segmentCache.delete(oldKey);
+        if (--drop <= 0) break;
+      }
+    }
+    segmentCache.set(key, { line, segments });
+    return segments;
   }
 
   $effect(() => {
     const current = run;
     if (!current) return;
     void current.lines.length;
+    void current.dropped;
     void current.done;
     if (follow) scrollToBottom();
   });
 
   function onScroll(): void {
-    if (!logEl) return;
-    const distance =
-      logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight;
+    if (writingScroll) return;
+    const el = logList?.element();
+    if (!el) return;
+    if (
+      follow &&
+      lastProgrammaticScrollTop !== null &&
+      (el.scrollTop === lastProgrammaticScrollTop ||
+        (scrollRaf !== null && el.scrollTop >= lastProgrammaticScrollTop))
+    ) {
+      lastProgrammaticScrollTop = null;
+      return;
+    }
+    lastProgrammaticScrollTop = null;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     follow = distance < 24;
+    if (!follow) cancelScrollRaf();
   }
 
   // Re-enable follow via the Follow toggle (bits-ui flips `follow` through
@@ -398,45 +497,28 @@
         {/if}
       </div>
 
-      <div
-        class="log-body min-h-0 min-w-0 flex-1 overflow-auto bg-background px-[0.65rem] py-2 font-mono text-[0.74rem] leading-[1.5] text-foreground select-text"
-        bind:this={logEl}
-        onscroll={onScroll}
-        role="log"
-        aria-live="polite"
-        aria-label={`Output of ${run.name}`}
-      >
-        {#if shown.length === 0}
-          <p class="log-empty m-0 font-[inherit] text-muted-foreground">
-            {live ? "Waiting for output…" : "This run produced no output."}
-          </p>
-        {:else}
-          {#each shown as line, i (i)}
-            {@const segments = actionLogSegments(line)}
-            <div class="log-line w-max min-h-[1.1em] min-w-full whitespace-pre {i === 0 && run.dropped > 0 ? 'notice italic text-muted-foreground' : ''}" class:notice={i === 0 && run.dropped > 0}>
-              {#each segments as segment, segmentIndex (segmentIndex)}
-                <span
-                  style:color={segment.color}
-                  style:background-color={segment.background}
-                  style:font-weight={segment.bold ? "700" : undefined}
-                  style:opacity={segment.dim ? "0.7" : undefined}
-                  style:font-style={segment.italic ? "italic" : undefined}
-                  style:text-decoration-line={segment.underline && segment.strike
-                    ? "underline line-through"
-                    : segment.underline
-                      ? "underline"
-                      : segment.strike
-                        ? "line-through"
-                        : undefined}
-                >{segment.text}</span>
-              {/each}
-            </div>
-          {/each}
-          {#if live}
-            <div class="log-line log-live w-max min-h-[1.1em] min-w-full whitespace-pre animate-[blink_1s_step-end_infinite] text-primary-ink" aria-hidden="true">▊</div>
-          {/if}
-        {/if}
-      </div>
+      <VirtualList
+        bind:this={logList}
+        items={shown}
+        rowHeight={LOG_ROW_HEIGHT}
+        overscan={LOG_OVERSCAN}
+        itemKey={(_, index) =>
+          index === 0 && totalDropped > 0
+            ? -1
+            : totalDropped > 0
+              ? totalDropped + index - 1
+              : index}
+        scrollerClass="log-body min-h-0 min-w-0 flex-1 overflow-auto bg-background px-[0.65rem] py-2 font-mono text-[0.74rem] leading-[18px] text-foreground select-text"
+        scrollerProps={{
+          onscroll: onScroll,
+          role: "log",
+          "aria-live": "polite",
+          "aria-label": `Output of ${run.name}`,
+        }}
+        {row}
+        {empty}
+        {footer}
+      />
     </section>
   {:else}
     <div class="run-state flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-8 text-center" role="status">
@@ -451,4 +533,44 @@
     </div>
   {/if}
 </div>
+
+{#snippet row(line: string, index: number)}
+  {@const isNotice = index === 0 && totalDropped > 0}
+  {@const lineKey = isNotice ? -1 : totalDropped > 0 ? totalDropped + index - 1 : index}
+  {@const segments = segmentsForLine(lineKey, line)}
+  <div
+    class="log-line w-max min-h-[1.1em] min-w-full whitespace-pre {isNotice ? 'italic text-muted-foreground' : ''}"
+    class:notice={isNotice}
+    data-line-key={lineKey}
+  >
+    {#each segments as segment, segmentIndex (segmentIndex)}
+      <span
+        style:color={segment.color}
+        style:background-color={segment.background}
+        style:font-weight={segment.bold ? "700" : undefined}
+        style:opacity={segment.dim ? "0.7" : undefined}
+        style:font-style={segment.italic ? "italic" : undefined}
+        style:text-decoration-line={segment.underline && segment.strike
+          ? "underline line-through"
+          : segment.underline
+            ? "underline"
+            : segment.strike
+              ? "line-through"
+              : undefined}
+      >{segment.text}</span>
+    {/each}
+  </div>
+{/snippet}
+
+{#snippet empty()}
+  <p class="log-empty m-0 font-[inherit] text-muted-foreground">
+    {live ? "Waiting for output…" : "This run produced no output."}
+  </p>
+{/snippet}
+
+{#snippet footer()}
+  {#if live && shown.length > 0}
+    <div class="log-line log-live w-max min-h-[1.1em] min-w-full whitespace-pre animate-[blink_1s_step-end_infinite] text-primary-ink" aria-hidden="true">▊</div>
+  {/if}
+{/snippet}
 

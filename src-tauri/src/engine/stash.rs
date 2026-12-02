@@ -101,9 +101,8 @@ fn stash_oid_at(repo: &Repository, index: u32) -> EngineResult<git2::Oid> {
         )));
     }
     let reflog = repo.reflog(STASH_REF)?;
-    // Reflog iteration is newest-first (index 0 = stash@{0}).
-    let newest_first: Vec<_> = reflog.iter().collect();
-    newest_first
+    // Reflog indexing is newest-first (index 0 = stash@{0}).
+    reflog
         .get(index as usize)
         .map(|entry| entry.id_new())
         .ok_or_else(|| EngineError::Invalid(format!("no stash entry at index {index}")))
@@ -126,72 +125,82 @@ fn nothing_to_stash(e: git2::Error) -> EngineError {
 /// the index and the workdir (nothing at HEAD to restore); untracked paths
 /// leave the workdir only when they were actually stashed
 /// (`--include-untracked`).
+///
+/// Reuses the `tracked`/`untracked` lists already collected by
+/// `selective_changes` (libgit2 ran with `KEEP_ALL` so the worktree and index
+/// were untouched), batches `reset_default` into a single index write, and
+/// reuses `head_tree` + preloaded EOL detection across all files.
 fn reset_stashed_paths(
     repo: &Repository,
-    pathspec: &git2::Pathspec,
+    tracked: &[String],
+    untracked: &[String],
     include_untracked: bool,
 ) -> EngineResult<()> {
-    let mut status_opts = StatusOptions::new();
-    status_opts
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .exclude_submodules(true);
-    let statuses = repo.statuses(Some(&mut status_opts))?;
-
     let head = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
     let head_tree = match &head {
         Some(commit) => Some(commit.tree()?),
         None => None,
     };
 
-    for entry in statuses.iter().filter(|e| {
-        let status = e.status();
-        status.intersects(
-            git2::Status::WT_NEW
-                | git2::Status::WT_MODIFIED
-                | git2::Status::WT_DELETED
-                | git2::Status::INDEX_NEW
-                | git2::Status::INDEX_MODIFIED
-                | git2::Status::INDEX_DELETED,
-        )
-    }) {
-        let path = entry.path().unwrap_or_default().to_owned();
-        let status = entry.status();
-        if !pathspec.matches_path(Path::new(&path), git2::PathspecFlags::default()) {
-            continue;
-        }
-        // Restore from HEAD when the path is tracked there; otherwise it
-        // leaves index + workdir entirely (a fresh staged file was stashed
-        // whole; an untracked one only when include_untracked swept it).
-        let in_head = head_tree
+    let mut in_head: Vec<(&str, git2::Oid)> = Vec::new();
+    let mut remove_files: Vec<&str> = Vec::new();
+
+    for path in tracked {
+        if let Some(entry) = head_tree
             .as_ref()
-            .map(|t| t.get_path(Path::new(&path)).is_ok())
-            .unwrap_or(false);
-        let untracked_only = status == git2::Status::WT_NEW;
-        if untracked_only && !include_untracked {
-            continue; // not part of the stash: keep it on disk
-        }
-        if in_head {
-            let commit = head.as_ref().expect("head checked above");
-            repo.reset_default(Some(commit.as_object()), [&path])?;
-            let blob = repo.find_blob(commit.tree()?.get_path(Path::new(&path))?.id())?;
-            let full = repo
-                .workdir()
-                .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?
-                .join(&path);
-            // checkout-style smudge (autocrlf/eol attributes) — see eol.rs
-            let content = super::eol::convert_to_workdir(repo, &path, blob.content());
-            std::fs::write(full, content)?;
+            .and_then(|t| t.get_path(Path::new(path)).ok())
+        {
+            in_head.push((path.as_str(), entry.id()));
         } else {
-            repo.reset_default(None, [&path])?;
-            let full = repo
-                .workdir()
-                .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?
-                .join(&path);
-            if let Err(e) = std::fs::remove_file(&full) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e.into());
-                }
+            remove_files.push(path.as_str());
+        }
+    }
+    if include_untracked {
+        for path in untracked {
+            remove_files.push(path.as_str());
+        }
+    }
+
+    if in_head.is_empty() && remove_files.is_empty() {
+        return Ok(());
+    }
+
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
+
+    // One batched index reset for all tracked paths (HEAD-tracked return to
+    // HEAD; staged-new entries are dropped from the index). Untracked-only
+    // stashes need no index write at all.
+    if !tracked.is_empty() {
+        repo.reset_default(
+            head.as_ref().map(|c| c.as_object()),
+            tracked.iter().map(String::as_str),
+        )?;
+    }
+
+    if !in_head.is_empty() {
+        let eol_active = super::mutations::eol_workdir_conversion_possible(repo, workdir);
+        for (path, blob_oid) in &in_head {
+            let blob = repo.find_blob(*blob_oid)?;
+            let full = workdir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // checkout-style smudge (autocrlf/eol attributes) — see eol.rs
+            let content = if eol_active {
+                super::eol::convert_to_workdir(repo, path, blob.content())
+            } else {
+                std::borrow::Cow::Borrowed(blob.content())
+            };
+            std::fs::write(full, content)?;
+        }
+    }
+    for path in &remove_files {
+        let full = workdir.join(path);
+        if let Err(e) = std::fs::remove_file(&full) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
             }
         }
     }
@@ -224,25 +233,24 @@ fn selective_stash(
     pathspecs: &[String],
 ) -> EngineResult<()> {
     let pathspec = git2::Pathspec::new(pathspecs.iter().map(String::as_str))?;
-    let (tracked, untracked) = selective_changes(fresh, &pathspec)?;
+    let SelectiveChanges {
+        tracked,
+        untracked,
+        non_matching_untracked,
+    } = selective_changes(fresh, &pathspec, include_untracked)?;
     if tracked.is_empty() && untracked.is_empty() {
         return Err(EngineError::Invalid("nothing to stash".into()));
     }
-    let holding = if include_untracked {
-        let holding_paths = non_matching_untracked(fresh, &pathspec)?;
-        if holding_paths.is_empty() {
-            None
-        } else {
-            let workdir = fresh
-                .workdir()
-                .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?
-                .to_path_buf();
-            Some(UntrackedHolding::create(
-                &workdir,
-                fresh.path(),
-                holding_paths,
-            )?)
-        }
+    let holding = if include_untracked && !non_matching_untracked.is_empty() {
+        let workdir = fresh
+            .workdir()
+            .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?
+            .to_path_buf();
+        Some(UntrackedHolding::create(
+            &workdir,
+            fresh.path(),
+            non_matching_untracked,
+        )?)
     } else {
         None
     };
@@ -254,7 +262,7 @@ fn selective_stash(
             holding.restore();
         }
         result?;
-        reset_stashed_paths(fresh, &pathspec, include_untracked)?;
+        reset_stashed_paths(fresh, &tracked, &untracked, include_untracked)?;
         return Ok(());
     }
     let mut flags = StashFlags::KEEP_ALL;
@@ -272,18 +280,28 @@ fn selective_stash(
     }
     stash.map_err(nothing_to_stash)?;
     if !keep_index {
-        reset_stashed_paths(fresh, &pathspec, include_untracked)?;
+        reset_stashed_paths(fresh, &tracked, &untracked, include_untracked)?;
     }
     Ok(())
 }
 
-/// Split the pathspec-matching local changes into tracked ones (index or
-/// worktree state of HEAD-tracked / staged paths) and untracked ones
-/// (`WT_NEW` only — never part of the stash tree).
+/// Partitioned status scan for `selective_stash`: one pass collects tracked
+/// matches, untracked matches, and (when `collect_non_matching_untracked` is
+/// set) non-matching untracked files to hold aside.
+struct SelectiveChanges {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+    non_matching_untracked: Vec<String>,
+}
+
+/// Split local changes in a single status scan into pathspec-matching tracked
+/// paths, pathspec-matching untracked (`WT_NEW`) paths, and optionally
+/// non-matching untracked paths.
 fn selective_changes(
     repo: &Repository,
     pathspec: &git2::Pathspec,
-) -> EngineResult<(Vec<String>, Vec<String>)> {
+    collect_non_matching_untracked: bool,
+) -> EngineResult<SelectiveChanges> {
     let mut status_opts = StatusOptions::new();
     status_opts
         .include_untracked(true)
@@ -291,6 +309,7 @@ fn selective_changes(
         .exclude_submodules(true);
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
+    let mut non_matching_untracked = Vec::new();
     for entry in repo.statuses(Some(&mut status_opts))?.iter() {
         let status = entry.status();
         if !status.intersects(
@@ -308,16 +327,21 @@ fn selective_changes(
         let Some(path) = entry.path().ok().map(str::to_owned) else {
             continue;
         };
-        if !pathspec.matches_path(Path::new(&path), git2::PathspecFlags::default()) {
-            continue;
-        }
-        if status == git2::Status::WT_NEW {
-            untracked.push(path);
-        } else {
-            tracked.push(path);
+        if pathspec.matches_path(Path::new(&path), git2::PathspecFlags::default()) {
+            if status == git2::Status::WT_NEW {
+                untracked.push(path);
+            } else {
+                tracked.push(path);
+            }
+        } else if collect_non_matching_untracked && status == git2::Status::WT_NEW {
+            non_matching_untracked.push(path);
         }
     }
-    Ok((tracked, untracked))
+    Ok(SelectiveChanges {
+        tracked,
+        untracked,
+        non_matching_untracked,
+    })
 }
 
 /// Build the stash for `git stash push -u -- <paths>` when ONLY untracked
@@ -458,26 +482,6 @@ fn write_files_tree(repo: &Repository, paths: &[String]) -> EngineResult<git2::O
         map.insert(parts[parts.len() - 1].to_owned(), Node::File(oid));
     }
     build(repo, &root)
-}
-
-/// Untracked files (status `WT_NEW`, recursive) that the pathspec does not
-/// match — the files a selective stash must NOT capture.
-fn non_matching_untracked(
-    repo: &Repository,
-    pathspec: &git2::Pathspec,
-) -> EngineResult<Vec<String>> {
-    let mut status_opts = StatusOptions::new();
-    status_opts
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .exclude_submodules(true);
-    Ok(repo
-        .statuses(Some(&mut status_opts))?
-        .iter()
-        .filter(|e| e.status() == git2::Status::WT_NEW)
-        .filter_map(|e| e.path().ok().map(str::to_owned))
-        .filter(|p| !pathspec.matches_path(Path::new(p), git2::PathspecFlags::default()))
-        .collect())
 }
 
 /// Holding area for non-matching untracked files during a selective stash
@@ -1087,10 +1091,10 @@ impl Libgit2Engine {
         if !force {
             if let Ok(linked) = Repository::open(wt.path()) {
                 let mut statuses = StatusOptions::new();
-                statuses
-                    .include_untracked(true)
-                    .recurse_untracked_dirs(true)
-                    .exclude_submodules(true);
+                // Omit `recurse_untracked_dirs`: libgit2 still reports WT_NEW
+                // for any untracked directory containing a non-ignored file,
+                // without walking large trees like node_modules or target.
+                statuses.include_untracked(true).exclude_submodules(true);
                 if !linked.statuses(Some(&mut statuses))?.is_empty() {
                     return Err(EngineError::Invalid(format!(
                         "worktree `{name}` has local changes; commit or stash them, or remove it with force"
@@ -1453,5 +1457,120 @@ mod tests {
             repo.find_worktree("linked").is_err(),
             "git worktree prune removed the admin area"
         );
+    }
+
+    #[test]
+    fn stash_oid_at_indexes_newest_first_and_rejects_out_of_range() {
+        let dir = TempDir::new("stash-oid-at");
+        let repo = init_repo(dir.path());
+        commit_file(&repo, "a.txt", "base\n", "base");
+
+        std::fs::write(dir.path().join("a.txt"), "first\n").unwrap();
+        ENGINE
+            .stash_push_impl(&repo, Some("first"), false, false, None)
+            .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "second\n").unwrap();
+        ENGINE
+            .stash_push_impl(&repo, Some("second"), false, false, None)
+            .unwrap();
+
+        let list = ENGINE.stash_list_impl(&repo).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            super::stash_oid_at(&repo, 0).unwrap().to_string(),
+            list[0].sha
+        );
+        assert_eq!(
+            super::stash_oid_at(&repo, 1).unwrap().to_string(),
+            list[1].sha
+        );
+        let err = super::stash_oid_at(&repo, 2).expect_err("out of range");
+        assert!(
+            matches!(err, super::EngineError::Invalid(ref m) if m == "no stash entry at index 2"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn selective_stash_batches_reset_and_preserves_non_matching_untracked() {
+        let dir = TempDir::new("selective-batch");
+        let repo = init_repo(dir.path());
+        commit_file(&repo, "a.txt", "a-base\n", "init");
+        commit_file(&repo, "b.txt", "b-base\n", "add b");
+
+        // Modify both tracked files, stage a new file, and create matching + non-matching untracked files.
+        std::fs::write(dir.path().join("a.txt"), "a-dirty\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b-dirty\n").unwrap();
+        std::fs::write(dir.path().join("staged.txt"), "staged\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("staged.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.path().join("match_u.txt"), "mu\n").unwrap();
+        std::fs::write(dir.path().join("keep_u.txt"), "ku\n").unwrap();
+
+        ENGINE
+            .stash_push_impl(
+                &repo,
+                Some("partial"),
+                false,
+                true,
+                Some(&["a.txt".into(), "staged.txt".into(), "match_u.txt".into()]),
+            )
+            .unwrap();
+
+        // Matching tracked/staged/untracked paths were reset; non-matching files stayed intact.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "a-base\n"
+        );
+        assert!(!dir.path().join("staged.txt").exists());
+        assert!(!dir.path().join("match_u.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "b-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("keep_u.txt")).unwrap(),
+            "ku\n"
+        );
+    }
+
+    #[test]
+    fn worktree_remove_still_blocks_on_untracked_dir_without_recursing() {
+        let dir = TempDir::new("wt-remove-untracked-dir");
+        let repo = init_repo(dir.path());
+        commit_file(&repo, ".gitignore", "ignored/\n", "init");
+
+        let linked_path = dir.path().join("linked");
+        ENGINE
+            .worktree_add_impl(
+                &repo,
+                linked_path.to_str().unwrap(),
+                None,
+                Some("linked"),
+                None,
+            )
+            .expect("worktree add");
+
+        // An untracked directory with a nested non-ignored file must still block non-force removal.
+        std::fs::create_dir_all(linked_path.join("untracked_dir/nested")).unwrap();
+        std::fs::write(linked_path.join("untracked_dir/nested/file.txt"), "data").unwrap();
+        let err = ENGINE
+            .worktree_remove_impl(&repo, "linked", false)
+            .expect_err("untracked dir with file blocks removal");
+        assert!(
+            matches!(err, super::EngineError::Invalid(ref m) if m.contains("has local changes")),
+            "unexpected error: {err:?}"
+        );
+
+        // Removing the non-ignored untracked dir and leaving only an ignored dir allows removal.
+        std::fs::remove_dir_all(linked_path.join("untracked_dir")).unwrap();
+        std::fs::create_dir_all(linked_path.join("ignored/sub")).unwrap();
+        std::fs::write(linked_path.join("ignored/sub/skip.txt"), "skip").unwrap();
+        ENGINE
+            .worktree_remove_impl(&repo, "linked", false)
+            .expect("ignored-only dir does not block removal");
     }
 }

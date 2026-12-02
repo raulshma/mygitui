@@ -644,24 +644,20 @@ export interface FindSpan {
   active: boolean;
 }
 
-/** The searchable line texts of one row (headers/binary/image have none). */
-export function rowSearchTexts(row: DiffRow): Array<{
-  side: "left" | "right" | null;
-  text: string;
-}> {
-  switch (row.kind) {
-    case "line":
-    case "single":
-    case "context":
-      return [{ side: null, text: row.line.text }];
-    case "pair": {
-      const out: Array<{ side: "left" | "right" | null; text: string }> = [];
-      if (row.left !== null) out.push({ side: "left", text: row.left.text });
-      if (row.right !== null) out.push({ side: "right", text: row.right.text });
-      return out;
-    }
-    default:
-      return [];
+function pushTextMatches(
+  out: FindMatch[],
+  rowIndex: number,
+  side: "left" | "right" | null,
+  text: string,
+  needle: string,
+): void {
+  const haystack = text.toLowerCase();
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(needle, from);
+    if (at === -1) break;
+    out.push({ rowIndex, side, start: at, end: at + needle.length });
+    from = at + needle.length;
   }
 }
 
@@ -680,15 +676,21 @@ export function findMatches(
   if (needle === "") return [];
   const out: FindMatch[] = [];
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-    for (const { side, text } of rowSearchTexts(rows[rowIndex])) {
-      const haystack = text.toLowerCase();
-      let from = 0;
-      for (;;) {
-        const at = haystack.indexOf(needle, from);
-        if (at === -1) break;
-        out.push({ rowIndex, side, start: at, end: at + needle.length });
-        from = at + needle.length;
-      }
+    const row = rows[rowIndex];
+    switch (row.kind) {
+      case "line":
+      case "single":
+      case "context":
+        pushTextMatches(out, rowIndex, null, row.line.text, needle);
+        break;
+      case "pair":
+        if (row.left !== null) {
+          pushTextMatches(out, rowIndex, "left", row.left.text, needle);
+        }
+        if (row.right !== null) {
+          pushTextMatches(out, rowIndex, "right", row.right.text, needle);
+        }
+        break;
     }
   }
   return out;

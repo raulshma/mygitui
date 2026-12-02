@@ -127,21 +127,72 @@
   let listEl = $state<HTMLElement | null>(null);
   /** True while the user keeps the list pinned to the bottom. */
   let pinned = true;
+  /** Pending rAF handle for coalesced auto-scroll (0 = none). */
+  let scrollRaf = 0;
+  /** Clamped scrollTop written by the last programmatic rAF scroll (null = none). */
+  let lastProgrammaticScrollTop: number | null = null;
+  let writingScroll = false;
 
-  function onListScroll(): void {
-    const el = listEl;
-    if (el === null) return;
-    pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  function cancelPendingScroll(): void {
+    if (scrollRaf !== 0) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
   }
 
-  // Follow new messages and stream deltas, but only while pinned (the
-  // user reading an earlier answer must not be yanked back down).
+  function scheduleScrollToBottom(): void {
+    if (scrollRaf !== 0 || !pinned || listEl === null) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      const el = listEl;
+      if (el === null || !pinned) return;
+      writingScroll = true;
+      try {
+        el.scrollTop = el.scrollHeight;
+        lastProgrammaticScrollTop = el.scrollTop;
+      } finally {
+        writingScroll = false;
+      }
+    });
+  }
+
+  function onListScroll(): void {
+    if (writingScroll) return;
+    const el = listEl;
+    if (el === null) return;
+    if (
+      pinned &&
+      lastProgrammaticScrollTop !== null &&
+      (el.scrollTop === lastProgrammaticScrollTop ||
+        (scrollRaf !== 0 && el.scrollTop >= lastProgrammaticScrollTop))
+    ) {
+      lastProgrammaticScrollTop = null;
+      return;
+    }
+    lastProgrammaticScrollTop = null;
+    pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!pinned) cancelPendingScroll();
+  }
+
+  // Follow new messages and stream deltas, coalesced to one scroll per frame
+  // while pinned (the user reading an earlier answer must not be yanked back
+  // down).
   $effect(() => {
     void conversation.length;
     void job?.streamedText?.length;
     const el = listEl;
     if (el === null || !pinned) return;
-    el.scrollTop = el.scrollHeight;
+    scheduleScrollToBottom();
+  });
+
+  // Cancel any pending rAF when the transcript unmounts (tab switch / destroy)
+  // without cancelling across streaming token deltas.
+  $effect(() => {
+    void listEl;
+    return () => {
+      lastProgrammaticScrollTop = null;
+      cancelPendingScroll();
+    };
   });
 
   function currentContext() {

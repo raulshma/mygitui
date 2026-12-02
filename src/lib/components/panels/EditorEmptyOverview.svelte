@@ -123,6 +123,7 @@
     if (headCommit?.sha === sha) return;
 
     let cancelled = false;
+    let found = false;
     headLoading = true;
     streamLog(
       repoId,
@@ -130,15 +131,17 @@
         regex: false,
         refs: [sha],
         follow: false,
+        limit: 1,
       },
       (page) => {
-        if (cancelled) return;
+        if (cancelled || found) return;
         const match =
           page.commits.find((c) => c.sha === sha) ??
           page.commits.find((c) => c.sha.startsWith(sha)) ??
           page.commits[0] ??
           null;
         if (match) {
+          found = true;
           headCommit = match;
         }
       },

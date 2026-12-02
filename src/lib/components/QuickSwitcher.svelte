@@ -47,13 +47,14 @@
   /** Element focused before the switcher opened (restored on close). */
   let restoreTo: HTMLElement | null = null;
 
-  // Snapshot recents/tabs while computing matches; tabs and the favorite
-  // set are rune state so this stays fresh, and recents are re-read on
-  // every open (see effect).
+  // Snapshot recents/tabs while computing matches; guarded on `open` so
+  // status/tab updates while the overlay is closed do not recompute lists.
   const items = $derived(
-    buildSwitcherItems(recentRepos.list(), tabStore.tabs, favoriteRepos.favorites),
+    open
+      ? buildSwitcherItems(recentRepos.list(), tabStore.tabs, favoriteRepos.favorites)
+      : [],
   );
-  const ranked = $derived(rankSwitcherItems(items, query));
+  const ranked = $derived(open ? rankSwitcherItems(items, query) : []);
 
   /**
    * Flat render list: the ranked rows are grouped into a Favorites block
@@ -65,6 +66,7 @@
    */
   type RenderRow = { type: "option"; item: RankedItem; index: number } | { type: "separator"; label: string };
   const rows = $derived.by<RenderRow[]>(() => {
+    if (!open) return [];
     void favoriteRepos.favorites;
     const favs: RenderRow[] = [];
     const rest: RenderRow[] = [];
@@ -100,6 +102,7 @@
 
   // Keep the highlighted option inside the (possibly filtered) list.
   $effect(() => {
+    if (!open) return;
     if (activeIndex >= ranked.length) {
       activeIndex = Math.max(0, ranked.length - 1);
     }

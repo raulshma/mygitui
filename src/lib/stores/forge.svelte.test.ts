@@ -4,10 +4,12 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "svelte";
 import {
   forgeContext,
   forgePrFiles,
   forgePrReviewThreads,
+  forgeSnapshot,
   forgeStatus,
   prChecks,
   prCheckout,
@@ -30,6 +32,7 @@ import type {
   ForgeContext,
   ForgePrFile,
   ForgeReviewThread,
+  ForgeSnapshot,
   ForgeStatus,
   PrInfo,
   WorkflowInfo,
@@ -47,6 +50,7 @@ import {
 vi.mock("$lib/ipc/client", () => ({
   forgeStatus: vi.fn(),
   forgeContext: vi.fn(),
+  forgeSnapshot: vi.fn(),
   forgePrFiles: vi.fn(),
   forgePrReviewThreads: vi.fn(),
   prList: vi.fn(),
@@ -69,6 +73,7 @@ vi.mock("$lib/ipc/client", () => ({
 
 const mockStatus = vi.mocked(forgeStatus);
 const mockContext = vi.mocked(forgeContext);
+const mockForgeSnapshot = vi.mocked(forgeSnapshot);
 const mockPrFiles = vi.mocked(forgePrFiles);
 const mockReviewThreads = vi.mocked(forgePrReviewThreads);
 const mockPrList = vi.mocked(prList);
@@ -184,6 +189,22 @@ const REVIEW_THREADS: ForgeReviewThread[] = [
     replies: [{ id: 6, author: "hubot", body: "Done.", created_at: null }],
   },
 ];
+
+/** Minimal snapshot fixture (the hashes are what the equals guard reads). */
+function snapshot(hash: number): ForgeSnapshot {
+  return {
+    branch: "feat",
+    head_sha: "abc123",
+    pushed: true,
+    pr: null,
+    head_checks: [],
+    pr_head_sha: null,
+    pr_head_checks: null,
+    run: null,
+    hashes: { pr: hash, head_checks: 0, pr_head_checks: 0, run: 0 },
+    error: null,
+  };
+}
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -561,6 +582,198 @@ describe("ForgeStore", () => {
     await store.loadReviewThreads("r1", 12);
     expect(store.reviewThreadsFor("r1", 12)).toBeNull();
     expect(store.reviewThreadsErrorFor("r1", 12)).toBe("gh: not found");
+  });
+
+  // -- eviction + cache caps (repo closed) -----------------------------------
+
+  it("evict drops every per-repo cache but keeps the shared status", async () => {
+    const store = new ForgeStore();
+    await store.refreshStatus();
+    await store.ensure("r1"); // context + prs
+    await store.refreshPrs("r1", "all");
+    await store.refreshChecks("r1", 7);
+    await store.refreshRuns("r1");
+    await store.refreshWorkflows("r1");
+    await store.refreshNotifications("r1");
+    await store.loadRunDetail("r1", 101);
+    await store.loadRunLogs("r1", 101, 900, true);
+    await store.loadPrFiles("r1", 7);
+    await store.loadReviewThreads("r1", 7);
+    mockForgeSnapshot.mockResolvedValue(snapshot(1));
+    await store.refreshSnapshot("r1");
+    // Another repo's caches are not the closed repo's: they must survive.
+    await store.refreshContext("r2");
+    await store.refreshPrs("r2");
+
+    store.evict("r1");
+
+    // Machine/device-wide: the shared status probe stays.
+    expect(store.status).toEqual(STATUS);
+    expect(store.contextFor("r1")).toBeNull();
+    expect(store.prsFor("r1")).toEqual([]);
+    expect(store.checksFor("r1", 7)).toBeNull();
+    expect(store.runsFor("r1")).toEqual([]);
+    expect(store.workflowsFor("r1")).toEqual([]);
+    expect(store.notificationsFor("r1")).toEqual([]);
+    expect(store.detailFor("r1", 101)).toBeNull();
+    expect(store.logsFor("r1", 101, 900, true)).toBeNull();
+    expect(store.prFilesFor("r1", 7)).toBeNull();
+    expect(store.reviewThreadsFor("r1", 7)).toBeNull();
+    expect(store.snapshotFor("r1")).toBeNull();
+    expect(store.snapshotFetchedAtFor("r1")).toBeNull();
+    expect(store.snapshotFailureKindFor("r1")).toBeNull();
+    expect(store.filterFor("r1")).toBe("open");
+    expect(store.runFiltersFor("r1")).toEqual({});
+    expect(store.contextFor("r2")).toEqual(CONTEXT);
+    expect(store.prsFor("r2")).toHaveLength(2);
+  });
+
+  it("evict clears in-flight action busy flags", async () => {
+    let resolveMerge: (value: string) => void = () => {};
+    mockPrMerge.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveMerge = resolve;
+        }),
+    );
+    const store = new ForgeStore();
+    const pending = store.mergePr("r1", 3, "squash", false, false);
+    expect(store.isBusy("r1", 3)).toBe(true);
+    store.evict("r1");
+    expect(store.isBusy("r1", 3)).toBe(false);
+    resolveMerge("merged");
+    await pending;
+    expect(store.isBusy("r1", 3)).toBe(false);
+  });
+
+  it("caches at most 16 run-log views (LRU)", async () => {
+    mockRunLogs.mockImplementation(
+      ((_repoId: string, runId: number) => Promise.resolve(`log-${runId}`)) as never,
+    );
+    const store = new ForgeStore();
+    const cap = ForgeStore.LOG_VIEW_CACHE_CAP;
+    for (let runId = 1; runId <= cap + 1; runId += 1) {
+      await store.loadRunLogs("r1", runId, null, false);
+    }
+    expect(store.logsFor("r1", 1, null, false)).toBeNull(); // coldest evicted
+    expect(store.logsFor("r1", 2, null, false)).toBe("log-2");
+    expect(store.logsFor("r1", cap + 1, null, false)).toBe(`log-${cap + 1}`);
+    // A re-open re-runs the load (the entry was dropped, not kept stale).
+    const calls = mockRunLogs.mock.calls.length;
+    await store.loadRunLogs("r1", 1, null, false);
+    expect(mockRunLogs.mock.calls.length).toBe(calls + 1);
+    expect(store.logsFor("r1", 1, null, false)).toBe("log-1");
+  });
+
+  it("cancelRun and rerunRun prune #logsOrder so cleared logs do not consume LOG_VIEW_CACHE_CAP", async () => {
+    mockRunLogs.mockImplementation(
+      ((_repoId: string, runId: number) => Promise.resolve(`log-${runId}`)) as never,
+    );
+    const store = new ForgeStore();
+    const cap = ForgeStore.LOG_VIEW_CACHE_CAP;
+
+    // Seed views for runs 1 and 2, then cancel run 1 and rerun run 2.
+    await store.loadRunLogs("r1", 1, null, false);
+    await store.loadRunLogs("r1", 1, 10, true);
+    await store.loadRunLogs("r1", 2, null, false);
+    await store.cancelRun("r1", 1);
+    await store.rerunRun("r1", 2);
+    expect(store.logsFor("r1", 1, null, false)).toBeNull();
+    expect(store.logsFor("r1", 1, 10, true)).toBeNull();
+    expect(store.logsFor("r1", 2, null, false)).toBeNull();
+
+    // Load exactly LOG_VIEW_CACHE_CAP fresh runs: if ghost keys remained in
+    // #logsOrder, the oldest fresh runs would be evicted prematurely.
+    for (let runId = 100; runId < 100 + cap; runId += 1) {
+      await store.loadRunLogs("r1", runId, null, false);
+    }
+    expect(store.logsFor("r1", 100, null, false)).toBe("log-100");
+    expect(store.logsFor("r1", 101, null, false)).toBe("log-101");
+    expect(store.logsFor("r1", 100 + cap - 1, null, false)).toBe(`log-${100 + cap - 1}`);
+  });
+
+  it("caches at most 16 PR file lists (LRU)", async () => {
+    const store = new ForgeStore();
+    const cap = ForgeStore.PR_FILES_CACHE_CAP;
+    for (let number = 1; number <= cap + 1; number += 1) {
+      await store.loadPrFiles("r1", number);
+    }
+    expect(store.prFilesFor("r1", 1)).toBeNull(); // coldest evicted
+    expect(store.prFilesFor("r1", 2)).toEqual(PR_FILES);
+    expect(store.prFilesFor("r1", cap + 1)).toEqual(PR_FILES);
+  });
+
+  it("ensureStatus dedupes concurrent probes and reuses the TTL window", async () => {
+    let release!: () => void;
+    mockStatus.mockImplementationOnce(
+      () =>
+        new Promise<ForgeStatus>((resolve) => {
+          release = () => resolve(STATUS);
+        }),
+    );
+    const store = new ForgeStore();
+    const a = store.ensureStatus();
+    const b = store.ensureStatus();
+    expect(mockStatus).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([a, b]);
+    expect(store.status).toEqual(STATUS);
+
+    // Within the TTL: cache hit, no second probe.
+    await store.ensureStatus();
+    expect(mockStatus).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(ForgeStore.STATUS_ENSURE_TTL_MS + 1);
+      await store.ensureStatus();
+      expect(mockStatus).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an unchanged snapshot poll skips reactive writes but moves fetchedAt", async () => {
+    vi.useFakeTimers();
+    try {
+      mockForgeSnapshot.mockResolvedValue(snapshot(1));
+      const store = new ForgeStore();
+      await store.refreshSnapshot("r1");
+      const landed = store.snapshotFor("r1");
+      expect(landed).not.toBeNull();
+
+      let reads = 0;
+      const dispose = $effect.root(() => {
+        $effect(() => {
+          store.snapshotStaleFor("r1");
+          reads += 1;
+        });
+      });
+      flushSync();
+      expect(reads).toBe(1);
+      const fetchedAt = store.snapshotFetchedAtFor("r1");
+
+      // Same content (every hash equal): the entry keeps its object
+      // identity, no reader re-runs, and the fetched-at clock still moves.
+      mockForgeSnapshot.mockResolvedValue(snapshot(1));
+      vi.advanceTimersByTime(1_000);
+      const again = await store.refreshSnapshot("r1");
+      flushSync();
+      expect(again).toBe(landed);
+      expect(store.snapshotFor("r1")).toBe(landed);
+      expect(store.snapshotFetchedAtFor("r1")).toBe((fetchedAt ?? 0) + 1_000);
+      expect(reads).toBe(1);
+
+      // Changed content lands as a new object; readers re-run exactly once.
+      mockForgeSnapshot.mockResolvedValue(snapshot(2));
+      await store.refreshSnapshot("r1");
+      flushSync();
+      expect(store.snapshotFor("r1")).not.toBe(landed);
+      expect(reads).toBe(2);
+      dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

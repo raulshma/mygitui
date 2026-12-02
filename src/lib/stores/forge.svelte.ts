@@ -64,6 +64,7 @@ import type {
 } from "$lib/ipc/client";
 import type { RepoId } from "$lib/ipc/types";
 import { AsyncMap } from "$lib/state/async.svelte";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { tabStore } from "$lib/stores/tabs.svelte";
 
 /** Storage key for one PR's checks. */
@@ -140,6 +141,11 @@ export class ForgeStore {
 
   /** Changed files (with patches) of one PR per `"<repoId>:<number>"` (lazy). */
   #prFiles = new AsyncMap<ForgePrFile[]>();
+  /**
+   * LRU order (oldest first) of the `#prFiles` keys. One expanded PR can
+   * pull a large patch list; without a cap the cache grew for the session.
+   */
+  #prFilesOrder = new Map<string, null>();
   /** Review threads (top-level + replies) of one PR per `"<repoId>:<number>"` (lazy). */
   #threads = new AsyncMap<ForgeReviewThread[]>();
 
@@ -163,6 +169,8 @@ export class ForgeStore {
 
   /** Log text per {@link runLogsKey}. */
   #logs = new AsyncMap<string>();
+  /** LRU order (oldest first) of the `#logs` keys (whole CI logs are big). */
+  #logsOrder = new Map<string, null>();
 
   /** Cancel/rerun in flight per `"<repoId>:<runId>"`. */
   #runBusy = $state<Record<string, boolean>>({});
@@ -202,17 +210,21 @@ export class ForgeStore {
   ): Promise<ForgeSnapshot | null> {
     const remote = opts.remote ?? null;
     const silent = opts.silent ?? this.#snapshots.get(repoId).state !== "idle";
-    const previous = this.#readyData(this.#snapshots, repoId);
     const next = await this.#snapshots.run(
       repoId,
       () => forgeSnapshot(repoId, remote),
       {
         silent,
+        // Unchanged content (every hash equal) keeps the landed entry and
+        // its object identity — an unchanged 60 s poll costs ZERO reactive
+        // writes (previously it wrote the fresh object and then restored
+        // the previous one). `#snapshotFetchedAt` below still moves.
+        equals: (a, b) => snapshotHashesEqual(a.hashes, b.hashes),
         onError: (err) => {
           // The rejection is the structured ForgeError (raw wire object or
           // the wrapped ForgeIpcError) — the kind drives the chips' named
-          // degraded states (§9.1).
-          if (isForgeFailure(err)) {
+          // degraded states (§9.1). Same-kind repeats skip the write.
+          if (isForgeFailure(err) && this.#snapshotKinds[repoId] !== err.kind) {
             this.#snapshotKinds = { ...this.#snapshotKinds, [repoId]: err.kind };
           }
           console.warn("[forge] snapshot failed:", err);
@@ -220,18 +232,11 @@ export class ForgeStore {
       },
     );
     if (next !== null) {
-      delete this.#snapshotKinds[repoId];
-      this.#snapshotKinds = { ...this.#snapshotKinds };
-      this.#snapshotFetchedAt.set(repoId, Date.now());
-      if (
-        previous !== null &&
-        snapshotHashesEqual(previous.hashes, next.hashes)
-      ) {
-        // Unchanged content: restore the previous object (identical hashes →
-        // identical data), so derived chips keep their object identity and
-        // consumers skip re-rendering.
-        this.#snapshots.set(repoId, previous);
+      if (repoId in this.#snapshotKinds) {
+        delete this.#snapshotKinds[repoId];
+        this.#snapshotKinds = { ...this.#snapshotKinds };
       }
+      this.#snapshotFetchedAt.set(repoId, Date.now());
       return this.#readyData(this.#snapshots, repoId);
     }
     return null;
@@ -296,8 +301,65 @@ export class ForgeStore {
   dropSnapshot(repoId: RepoId): void {
     this.#snapshots.reset(repoId);
     this.#snapshotFetchedAt.delete(repoId);
-    delete this.#snapshotKinds[repoId];
-    this.#snapshotKinds = { ...this.#snapshotKinds };
+    if (repoId in this.#snapshotKinds) {
+      delete this.#snapshotKinds[repoId];
+      this.#snapshotKinds = { ...this.#snapshotKinds };
+    }
+  }
+
+  /**
+   * Drops every per-repo cache entry (repo closed). Registered with the
+   * eviction registry below, so closeTab's single `runRepoEvictors`
+   * fan-out covers the whole store instead of only the snapshot cache —
+   * the other groups (PRs, checks, threads, notifications, runs, details,
+   * log views) and the filter/busy maps used to outlive their tab forever.
+   * The machine/device-wide `#status` is SHARED across repos and stays,
+   * like the repo→device association a re-open re-resolves through.
+   */
+  evict(repoId: RepoId): void {
+    this.#contexts.reset(repoId);
+    this.#prs.reset(repoId);
+    // Keyed `"<repoId>:<number|runId>"` subtrees: prefix-reset in one pass.
+    this.#checks.resetPrefix(`${repoId}:`);
+    this.#prFiles.resetPrefix(`${repoId}:`);
+    this.#threads.resetPrefix(`${repoId}:`);
+    this.#details.resetPrefix(`${repoId}:`);
+    this.#logs.resetPrefix(`${repoId}:`);
+    this.#notifications.reset(repoId);
+    this.#runs.reset(repoId);
+    this.#workflows.reset(repoId);
+    for (const order of [this.#logsOrder, this.#prFilesOrder]) {
+      for (const key of [...order.keys()]) {
+        if (key.startsWith(`${repoId}:`)) order.delete(key);
+      }
+    }
+    this.prFilters = this.#omitKey(this.prFilters, repoId);
+    this.runFilters = this.#omitKey(this.runFilters, repoId);
+    // Action-busy maps are keyed `"<repoId>:<number|runId>"` subtrees too;
+    // dispatch busy (and the filter maps) key the bare repo id.
+    this.#busy = this.#omitPrefix(this.#busy, `${repoId}:`);
+    this.#runBusy = this.#omitPrefix(this.#runBusy, `${repoId}:`);
+    this.#dispatchBusy = this.#omitKey(this.#dispatchBusy, repoId);
+    this.dropSnapshot(repoId);
+  }
+
+  /** A copy of `record` without `key` (a plain spread skip). */
+  #omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+    if (!(key in record)) return record;
+    const next = { ...record };
+    delete next[key];
+    return next;
+  }
+
+  /** A copy of `record` without every `prefix`-keyed entry. */
+  #omitPrefix<T>(record: Record<string, T>, prefix: string): Record<string, T> {
+    let next: Record<string, T> | null = null;
+    for (const key of Object.keys(record)) {
+      if (!key.startsWith(prefix)) continue;
+      if (next === null) next = { ...record };
+      delete next[key];
+    }
+    return next ?? record;
   }
 
   // -- shared AsyncMap read helpers -----------------------------------------
@@ -306,6 +368,22 @@ export class ForgeStore {
   #readyData<T>(map: AsyncMap<T>, key: string): T | null {
     const entry = map.get(key);
     return entry.state === "ready" ? entry.data : null;
+  }
+
+  /**
+   * Touches `key` in an LRU order map and drops the coldest entries beyond
+   * `cap` (reset invalidates in-flight runs exactly like an explicit drop —
+   * a re-open re-runs the load).
+   */
+  #touchCap<V>(order: Map<string, null>, map: AsyncMap<V>, cap: number, key: string): void {
+    order.delete(key);
+    order.set(key, null);
+    while (order.size > cap) {
+      const oldest = order.keys().next().value;
+      if (oldest === undefined) break;
+      order.delete(oldest);
+      map.reset(oldest);
+    }
   }
 
   /** Ready data, or the data a failed refresh left visible. */
@@ -362,6 +440,31 @@ export class ForgeStore {
         return GH_UNAVAILABLE;
       }
     });
+  }
+
+  /**
+   * TTL-guarded + deduplicated status probe (background warmers call this —
+   * N repos on one machine share one entry and one in-flight probe, and
+   * re-invocations within the window resolve from cache instead of spawning
+   * another `gh auth status`). Explicit refreshes still go through
+   * {@link refreshStatus}.
+   */
+  static readonly STATUS_ENSURE_TTL_MS = 30_000;
+  async ensureStatus(repoId?: RepoId): Promise<ForgeStatus | null> {
+    const deviceId = this.deviceIdFor(repoId);
+    const key = deviceId ? deviceStatusKey(deviceId) : STATUS_KEY;
+    return this.#status.ensure(
+      key,
+      async () => {
+        try {
+          return await forgeStatus(deviceId ? repoId : undefined);
+        } catch (err) {
+          console.warn("[forge] status probe failed:", err);
+          return GH_UNAVAILABLE;
+        }
+      },
+      ForgeStore.STATUS_ENSURE_TTL_MS,
+    );
   }
 
   /** The status entry key for one repo (its device, or the local machine). */
@@ -599,6 +702,7 @@ export class ForgeStore {
     failedOnly = false,
   ): Promise<string | null> {
     const key = runLogsKey(repoId, runId, jobId, failedOnly);
+    this.#touchCap(this.#logsOrder, this.#logs, ForgeStore.LOG_VIEW_CACHE_CAP, key);
     return this.#logs.run(key, () => workflowRunLogs(repoId, runId, jobId, failedOnly), {
       onError: (err) => console.warn("[forge] workflow run logs failed:", err),
     });
@@ -606,7 +710,11 @@ export class ForgeStore {
 
   /** Drops cached logs of one run (after cancel/rerun, logs go stale). */
   #clearRunLogs(repoId: RepoId, runId: number): void {
-    this.#logs.resetPrefix(`${repoId}:${runId}:`);
+    const prefix = `${repoId}:${runId}:`;
+    this.#logs.resetPrefix(prefix);
+    for (const key of [...this.#logsOrder.keys()]) {
+      if (key.startsWith(prefix)) this.#logsOrder.delete(key);
+    }
   }
 
   /** Cancel a queued/running run, then refresh list + detail. */
@@ -672,8 +780,10 @@ export class ForgeStore {
 
   /** Lazily loads one PR's changed files (keyed per repo+number). */
   async loadPrFiles(repoId: RepoId, number: number): Promise<ForgePrFile[]> {
+    const key = checksKey(repoId, number);
+    this.#touchCap(this.#prFilesOrder, this.#prFiles, ForgeStore.PR_FILES_CACHE_CAP, key);
     const files = await this.#prFiles.run(
-      checksKey(repoId, number),
+      key,
       () => forgePrFiles(repoId, number),
       { onError: (err) => console.warn("[forge] pr files failed:", err) },
     );
@@ -739,6 +849,10 @@ export class ForgeStore {
    * semantics with a short TTL: re-activations within the window resolve
    * from cache instead of respawning two `gh` subprocesses. */
   static readonly ACTIONS_ENSURE_TTL_MS = 5_000;
+  /** Cached run-log views per store (LRU via {@link #touchCap}; whole CI logs are large). */
+  static readonly LOG_VIEW_CACHE_CAP = 16;
+  /** Cached PR changed-file lists per store (LRU). */
+  static readonly PR_FILES_CACHE_CAP = 16;
   async ensureActions(repoId: RepoId): Promise<void> {
     await Promise.all([
       this.ensureRuns(repoId),
@@ -999,6 +1113,11 @@ export class ForgeStore {
 
 /** The application-wide forge store. */
 export const forgeStore = new ForgeStore();
+
+// Caches per-repo state: registers with the eviction registry so closeTab
+// (the single choke point) drops the closed repo's entries with the other
+// stores' (the chips store registers its own evictor for the lane teardown).
+registerRepoEvictor((repoId) => forgeStore.evict(repoId));
 
 /**
  * Opens a URL in the system browser via the opener plugin. No-op (resolves

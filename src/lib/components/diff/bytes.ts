@@ -150,6 +150,13 @@ function normalizeRanges(
   return merged;
 }
 
+function isAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= 0x80) return false;
+  }
+  return true;
+}
+
 /**
  * Split `text` into segments, marking the parts covered by byte-range
  * highlights. Always returns a faithful concatenation of the input (segments
@@ -161,6 +168,22 @@ export function applyHighlights(
 ): TextSegment[] {
   if (!highlights || highlights.length === 0) {
     return text.length ? [{ text, hl: false }] : [];
+  }
+  if (isAscii(text)) {
+    const ranges = normalizeRanges(highlights, text.length);
+    if (ranges.length === 0) {
+      return text.length ? [{ text, hl: false }] : [];
+    }
+    const segments: TextSegment[] = [];
+    let cursor = 0;
+    for (const [start, end] of ranges) {
+      if (end <= start || start < cursor) continue;
+      if (start > cursor) segments.push({ text: text.slice(cursor, start), hl: false });
+      segments.push({ text: text.slice(start, end), hl: true });
+      cursor = end;
+    }
+    if (cursor < text.length) segments.push({ text: text.slice(cursor), hl: false });
+    return segments;
   }
   const map = buildBoundaryMap(text);
   const totalBytes = map.byteOffsets[map.byteOffsets.length - 1];

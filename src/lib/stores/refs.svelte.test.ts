@@ -335,4 +335,15 @@ describe("lifecycle", () => {
     await expect(cache.branchesFor("r1")).resolves.toBe(list);
     expect(mockBranches).toHaveBeenCalledTimes(3);
   });
+
+  it("runRepoEvictors invalidates the singleton refsCache for that repo", async () => {
+    const { runRepoEvictors } = await import("$lib/state/repoEvictors");
+    const { refsCache } = await import("$lib/stores/refs.svelte");
+    await refsCache.remotesFor("r1");
+    expect(mockRemotes).toHaveBeenCalledTimes(1);
+
+    runRepoEvictors("r1");
+    await refsCache.remotesFor("r1");
+    expect(mockRemotes).toHaveBeenCalledTimes(2);
+  });
 });

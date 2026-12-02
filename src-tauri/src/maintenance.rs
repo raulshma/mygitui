@@ -13,82 +13,163 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::types::RepoHealth;
 
-/// `.git` size in bytes + top-level breakdown (pure fs walk, bounded at 3
-/// depth levels to keep it cheap on huge repos).
+/// `.git` / worktree size in bytes (pure fs walk, bounded at 3 depth levels to
+/// keep it cheap on huge repos). Uses `entry.file_type()` so directories do
+/// not pay an extra `stat` syscall.
 fn dir_size(path: &Path, depth: u8) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
     let mut total = 0;
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_file() {
-            total += meta.len();
-        } else if meta.is_dir() && depth < 3 {
+        if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        } else if ft.is_dir() && depth < 3 {
             total += dir_size(&entry.path(), depth + 1);
         }
     }
     total
 }
 
-/// Health snapshot for one repo (pure read; no CLI).
-pub fn repo_health(workdir: &Path, git_dir: &Path) -> RepoHealth {
-    let git_size_bytes = dir_size(git_dir, 0);
-    let worktree_size_bytes = dir_size(workdir, 0);
-    let fsck = read_fsck_cache(git_dir);
-    let mut health = RepoHealth {
-        git_size_bytes,
-        worktree_size_bytes,
-        loose_objects: 0,
-        packed_objects: None,
-        pack_files: 0,
-        has_commit_graph: git_dir.join("objects/info/commit-graph").exists()
-            || git_dir.join("objects/info/commit-graphs").exists(),
-        commit_graph_bytes: 0,
-        packed_refs: git_dir.join("packed-refs").exists(),
-        last_gc: None,
-        fsck_dangling: fsck.as_ref().map(|c| c.dangling),
-        fsck_samples: fsck.map(|c| c.samples).unwrap_or_default(),
+#[derive(Default)]
+struct GitDirStats {
+    size_bytes: u64,
+    loose_objects: u64,
+    pack_files: u64,
+    has_commit_graph: bool,
+    commit_graph_bytes: u64,
+    packed_refs: bool,
+    last_gc: Option<i64>,
+}
+
+/// Single-pass bounded walk of `.git` collecting size, loose object count,
+/// pack file count, commit-graph info, packed-refs, and gc.log mtime without
+/// separate walks of `objects/` and `objects/pack/`.
+fn walk_git_dir(path: &Path, depth: u8, in_objects: bool, stats: &mut GitDirStats) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
     };
-    let objects = git_dir.join("objects");
-    // Loose objects: two-hex-char fanout dirs.
-    if let Ok(fanout) = std::fs::read_dir(&objects) {
-        for dir in fanout.flatten() {
-            let name = dir.file_name().to_string_lossy().into_owned();
-            if name.len() == 2 && dir.path().is_dir() {
-                if let Ok(files) = std::fs::read_dir(dir.path()) {
-                    health.loose_objects += files.count() as u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        if ft.is_file() {
+            let meta = entry.metadata().ok();
+            let len = meta.as_ref().map_or(0, |m| m.len());
+            stats.size_bytes += len;
+            if depth == 0 {
+                if name == "packed-refs" {
+                    stats.packed_refs = true;
+                } else if name == "gc.log" {
+                    if let Some(secs) = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    {
+                        stats.last_gc = Some(secs.as_secs() as i64);
+                    }
                 }
             }
-        }
-    }
-    // Pack files + (approximate) packed object count from .idx names —
-    // counting requires parsing the idx; report pack file count and let
-    // `git count-objects -v` (run separately) give exact numbers on demand.
-    let pack_dir = objects.join("pack");
-    if let Ok(files) = std::fs::read_dir(&pack_dir) {
-        for file in files.flatten() {
-            let name = file.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".pack") {
-                health.pack_files += 1;
+        } else if ft.is_dir() && depth < 3 {
+            let child = entry.path();
+            if depth == 0 && name == "objects" {
+                walk_git_dir(&child, depth + 1, true, stats);
+            } else if depth == 1 && in_objects {
+                if name == "pack" {
+                    // `objects/pack/`: sum sizes + count `.pack` files in one pass.
+                    if let Ok(pack_entries) = std::fs::read_dir(&child) {
+                        for pe in pack_entries.flatten() {
+                            let pft = match pe.file_type() {
+                                Ok(t) => t,
+                                Err(_) => continue,
+                            };
+                            let pname = pe.file_name();
+                            if pname.to_string_lossy().ends_with(".pack") {
+                                stats.pack_files += 1;
+                            }
+                            if pft.is_file() {
+                                if let Ok(meta) = pe.metadata() {
+                                    stats.size_bytes += meta.len();
+                                }
+                            } else if pft.is_dir() {
+                                stats.size_bytes += dir_size(&pe.path(), depth + 2);
+                            }
+                        }
+                    }
+                } else if name == "info" {
+                    // `objects/info/`: check commit-graph / commit-graphs while summing.
+                    if let Ok(info_entries) = std::fs::read_dir(&child) {
+                        for ie in info_entries.flatten() {
+                            let ift = match ie.file_type() {
+                                Ok(t) => t,
+                                Err(_) => continue,
+                            };
+                            let iname = ie.file_name();
+                            if ift.is_file() {
+                                let len = ie.metadata().map(|m| m.len()).unwrap_or(0);
+                                stats.size_bytes += len;
+                                if iname == "commit-graph" {
+                                    stats.has_commit_graph = true;
+                                    stats.commit_graph_bytes = len;
+                                }
+                            } else if ift.is_dir() {
+                                if iname == "commit-graphs" {
+                                    stats.has_commit_graph = true;
+                                }
+                                stats.size_bytes += dir_size(&ie.path(), depth + 2);
+                            }
+                        }
+                    }
+                } else if name.len() == 2 {
+                    // Loose object fanout dir `objects/<xx>/`: count entries + sum sizes.
+                    if let Ok(obj_entries) = std::fs::read_dir(&child) {
+                        for oe in obj_entries.flatten() {
+                            stats.loose_objects += 1;
+                            if let Ok(oft) = oe.file_type() {
+                                if oft.is_file() {
+                                    if let Ok(meta) = oe.metadata() {
+                                        stats.size_bytes += meta.len();
+                                    }
+                                } else if oft.is_dir() {
+                                    stats.size_bytes += dir_size(&oe.path(), depth + 2);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    stats.size_bytes += dir_size(&child, depth + 1);
+                }
+            } else {
+                stats.size_bytes += dir_size(&child, depth + 1);
             }
         }
     }
-    let cg = objects.join("info/commit-graph");
-    if cg.exists() {
-        health.commit_graph_bytes = cg.metadata().map(|m| m.len()).unwrap_or(0);
+}
+
+/// Health snapshot for one repo (pure read; no CLI).
+pub fn repo_health(workdir: &Path, git_dir: &Path) -> RepoHealth {
+    let mut git_stats = GitDirStats::default();
+    walk_git_dir(git_dir, 0, false, &mut git_stats);
+    let worktree_size_bytes = dir_size(workdir, 0);
+    let fsck = read_fsck_cache(git_dir);
+    RepoHealth {
+        git_size_bytes: git_stats.size_bytes,
+        worktree_size_bytes,
+        loose_objects: git_stats.loose_objects,
+        packed_objects: None,
+        pack_files: git_stats.pack_files,
+        has_commit_graph: git_stats.has_commit_graph,
+        commit_graph_bytes: git_stats.commit_graph_bytes,
+        packed_refs: git_stats.packed_refs,
+        last_gc: git_stats.last_gc,
+        fsck_dangling: fsck.as_ref().map(|c| c.dangling),
+        fsck_samples: fsck.map(|c| c.samples).unwrap_or_default(),
     }
-    let gc_log = git_dir.join("gc.log");
-    if let Ok(meta) = gc_log.metadata() {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
-                health.last_gc = Some(elapsed.as_secs() as i64);
-            }
-        }
-    }
-    health
 }
 
 /// Sanitized `git <args>` runner (shared rules with cli.rs).
@@ -305,17 +386,25 @@ use crate::engine::types::{LfsLock, LfsStatus, NoteInfo, SparseInfo};
 /// from config `core.sparseCheckoutCone`).
 pub fn sparse_info(workdir: &Path) -> SparseInfo {
     let list = git_run(workdir, &["sparse-checkout", "list"]).unwrap_or_default();
-    let cone = git_run(workdir, &["config", "--bool", "core.sparseCheckoutCone"])
-        .map(|v| v == "true")
-        .unwrap_or(false);
     let patterns: Vec<String> = list
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
+    let enabled = !patterns.is_empty();
+    let cone = if !enabled {
+        false
+    } else {
+        git2::Repository::open(workdir)
+            .or_else(|_| git2::Repository::discover(workdir))
+            .ok()
+            .and_then(|repo| repo.config().ok())
+            .and_then(|cfg| cfg.get_bool("core.sparseCheckoutCone").ok())
+            .unwrap_or(false)
+    };
     SparseInfo {
-        enabled: !patterns.is_empty(),
+        enabled,
         cone,
         patterns,
     }
@@ -549,20 +638,30 @@ fn note_sha_checked(sha: &str) -> Result<(), String> {
 }
 
 /// Every note attached to `sha`, one entry per notes ref that holds a note
-/// for it (`git notes --ref <r> show <sha>`; a missing note fails the
-/// subcommand, which simply skips that ref).
+/// for it. Uses in-process `git2::Repository::find_note` instead of spawning
+/// `git for-each-ref` + N `git notes show` subprocesses.
 pub fn commit_notes(workdir: &Path, sha: &str) -> Result<Vec<NoteInfo>, String> {
     note_sha_checked(sha)?;
-    let refs = git_run(
-        workdir,
-        &["for-each-ref", "--format=%(refname)", "refs/notes/"],
-    )?;
+    let repo = git2::Repository::open(workdir)
+        .or_else(|_| git2::Repository::discover(workdir))
+        .map_err(|e| format!("failed to open repo for notes: {e}"))?;
+    let oid = match repo.revparse_single(sha) {
+        Ok(obj) => obj.id(),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut refs_iter = repo
+        .references_glob("refs/notes/*")
+        .map_err(|e| format!("failed to enumerate note refs: {e}"))?;
+    let mut ref_names: Vec<String> = refs_iter.names().flatten().map(str::to_owned).collect();
+    ref_names.sort();
     let mut out = Vec::new();
-    for r in refs.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let flag = notes_ref_flag(Some(r))?;
-        if let Ok(text) = git_run(workdir, &["notes", &flag, "show", sha]) {
+    for ref_name in ref_names {
+        if let Ok(note) = repo.find_note(Some(&ref_name), oid) {
+            let text = String::from_utf8_lossy(note.message_bytes())
+                .trim()
+                .to_string();
             out.push(NoteInfo {
-                r#ref: r.to_owned(),
+                r#ref: ref_name,
                 text,
             });
         }

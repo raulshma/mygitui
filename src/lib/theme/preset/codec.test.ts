@@ -17,7 +17,8 @@ import {
   randomAppearance,
   type AppearanceConfig,
 } from "./codec";
-import { BASE_COLORS, FONT_HEADINGS, FONTS, getThemesForBaseColor } from "./values";
+import { getThemesForBaseColor } from "./themes";
+import { BASE_COLORS, FONT_HEADINGS, FONTS } from "./values";
 
 describe("encodeAppearance / decodeAppearance", () => {
   it("round-trips the app defaults", () => {

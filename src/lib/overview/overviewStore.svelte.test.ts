@@ -169,6 +169,41 @@ describe("OverviewStore persistence", () => {
     store.enable();
     expect(store.enabled).toBe(true);
   });
+
+  it("skips redundant storage writes when patch values are unchanged", () => {
+    let writes = 0;
+    const base = fakeStorage();
+    const storage: Storage = {
+      ...base,
+      get length() {
+        return base.length;
+      },
+      setItem: (key, value) => {
+        writes += 1;
+        base.setItem(key, value);
+      },
+    };
+    const store = new OverviewStore(storage);
+    // Already disabled by default: disable() must not write.
+    store.disable();
+    expect(writes).toBe(0);
+
+    store.enable();
+    expect(writes).toBe(1);
+    store.enable();
+    expect(writes).toBe(1);
+
+    store.disable();
+    expect(writes).toBe(2);
+    // Second disable (e.g. exitOverview -> hideRecentRepos) is a no-op.
+    store.disable();
+    expect(writes).toBe(2);
+
+    store.setFilter(null);
+    expect(writes).toBe(2);
+    store.setChatRailOpen(true);
+    expect(writes).toBe(2);
+  });
 });
 
 describe("wipeLegacyAgentKeys", () => {

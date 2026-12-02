@@ -171,6 +171,11 @@
     return flattenVisible(tree);
   });
 
+  /** Flat index of the selected row — hoisted so scrollerProps and keydown don't re-scan `rows`. */
+  const selectedIndex = $derived(
+    selectedPath !== "" ? rows.findIndex((r) => r.node.path === selectedPath) : -1,
+  );
+
   // --- Viewport (virtualization) --------------------------------------------
   //
   // The shared VirtualList owns the viewport tracking + windowing; the
@@ -1220,7 +1225,7 @@
       }
     }
     if (rows.length === 0) return;
-    const currentIndex = rows.findIndex((row) => row.node.path === selectedPath);
+    const currentIndex = selectedIndex;
     const at = currentIndex === -1 ? 0 : currentIndex;
     const move = (index: number) => {
       const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
@@ -1737,9 +1742,7 @@
       "aria-label": "Repository files",
       tabindex: 0,
       "aria-activedescendant":
-        selectedPath !== ""
-          ? `files-row-${rows.findIndex((r) => r.node.path === selectedPath)}`
-          : undefined,
+        selectedPath !== "" ? `files-row-${selectedIndex}` : undefined,
       onkeydown: onTreeKeydown,
       oncontextmenu: treeAreaMenu,
     }}

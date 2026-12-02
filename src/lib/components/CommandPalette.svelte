@@ -20,31 +20,24 @@
  * focus returns to the pre-open trigger element when the palette closes.
  */
   import { tabStore } from "$lib/stores/tabs.svelte";
-  import { formatCombo } from "$lib/palette/keybinds";
   import { overlayStack } from "$lib/state/overlays.svelte";
+  import { allCommands, activeCtx } from "$lib/palette/commands";
   import {
-    allCommands,
-    activeCtx,
-    type Command,
-  } from "$lib/palette/commands";
-import {
-  closePalette,
-  currentRecents,
-  flattenSections,
-  isPaletteOpen,
-  paletteSections,
-  runCommand,
-  shortcutHint,
-  fuzzyScore,
-  type PaletteSection,
-  type RankedCommand,
-} from "$lib/palette/palette.svelte";
-import { commandIcon } from "$lib/palette/commandIcons";
-import { t } from "$lib/i18n";
-import Icon from "$lib/components/icons/Icon.svelte";
-import { trapTab } from "$lib/components/safety/trapTab";
-import { Input } from "$lib/components/ui/input/index.js";
-import { Kbd } from "$lib/components/ui/kbd/index.js";
+    closePalette,
+    currentRecents,
+    isPaletteOpen,
+    paletteSections,
+    runCommand,
+    shortcutHint,
+    fuzzyScore,
+    type RankedCommand,
+  } from "$lib/palette/palette.svelte";
+  import { commandIcon } from "$lib/palette/commandIcons";
+  import { t } from "$lib/i18n";
+  import Icon from "$lib/components/icons/Icon.svelte";
+  import { trapTab } from "$lib/components/safety/trapTab";
+  import { Input } from "$lib/components/ui/input/index.js";
+  import { Kbd } from "$lib/components/ui/kbd/index.js";
 
   const open = $derived(isPaletteOpen());
   const ctx = $derived(activeCtx());
@@ -56,15 +49,87 @@ import { Kbd } from "$lib/components/ui/kbd/index.js";
   /** Element focused before the palette opened; focus returns there on close. */
   let triggerEl: HTMLElement | null = null;
 
-  /** Filtered + grouped commands (Recent block on top when unfiltered). */
-  const sections = $derived.by(() => {
-    if (!open) return [] as PaletteSection[];
+  type TitleRun = { text: string; hit: boolean };
+  type PaletteRow =
+    | { kind: "section"; key: string; name: string }
+    | {
+        kind: "option";
+        key: string;
+        entry: RankedCommand;
+        index: number;
+        icon: ReturnType<typeof commandIcon>;
+        shortcut: string | null;
+        runs: TitleRun[] | null;
+      };
+
+  /**
+   * Coalesces contiguous matched / unmatched character runs in `title`.
+   * Returns `null` when the query is empty or does not match the title, so
+   * the template renders plain text without per-character `<span>` wrappers.
+   */
+  function titleRuns(title: string, q: string): TitleRun[] | null {
+    if (q.trim() === "") return null;
+    const match = fuzzyScore(q, title);
+    if (match === null || match.positions.length === 0) return null;
+    const pos = match.positions;
+    const runs: TitleRun[] = [];
+    let cursor = 0;
+    let pi = 0;
+    while (pi < pos.length) {
+      const start = pos[pi]!;
+      if (start > cursor) {
+        runs.push({ text: title.slice(cursor, start), hit: false });
+      }
+      let end = start + 1;
+      pi++;
+      while (pi < pos.length && pos[pi] === end) {
+        end++;
+        pi++;
+      }
+      runs.push({ text: title.slice(start, end), hit: true });
+      cursor = end;
+    }
+    if (cursor < title.length) {
+      runs.push({ text: title.slice(cursor), hit: false });
+    }
+    return runs;
+  }
+
+  /**
+   * Filtered + grouped commands flattened once into section headers and
+   * option rows (with precomputed icon, shortcut hint and coalesced match
+   * runs) plus the parallel flat option list for keyboard navigation.
+   */
+  const rendered = $derived.by(() => {
+    if (!open) return { flat: [] as RankedCommand[], rows: [] as PaletteRow[] };
     // allCommands() re-merges the custom prompt library on every render, so
     // AI-settings edits surface immediately.
-    return paletteSections(allCommands(), ctx, query, currentRecents());
+    const secs = paletteSections(allCommands(), ctx, query, currentRecents());
+    const flat: RankedCommand[] = [];
+    const rows: PaletteRow[] = [];
+    for (const section of secs) {
+      if (section.commands.length === 0) continue;
+      rows.push({ kind: "section", key: `sec:${section.name}`, name: section.name });
+      for (const entry of section.commands) {
+        const index = flat.length;
+        flat.push(entry);
+        rows.push({
+          kind: "option",
+          key: `opt:${entry.command.id}`,
+          entry,
+          index,
+          icon: commandIcon(entry.command),
+          shortcut: shortcutHint(entry.command),
+          runs: titleRuns(entry.command.title, query),
+        });
+      }
+    }
+    return { flat, rows };
   });
   /** Flat arrow-key navigation order (section by section). */
-  const flat = $derived(flattenSections(sections));
+  const flat = $derived(rendered.flat);
+  /** Flattened section headers + option rows for template rendering. */
+  const rows = $derived(rendered.rows);
 
   // Opening resets the session, remembers the trigger and focuses the input.
   $effect(() => {
@@ -91,17 +156,6 @@ import { Kbd } from "$lib/components/ui/kbd/index.js";
     // keyboard users are not dropped at <body>. Detached triggers no-op.
     triggerEl?.focus();
     triggerEl = null;
-  }
-
-  /** The command's effective shortcut hint ("Ctrl+K"), or null. */
-  function hint(command: Command): string | null {
-    return shortcutHint(command);
-  }
-
-  /** Matched title characters, for highlight rendering (may be null). */
-  function titleHits(entry: RankedCommand, query: string): Set<number> {
-    const hit = fuzzyScore(query, entry.command.title);
-    return new Set(hit === null ? [] : hit.positions);
   }
 
   /** Section index + flat position of an entry (listbox option ids). */
@@ -156,22 +210,6 @@ import { Kbd } from "$lib/components/ui/kbd/index.js";
     trapTab(panelEl, event);
     if (event.key !== "Escape") event.stopPropagation();
   }
-
-  /** Header label for a section boundary in the flat list. */
-  function sectionFor(index: number): PaletteSection | null {
-    let seen = 0;
-    for (const section of sections) {
-      if (index >= seen && index < seen + section.commands.length) {
-        return section;
-      }
-      seen += section.commands.length;
-    }
-    return null;
-  }
-
-  function isFirstOfSection(index: number): boolean {
-    return sectionFor(index - 1)?.name !== sectionFor(index)?.name;
-  }
 </script>
 
 <svelte:window onkeydown={onScrimKeydown} />
@@ -217,51 +255,51 @@ import { Kbd } from "$lib/components/ui/kbd/index.js";
         role="listbox"
         aria-label="Commands"
       >
-        {#each flat as entry, i (entry.command.id)}
-          {@const hits = titleHits(entry, query)}
-          {@const cmdIcon = commandIcon(entry.command)}
-          {#if isFirstOfSection(i)}
+        {#each rows as row (row.key)}
+          {#if row.kind === "section"}
             <li
               class="section px-3 pt-2.5 pb-1 text-ui-micro font-bold uppercase tracking-[0.08em] text-primary-ink select-none"
               role="presentation"
-            >{sectionFor(i)?.name}</li>
-          {/if}
-          <li
-            id={optionId(i)}
-            class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0"
-            class:active={i === activeIndex}
-            class:bg-accent={i === activeIndex}
-            role="option"
-            aria-selected={i === activeIndex}
-            onclick={() => run(entry)}
-            onkeydown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                run(entry);
-              }
-            }}
-            onmouseenter={() => (activeIndex = i)}
-          >
-            {#if cmdIcon}
-              <span
-                class="cmd-icon shrink-0 inline-flex items-center justify-center size-4 text-muted-foreground"
-                class:text-accent-foreground={i === activeIndex}
-                aria-hidden="true"
-              >
-                <Icon icon={cmdIcon} size={16} />
+            >{row.name}</li>
+          {:else}
+            {@const i = row.index}
+            <li
+              id={optionId(i)}
+              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0"
+              class:active={i === activeIndex}
+              class:bg-accent={i === activeIndex}
+              role="option"
+              aria-selected={i === activeIndex}
+              onclick={() => run(row.entry)}
+              onkeydown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  run(row.entry);
+                }
+              }}
+              onmouseenter={() => (activeIndex = i)}
+            >
+              {#if row.icon}
+                <span
+                  class="cmd-icon shrink-0 inline-flex items-center justify-center size-4 text-muted-foreground"
+                  class:text-accent-foreground={i === activeIndex}
+                  aria-hidden="true"
+                >
+                  <Icon icon={row.icon} size={16} />
+                </span>
+              {/if}
+              <span class="label flex-1 min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
+                {#if row.runs === null}
+                  {row.entry.command.title}
+                {:else}
+                  {#each row.runs as run, j (j)}{#if run.hit}<span class="hl text-primary-ink font-bold">{run.text}</span>{:else}{run.text}{/if}{/each}
+                {/if}
               </span>
-            {/if}
-            <span class="label flex-1 min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
-              {#each entry.command.title as ch, j (j)}<span
-                  class:hl={hits.has(j)}
-                  class:text-primary-ink={hits.has(j)}
-                  class:font-bold={hits.has(j)}
-                >{ch}</span>{/each}
-            </span>
-            {#if hint(entry.command) !== null}
-              <Kbd class="shortcut shrink-0">{hint(entry.command)}</Kbd>
-            {/if}
-          </li>
+              {#if row.shortcut !== null}
+                <Kbd class="shortcut shrink-0">{row.shortcut}</Kbd>
+              {/if}
+            </li>
+          {/if}
         {/each}
         {#if flat.length === 0}
           <li

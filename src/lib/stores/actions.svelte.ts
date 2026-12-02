@@ -23,14 +23,13 @@
  */
 
 import { actionCancel, actionRun } from "$lib/ipc/client";
-import { onActionOutput } from "$lib/events/repoEvents";
+import { onActionOutput, onActionOutputBatch } from "$lib/events/repoEvents";
 import type { ActionOutputEvent, RepoId } from "$lib/ipc/types";
 import { toast } from "$lib/toast";
 import {
   classifyRun,
   MAX_RUNS,
   RUN_LINE_CAP,
-  truncateLines,
   type RunStatus,
 } from "$lib/components/actions/actionsModel";
 import { describeError } from "$lib/errors";
@@ -154,8 +153,8 @@ function nextDefId(): string {
 export class ActionsStore {
   /** Configured action defs; persisted on every change. */
   defs: ActionDef[] = $state([]);
-  /** Observed runs, newest first; capped at `MAX_RUNS`. */
-  runs: ActionRun[] = $state([]);
+  /** Observed runs, newest first; capped at `MAX_RUNS`. Replaced immutably so 5k-line arrays stay unproxied. */
+  runs: ActionRun[] = $state.raw([]);
 
   readonly #storage: StorageLike | null;
   readonly #lineCap: number;
@@ -224,13 +223,20 @@ export class ActionsStore {
   // -- runs ----------------------------------------------------------------
 
   /**
-   * Subscribes to `action-output` events (registration is idempotent; the
-   * subscription lifecycle lives in `$lib/events/repoEvents`). Safe to call
-   * from every panel mount.
+   * Subscribes to `action-output` and `action-output-batch` events
+   * (registration is idempotent; the subscription lifecycle lives in
+   * `$lib/events/repoEvents`). Safe to call from every panel mount.
    */
   startActionsEvents(): void {
     if (this.#unregister !== null) return;
-    this.#unregister = onActionOutput((event) => this.#bufferOutput(event));
+    const unsubSingle = onActionOutput((event) => this.#bufferOutput(event));
+    const unsubBatch = onActionOutputBatch((events) =>
+      this.#bufferOutputBatch(events),
+    );
+    this.#unregister = () => {
+      unsubSingle();
+      unsubBatch();
+    };
   }
 
   /**
@@ -244,22 +250,51 @@ export class ActionsStore {
   #pendingEvents = new Map<string, ActionOutputEvent[]>();
   #flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-  #bufferOutput(event: ActionOutputEvent): void {
-    if (this.#unregister === null) return; // stopped store: receives nothing
-    if (event.done) {
-      this.#flushPending();
-      this.applyOutput(event);
-      return;
-    }
+  #enqueuePending(event: ActionOutputEvent): void {
     const list = this.#pendingEvents.get(event.run_id);
     if (list) list.push(event);
     else this.#pendingEvents.set(event.run_id, [event]);
-    if (this.#flushTimer === null) {
-      this.#flushTimer = setTimeout(() => {
-        this.#flushTimer = null;
-        this.#flushPending();
-      }, ActionsStore.OUTPUT_FLUSH_MS);
+  }
+
+  #scheduleFlush(): void {
+    if (this.#flushTimer !== null) return;
+    this.#flushTimer = setTimeout(() => {
+      this.#flushTimer = null;
+      this.#flushPending();
+    }, ActionsStore.OUTPUT_FLUSH_MS);
+  }
+
+  #bufferOutput(event: ActionOutputEvent): void {
+    if (this.#unregister === null) return; // stopped store: receives nothing
+    if (event.done) {
+      if (this.#pendingEvents.size === 0) {
+        if (this.#flushTimer !== null) {
+          clearTimeout(this.#flushTimer);
+          this.#flushTimer = null;
+        }
+        this.applyOutput(event);
+        return;
+      }
+      this.#enqueuePending(event);
+      this.#flushPending();
+      return;
     }
+    this.#enqueuePending(event);
+    this.#scheduleFlush();
+  }
+
+  #bufferOutputBatch(events: ActionOutputEvent[]): void {
+    if (this.#unregister === null || events.length === 0) return;
+    let hasDone = false;
+    for (const event of events) {
+      this.#enqueuePending(event);
+      if (event.done) hasDone = true;
+    }
+    if (hasDone) {
+      this.#flushPending();
+      return;
+    }
+    this.#scheduleFlush();
   }
 
   #flushPending(): void {
@@ -268,7 +303,15 @@ export class ActionsStore {
       this.#flushTimer = null;
     }
     if (this.#pendingEvents.size === 0) return;
-    const events = [...this.#pendingEvents.values()].flat();
+    let events: ActionOutputEvent[];
+    if (this.#pendingEvents.size === 1) {
+      events = this.#pendingEvents.values().next().value!;
+    } else {
+      events = [];
+      for (const list of this.#pendingEvents.values()) {
+        for (const event of list) events.push(event);
+      }
+    }
     this.#pendingEvents.clear();
     this.applyOutputBatch(events);
   }
@@ -295,12 +338,12 @@ export class ActionsStore {
       else byRun.set(event.run_id, [event]);
     }
 
-    let runs = this.runs;
+    const runs = this.runs.slice();
     for (const [runId, runEvents] of byRun) {
       const existingIndex = runs.findIndex((run) => run.run_id === runId);
       const existing = existingIndex >= 0 ? runs[existingIndex] : undefined;
       // Merge across the batch; per-event ordering counters are preserved.
-      const linesAcc = existing ? [...existing.lines] : [];
+      const addedLines: string[] = [];
       let done = existing?.done ?? false;
       let exitCode: number | null = existing?.exit_code ?? null;
       let outcome: ActionOutputEvent["outcome"] = null;
@@ -308,14 +351,49 @@ export class ActionsStore {
       for (const event of runEvents) {
         this.#orderCounter += 1;
         order = this.#orderCounter;
-        if (event.line) linesAcc.push(event.line);
+        if (event.line) addedLines.push(event.line);
         if (event.done) {
           done = true;
           exitCode = event.exit_code ?? null;
           outcome = event.outcome ?? null;
         }
       }
-      const { lines, dropped } = truncateLines(linesAcc, this.#lineCap);
+
+      const prevLines = existing?.lines ?? [];
+      let lines: string[];
+      let dropped: number;
+      if (addedLines.length === 0) {
+        if (prevLines.length <= this.#lineCap) {
+          lines = prevLines;
+          dropped = 0;
+        } else {
+          dropped = prevLines.length - this.#lineCap;
+          lines = prevLines.slice(dropped);
+        }
+      } else {
+        const total = prevLines.length + addedLines.length;
+        if (total <= this.#lineCap) {
+          lines = prevLines.length === 0 ? addedLines : prevLines.concat(addedLines);
+          dropped = 0;
+        } else {
+          dropped = total - this.#lineCap;
+          if (addedLines.length >= this.#lineCap) {
+            lines = addedLines.slice(addedLines.length - this.#lineCap);
+          } else {
+            // Pre-slice surviving prefix directly into one exact-sized array
+            // rather than copying prevLines and slicing a second time.
+            const keepPrev = prevLines.length - dropped;
+            lines = new Array<string>(this.#lineCap);
+            for (let i = 0; i < keepPrev; i += 1) {
+              lines[i] = prevLines[dropped + i]!;
+            }
+            for (let i = 0; i < addedLines.length; i += 1) {
+              lines[keepPrev + i] = addedLines[i]!;
+            }
+          }
+        }
+      }
+
       // Spread the existing run first: fields the batch doesn't touch (the
       // launch-time `command`, …) survive, exactly like the per-event path.
       const updated: ActionRun = {
@@ -338,9 +416,10 @@ export class ActionsStore {
         status: classifyRun(done, exitCode, outcome),
       };
       if (existingIndex >= 0) {
-        runs = runs.map((run, i) => (i === existingIndex ? updated : run));
+        runs[existingIndex] = updated;
       } else {
-        runs = [updated, ...runs].slice(0, MAX_RUNS);
+        runs.unshift(updated);
+        if (runs.length > MAX_RUNS) runs.length = MAX_RUNS;
       }
     }
     this.runs = runs;

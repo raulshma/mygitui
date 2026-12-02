@@ -1717,3 +1717,18 @@ describe("Agentic budget controls (chunk 6)", () => {
     expect(aiResultMetaWithMode(result, { seconds: false })).toBe("agentic · via m · opencode");
   });
 });
+
+describe("AiStore repo eviction", () => {
+  it("evictRepo drops idle generateState and preserves busy state", () => {
+    const { store } = makeHarness();
+    store.generateState["r-idle"] = { busy: false, error: "old", last: null };
+    store.generateState["r-busy"] = { busy: true, error: null, last: null };
+
+    store.evictRepo("r-idle");
+    store.evictRepo("r-busy");
+
+    expect("r-idle" in store.generateState).toBe(false);
+    expect("r-busy" in store.generateState).toBe(true);
+    expect(store.generateState["r-busy"]?.busy).toBe(true);
+  });
+});

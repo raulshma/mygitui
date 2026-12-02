@@ -120,7 +120,13 @@ const DAY = 24 * HOUR;
  * key, reused for the session.
  */
 const relativeFormatters = new Map<string, Intl.RelativeTimeFormat>();
+const defaultDateFormatters = new Map<string, Intl.DateTimeFormat>();
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+
+const DEFAULT_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  dateStyle: "medium",
+  timeStyle: "short",
+};
 
 /** Caps the caches so exotic caller-supplied options can't grow them forever. */
 const FORMATTER_CACHE_LIMIT = 32;
@@ -160,15 +166,20 @@ export function formatDateTime(
   locale?: string,
   opts?: Intl.DateTimeFormatOptions,
 ): string {
+  if (opts === undefined) {
+    const dtf = cached(defaultDateFormatters, locale ?? "", () =>
+      new Intl.DateTimeFormat(locale, DEFAULT_DATE_TIME_OPTIONS),
+    );
+    return dtf.format(unixSeconds * 1000);
+  }
   const resolved: Intl.DateTimeFormatOptions = {
-    dateStyle: "medium",
-    timeStyle: "short",
+    ...DEFAULT_DATE_TIME_OPTIONS,
     ...opts,
   };
   const dtf = cached(dateFormatters, `${locale ?? ""}|${JSON.stringify(resolved)}`, () =>
     new Intl.DateTimeFormat(locale, resolved),
   );
-  return dtf.format(new Date(unixSeconds * 1000));
+  return dtf.format(unixSeconds * 1000);
 }
 
 // ---------------------------------------------------------------------------

@@ -54,13 +54,28 @@ const ANSI_COLORS = [
   "var(--foreground)",
 ];
 
+// Matches any C0 control character except TAB (0x09), including CR (0x0d) and ESC (0x1b).
+// Plain output lines without these require no ANSI/control scanning.
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000a-\u001f]/;
+
 /**
  * Converts ANSI SGR styling to normal text segments for Svelte to render.
  * Escape sequences are consumed as control data, never injected as HTML.
  * Carriage-return progress redraws keep their final frame, as a terminal does.
  */
 export function actionLogSegments(input: string): ActionLogSegment[] {
-  const lastFrame = input.slice(input.lastIndexOf("\r") + 1);
+  if (input.length === 0) return [];
+  if (!CONTROL_CHAR_RE.test(input)) {
+    return [{ text: input }];
+  }
+
+  const cr = input.lastIndexOf("\r");
+  const lastFrame = cr === -1 ? input : input.slice(cr + 1);
+  if (lastFrame.length === 0) return [];
+  if (cr !== -1 && !CONTROL_CHAR_RE.test(lastFrame)) {
+    return [{ text: lastFrame }];
+  }
+
   const segments: ActionLogSegment[] = [];
   let style: AnsiStyle = { ...DEFAULT_STYLE };
   let text = "";
@@ -90,10 +105,20 @@ export function actionLogSegments(input: string): ActionLogSegment[] {
   };
 
   let index = 0;
+  let spanStart = 0;
+
+  const commitSpan = (end: number) => {
+    if (end > spanStart) {
+      const chunk = lastFrame.slice(spanStart, end);
+      text = text === "" ? chunk : text + chunk;
+    }
+  };
+
   while (index < lastFrame.length) {
     const code = lastFrame.charCodeAt(index);
 
     if (code === 0x1b) {
+      commitSpan(index);
       flush();
       const next = lastFrame[index + 1];
 
@@ -114,6 +139,7 @@ export function actionLogSegments(input: string): ActionLogSegment[] {
         } else {
           index = lastFrame.length;
         }
+        spanStart = index;
         continue;
       }
 
@@ -132,25 +158,27 @@ export function actionLogSegments(input: string): ActionLogSegment[] {
           end++;
         }
         index = end;
+        spanStart = index;
         continue;
       }
 
       // Consume other two-byte ESC controls (for example, charset selection).
       index += next === undefined ? 1 : 2;
+      spanStart = index;
       continue;
     }
 
     // Keep tabs for column alignment; discard other non-printing C0 controls.
     if (code < 0x20 && code !== 0x09) {
+      commitSpan(index);
       index++;
+      spanStart = index;
       continue;
     }
 
-    const point = lastFrame.codePointAt(index)!;
-    const char = String.fromCodePoint(point);
-    text += char;
-    index += char.length;
+    index++;
   }
+  commitSpan(lastFrame.length);
   flush();
   return segments;
 }

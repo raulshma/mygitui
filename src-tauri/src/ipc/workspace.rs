@@ -254,7 +254,35 @@ pub async fn gitignore_add(
         .await;
     }
     let root = handle.root.clone();
-    gitignore_add_sync(Path::new(&root), &pattern)
+    tauri::async_runtime::spawn_blocking(move || gitignore_add_sync(Path::new(&root), &pattern))
+        .await
+        .map_err(|e| format!("gitignore_add task failed: {e}"))?
+}
+
+/// Synchronous body of [`gitignore_apply_template`]: appends every unseen line
+/// of `template` under a `# <name>` header in a single write.
+fn gitignore_apply_template_sync(root: &Path, template: &GitignoreTemplate) -> Result<(), String> {
+    let file = root.join(".gitignore");
+    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut updated = existing.clone();
+    let fresh: Vec<&str> = template
+        .patterns
+        .lines()
+        .filter(|line| !existing.lines().any(|old| old == *line))
+        .collect();
+    if fresh.is_empty() {
+        return Ok(()); // everything already ignored
+    }
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("# {}", template.name));
+    updated.push('\n');
+    for line in fresh {
+        updated.push_str(line);
+        updated.push('\n');
+    }
+    std::fs::write(&file, updated).map_err(|e| format!("writing .gitignore failed: {e}"))
 }
 
 /// Applies a builtin gitignore template by name: appends every pattern
@@ -284,27 +312,11 @@ pub async fn gitignore_apply_template(
         .await;
     }
     let root = handle.root.clone();
-    let file = std::path::Path::new(&root).join(".gitignore");
-    let existing = std::fs::read_to_string(&file).unwrap_or_default();
-    let mut updated = existing.clone();
-    let fresh: Vec<&str> = template
-        .patterns
-        .lines()
-        .filter(|line| !existing.lines().any(|old| old == *line))
-        .collect();
-    if fresh.is_empty() {
-        return Ok(()); // everything already ignored
-    }
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(&format!("# {}", template.name));
-    updated.push('\n');
-    for line in fresh {
-        updated.push_str(line);
-        updated.push('\n');
-    }
-    std::fs::write(&file, updated).map_err(|e| format!("writing .gitignore failed: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        gitignore_apply_template_sync(Path::new(&root), &template)
+    })
+    .await
+    .map_err(|e| format!("gitignore_apply_template task failed: {e}"))?
 }
 
 /// The curated builtin gitignore templates (`{name, description, patterns}`).
@@ -390,5 +402,22 @@ mod m4_gitignore_tests {
         let json = serde_json::to_value(&templates).unwrap();
         assert_eq!(json[0]["name"], templates[0].name);
         assert_eq!(json[0]["patterns"], templates[0].patterns);
+    }
+
+    #[test]
+    fn gitignore_apply_template_writes_once_and_is_idempotent() {
+        let dir = scratch("tpl");
+        let rust_tpl = gitignore_templates_list()
+            .into_iter()
+            .find(|t| t.name == "Rust")
+            .unwrap();
+        gitignore_apply_template_sync(&dir, &rust_tpl).unwrap();
+        let first = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert_eq!(first, "# Rust\n/target\n**/*.rs.bk\n");
+        // Re-applying is a complete no-op.
+        gitignore_apply_template_sync(&dir, &rust_tpl).unwrap();
+        let second = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert_eq!(second, first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

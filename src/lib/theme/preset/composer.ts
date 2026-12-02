@@ -16,10 +16,9 @@
  */
 import type { AppearanceConfig } from "./codec.js";
 import { inkFor, hoverShift } from "../contrast.js";
+import { getBaseColor, getTheme } from "./themes.js";
 import {
-	getBaseColor,
 	getFont,
-	getTheme,
 	type ChartColorName,
 	type FontHeadingName,
 	type FontName,

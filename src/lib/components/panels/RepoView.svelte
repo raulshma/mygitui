@@ -321,7 +321,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   let diffRepoId = $state<string | null>(null);
   let diffRoot = $state<string | null>(null);
   let diffRepoName = $state<string | null>(null);
-  let diffFiles: FileDiff[] = $state([]);
+  let diffFiles: FileDiff[] = $state.raw([]);
   let diffLoading = $state(false);
   /** Failure message from the last diff load (null = none): a dropped
    *  backend handle must render as an error, not as "No changes". */
@@ -332,6 +332,31 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   let pendingHistorySha = $state<string | null>(null);
   /** Guards the working-copy diff stream against stale pages. */
   let diffToken = 0;
+  let pendingDiffPages: FileDiff[] = [];
+  let diffFlushRaf = 0;
+
+  /** Cancels any in-flight diff stream and pending rAF page flush. */
+  function cancelDiffStream(): void {
+    diffToken++;
+    if (diffFlushRaf !== 0) {
+      cancelAnimationFrame(diffFlushRaf);
+      diffFlushRaf = 0;
+    }
+    pendingDiffPages = [];
+  }
+
+  /** Flushes buffered diff pages in one update, keeping `diffFiles[0]` identity. */
+  function flushDiffPages(token: number): void {
+    diffFlushRaf = 0;
+    if (token !== diffToken || pendingDiffPages.length === 0) return;
+    const batch = pendingDiffPages;
+    pendingDiffPages = [];
+    diffFiles = [...diffFiles, ...batch];
+  }
+
+  $effect(() => {
+    return () => cancelDiffStream();
+  });
   /**
    * The sides the current `diffFiles` batch was streamed for. Tabs carry
    * their own scope (a staged row next to an unstaged one opens both), but
@@ -1722,21 +1747,20 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
    * turns those repeats into no-ops so `load` only runs when the set
    * actually changed (or transitions clean → in-progress).
    */
-  const conflictSignature = $derived(
-    status
-      ? [
-          repoId,
-          ...status.entries
-            .filter(
-              (entry) =>
-                entry.index === "conflicted" ||
-                entry.worktree === "conflicted",
-            )
-            .map((entry) => `${entry.path}:${entry.index}:${entry.worktree}`)
-            .sort(),
-        ].join("\n")
-      : null,
-  );
+  const conflictSignature = $derived.by(() => {
+    if (!opSource || !status) return null;
+    return [
+      repoId,
+      ...status.entries
+        .filter(
+          (entry) =>
+            entry.index === "conflicted" ||
+            entry.worktree === "conflicted",
+        )
+        .map((entry) => `${entry.path}:${entry.index}:${entry.worktree}`)
+        .sort(),
+    ].join("\n");
+  });
   /** Fingerprint the conflict list was last loaded for (null = clean). */
   let loadedConflictSignature: string | null = null;
 
@@ -1920,6 +1944,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       }
     }
     selected = [];
+    cancelDiffStream();
     center = EMPTY_PANE;
     diffFiles = [];
     diffLoading = false;
@@ -2130,7 +2155,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       issuesReturnDiffRepoId = center.kind === "diff" ? diffRepoId : null;
       issuesReturnDiffRoot = center.kind === "diff" ? diffRoot : null;
       issuesReturnDiffRepoName = center.kind === "diff" ? diffRepoName : null;
-      diffToken++;
+      cancelDiffStream();
       diffFiles = [];
       diffLoading = false;
       diffError = null;
@@ -2197,7 +2222,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       return;
     }
 
-    diffToken++;
+    cancelDiffStream();
     diffFiles = [];
     diffLoading = false;
     diffError = null;
@@ -2212,7 +2237,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   }
 
   function openWorkflowRun(runId: number): void {
-    diffToken++;
+    cancelDiffStream();
     diffFiles = [];
     diffLoading = false;
     diffError = null;
@@ -2223,7 +2248,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
 
   /** Opens a custom action run in the main editor (actions panel event). */
   function openActionRun(runId: string): void {
-    diffToken++;
+    cancelDiffStream();
     diffFiles = [];
     diffLoading = false;
     diffError = null;
@@ -2287,7 +2312,8 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   ): Promise<void> {
     const active = activeDiffTab(tabs, activePath);
     if (!active) return;
-    const token = ++diffToken;
+    cancelDiffStream();
+    const token = diffToken;
     center = { kind: "diff", tabs, activePath: active.entry.path };
     diffFiles = [];
     diffLoading = true;
@@ -2309,10 +2335,17 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         newSide,
         (page) => {
           if (token !== diffToken) return;
-          diffFiles = [
-            ...diffFiles,
-            ...diffPageForOpenPaths(page, openPaths),
-          ];
+          const filtered = diffPageForOpenPaths(page, openPaths);
+          if (filtered.length === 0) return;
+          if (diffFiles.length === 0) {
+            // First non-empty page paints synchronously for instant first paint.
+            diffFiles = [...filtered];
+            return;
+          }
+          pendingDiffPages.push(...filtered);
+          if (diffFlushRaf === 0) {
+            diffFlushRaf = requestAnimationFrame(() => flushDiffPages(token));
+          }
         },
         openPaths,
         // Own stream slot so the workspace diff pane never supersedes the
@@ -2321,8 +2354,20 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         // The toolbar's ignore-whitespace flag rides the backend query.
         diffPrefs.ignoreWs,
       );
+      if (token === diffToken) {
+        if (diffFlushRaf !== 0) {
+          cancelAnimationFrame(diffFlushRaf);
+          diffFlushRaf = 0;
+        }
+        flushDiffPages(token);
+      }
     } catch (err) {
       if (token === diffToken) {
+        if (diffFlushRaf !== 0) {
+          cancelAnimationFrame(diffFlushRaf);
+          diffFlushRaf = 0;
+        }
+        pendingDiffPages = [];
         diffFiles = [];
         diffError = err instanceof Error ? err.message : String(err);
       }
@@ -2590,7 +2635,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       closeIssues();
       return;
     }
-    diffToken++;
+    cancelDiffStream();
     center = EMPTY_PANE;
     diffFiles = [];
     diffLoading = false;
@@ -2630,7 +2675,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       return;
     }
     center = { kind: "commit", commit: info };
-    diffToken++;
+    cancelDiffStream();
     diffFiles = [];
     diffLoading = false;
     diffError = null;
@@ -2640,7 +2685,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   /** History sidebar: compare results open in the center editor. */
   function onHistoryCompare(result: CompareResult): void {
     center = { kind: "compare", result };
-    diffToken++;
+    cancelDiffStream();
     diffFiles = [];
     diffLoading = false;
     diffError = null;

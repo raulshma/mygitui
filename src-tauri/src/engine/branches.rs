@@ -371,30 +371,38 @@ impl Libgit2Engine {
             let Some(oid) = reference.target() else {
                 continue; // symbolic tag chain; skip (git rare)
             };
-            // Annotated: the ref points at a tag object. Peeling it to the
-            // tag type first distinguishes annotated from lightweight.
-            let annotated = reference
-                .peel(git2::ObjectType::Tag)
-                .map(|obj| obj.id() == oid)
-                .unwrap_or(false);
-            let target = reference.peel_to_commit()?.id().to_string();
-            let (tagger, message) = if annotated {
-                let tag = repo.find_tag(oid)?;
-                let tagger = tag.tagger().map(|sig| GitSignature {
-                    name: sig.name().unwrap_or_default().to_owned(),
-                    email: sig.email().unwrap_or_default().to_owned(),
-                    time: sig.when().seconds(),
-                    offset_minutes: sig.when().offset_minutes(),
-                });
-                let message = tag
-                    .message()
-                    .ok()
-                    .flatten()
-                    .map(str::to_owned)
-                    .map(|m| m.trim_end().to_owned());
-                (tagger, message)
-            } else {
-                (None, None)
+            // Single ODB lookup per tag: inspect the object kind directly
+            // instead of peeling to Tag, peeling to Commit, and calling
+            // find_tag separately.
+            let obj = repo.find_object(oid, None)?;
+            let (annotated, target, tagger, message) = match obj.kind() {
+                Some(git2::ObjectType::Tag) => {
+                    let tag = obj.into_tag().expect("kind checked as Tag");
+                    let target_oid = if tag.target_type() == Some(git2::ObjectType::Commit) {
+                        tag.target_id()
+                    } else {
+                        tag.as_object().peel_to_commit()?.id()
+                    };
+                    let tagger = tag.tagger().map(|sig| GitSignature {
+                        name: sig.name().unwrap_or_default().to_owned(),
+                        email: sig.email().unwrap_or_default().to_owned(),
+                        time: sig.when().seconds(),
+                        offset_minutes: sig.when().offset_minutes(),
+                    });
+                    let message = tag
+                        .message()
+                        .ok()
+                        .flatten()
+                        .map(|m| m.trim_end().to_owned());
+                    (true, target_oid.to_string(), tagger, message)
+                }
+                Some(git2::ObjectType::Commit) => (false, oid.to_string(), None, None),
+                _ => {
+                    // Non-commit lightweight tag (e.g. pointing at a tree/blob):
+                    // preserve the peel_to_commit error path.
+                    let target = obj.peel_to_commit()?.id().to_string();
+                    (false, target, None, None)
+                }
             };
             out.push(TagInfo {
                 name,
@@ -502,4 +510,79 @@ pub(crate) fn create_branch_at_tracking(
     let mut branch = repo.branch(local_name, &commit, false)?;
     branch.set_upstream(Some(&format!("{remote}/{name}")))?;
     Ok(local_name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_repo(tag: &str) -> (PathBuf, Repository) {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-branches-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let repo = Repository::init(&dir).expect("init repo");
+        (dir, repo)
+    }
+
+    #[test]
+    fn tags_impl_handles_lightweight_annotated_and_nested_tags() {
+        let (dir, repo) = temp_repo("tags-kinds");
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        let tree_oid = repo.treebuilder(None).unwrap().write().unwrap();
+        let commit_oid = {
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap()
+        };
+        let (ann_oid, nested_oid) = {
+            let commit_obj = repo.find_object(commit_oid, None).unwrap();
+            // Lightweight tag pointing directly at the commit.
+            repo.tag_lightweight("v0.1-light", &commit_obj, false)
+                .unwrap();
+            // Annotated tag pointing at the commit.
+            let ann_oid = repo
+                .tag("v0.2-ann", &commit_obj, &sig, "release 0.2\n\n", false)
+                .unwrap();
+            // Nested annotated tag pointing at the annotated tag object.
+            let ann_obj = repo.find_object(ann_oid, None).unwrap();
+            let nested_oid = repo
+                .tag("v0.3-nested", &ann_obj, &sig, "nested tag\n", false)
+                .unwrap();
+            (ann_oid, nested_oid)
+        };
+
+        let engine = Libgit2Engine::new();
+        let tags = engine.tags_impl(&repo).unwrap();
+        assert_eq!(tags.len(), 3);
+
+        assert_eq!(tags[0].name, "v0.1-light");
+        assert!(!tags[0].annotated);
+        assert_eq!(tags[0].sha, commit_oid.to_string());
+        assert_eq!(tags[0].target, commit_oid.to_string());
+        assert!(tags[0].tagger.is_none());
+        assert!(tags[0].message.is_none());
+
+        assert_eq!(tags[1].name, "v0.2-ann");
+        assert!(tags[1].annotated);
+        assert_eq!(tags[1].sha, ann_oid.to_string());
+        assert_eq!(tags[1].target, commit_oid.to_string());
+        assert_eq!(
+            tags[1].tagger.as_ref().map(|t| t.name.as_str()),
+            Some("Tester")
+        );
+        assert_eq!(tags[1].message.as_deref(), Some("release 0.2"));
+
+        assert_eq!(tags[2].name, "v0.3-nested");
+        assert!(tags[2].annotated);
+        assert_eq!(tags[2].sha, nested_oid.to_string());
+        assert_eq!(tags[2].target, commit_oid.to_string());
+        assert_eq!(tags[2].message.as_deref(), Some("nested tag"));
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -5,7 +5,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { actionCancel, actionRun, onActionOutput } from "$lib/ipc/client";
+import {
+  actionCancel,
+  actionRun,
+  onActionOutput,
+  onActionOutputBatch,
+} from "$lib/ipc/client";
 import type { ActionOutputEvent } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
 import { getToasts } from "$lib/toast";
@@ -22,6 +27,7 @@ vi.mock("$lib/ipc/client", () => ({
   actionRun: vi.fn(),
   actionCancel: vi.fn(),
   onActionOutput: vi.fn(),
+  onActionOutputBatch: vi.fn(),
   // $lib/events/repoEvents (imported by actions.svelte) pulls the other
   // event seams in transitively; they are never called in this suite.
   onRepoChanged: vi.fn(),
@@ -36,6 +42,7 @@ vi.mock("$lib/ipc/client", () => ({
 const mockActionRun = vi.mocked(actionRun);
 const mockActionCancel = vi.mocked(actionCancel);
 const mockOnActionOutput = vi.mocked(onActionOutput);
+const mockOnActionOutputBatch = vi.mocked(onActionOutputBatch);
 
 /** Map-backed storage (never touches localStorage). */
 function fakeStorage(): StorageLike & { dump: () => string } {
@@ -69,14 +76,17 @@ const DEF: ActionDef = {
 };
 
 const outputHandlers: Array<(event: ActionOutputEvent) => void> = [];
+const batchOutputHandlers: Array<(events: ActionOutputEvent[]) => void> = [];
 const unlistenSpy = vi.fn();
 
 beforeEach(() => {
   outputHandlers.length = 0;
+  batchOutputHandlers.length = 0;
   unlistenSpy.mockReset();
   mockActionRun.mockReset();
   mockActionCancel.mockReset();
   mockOnActionOutput.mockReset();
+  mockOnActionOutputBatch.mockReset();
   mockActionRun.mockResolvedValue("run-x");
   mockActionCancel.mockResolvedValue(true);
   mockOnActionOutput.mockImplementation(
@@ -84,6 +94,12 @@ beforeEach(() => {
       outputHandlers.push(cb);
       return Promise.resolve(unlistenSpy);
     }) as typeof onActionOutput,
+  );
+  mockOnActionOutputBatch.mockImplementation(
+    ((cb: (events: ActionOutputEvent[]) => void) => {
+      batchOutputHandlers.push(cb);
+      return Promise.resolve(unlistenSpy);
+    }) as typeof onActionOutputBatch,
   );
 });
 
@@ -408,5 +424,52 @@ describe("ActionsStore runs", () => {
     outputHandlers[0]!(outputEvent({ run_id: "s1" }));
     await outputFlush();
     expect(actionsStore.runs.map((r) => r.run_id)).toContain("s1");
+  });
+
+  it("subscribes to action-output-batch and flushes queued batches before single done event", async () => {
+    const store = new ActionsStore(fakeStorage());
+    store.startActionsEvents();
+    await flush();
+
+    expect(mockOnActionOutput).toHaveBeenCalledTimes(1);
+    expect(mockOnActionOutputBatch).toHaveBeenCalledTimes(1);
+
+    batchOutputHandlers[0]!([
+      outputEvent({ run_id: "b1", line: "first" }),
+      outputEvent({ run_id: "b1", line: "second" }),
+    ]);
+    // Terminal done event on action-output flushes buffered batch lines + done synchronously.
+    outputHandlers[0]!(outputEvent({ run_id: "b1", done: true, exit_code: 0 }));
+
+    const run = store.runFor("b1");
+    expect(run).not.toBeNull();
+    expect(run!.lines).toEqual(["first", "second"]);
+    expect(run!.done).toBe(true);
+    expect(run!.status).toBe("success");
+    store.stop();
+  });
+
+  it("caps oversized batches and pre-slices existing lines accurately while reusing lines on empty done", () => {
+    const store = new ActionsStore(fakeStorage(), 5);
+    // Single batch larger than lineCap.
+    store.applyOutputBatch(
+      Array.from({ length: 8 }, (_, i) => outputEvent({ run_id: "cap1", line: `a${i}` })),
+    );
+    expect(store.runFor("cap1")?.lines).toEqual(["a3", "a4", "a5", "a6", "a7"]);
+    expect(store.runFor("cap1")?.dropped).toBe(3);
+
+    // Incremental batch crossing lineCap pre-slices surviving tail cleanly.
+    store.applyOutputBatch([
+      outputEvent({ run_id: "cap1", line: "a8" }),
+      outputEvent({ run_id: "cap1", line: "a9" }),
+    ]);
+    const beforeDoneLines = store.runFor("cap1")!.lines;
+    expect(beforeDoneLines).toEqual(["a5", "a6", "a7", "a8", "a9"]);
+    expect(store.runFor("cap1")?.dropped).toBe(5);
+
+    // Done event with no line reuses the immutable lines array reference.
+    store.applyOutput(outputEvent({ run_id: "cap1", done: true, exit_code: 0 }));
+    expect(store.runFor("cap1")?.lines).toBe(beforeDoneLines);
+    expect(store.runFor("cap1")?.done).toBe(true);
   });
 });

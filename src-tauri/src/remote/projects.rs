@@ -8,11 +8,12 @@
 //! (`crate::projects::detect_with`). Buttons therefore surface the same
 //! scripts for a device repo as for the same repo opened locally.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
+use tokio::io::AsyncReadExt;
 
 use super::quoting::shell_quote;
 use super::transport::{DeviceSession, DEFAULT_EXEC_TIMEOUT};
@@ -25,6 +26,10 @@ const MAX_FILE_DEPTH: usize = 4;
 
 /// Bound on manifest reads per scan (monorepos) and per-file size.
 const MAX_MANIFEST_FILES: usize = 256;
+/// Bound on concurrent SFTP manifest reads.
+const SFTP_READ_CONCURRENCY: usize = 16;
+/// Read chunk size for SFTP manifest reads.
+const SFTP_READ_CHUNK: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_TOTAL_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
@@ -49,19 +54,26 @@ const INTERESTING_FILES: &str = "-name package.json -o -name Cargo.toml \
     -o -name '*.sln' -o -name '*.slnx' -o -name '*.csproj' \
     -o -name '*.fsproj' -o -name '*.vbproj'";
 
+/// Build the single-traversal `find` + POSIX `awk` command that snapshots both
+/// directories (up to `MAX_DIR_DEPTH`) and manifest files (up to `MAX_FILE_DEPTH`).
+fn build_find_cmd(root: &str) -> String {
+    format!(
+        "cd {} || exit 64; \
+         find . -maxdepth {MAX_FILE_DEPTH} \\( {PRUNE_DIRS} \\) -prune \
+           -o -type d -exec printf 'D\\t%s\\n' {{}} + \
+           -o -type f \\( {INTERESTING_FILES} \\) -exec printf 'F\\t%s\\n' {{}} + \
+           | awk 'BEGIN {{ FS = \"\\t\" }} \
+                  $1 == \"D\" {{ p = $2; if (gsub(/\\//, \"/\", p) <= {MAX_DIR_DEPTH}) print; next }} \
+                  {{ print }}'; \
+         exit 0",
+        shell_quote(root)
+    )
+}
+
 /// Detect the projects/scripts of the repo at `root` (absolute POSIX path on
 /// the device).
 pub fn detect(session: &Arc<DeviceSession>, root: &str) -> Result<Vec<ProjectInfo>, String> {
-    let cmd = format!(
-        "cd {} || exit 64; \
-         find . -maxdepth {MAX_DIR_DEPTH} \\( {PRUNE_DIRS} \\) -prune \
-           -o -type d -print | awk '{{print \"D\\t\" $0}}'; \
-         find . -maxdepth {MAX_FILE_DEPTH} \\( {PRUNE_DIRS} \\) -prune \
-           -o -type f \\( {INTERESTING_FILES} \\) -print \
-           | awk '{{print \"F\\t\" $0}}'; \
-         exit 0",
-        shell_quote(root)
-    );
+    let cmd = build_find_cmd(root);
     let out = tauri::async_runtime::block_on(session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?;
     if out.exit_code == 64 {
         return Err(format!("repository path not found on device: {root}"));
@@ -74,9 +86,10 @@ pub fn detect(session: &Arc<DeviceSession>, root: &str) -> Result<Vec<ProjectInf
     Ok(detect_with(&snapshot, Path::new(root)))
 }
 
-/// Read the manifests detection parses. Concurrent over the shared SFTP
-/// session; individual failures are skipped (a missing/unreadable manifest
-/// only hides that ecosystem), while a dead session errors the whole scan.
+/// Read the manifests detection parses. Bounded concurrency over the shared
+/// SFTP session; individual failures or oversized files are skipped (a
+/// missing/unreadable manifest only hides that ecosystem), while a dead session
+/// errors the whole scan.
 fn fetch_contents(
     session: &Arc<DeviceSession>,
     root: &str,
@@ -86,22 +99,38 @@ fn fetch_contents(
         return Ok(BTreeMap::new());
     }
     let sftp = tauri::async_runtime::block_on(session.sftp())?;
-    let reads = paths.iter().map(|rel| {
-        let sftp = sftp.clone();
-        let abs = format!("{}/{rel}", root.trim_end_matches('/'));
-        let rel = rel.clone();
-        async move {
-            let meta = sftp.metadata(&abs).await.ok()?;
-            if meta.len() > MAX_MANIFEST_BYTES as u64 {
-                return None;
-            }
-            let bytes = sftp.read(&abs).await.ok()?;
-            Some((rel, String::from_utf8_lossy(&bytes).into_owned()))
-        }
-    });
+    let root_trimmed = root.trim_end_matches('/').to_string();
+    let results: Vec<Option<(String, String)>> = tauri::async_runtime::block_on(
+        stream::iter(paths.iter().cloned())
+            .map(move |rel| {
+                let sftp = sftp.clone();
+                let abs = format!("{root_trimmed}/{rel}");
+                async move {
+                    let mut file = sftp.open(&abs).await.ok()?;
+                    let mut bytes = Vec::new();
+                    let mut chunk = vec![0u8; SFTP_READ_CHUNK];
+                    let limit = MAX_MANIFEST_BYTES + 1;
+                    while bytes.len() < limit {
+                        let remaining = limit - bytes.len();
+                        let to_read = remaining.min(chunk.len());
+                        let n = file.read(&mut chunk[..to_read]).await.ok()?;
+                        if n == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    if bytes.len() > MAX_MANIFEST_BYTES {
+                        return None;
+                    }
+                    Some((rel, String::from_utf8_lossy(&bytes).into_owned()))
+                }
+            })
+            .buffered(SFTP_READ_CONCURRENCY)
+            .collect(),
+    );
     let mut out = BTreeMap::new();
     let mut total = 0usize;
-    for result in tauri::async_runtime::block_on(join_all(reads)) {
+    for result in results {
         let Some((rel, text)) = result else {
             continue;
         };
@@ -123,6 +152,8 @@ struct SnapshotFs {
     root: String,
     dirs: BTreeSet<String>,
     files: BTreeSet<String>,
+    /// Pre-indexed direct children per parent key so `read_dir` is O(1).
+    children: HashMap<String, Vec<(PathBuf, bool)>>,
     contents: BTreeMap<String, String>,
 }
 
@@ -145,10 +176,30 @@ impl SnapshotFs {
                 _ => {}
             }
         }
+        let mut children: HashMap<String, Vec<(PathBuf, bool)>> = HashMap::new();
+        for (paths, is_dir) in [(&dirs, true), (&files, false)] {
+            for path in paths {
+                if path.is_empty() {
+                    continue;
+                }
+                let parent = path
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_default();
+                children
+                    .entry(parent)
+                    .or_default()
+                    .push((PathBuf::from(path), is_dir));
+            }
+        }
+        for entries in children.values_mut() {
+            entries.sort();
+        }
         Self {
             root: root.trim_end_matches('/').to_string(),
             dirs,
             files,
+            children,
             contents: BTreeMap::new(),
         }
     }
@@ -186,17 +237,10 @@ impl SnapshotFs {
 
 impl ProjectFs for SnapshotFs {
     fn read_dir(&self, dir: &Path) -> Vec<(PathBuf, bool)> {
-        let parent = self.key(dir);
-        let mut out = Vec::new();
-        for (paths, is_dir) in [(&self.dirs, true), (&self.files, false)] {
-            for path in paths {
-                if is_child_of(&parent, path) {
-                    out.push((PathBuf::from(path), is_dir));
-                }
-            }
-        }
-        out.sort();
-        out
+        self.children
+            .get(&self.key(dir))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn read_file(&self, path: &Path) -> Option<String> {
@@ -249,15 +293,6 @@ fn normalize(path: &str) -> String {
     } else {
         path.to_string()
     }
-}
-
-fn is_child_of(parent: &str, path: &str) -> bool {
-    if parent.is_empty() {
-        return !path.is_empty() && !path.contains('/');
-    }
-    path.strip_prefix(parent)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 #[cfg(test)]
@@ -348,5 +383,21 @@ mod tests {
             "package manager resolved through the snapshot: {:?}",
             web.scripts
         );
+    }
+
+    #[test]
+    fn find_cmd_uses_single_traversal_with_awk_depth_filter() {
+        let cmd = build_find_cmd("/home/me/my repo");
+        assert_eq!(cmd.matches("find . ").count(), 1);
+        assert!(cmd.contains("'/home/me/my repo'"));
+        assert!(cmd.contains(&format!("-maxdepth {MAX_FILE_DEPTH}")));
+        assert!(cmd.contains(&format!("<= {MAX_DIR_DEPTH}")));
+    }
+
+    #[test]
+    fn read_dir_empty_for_unknown_or_leaf_dir() {
+        let fs = snapshot("D\t.\nD\t./src\nF\t./src/main.rs\n");
+        assert!(fs.read_dir(Path::new("nonexistent")).is_empty());
+        assert!(fs.read_dir(Path::new("src/main.rs")).is_empty());
     }
 }

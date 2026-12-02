@@ -7,6 +7,7 @@
 //! issue page. Pagination is exposed as opaque Link-derived cursors.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +21,7 @@ const MAX_PER_PAGE: u32 = 100;
 const METADATA_PER_PAGE: u32 = 100;
 const MAX_METADATA_PAGES: u32 = 100;
 const ACTIVITY_PER_PAGE: u32 = 100;
+const ACTIVITY_LOOKUP_WORKERS: usize = 4;
 
 /// A GitHub user/assignee, identified by the stable GraphQL node id.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -424,6 +426,85 @@ pub fn activity_comments(
         .collect()
 }
 
+/// Resolve missing issue numbers across a bounded pool of at most
+/// `max_workers` scoped threads, aborting early on the first error and
+/// returning results in the input slice's deterministic order.
+fn fetch_missing_activity_issues_bounded<F>(
+    missing: &[u64],
+    max_workers: usize,
+    fetch: F,
+) -> Result<Vec<IssueSummary>, ForgeError>
+where
+    F: Fn(u64) -> Result<Option<IssueSummary>, ForgeError> + Sync,
+{
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = max_workers.max(1).min(missing.len());
+    let next_index = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    let mut indexed: Vec<(usize, Result<Option<IssueSummary>, ForgeError>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            if aborted.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                            let Some(&number) = missing.get(idx) else {
+                                break;
+                            };
+                            let result = fetch(number);
+                            let failed = result.is_err();
+                            local.push((idx, result));
+                            if failed {
+                                aborted.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+
+            let mut all = Vec::with_capacity(missing.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(mut local) => all.append(&mut local),
+                    Err(_) => all.push((
+                        usize::MAX,
+                        Err(ForgeError::other("activity issue lookup worker failed")),
+                    )),
+                }
+            }
+            all
+        });
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let mut resolved = Vec::with_capacity(indexed.len());
+    for (_, result) in indexed {
+        if let Some(issue) = result? {
+            resolved.push(issue);
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+fn fetch_missing_activity_issues<F>(
+    missing: &[u64],
+    fetch: F,
+) -> Result<Vec<IssueSummary>, ForgeError>
+where
+    F: Fn(u64) -> Result<Option<IssueSummary>, ForgeError> + Sync,
+{
+    fetch_missing_activity_issues_bounded(missing, ACTIVITY_LOOKUP_WORKERS, fetch)
+}
+
 /// Resolve only issue numbers not present in the bounded issue page. The
 /// comments page caps this at 100 unique lookups; failures abort the batch so
 /// its cursors cannot advance past an unresolved comment.
@@ -434,13 +515,20 @@ fn resolve_activity_issues(
     titles: &mut HashMap<u64, String>,
     comment_values: &[Value],
 ) -> Result<(), ForgeError> {
-    let missing: BTreeSet<u64> = comment_values
+    let missing: Vec<u64> = comment_values
         .iter()
         .filter_map(|value| parse_issue_comment(value, 0))
         .map(|comment| comment.issue_number)
         .filter(|number| !titles.contains_key(number))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    for number in missing {
+    let max_workers = if repo.remote.is_some() {
+        ACTIVITY_LOOKUP_WORKERS.min(crate::remote::transport::DeviceSession::READ_PERMITS)
+    } else {
+        ACTIVITY_LOOKUP_WORKERS
+    };
+    let fetched = fetch_missing_activity_issues_bounded(&missing, max_workers, |number| {
         let response = request(
             repo,
             remote,
@@ -452,12 +540,15 @@ fn resolve_activity_issues(
         )?;
         let value = response_object(&response)?;
         if is_pull_request(&value) {
-            continue;
+            return Ok(None);
         }
         let issue = parse_issue_summary(&value)
             .filter(|issue| issue.number == number)
             .ok_or_else(|| ForgeError::other(format!("GitHub did not return issue #{number}")))?;
-        titles.insert(number, issue.title.clone());
+        Ok(Some(issue))
+    })?;
+    for issue in fetched {
+        titles.insert(issue.number, issue.title.clone());
         issues.push(issue);
     }
     Ok(())
@@ -571,9 +662,8 @@ fn response_object(response: &ApiResponse) -> Result<Value, ForgeError> {
     }
 }
 
-fn parse_detail_response(response: &ApiResponse, number: u64) -> Result<IssueDetail, ForgeError> {
-    let value = response_object(response)?;
-    parse_issue_detail(&value)
+fn parse_detail_value(value: &Value, number: u64) -> Result<IssueDetail, ForgeError> {
+    parse_issue_detail(value)
         .filter(|detail| detail.summary.number == number)
         .ok_or_else(|| ForgeError::other(format!("GitHub did not return issue #{number}")))
 }
@@ -666,6 +756,22 @@ pub fn issue_list_sync(
     })
 }
 
+fn issue_detail_with_remote(
+    repo: &ForgeRepo,
+    remote: &ResolvedRemote,
+    number: u64,
+) -> Result<IssueDetail, ForgeError> {
+    let endpoint = issue_endpoint(remote, number);
+    let response = request(repo, remote, "GET", &endpoint, &[], None, LIST_TIMEOUT)?;
+    let value = response_object(&response)?;
+    if is_pull_request(&value) {
+        return Err(ForgeError::other(format!(
+            "#{number} is a pull request, not an issue"
+        )));
+    }
+    parse_detail_value(&value, number)
+}
+
 pub fn issue_detail_sync(
     repo: &ForgeRepo,
     remote_override: Option<&str>,
@@ -673,14 +779,7 @@ pub fn issue_detail_sync(
 ) -> Result<IssueDetail, ForgeError> {
     validate_issue_number(number)?;
     let remote = super::resolve_remote(repo, remote_override)?;
-    let endpoint = issue_endpoint(&remote, number);
-    let response = request(repo, &remote, "GET", &endpoint, &[], None, LIST_TIMEOUT)?;
-    if is_pull_request(&response_object(&response)?) {
-        return Err(ForgeError::other(format!(
-            "#{number} is a pull request, not an issue"
-        )));
-    }
-    parse_detail_response(&response, number)
+    issue_detail_with_remote(repo, &remote, number)
 }
 
 fn fetch_comment_page(
@@ -723,6 +822,20 @@ fn fetch_comment_page(
     ))
 }
 
+fn load_comment_page<F>(page: Option<u32>, mut fetch: F) -> Result<IssueCommentPage, ForgeError>
+where
+    F: FnMut(u32) -> Result<(IssueCommentPage, ApiResponse), ForgeError>,
+{
+    if let Some(page) = page {
+        return fetch(page.max(1)).map(|(comment_page, _)| comment_page);
+    }
+    let (first, first_response) = fetch(1)?;
+    if let Some(last) = link_page(&first_response, "last").filter(|last| *last > 1) {
+        return fetch(last as u32).map(|(comment_page, _)| comment_page);
+    }
+    Ok(first)
+}
+
 /// `page = None` resolves the final page from `Link: rel=last`; later calls
 /// request that concrete page or an earlier one.
 pub fn issue_comments_sync(
@@ -735,19 +848,9 @@ pub fn issue_comments_sync(
     validate_issue_number(number)?;
     let per_page = per_page.clamp(1, MAX_PER_PAGE);
     let remote = super::resolve_remote(repo, remote_override)?;
-    let (first, first_response) = fetch_comment_page(repo, &remote, number, 1, per_page)?;
-    if page.is_none() {
-        if let Some(last) = link_page(&first_response, "last").filter(|last| *last > 1) {
-            return fetch_comment_page(repo, &remote, number, last as u32, per_page)
-                .map(|(page, _)| page);
-        }
-        return Ok(first);
-    }
-    let page = page.unwrap_or(1).max(1);
-    if page == 1 {
-        return Ok(first);
-    }
-    fetch_comment_page(repo, &remote, number, page, per_page).map(|(page, _)| page)
+    load_comment_page(page, |target_page| {
+        fetch_comment_page(repo, &remote, number, target_page, per_page)
+    })
 }
 
 fn fetch_metadata_page<T>(
@@ -812,27 +915,41 @@ pub fn issue_metadata_sync(
 ) -> Result<IssueMetadata, ForgeError> {
     let remote = super::resolve_remote(repo, remote_override)?;
     let root = repository_path(&remote);
-    let labels = collect_metadata(
-        repo,
-        &remote,
-        &format!("{root}/labels"),
-        &[],
-        parse_issue_label,
-    )?;
-    let assignees = collect_metadata(repo, &remote, &format!("{root}/assignees"), &[], |value| {
-        Some(parse_issue_user(value))
-    })?;
-    let milestones = collect_metadata(
-        repo,
-        &remote,
-        &format!("{root}/milestones"),
-        &[("state", "all")],
-        parse_issue_milestone,
-    )?;
+    let labels_endpoint = format!("{root}/labels");
+    let assignees_endpoint = format!("{root}/assignees");
+    let milestones_endpoint = format!("{root}/milestones");
+    let (labels, assignees, milestones) = std::thread::scope(|scope| {
+        let labels = scope
+            .spawn(|| collect_metadata(repo, &remote, &labels_endpoint, &[], parse_issue_label));
+        let assignees = scope.spawn(|| {
+            collect_metadata(repo, &remote, &assignees_endpoint, &[], |value| {
+                Some(parse_issue_user(value))
+            })
+        });
+        let milestones = scope.spawn(|| {
+            collect_metadata(
+                repo,
+                &remote,
+                &milestones_endpoint,
+                &[("state", "all")],
+                parse_issue_milestone,
+            )
+        });
+        let labels = labels
+            .join()
+            .unwrap_or_else(|_| Err(ForgeError::other("issue labels worker failed")));
+        let assignees = assignees
+            .join()
+            .unwrap_or_else(|_| Err(ForgeError::other("issue assignees worker failed")));
+        let milestones = milestones
+            .join()
+            .unwrap_or_else(|_| Err(ForgeError::other("issue milestones worker failed")));
+        (labels, assignees, milestones)
+    });
     Ok(IssueMetadata {
-        labels,
-        assignees,
-        milestones,
+        labels: labels?,
+        assignees: assignees?,
+        milestones: milestones?,
     })
 }
 
@@ -941,11 +1058,12 @@ pub fn issue_create_sync(
         Some(&payload),
         ACTION_TIMEOUT,
     )?;
-    let number = response_object(&response)?
+    let value = response_object(&response)?;
+    let number = value
         .get("number")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    parse_detail_response(&response, number)
+    parse_detail_value(&value, number)
 }
 
 #[allow(clippy::too_many_arguments)] // Fixed Issues IPC mutation contract.
@@ -975,7 +1093,7 @@ pub fn issue_update_sync(
     let _ = response_object(&response)?;
     // Re-read so silently dropped metadata updates are reflected in the
     // returned detail instead of presenting the requested values as saved.
-    let detail = issue_detail_sync(repo, remote_override, number)?;
+    let detail = issue_detail_with_remote(repo, &remote, number)?;
     let unchanged = unchanged_issue_fields(&payload, &detail);
     if unchanged.is_empty() {
         Ok(detail)
@@ -1052,7 +1170,7 @@ pub fn issue_set_state_sync(
         )?;
         let _ = response_object(&response)?;
     }
-    issue_detail_sync(repo, remote_override, number)
+    issue_detail_with_remote(repo, &remote, number)
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,24 +1267,39 @@ pub fn issue_activity_sync(
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
         .collect();
-    let issue_response = request(
-        repo,
-        &remote,
-        "GET",
-        &issue_cursor,
-        &issue_refs,
-        None,
-        LIST_TIMEOUT,
-    )?;
-    let comment_response = request(
-        repo,
-        &remote,
-        "GET",
-        &comment_cursor,
-        &comment_refs,
-        None,
-        LIST_TIMEOUT,
-    )?;
+    let (issue_response, comment_response) = std::thread::scope(|scope| {
+        let issues = scope.spawn(|| {
+            request(
+                repo,
+                &remote,
+                "GET",
+                &issue_cursor,
+                &issue_refs,
+                None,
+                LIST_TIMEOUT,
+            )
+        });
+        let comments = scope.spawn(|| {
+            request(
+                repo,
+                &remote,
+                "GET",
+                &comment_cursor,
+                &comment_refs,
+                None,
+                LIST_TIMEOUT,
+            )
+        });
+        let issues = issues
+            .join()
+            .unwrap_or_else(|_| Err(ForgeError::other("issue activity worker failed")));
+        let comments = comments
+            .join()
+            .unwrap_or_else(|_| Err(ForgeError::other("comment activity worker failed")));
+        (issues, comments)
+    });
+    let issue_response = issue_response?;
+    let comment_response = comment_response?;
     let issue_values = response_array(&issue_response)?;
     let comment_values = response_array(&comment_response)?;
     let (mut issues, mut titles) = activity_issue_index(&issue_values);
@@ -1459,5 +1592,159 @@ mod tests {
         // Keep the orchestration timeouts visibly non-zero.
         assert!(LIST_TIMEOUT > std::time::Duration::ZERO);
         assert!(ACTION_TIMEOUT > std::time::Duration::ZERO);
+    }
+
+    fn comment_page_fixture(
+        page: u32,
+        link_header: Option<&str>,
+    ) -> (IssueCommentPage, ApiResponse) {
+        let mut raw = String::from("HTTP/2 200 OK\n");
+        if let Some(link) = link_header {
+            raw.push_str(&format!("Link: {link}\n"));
+        }
+        raw.push_str("\n[]");
+        let response = super::super::api::parse_api_response(&raw).unwrap();
+        let links = response.links();
+        (
+            IssueCommentPage {
+                items: Vec::new(),
+                page,
+                per_page: 30,
+                has_next: links.next.is_some(),
+                has_prev: links.prev.is_some(),
+                total_count: None,
+            },
+            response,
+        )
+    }
+
+    #[test]
+    fn load_comment_page_fetches_explicit_page_directly_without_page_one() {
+        let mut requested = Vec::new();
+        let page = load_comment_page(Some(3), |p| {
+            requested.push(p);
+            Ok(comment_page_fixture(
+                p,
+                Some("<https://api.github.com/repos/a/b/issues/1/comments?page=2>; rel=\"prev\", <https://api.github.com/repos/a/b/issues/1/comments?page=4>; rel=\"next\""),
+            ))
+        })
+        .unwrap();
+        assert_eq!(requested, vec![3], "must not fetch page 1 when page > 1");
+        assert_eq!(page.page, 3);
+        assert!(page.has_prev);
+        assert!(page.has_next);
+
+        // page = Some(0) clamps to 1 in a single request
+        let mut requested = Vec::new();
+        let page = load_comment_page(Some(0), |p| {
+            requested.push(p);
+            Ok(comment_page_fixture(p, None))
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1]);
+        assert_eq!(page.page, 1);
+    }
+
+    #[test]
+    fn load_comment_page_none_follows_rel_last_or_returns_first() {
+        // With rel=last > 1: fetches page 1, then follows last
+        let mut requested = Vec::new();
+        let page = load_comment_page(None, |p| {
+            requested.push(p);
+            if p == 1 {
+                Ok(comment_page_fixture(
+                    1,
+                    Some(
+                        "<https://api.github.com/repos/a/b/issues/1/comments?page=4>; rel=\"last\"",
+                    ),
+                ))
+            } else {
+                Ok(comment_page_fixture(
+                    p,
+                    Some(
+                        "<https://api.github.com/repos/a/b/issues/1/comments?page=3>; rel=\"prev\"",
+                    ),
+                ))
+            }
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1, 4]);
+        assert_eq!(page.page, 4);
+        assert!(page.has_prev);
+        assert!(!page.has_next);
+
+        // Without rel=last: single fetch of page 1
+        let mut requested = Vec::new();
+        let page = load_comment_page(None, |p| {
+            requested.push(p);
+            Ok(comment_page_fixture(p, None))
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1]);
+        assert_eq!(page.page, 1);
+    }
+
+    #[test]
+    fn fetch_missing_activity_issues_bounds_workers_and_preserves_ascending_order() {
+        let missing: Vec<u64> = (1..=12).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let resolved = fetch_missing_activity_issues(&missing, |number| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            // Reverse sleep so higher numbers finish before lower ones.
+            std::thread::sleep(std::time::Duration::from_millis((13 - number) * 2));
+            active.fetch_sub(1, Ordering::SeqCst);
+            if number % 4 == 0 {
+                // Simulate PR skipped
+                Ok(None)
+            } else {
+                Ok(parse_issue_summary(&issue(number, false)))
+            }
+        })
+        .unwrap();
+
+        assert!(
+            peak.load(Ordering::SeqCst) <= ACTIVITY_LOOKUP_WORKERS,
+            "worker count must not exceed {ACTIVITY_LOOKUP_WORKERS}"
+        );
+        let numbers: Vec<u64> = resolved.into_iter().map(|i| i.number).collect();
+        assert_eq!(numbers, vec![1, 2, 3, 5, 6, 7, 9, 10, 11]);
+    }
+
+    #[test]
+    fn fetch_missing_activity_issues_aborts_early_and_propagates_error() {
+        let missing: Vec<u64> = (1..=20).collect();
+        let started = AtomicUsize::new(0);
+
+        let err = fetch_missing_activity_issues(&missing, |number| {
+            started.fetch_add(1, Ordering::SeqCst);
+            if number == 2 {
+                return Err(ForgeError::other("rate limited at #2"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Ok(parse_issue_summary(&issue(number, false)))
+        })
+        .unwrap_err();
+
+        assert_eq!(err.message, "rate limited at #2");
+        assert!(
+            started.load(Ordering::SeqCst) < missing.len(),
+            "early abort should skip remaining lookups after an error"
+        );
+    }
+
+    #[test]
+    fn parse_detail_value_validates_number_in_single_pass() {
+        let val = issue(7, false);
+        let detail = parse_detail_value(&val, 7).unwrap();
+        assert_eq!(detail.summary.number, 7);
+        assert_eq!(
+            parse_detail_value(&val, 8).unwrap_err().message,
+            "GitHub did not return issue #8"
+        );
+        let pr_val = issue(7, true);
+        assert!(parse_detail_value(&pr_val, 7).is_err());
     }
 }

@@ -59,6 +59,79 @@ export interface DrawParams {
 
 const TAU = Math.PI * 2;
 
+interface EdgeBatch {
+  /** Contiguous vertical segments packed as `[x, y1, y2, ...]`. */
+  lines: number[];
+  /** Lane-change curves packed as `[x1, y1, x2, y2, ...]`. */
+  curves: number[];
+  /** Active vertical run per lane X for O(1) contiguous segment merging. */
+  active: Map<number, { idx: number; lastRow: number }>;
+}
+
+function getEdgeBatch(batches: Map<string, EdgeBatch>, strokeColor: string): EdgeBatch {
+  let batch = batches.get(strokeColor);
+  if (!batch) {
+    batch = { lines: [], curves: [], active: new Map() };
+    batches.set(strokeColor, batch);
+  }
+  return batch;
+}
+
+function flushEdgeBatches(
+  ctx: CanvasRenderingContext2D,
+  batches: Map<string, EdgeBatch>,
+  lineWidth: number,
+): void {
+  for (const [strokeColor, batch] of batches) {
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    const lines = batch.lines;
+    for (let j = 0; j < lines.length; j += 3) {
+      ctx.moveTo(lines[j]!, lines[j + 1]!);
+      ctx.lineTo(lines[j]!, lines[j + 2]!);
+    }
+    const curves = batch.curves;
+    for (let j = 0; j < curves.length; j += 4) {
+      const cx1 = curves[j]!;
+      const cy1 = curves[j + 1]!;
+      const cx2 = curves[j + 2]!;
+      const cy2 = curves[j + 3]!;
+      const midY = (cy1 + cy2) / 2;
+      ctx.moveTo(cx1, cy1);
+      ctx.bezierCurveTo(cx1, midY, cx2, midY, cx2, cy2);
+    }
+    ctx.stroke();
+  }
+}
+
+function pushCoord(batches: Map<string, number[]>, style: string, x: number, y: number): void {
+  let coords = batches.get(style);
+  if (!coords) {
+    coords = [];
+    batches.set(style, coords);
+  }
+  coords.push(x, y);
+}
+
+function flushCircleFills(
+  ctx: CanvasRenderingContext2D,
+  batches: Map<string, number[]>,
+  radius: number,
+): void {
+  for (const [fillStyle, coords] of batches) {
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    for (let j = 0; j < coords.length; j += 2) {
+      const cx = coords[j]!;
+      const cy = coords[j + 1]!;
+      ctx.moveTo(cx + radius, cy);
+      ctx.arc(cx, cy, radius, 0, TAU);
+    }
+    ctx.fill();
+  }
+}
+
 export function drawGraph(ctx: CanvasRenderingContext2D, p: DrawParams): void {
   ctx.clearRect(0, 0, p.width, p.height);
   const first = Math.max(0, Math.floor(p.first));
@@ -86,10 +159,13 @@ export function drawGraph(ctx: CanvasRenderingContext2D, p: DrawParams): void {
   band(p.headRow ?? -1, withAlpha(color(0), 0.14));
 
   // 2) Edges. An edge on row i connects (from, i) to (to, i+1). Same-lane
-  //    edges are straight verticals (the common case — fast path); lane
-  //    changes get a horizontal-midpoint bezier. Edge color follows the
-  //    `from` lane so each branch keeps its lane color along its run, or
-  //    the row's branch-color override when one matches (M7).
+  //    edges are straight verticals; contiguous verticals sharing
+  //    (lane, color, lineWidth) merge into one line, and subpaths batch by
+  //    (color, lineWidth) so each frame issues ~6 strokes instead of thousands.
+  //    Emphasized (hovered-lane) batches flush second so they sit on top.
+  const normalEdges = new Map<string, EdgeBatch>();
+  const emphasizedEdges = new Map<string, EdgeBatch>();
+
   for (let i = first; i < last; i += 1) {
     const row = p.rows[i];
     if (!row || row.edges.length === 0) continue;
@@ -104,49 +180,73 @@ export function drawGraph(ctx: CanvasRenderingContext2D, p: DrawParams): void {
       // relayout, same lane color.
       const emphasized =
         hoverLane !== null && (edge.from === hoverLane || edge.to === hoverLane);
-      ctx.strokeStyle = override ?? color(edge.from);
-      ctx.lineWidth = emphasized ? edgeWidth + 1 : edgeWidth;
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
+      const strokeColor = override ?? color(edge.from);
+      const batch = getEdgeBatch(emphasized ? emphasizedEdges : normalEdges, strokeColor);
       if (x1 === x2) {
-        ctx.lineTo(x2, y2);
+        const prev = batch.active.get(x1);
+        if (prev && prev.lastRow === i - 1) {
+          batch.lines[prev.idx + 2] = y2;
+          prev.lastRow = i;
+        } else if (!prev || prev.lastRow !== i) {
+          const idx = batch.lines.length;
+          batch.lines.push(x1, y1, y2);
+          batch.active.set(x1, { idx, lastRow: i });
+        }
       } else {
-        const midY = (y1 + y2) / 2;
-        ctx.bezierCurveTo(x1, midY, x2, midY, x2, y2);
+        batch.curves.push(x1, y1, x2, y2);
       }
-      ctx.stroke();
     }
   }
 
-  // 3) Commit nodes on top of the edges. A bookmarked node (M7) gets a
-  //    small dashed ring marker in addition (display-only in M7). A node
-  //    on the hovered lane gets a translucent halo in its lane color —
-  //    the dot-level half of the lane emphasis (see the edge pass).
+  flushEdgeBatches(ctx, normalEdges, edgeWidth);
+  if (emphasizedEdges.size > 0) {
+    flushEdgeBatches(ctx, emphasizedEdges, edgeWidth + 1);
+  }
+
+  // 3) Commit nodes on top of the edges, batched by fillStyle. Halos flush
+  //    before dots so they stay behind every node; bookmarked nodes (M7) get
+  //    a small dashed ring marker on top.
+  const haloBatches = hoverLane !== null ? new Map<string, number[]>() : null;
+  const dotBatches = new Map<string, number[]>();
+  const bookmarkBatches = p.bookmarks?.size ? new Map<string, number[]>() : null;
+
   for (let i = first; i < last; i += 1) {
     const row = p.rows[i];
     if (!row) continue;
     const override = p.colorOverrides?.get(i);
     const cx = laneX(row.lane, p.laneWidth, p.padding);
     const cy = rowCenterY(i, p.rowHeight);
-    if (hoverLane !== null && row.lane === hoverLane) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, nodeRadius + 3.5, 0, TAU);
-      ctx.fillStyle = withAlpha(override ?? color(row.lane), 0.25);
-      ctx.fill();
+    const dotFill = override ?? color(row.lane);
+    if (haloBatches && row.lane === hoverLane) {
+      pushCoord(haloBatches, withAlpha(dotFill, 0.25), cx, cy);
     }
-    ctx.beginPath();
-    ctx.arc(cx, cy, nodeRadius, 0, TAU);
-    ctx.fillStyle = override ?? color(row.lane);
-    ctx.fill();
-    if (p.bookmarks?.has(row.sha)) {
+    pushCoord(dotBatches, dotFill, cx, cy);
+    if (bookmarkBatches && p.bookmarks?.has(row.sha)) {
+      pushCoord(bookmarkBatches, override ?? p.outline, cx, cy);
+    }
+  }
+
+  if (haloBatches && haloBatches.size > 0) {
+    flushCircleFills(ctx, haloBatches, nodeRadius + 3.5);
+  }
+  flushCircleFills(ctx, dotBatches, nodeRadius);
+
+  if (bookmarkBatches && bookmarkBatches.size > 0) {
+    const bookmarkRadius = nodeRadius + 3;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 2]);
+    for (const [strokeColor, coords] of bookmarkBatches) {
+      ctx.strokeStyle = strokeColor;
       ctx.beginPath();
-      ctx.arc(cx, cy, nodeRadius + 3, 0, TAU);
-      ctx.strokeStyle = override ?? p.outline;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([2, 2]);
+      for (let j = 0; j < coords.length; j += 2) {
+        const cx = coords[j]!;
+        const cy = coords[j + 1]!;
+        ctx.moveTo(cx + bookmarkRadius, cy);
+        ctx.arc(cx, cy, bookmarkRadius, 0, TAU);
+      }
       ctx.stroke();
-      ctx.setLineDash([]);
     }
+    ctx.setLineDash([]);
   }
 
   // 4) HEAD node ring (the band was drawn in step 1).

@@ -112,6 +112,7 @@ const ISO_TIME =
 
 /** Removes ANSI colour/control sequences from one line. */
 export function stripAnsi(text: string): string {
+  if (!text.includes("\u001b")) return text;
   return text.replace(ANSI_OSC, "").replace(ANSI_CSI, "").replace(ANSI_OTHER, "");
 }
 
@@ -614,7 +615,12 @@ export function parseWorkflowLog(
 
     if (knownJob?.steps && knownJob.steps.length > 0) {
       const knownStepsList = knownJob.steps;
+      // Pre-index normalized step names once per job (keeping first-match
+      // precedence) instead of scanning and regex-normalizing on every line.
+      const stepIndexByNormName = new Map<string, number>();
       const knownStates = knownStepsList.map((ks, idx) => {
+        const norm = normalizeStepName(ks.name);
+        if (!stepIndexByNormName.has(norm)) stepIndexByNormName.set(norm, idx);
         const key = stepKey(jobName, ks.name);
         const step: MutableStep = {
           key,
@@ -633,6 +639,8 @@ export function parseWorkflowLog(
 
       let currentStepIdx = 0;
       let actionDepth = 0;
+      let lastExplicitRaw = "";
+      let lastExplicitMatchIdx = -1;
       for (const { rawStepName, parsed } of lines) {
         // Composite-action markers only delimit nested groups inside a step;
         // they are not visible output.
@@ -648,10 +656,12 @@ export function parseWorkflowLog(
         const explicit =
           rawStepName !== "" && !/^unknown step$/i.test(rawStepName);
         if (explicit) {
-          const matchIdx = knownStepsList.findIndex(
-            (step) => normalizeStepName(step.name) === normalizeStepName(rawStepName),
-          );
-          if (matchIdx !== -1) currentStepIdx = matchIdx;
+          if (rawStepName !== lastExplicitRaw) {
+            lastExplicitRaw = rawStepName;
+            lastExplicitMatchIdx =
+              stepIndexByNormName.get(normalizeStepName(rawStepName)) ?? -1;
+          }
+          if (lastExplicitMatchIdx !== -1) currentStepIdx = lastExplicitMatchIdx;
         }
 
         if (parsed.group === "start") {
@@ -905,6 +915,121 @@ export function filterParsedLog(parsed: ParsedRunLog, query: string): ParsedRunL
   return { jobs, lineCount, errorCount, warningCount };
 }
 
+/** Result of filtering a parsed log and counting matches in a single pass. */
+export interface FilteredLogResult {
+  filtered: ParsedRunLog;
+  matches: number;
+}
+
+/**
+ * Filters `parsed` by `query` (same rules as {@link filterParsedLog}) while
+ * counting case-insensitive occurrences across all lines (same result as
+ * {@link countLogMatches}) in a single traversal.
+ */
+export function filterAndCountParsedLog(
+  parsed: ParsedRunLog,
+  query: string,
+): FilteredLogResult {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return { filtered: parsed, matches: 0 };
+
+  let totalMatches = 0;
+  let totalLines = 0;
+  let totalErrors = 0;
+  let totalWarnings = 0;
+  const jobs: LogJob[] = [];
+
+  for (const job of parsed.jobs) {
+    const jobMatches = job.name.toLowerCase().includes(needle);
+    let jobLines = 0;
+    let jobErrors = 0;
+    let jobWarnings = 0;
+    const steps: LogStep[] = [];
+
+    for (const step of job.steps) {
+      const stepMatches = jobMatches || step.name.toLowerCase().includes(needle);
+      let stepLines = 0;
+      let stepErrors = 0;
+      let stepWarnings = 0;
+      const segments: LogSegment[] = [];
+
+      for (const segment of step.segments) {
+        const keepWhole =
+          stepMatches ||
+          (segment.kind === "group" && segment.title.toLowerCase().includes(needle));
+
+        if (keepWhole) {
+          segments.push(segment);
+          for (const line of segment.lines) {
+            stepLines += 1;
+            if (line.level === "error") stepErrors += 1;
+            else if (line.level === "warning") stepWarnings += 1;
+            const haystack = line.text.toLowerCase();
+            let cursor = haystack.indexOf(needle);
+            while (cursor !== -1) {
+              totalMatches += 1;
+              cursor = haystack.indexOf(needle, cursor + needle.length);
+            }
+          }
+          continue;
+        }
+
+        const keptLines: LogLine[] = [];
+        for (const line of segment.lines) {
+          const haystack = line.text.toLowerCase();
+          let cursor = haystack.indexOf(needle);
+          if (cursor === -1) continue;
+          keptLines.push(line);
+          stepLines += 1;
+          if (line.level === "error") stepErrors += 1;
+          else if (line.level === "warning") stepWarnings += 1;
+          while (cursor !== -1) {
+            totalMatches += 1;
+            cursor = haystack.indexOf(needle, cursor + needle.length);
+          }
+        }
+        if (keptLines.length > 0) {
+          segments.push({ ...segment, lines: keptLines } as LogSegment);
+        }
+      }
+
+      if (segments.length === 0) continue;
+      jobLines += stepLines;
+      jobErrors += stepErrors;
+      jobWarnings += stepWarnings;
+      steps.push({
+        ...step,
+        segments,
+        lineCount: stepLines,
+        errorCount: stepErrors,
+        warningCount: stepWarnings,
+      });
+    }
+
+    if (steps.length === 0) continue;
+    totalLines += jobLines;
+    totalErrors += jobErrors;
+    totalWarnings += jobWarnings;
+    jobs.push({
+      ...job,
+      steps,
+      lineCount: jobLines,
+      errorCount: jobErrors,
+      warningCount: jobWarnings,
+    });
+  }
+
+  return {
+    filtered: {
+      jobs,
+      lineCount: totalLines,
+      errorCount: totalErrors,
+      warningCount: totalWarnings,
+    },
+    matches: totalMatches,
+  };
+}
+
 /**
  * Counts case-insensitive occurrences of `query` across every line of a
  * parsed log. Empty queries count 0. Pure.
@@ -956,10 +1081,30 @@ export function highlightText(text: string, query: string): HighlightPart[] {
   return parts.length > 0 ? parts : [{ text, match: false }];
 }
 
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
 /** `HH:MM:SS` from an ISO timestamp (empty when the input has no time). */
 export function formatLogTime(timestamp: string): string {
-  const time = /T(\d{2}:\d{2}:\d{2})/.exec(timestamp)?.[1];
-  return time ?? "";
+  let from = 0;
+  while (true) {
+    const t = timestamp.indexOf("T", from);
+    if (t === -1 || t + 9 > timestamp.length) return "";
+    if (
+      isAsciiDigit(timestamp.charCodeAt(t + 1)) &&
+      isAsciiDigit(timestamp.charCodeAt(t + 2)) &&
+      timestamp.charCodeAt(t + 3) === 58 &&
+      isAsciiDigit(timestamp.charCodeAt(t + 4)) &&
+      isAsciiDigit(timestamp.charCodeAt(t + 5)) &&
+      timestamp.charCodeAt(t + 6) === 58 &&
+      isAsciiDigit(timestamp.charCodeAt(t + 7)) &&
+      isAsciiDigit(timestamp.charCodeAt(t + 8))
+    ) {
+      return timestamp.slice(t + 1, t + 9);
+    }
+    from = t + 1;
+  }
 }
 
 /** First error line of a parsed log, useful for auto-scroll/focus. */

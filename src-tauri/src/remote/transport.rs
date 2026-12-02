@@ -7,10 +7,13 @@
 //! `tauri::async_runtime::block_on`.
 //!
 //! Concurrency: a russh `Handle` is not `Clone`, so the session's handle
-//! lives behind an async mutex — but the lock is held only for the
-//! milliseconds it takes to OPEN a channel. Channels are independent once
-//! opened, so a long `git log` never blocks the terminal or an SFTP read on
-//! the same device.
+//! lives behind an async RwLock — opening a channel only takes a shared
+//! read lock (so any number of channel opens proceed at once), while a
+//! re-dial or disconnect takes the write lock. Channels are independent
+//! once opened, so a long `git log` never blocks the terminal or an SFTP
+//! read on the same device. How many reads may be in flight per device is
+//! bounded by [`DeviceSession::read_permits`], keeping the session's open
+//! channels under the server's per-connection session cap.
 //!
 //! Reconnect: operations that fail to open a channel drop the cached handle
 //! and re-dial once (full auth + host-key flow — a trusted host never
@@ -26,7 +29,7 @@ use russh::client::{self, Handle};
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::{Channel, ChannelMsg, Disconnect};
 use serde::Serialize;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use ts_rs::TS;
 
 use super::hostkeys::{HostKeyStatus, HostKeyStore};
@@ -50,6 +53,10 @@ const KEEPALIVE_MAX: usize = 4;
 /// Hard cap on buffered exec output (archive-scale responses); a command
 /// producing more fails instead of exhausting host memory.
 pub const MAX_EXEC_BYTES: usize = 256 * 1024 * 1024;
+/// Per-line buffer cap when `capture_output` is false (`exec_stream_uncaptured`):
+/// keeps newline-free or `\r`-only progress output from growing line buffers
+/// without bound.
+const MAX_UNCAPTURED_LINE_BYTES: usize = 64 * 1024;
 
 /// Liveness watchdog hysteresis: consecutive closed observations (one per
 /// [`WATCHDOG_TICK`]) required before the status flips to Disconnected.
@@ -214,9 +221,13 @@ pub struct DeviceSession {
     username: String,
     auth: DeviceAuth,
     host_key_store: Arc<HostKeyStore>,
-    /// Not-Clone russh handle behind an async mutex; the lock guards only
-    /// dial + channel open (see module docs).
-    handle: Mutex<Option<Handle<ClientHandler>>>,
+    /// Not-Clone russh handle behind an async RwLock: channel opens take
+    /// a shared read lock, only dial / disconnect take the write lock (see
+    /// module docs).
+    handle: RwLock<Option<Handle<ClientHandler>>>,
+    /// Bounds the remote reads in flight for this device (see
+    /// [`Self::read_permits`]).
+    read_permits: Arc<Semaphore>,
     status: watch::Sender<DeviceStatus>,
     /// One shared SFTP session (one channel per device, reused by every
     /// file op — some servers refuse a burst of channel opens). Stored with
@@ -249,6 +260,8 @@ pub struct DeviceSession {
     /// Single-flight gate for the auto-reconnect loop: the 5 s watchdog
     /// ticks must not stack reconnect tasks for one death episode.
     reconnecting: AtomicBool,
+    /// Cached `$HOME` resolved once per session.
+    home_dir: tokio::sync::OnceCell<String>,
 }
 
 /// Current time as unix millis (for the SFTP cooldown deadline).
@@ -270,7 +283,8 @@ impl DeviceSession {
             username: profile.username.clone(),
             auth: profile.auth.clone(),
             host_key_store,
-            handle: Mutex::new(None),
+            handle: RwLock::new(None),
+            read_permits: Arc::new(Semaphore::new(Self::READ_PERMITS)),
             status,
             sftp_cache: Mutex::new(None),
             sftp_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -279,6 +293,7 @@ impl DeviceSession {
             consecutive_closed: AtomicU32::new(0),
             no_reconnect: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
+            home_dir: tokio::sync::OnceCell::new(),
         });
         session.spawn_liveness_watchdog();
         session
@@ -306,7 +321,7 @@ impl DeviceSession {
                 if Arc::strong_count(&session) <= 1 {
                     break; // only the watchdog holds it (probe session)
                 }
-                let handle = session.handle.lock().await;
+                let handle = session.handle.read().await;
                 match handle.as_ref() {
                     Some(handle) if handle.is_closed() => {
                         let closed_ticks =
@@ -418,7 +433,7 @@ impl DeviceSession {
                     .clone()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| "key file path is not set".to_string())?;
-                let mut passphrase = get_secret(&self.device_id, "passphrase")?;
+                let mut passphrase = get_secret_async(&self.device_id, "passphrase").await?;
                 if passphrase.is_none() {
                     let answer = prompts::ask_secret(DeviceAuthRequestEvent {
                         request_id: format!("ak-{}", uuid::Uuid::new_v4()),
@@ -430,7 +445,12 @@ impl DeviceSession {
                     match answer {
                         Some(answer) => {
                             if answer.store {
-                                let _ = set_secret(&self.device_id, "passphrase", &answer.password);
+                                let _ = set_secret_async(
+                                    &self.device_id,
+                                    "passphrase",
+                                    &answer.password,
+                                )
+                                .await;
                             }
                             passphrase = Some(answer.password);
                         }
@@ -459,7 +479,7 @@ impl DeviceSession {
                 }
             }
             AuthKind::Password => {
-                let mut password = get_secret(&self.device_id, "password")?;
+                let mut password = get_secret_async(&self.device_id, "password").await?;
                 if password.is_none() {
                     let answer = prompts::ask_secret(DeviceAuthRequestEvent {
                         request_id: format!("ak-{}", uuid::Uuid::new_v4()),
@@ -471,7 +491,9 @@ impl DeviceSession {
                     match answer {
                         Some(answer) => {
                             if answer.store {
-                                let _ = set_secret(&self.device_id, "password", &answer.password);
+                                let _ =
+                                    set_secret_async(&self.device_id, "password", &answer.password)
+                                        .await;
                             }
                             password = Some(answer.password);
                         }
@@ -496,7 +518,7 @@ impl DeviceSession {
     /// explicit connect (or an op healing the session) means the device is
     /// wanted again, whatever tore it down before.
     pub async fn ensure_connected(&self) -> Result<(), String> {
-        let mut guard = self.handle.lock().await;
+        let mut guard = self.handle.write().await;
         if let Some(handle) = guard.as_ref() {
             if !handle.is_closed() {
                 return Ok(());
@@ -515,6 +537,18 @@ impl DeviceSession {
     /// would otherwise hang the open until the keepalive decay (up to a
     /// minute) with no error at all.
     const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Remote reads allowed in flight per device. OpenSSH's default
+    /// `MaxSessions` is 10 per connection; this leaves headroom for the
+    /// SFTP channel, interactive shells, the poller and mutations while
+    /// still letting a repo's parallel open (~10 reads) overlap.
+    pub const READ_PERMITS: usize = 3;
+
+    /// The permit pool bounding remote reads for this device (handed to
+    /// `OpQueue::enqueue_read_pool`).
+    pub fn read_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.read_permits)
+    }
 
     /// Pause between the two SFTP open attempts: a device that refuses
     /// opens because its per-connection session cap is momentarily full
@@ -547,9 +581,10 @@ impl DeviceSession {
     /// error is surfaced without re-dialing, so the FE status chip doesn't
     /// churn through connecting/connected on every command.
     async fn open_session_channel(&self) -> Result<Channel<russh::client::Msg>, String> {
-        // Fast path: live handle, channel opens (locks for milliseconds).
+        // Fast path: live handle, channel opens under a shared read lock,
+        // so concurrent opens never queue behind one another.
         {
-            let guard = self.handle.lock().await;
+            let guard = self.handle.read().await;
             if let Some(handle) = guard.as_ref() {
                 if handle.is_closed() {
                     tracing::info!(device = %self.device_id, "cached connection is closed; reconnecting");
@@ -570,9 +605,9 @@ impl DeviceSession {
                 }
             }
         }
-        // Reconnect path: exclusive. Double-check — another task may have
-        // re-dialed while we waited for the lock.
-        let mut guard = self.handle.lock().await;
+        // Reconnect path: exclusive (write lock). Double-check — another
+        // task may have re-dialed while we waited for the lock.
+        let mut guard = self.handle.write().await;
         if let Some(handle) = guard.as_ref() {
             if !handle.is_closed() {
                 match Self::try_open_channel(handle).await {
@@ -601,7 +636,7 @@ impl DeviceSession {
     /// [`DeviceRegistry::remove`]).
     pub async fn disconnect(&self) {
         self.no_reconnect.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.lock().await.take() {
+        if let Some(handle) = self.handle.write().await.take() {
             let _ = handle
                 .disconnect(Disconnect::ByApplication, "", "english")
                 .await;
@@ -706,15 +741,103 @@ impl DeviceSession {
         mut on_line: impl FnMut(bool, &str) -> bool + Send,
     ) -> Result<ExecOutput, String> {
         let mut channel = self.open_session_channel().await?;
-        Self::drive_stream(&mut channel, command, timeout, &should_abort, &mut on_line).await
+        Self::drive_stream(
+            &mut channel,
+            command,
+            timeout,
+            should_abort,
+            &mut on_line,
+            true,
+        )
+        .await
+    }
+
+    /// Like [`Self::exec_stream`], but does not retain stdout/stderr in memory
+    /// (for streaming callers like remote actions that consume lines via
+    /// `on_line` and only need the exit code).
+    pub async fn exec_stream_uncaptured(
+        &self,
+        command: &str,
+        timeout: Duration,
+        should_abort: impl Fn() -> bool + Send,
+        mut on_line: impl FnMut(bool, &str) -> bool + Send,
+    ) -> Result<ExecOutput, String> {
+        let mut channel = self.open_session_channel().await?;
+        Self::drive_stream(
+            &mut channel,
+            command,
+            timeout,
+            should_abort,
+            &mut on_line,
+            false,
+        )
+        .await
+    }
+
+    /// Execute `command` and stream raw stdout chunks directly to `on_chunk`
+    /// without buffering stdout in memory (used by large binary transfers such
+    /// as `git archive` and `git bundle create -`). `on_chunk` may return an
+    /// error to abort the transfer early (e.g. cap exceeded or invalid header).
+    /// Returns `(exit_code, stderr)`. Rejects channels killed by signal or
+    /// closed without an `ExitStatus` so mid-transfer drops never look like
+    /// exit 0.
+    pub async fn exec_to_writer(
+        &self,
+        command: &str,
+        timeout: Duration,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String> + Send,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let mut channel = self.open_session_channel().await?;
+        channel
+            .exec(true, command.as_bytes().to_vec())
+            .await
+            .map_err(|e| format!("exec failed: {e}"))?;
+        let mut stderr = Vec::new();
+        let mut exit_code: Option<u32> = None;
+        loop {
+            match tokio::time::timeout(timeout, channel.wait()).await {
+                Err(_) => return Err("remote command timed out".to_string()),
+                Ok(None) => break,
+                Ok(Some(msg)) => {
+                    if matches!(
+                        handle_exec_to_writer_msg(msg, &mut stderr, &mut exit_code, &mut on_chunk)?,
+                        WriterMsgAction::Break
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        finish_exec_to_writer(exit_code, stderr)
+    }
+
+    /// Cached `$HOME` for this device session (resolved once via SSH exec).
+    pub async fn home_dir(&self) -> Result<String, String> {
+        let home = self
+            .home_dir
+            .get_or_try_init(|| async {
+                let out = self
+                    .exec("printf '%s' \"$HOME\"", DEFAULT_EXEC_TIMEOUT)
+                    .await?
+                    .checked("resolve remote HOME")?;
+                let home = out.stdout_str().trim().to_string();
+                if home.is_empty() {
+                    Ok::<String, String>("/".to_string())
+                } else {
+                    Ok(home)
+                }
+            })
+            .await?;
+        Ok(home.clone())
     }
 
     async fn drive_stream(
         channel: &mut Channel<russh::client::Msg>,
         command: &str,
         timeout: Duration,
-        should_abort: &(dyn Fn() -> bool + Send),
+        should_abort: impl Fn() -> bool + Send,
         on_line: &mut impl FnMut(bool, &str) -> bool,
+        capture_output: bool,
     ) -> Result<ExecOutput, String> {
         // How often a quiet stream re-checks `should_abort`.
         const CANCEL_POLL: Duration = Duration::from_millis(100);
@@ -728,22 +851,6 @@ impl DeviceSession {
         let mut err_buf: Vec<u8> = Vec::new();
         let mut exit_code: Option<u32> = None;
         let mut idle = Duration::ZERO;
-        let mut feed =
-            |buf: &mut Vec<u8>, data: &[u8], is_stderr: bool, total: &mut Vec<u8>| -> bool {
-                if total.len() + data.len() > MAX_EXEC_BYTES {
-                    return true; // capped: drop further bytes, keep draining
-                }
-                total.extend_from_slice(data);
-                buf.extend_from_slice(data);
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line[..line.len() - 1]);
-                    if !on_line(is_stderr, line.trim_end_matches('\r')) {
-                        return false;
-                    }
-                }
-                true
-            };
         loop {
             if should_abort() {
                 return Err(EXEC_CANCELLED.to_string());
@@ -762,13 +869,27 @@ impl DeviceSession {
                 Ok(None) => break,
                 Ok(Some(ChannelMsg::Data { data })) => {
                     idle = Duration::ZERO;
-                    if !feed(&mut out_buf, &data, false, &mut stdout) {
+                    if !feed_stream_lines(
+                        &mut out_buf,
+                        &data,
+                        false,
+                        &mut stdout,
+                        capture_output,
+                        on_line,
+                    ) {
                         return Err(EXEC_CANCELLED.to_string());
                     }
                 }
                 Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
                     idle = Duration::ZERO;
-                    if !feed(&mut err_buf, &data, true, &mut stderr) {
+                    if !feed_stream_lines(
+                        &mut err_buf,
+                        &data,
+                        true,
+                        &mut stderr,
+                        capture_output,
+                        on_line,
+                    ) {
                         return Err(EXEC_CANCELLED.to_string());
                     }
                 }
@@ -982,6 +1103,139 @@ impl DeviceSession {
     }
 }
 
+/// Offload synchronous OS keyring lookup onto a blocking thread.
+async fn get_secret_async(device_id: &str, kind: &'static str) -> Result<Option<String>, String> {
+    let device_id = device_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || get_secret(&device_id, kind))
+        .await
+        .map_err(|e| format!("keyring lookup task failed: {e}"))?
+}
+
+/// Offload synchronous OS keyring write onto a blocking thread.
+async fn set_secret_async(device_id: &str, kind: &'static str, secret: &str) -> Result<(), String> {
+    let device_id = device_id.to_string();
+    let secret = secret.to_string();
+    tauri::async_runtime::spawn_blocking(move || set_secret(&device_id, kind, &secret))
+        .await
+        .map_err(|e| format!("keyring write task failed: {e}"))?
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WriterMsgAction {
+    Continue,
+    Break,
+}
+
+fn handle_exec_to_writer_msg(
+    msg: ChannelMsg,
+    stderr: &mut Vec<u8>,
+    exit_code: &mut Option<u32>,
+    on_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<WriterMsgAction, String> {
+    match msg {
+        ChannelMsg::Data { data } => {
+            on_chunk(&data)?;
+            Ok(WriterMsgAction::Continue)
+        }
+        ChannelMsg::ExtendedData { data, .. } => {
+            if stderr.len() < 64 * 1024 {
+                stderr.extend_from_slice(&data);
+            }
+            Ok(WriterMsgAction::Continue)
+        }
+        ChannelMsg::ExitStatus { exit_status } => {
+            *exit_code = Some(exit_status);
+            Ok(WriterMsgAction::Continue)
+        }
+        ChannelMsg::ExitSignal { signal_name, .. } => {
+            Err(format!("remote command killed by signal {signal_name:?}"))
+        }
+        ChannelMsg::Close => Ok(WriterMsgAction::Break),
+        _ => Ok(WriterMsgAction::Continue),
+    }
+}
+
+fn finish_exec_to_writer(
+    exit_code: Option<u32>,
+    stderr: Vec<u8>,
+) -> Result<(u32, Vec<u8>), String> {
+    let code = exit_code.ok_or_else(|| "remote command ended without exit status".to_string())?;
+    Ok((code, stderr))
+}
+
+/// Feed one chunk of stream data into `buf`, emitting complete lines via
+/// `on_line` using a single `start` cursor and one `buf.drain(..start)` after
+/// the loop (O(N) instead of O(N²) per-line drains). When `capture_output` is
+/// false, `total` is left untouched and each pending line in `buf` is capped at
+/// [`MAX_UNCAPTURED_LINE_BYTES`] so runaway newline-free or `\r`-only output
+/// cannot exhaust host memory.
+fn feed_stream_lines(
+    buf: &mut Vec<u8>,
+    data: &[u8],
+    is_stderr: bool,
+    total: &mut Vec<u8>,
+    capture_output: bool,
+    on_line: &mut impl FnMut(bool, &str) -> bool,
+) -> bool {
+    if !capture_output {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            match data[pos..].iter().position(|&b| b == b'\n') {
+                Some(rel) => {
+                    let piece = &data[pos..pos + rel];
+                    pos += rel + 1;
+                    if buf.is_empty() && piece.len() <= MAX_UNCAPTURED_LINE_BYTES {
+                        let line = String::from_utf8_lossy(piece);
+                        if !on_line(is_stderr, line.trim_end_matches('\r')) {
+                            return false;
+                        }
+                    } else {
+                        let avail = MAX_UNCAPTURED_LINE_BYTES.saturating_sub(buf.len());
+                        if avail > 0 {
+                            buf.extend_from_slice(&piece[..piece.len().min(avail)]);
+                        }
+                        let line = String::from_utf8_lossy(buf);
+                        let keep_going = on_line(is_stderr, line.trim_end_matches('\r'));
+                        buf.clear();
+                        if !keep_going {
+                            return false;
+                        }
+                    }
+                }
+                None => {
+                    let piece = &data[pos..];
+                    let avail = MAX_UNCAPTURED_LINE_BYTES.saturating_sub(buf.len());
+                    if avail > 0 {
+                        buf.extend_from_slice(&piece[..piece.len().min(avail)]);
+                    }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    if total.len() + data.len() > MAX_EXEC_BYTES {
+        return true; // capped: drop further bytes, keep draining
+    }
+    total.extend_from_slice(data);
+    buf.extend_from_slice(data);
+    let mut start = 0usize;
+    let mut keep_going = true;
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel;
+        let line = String::from_utf8_lossy(&buf[start..end]);
+        start = end + 1;
+        if !on_line(is_stderr, line.trim_end_matches('\r')) {
+            keep_going = false;
+            break;
+        }
+    }
+    if start > 0 {
+        buf.drain(..start);
+    }
+    keep_going
+}
+
 /// One-shot connect test for the "Test connection" button: dials, runs a
 /// trivial command, disconnects. Nothing is cached.
 pub async fn test_connect(
@@ -1110,5 +1364,192 @@ mod tests {
         assert_eq!(reconnect_backoff_secs(3), 10);
         assert_eq!(reconnect_backoff_secs(4), 30, "cap after the schedule");
         assert_eq!(reconnect_backoff_secs(40), 30, "caps forever");
+    }
+
+    #[test]
+    fn feed_stream_lines_cursor_and_capture_flag() {
+        let mut buf = Vec::new();
+        let mut total = Vec::new();
+        let mut seen = Vec::new();
+        let ok = feed_stream_lines(
+            &mut buf,
+            b"line1\r\nline2\npartial",
+            false,
+            &mut total,
+            true,
+            &mut |is_err, line| {
+                seen.push((is_err, line.to_string()));
+                true
+            },
+        );
+        assert!(ok);
+        assert_eq!(
+            seen,
+            vec![(false, "line1".to_string()), (false, "line2".to_string())]
+        );
+        assert_eq!(buf, b"partial");
+        assert_eq!(total, b"line1\r\nline2\npartial");
+
+        // Uncaptured mode delivers lines but does not retain bytes in `total`.
+        let mut uncaptured_total = Vec::new();
+        seen.clear();
+        let ok = feed_stream_lines(
+            &mut buf,
+            b"-end\nnext\n",
+            true,
+            &mut uncaptured_total,
+            false,
+            &mut |is_err, line| {
+                seen.push((is_err, line.to_string()));
+                true
+            },
+        );
+        assert!(ok);
+        assert_eq!(
+            seen,
+            vec![
+                (true, "partial-end".to_string()),
+                (true, "next".to_string())
+            ]
+        );
+        assert!(buf.is_empty());
+        assert!(uncaptured_total.is_empty());
+
+        // Returning false from `on_line` stops processing early.
+        let mut abort_buf = Vec::new();
+        let mut abort_total = Vec::new();
+        let mut count = 0;
+        let ok = feed_stream_lines(
+            &mut abort_buf,
+            b"a\nb\nc\n",
+            false,
+            &mut abort_total,
+            false,
+            &mut |_, _| {
+                count += 1;
+                false
+            },
+        );
+        assert!(!ok);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn feed_stream_lines_caps_uncaptured_newline_free_chunks() {
+        let mut buf = Vec::new();
+        let mut total = Vec::new();
+        let mut seen = Vec::new();
+
+        // Feed multiple huge newline-free chunks (e.g. `\r`-only progress bar)
+        // exceeding MAX_UNCAPTURED_LINE_BYTES several times over.
+        let chunk = vec![b'x'; 32 * 1024];
+        for _ in 0..8 {
+            let ok = feed_stream_lines(&mut buf, &chunk, false, &mut total, false, &mut |_, l| {
+                seen.push(l.to_string());
+                true
+            });
+            assert!(ok);
+            assert!(
+                buf.len() <= MAX_UNCAPTURED_LINE_BYTES,
+                "buf grew beyond cap: {}",
+                buf.len()
+            );
+            assert!(total.is_empty());
+        }
+        assert_eq!(buf.len(), MAX_UNCAPTURED_LINE_BYTES);
+        assert!(seen.is_empty(), "no newline yet");
+
+        // When `\n` finally arrives, the truncated line flushes cleanly and
+        // subsequent normal lines arrive intact.
+        let ok = feed_stream_lines(
+            &mut buf,
+            b"dropped-tail\nnormal-line\n",
+            false,
+            &mut total,
+            false,
+            &mut |_, l| {
+                seen.push(l.to_string());
+                true
+            },
+        );
+        assert!(ok);
+        assert!(buf.is_empty());
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].len(), MAX_UNCAPTURED_LINE_BYTES);
+        assert_eq!(seen[1], "normal-line");
+
+        // A single chunk bigger than the cap containing `\n` also stays bounded.
+        seen.clear();
+        let mut big = vec![b'y'; MAX_UNCAPTURED_LINE_BYTES + 10_000];
+        big.extend_from_slice(b"\nafter-big\n");
+        let ok = feed_stream_lines(&mut buf, &big, false, &mut total, false, &mut |_, l| {
+            seen.push(l.to_string());
+            true
+        });
+        assert!(ok);
+        assert!(buf.is_empty());
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].len(), MAX_UNCAPTURED_LINE_BYTES);
+        assert_eq!(seen[1], "after-big");
+    }
+
+    #[test]
+    fn exec_to_writer_rejects_exit_signal_and_missing_exit_status() {
+        let mut stderr = Vec::new();
+        let mut exit_code = None;
+        let mut received = Vec::new();
+
+        // Data chunk followed by ExitSignal must return Err.
+        let action = handle_exec_to_writer_msg(
+            ChannelMsg::Data {
+                data: b"partial".to_vec().into(),
+            },
+            &mut stderr,
+            &mut exit_code,
+            &mut |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .expect("data chunk ok");
+        assert!(matches!(action, WriterMsgAction::Continue));
+        assert_eq!(received, b"partial");
+
+        let sig_err = handle_exec_to_writer_msg(
+            ChannelMsg::ExitSignal {
+                signal_name: russh::Sig::KILL,
+                core_dumped: false,
+                error_message: String::new(),
+                lang_tag: String::new(),
+            },
+            &mut stderr,
+            &mut exit_code,
+            &mut |_| Ok(()),
+        )
+        .expect_err("ExitSignal must fail");
+        assert!(
+            sig_err.contains("killed by signal") && sig_err.contains("KILL"),
+            "got: {sig_err}"
+        );
+
+        // Channel close without ExitStatus must fail instead of returning exit 0.
+        let missing_err =
+            finish_exec_to_writer(None, stderr.clone()).expect_err("missing exit status must fail");
+        assert!(
+            missing_err.contains("without exit status"),
+            "got: {missing_err}"
+        );
+
+        // Explicit ExitStatus succeeds with the reported exit code.
+        let action = handle_exec_to_writer_msg(
+            ChannelMsg::ExitStatus { exit_status: 0 },
+            &mut stderr,
+            &mut exit_code,
+            &mut |_| Ok(()),
+        )
+        .expect("ExitStatus ok");
+        assert!(matches!(action, WriterMsgAction::Continue));
+        let (code, _) = finish_exec_to_writer(exit_code, stderr).expect("complete ok");
+        assert_eq!(code, 0);
     }
 }

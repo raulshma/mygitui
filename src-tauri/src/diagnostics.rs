@@ -279,9 +279,76 @@ pub struct DiagnosticsReport {
 }
 
 /// Last `n` lines of `path`, oldest first. Best-effort: a missing or
-/// undecodable file tails to nothing.
+/// undecodable file tails to nothing. Seeks backwards in 16 KiB chunks from
+/// EOF so a multi-megabyte log file is never read completely into memory.
 pub fn tail_lines(path: &Path, n: usize) -> Vec<String> {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if n == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    const CHUNK: u64 = 16 * 1024;
+    let mut pos = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newlines = 0usize;
+    let mut saw_trailing_nl = false;
+    let mut is_last_chunk = true;
+
+    while pos > 0 {
+        let read_len = pos.min(CHUNK) as usize;
+        pos -= read_len as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; read_len];
+        if file.read_exact(&mut buf).is_err() {
+            return Vec::new();
+        }
+        if is_last_chunk {
+            is_last_chunk = false;
+            if buf.last() == Some(&b'\n') {
+                saw_trailing_nl = true;
+            }
+        }
+        newlines += buf.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+        // Need `n + 1` newlines when the file ends with `\n` (the trailing
+        // newline terminates the last line, so `n` lines span `n + 1`
+        // newlines including the separator before the first retained line),
+        // or `n` newlines otherwise.
+        let needed = if saw_trailing_nl { n + 1 } else { n };
+        if newlines >= needed {
+            break;
+        }
+    }
+
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut raw = Vec::with_capacity(total);
+    for chunk in chunks.into_iter().rev() {
+        raw.extend_from_slice(&chunk);
+    }
+
+    // If we stopped mid-file (not at offset 0), trim any partial line before
+    // the first `\n` so UTF-8 decoding starts on a clean line boundary.
+    let slice = if pos > 0 {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(idx) => &raw[idx + 1..],
+            None => &raw[..],
+        }
+    } else {
+        &raw[..]
+    };
+
+    let Ok(content) = std::str::from_utf8(slice) else {
         return Vec::new();
     };
     let mut tail: Vec<&str> = content.lines().rev().take(n).collect();
@@ -461,6 +528,29 @@ mod tests {
         assert_eq!(tail_lines(&log_path, 50), vec!["a", "b", "c"]);
         // Missing file → empty tail, no error.
         assert!(tail_lines(&dir.join("missing.log"), 50).is_empty());
+        // Zero lines requested → empty tail.
+        assert!(tail_lines(&log_path, 0).is_empty());
+
+        // Multi-chunk (> 16 KiB) file with multibyte UTF-8 and no trailing newline.
+        let mut big = String::new();
+        for i in 0..800 {
+            big.push_str(&format!(
+                "entry-{i:04}-日本語-payload-padding-0123456789abcdef\n"
+            ));
+        }
+        big.push_str("final-line-no-newline");
+        std::fs::write(&log_path, &big).unwrap();
+        let big_tail = tail_lines(&log_path, 5);
+        assert_eq!(
+            big_tail,
+            vec![
+                "entry-0796-日本語-payload-padding-0123456789abcdef",
+                "entry-0797-日本語-payload-padding-0123456789abcdef",
+                "entry-0798-日本語-payload-padding-0123456789abcdef",
+                "entry-0799-日本語-payload-padding-0123456789abcdef",
+                "final-line-no-newline",
+            ]
+        );
     }
 
     /// Report assembly: the tauri-free core maps its inputs into the wire

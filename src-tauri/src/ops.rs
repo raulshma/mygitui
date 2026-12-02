@@ -15,6 +15,10 @@
 //! their job, so a mutation still blocks at most one read; network ops
 //! never touch the shared handle (fresh handle per op), so a slow
 //! fetch/push/pull no longer stalls status/log/diff/blame refreshes.
+//! Remote reads instead go through [`OpQueue::enqueue_read_pool`]: the same
+//! bookkeeping, but up to N of them run at once under a caller-supplied
+//! permit pool, because their cost is the SSH round trip rather than the
+//! local object store.
 //!
 //! Progress flows through [`OpCtx::emit_progress`], throttled to at most
 //! one event per [`THROTTLE_MS`] per op; the queue itself always emits a
@@ -318,7 +322,7 @@ impl OpQueue {
         T: Send + 'static,
         F: FnOnce(OpCtx) -> Result<T, String> + Send + 'static,
     {
-        self.enqueue_inner(kind, run, true, Lane::Mutation)
+        self.enqueue_inner(kind, run, true, Lane::Mutation, None)
     }
 
     /// Same as [`OpQueue::enqueue`] but silent: no `op-progress` events at
@@ -338,7 +342,7 @@ impl OpQueue {
         T: Send + 'static,
         F: FnOnce(OpCtx) -> Result<T, String> + Send + 'static,
     {
-        self.enqueue_inner(kind, run, false, Lane::Mutation)
+        self.enqueue_inner(kind, run, false, Lane::Mutation, None)
     }
 
     /// Silent read job on the read lane: a second worker that runs
@@ -355,7 +359,26 @@ impl OpQueue {
         T: Send + 'static,
         F: FnOnce(OpCtx) -> Result<T, String> + Send + 'static,
     {
-        self.enqueue_inner(kind, run, false, Lane::Read)
+        self.enqueue_inner(kind, run, false, Lane::Read, None)
+    }
+
+    /// Silent read job bounded by `permits` instead of serialized on the
+    /// read worker: up to `permits` of these run concurrently (typically
+    /// one pool per remote device, so a repo's reads never flood the SSH
+    /// session), each on its own blocking thread once it holds a permit.
+    /// Same silent, cancellation, and close semantics as
+    /// [`OpQueue::enqueue_read_lane`]; a waiting job holds no thread.
+    pub fn enqueue_read_pool<T, F>(
+        &self,
+        kind: &str,
+        permits: Arc<tokio::sync::Semaphore>,
+        run: F,
+    ) -> (String, tokio::sync::oneshot::Receiver<Result<T, String>>)
+    where
+        T: Send + 'static,
+        F: FnOnce(OpCtx) -> Result<T, String> + Send + 'static,
+    {
+        self.enqueue_inner(kind, run, false, Lane::Read, Some(permits))
     }
 
     fn enqueue_inner<T, F>(
@@ -364,6 +387,9 @@ impl OpQueue {
         run: F,
         emits_progress: bool,
         lane: Lane,
+        // `Some` only for [`OpQueue::enqueue_read_pool`]: run under a
+        // permit pool instead of on the lane's worker thread.
+        permits: Option<Arc<tokio::sync::Semaphore>>,
     ) -> (String, tokio::sync::oneshot::Receiver<Result<T, String>>)
     where
         T: Send + 'static,
@@ -393,9 +419,12 @@ impl OpQueue {
         };
         let repo_id = self.inner.repo_id.0.clone();
         let kind_owned = kind.to_string();
-        let sender = match lane {
-            Lane::Mutation => self.ensure_worker(),
-            Lane::Read => self.ensure_read_worker(),
+        let sender = match (&permits, lane) {
+            // No worker thread: dispatched to the runtime below, once the
+            // bookkeeping (token, depth) is in place.
+            (Some(_), _) => None,
+            (None, Lane::Mutation) => Some(self.ensure_worker()),
+            (None, Lane::Read) => Some(self.ensure_read_worker()),
         };
         // M12 cancellation token: registered before the job is queued so a
         // cancel that arrives while the op waits in line skips it entirely.
@@ -416,14 +445,17 @@ impl OpQueue {
         let inner = self.inner.clone();
         let job = Job {
             run: Box::new(move || {
-                // Final-event copies: `ctx` is consumed by `run`.
-                let final_repo = repo_id.clone();
-                let final_op = op_id.clone();
-                let final_kind = kind_owned.clone();
+                // Only clone identity strings for `OpCtx` when a sink is
+                // attached; silent read-lane ops never emit progress or logs.
+                let (ctx_repo, ctx_op, ctx_kind) = if sink.is_some() {
+                    (repo_id.clone(), op_id.clone(), kind_owned.clone())
+                } else {
+                    (String::new(), String::new(), String::new())
+                };
                 let ctx = OpCtx {
-                    repo_id,
-                    op_id: op_id.clone(),
-                    kind: kind_owned,
+                    repo_id: ctx_repo,
+                    op_id: ctx_op,
+                    kind: ctx_kind,
                     sink: sink.clone(),
                     last_emit: Mutex::new(None),
                     cancel: Some(token.clone()),
@@ -433,14 +465,14 @@ impl OpQueue {
                 // cooperative cancellation — see `IpcErrorEnvelope::cancelled`).
                 if token.load(Ordering::Acquire) {
                     inner.depth.fetch_sub(1, Ordering::Relaxed);
-                    inner.cancels.lock().remove(&final_op);
+                    inner.cancels.lock().remove(&op_id);
                     let cancelled = IpcErrorEnvelope::cancelled();
                     let error = cancelled.to_json();
                     if let Some(sink) = &sink {
                         sink.emit(&OpProgress {
-                            repo_id: final_repo,
-                            op_id: final_op,
-                            kind: final_kind,
+                            repo_id,
+                            op_id,
+                            kind: kind_owned,
                             message: cancelled.message,
                             pct: None,
                             done: true,
@@ -462,9 +494,9 @@ impl OpQueue {
                         Err(payload) => {
                             OP_PANICS.fetch_add(1, Ordering::Relaxed);
                             tracing::error!(
-                                repo = %final_repo,
-                                op = %final_op,
-                                kind = %final_kind,
+                                repo = %repo_id,
+                                op = %op_id,
+                                kind = %kind_owned,
                                 panic = panic_message(&payload),
                                 "op panicked"
                             );
@@ -474,24 +506,24 @@ impl OpQueue {
                 // The registry entry dies with the op: a later cancel_op
                 // correctly reports "unknown/finished".
                 inner.depth.fetch_sub(1, Ordering::Relaxed);
-                inner.cancels.lock().remove(&final_op);
-                let error = result.as_ref().err().cloned();
-                let event = OpProgress {
-                    repo_id: final_repo,
-                    op_id: final_op,
-                    kind: final_kind,
-                    // Display text: envelope errors contribute their message
-                    // (see `error_display`); `error` keeps the wire form.
-                    message: error
-                        .as_deref()
-                        .map(error_display)
-                        .unwrap_or_else(|| "done".to_string()),
-                    pct: if error.is_some() { None } else { Some(100.0) },
-                    done: true,
-                    outcome: Some(OpOutcome::for_error(error.as_deref())),
-                    error,
-                };
+                inner.cancels.lock().remove(&op_id);
                 if let Some(sink) = &sink {
+                    let error = result.as_ref().err().cloned();
+                    let event = OpProgress {
+                        repo_id,
+                        op_id,
+                        kind: kind_owned,
+                        // Display text: envelope errors contribute their message
+                        // (see `error_display`); `error` keeps the wire form.
+                        message: error
+                            .as_deref()
+                            .map(error_display)
+                            .unwrap_or_else(|| "done".to_string()),
+                        pct: if error.is_some() { None } else { Some(100.0) },
+                        done: true,
+                        outcome: Some(OpOutcome::for_error(error.as_deref())),
+                        error,
+                    };
                     sink.emit(&event);
                 }
                 if let Some(tx) = job_tx.lock().take() {
@@ -499,11 +531,51 @@ impl OpQueue {
                 }
             }),
         };
+        let Some(sender) = sender else {
+            // Permit-bounded read: wait for a slot as a task (tokio's
+            // semaphore hands slots out in arrival order, so waiting reads
+            // still start in FIFO order), then run on the blocking pool.
+            // The job closure owns every completion path (result, depth,
+            // cancel registry, panics) exactly as it would on a worker.
+            let permits = permits.expect("no sender means a permit pool");
+            let pool_tx = Arc::clone(&tx);
+            let pool_inner = Arc::clone(&self.inner);
+            let pool_op = returned_op_id.clone();
+            let pool_kind = kind.to_string();
+            tauri::async_runtime::spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    pool_inner.depth.fetch_sub(1, Ordering::Relaxed);
+                    pool_inner.cancels.lock().remove(&pool_op);
+                    if let Some(tx) = pool_tx.lock().take() {
+                        let _ = tx.send(Err(format!(
+                            "op queue for repo {} closed before the {pool_kind} op ran",
+                            pool_inner.repo_id.0
+                        )));
+                    }
+                    return;
+                };
+                if tauri::async_runtime::spawn_blocking(move || (job.run)())
+                    .await
+                    .is_err()
+                {
+                    // The blocking task died before the closure could
+                    // resolve its caller (runtime shutdown): never leave
+                    // the oneshot hanging or leak depth/cancel entries.
+                    pool_inner.depth.fetch_sub(1, Ordering::Relaxed);
+                    pool_inner.cancels.lock().remove(&pool_op);
+                    if let Some(tx) = pool_tx.lock().take() {
+                        let _ = tx.send(Err("internal error: op worker panicked".to_string()));
+                    }
+                }
+            });
+            return (returned_op_id, rx);
+        };
         if sender.send(job).is_err() {
             // Worker exited between the closed-check and the send (repo
-            // closed underneath us): the job never runs, so the depth
-            // counter never sees its decrement.
+            // closed underneath us): the job never runs, so clean up both
+            // the depth counter and the cancel-registry entry.
             self.inner.depth.fetch_sub(1, Ordering::Relaxed);
+            self.inner.cancels.lock().remove(&returned_op_id);
             if let Some(tx) = tx.lock().take() {
                 let _ = tx.send(Err(format!(
                     "op queue for repo {} closed before the {kind} op ran",
@@ -619,6 +691,9 @@ impl OpCtx {
     /// [`THROTTLE_MS`] ago. The final `done: true` event is emitted by the
     /// queue itself and never throttled.
     pub fn emit_progress(&self, message: &str, pct: Option<f64>) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
         let now = Instant::now();
         let ready = {
             let mut last = self.last_emit.lock();
@@ -632,18 +707,16 @@ impl OpCtx {
         if !ready {
             return;
         }
-        if let Some(sink) = &self.sink {
-            sink.emit(&OpProgress {
-                repo_id: self.repo_id.clone(),
-                op_id: self.op_id.clone(),
-                kind: self.kind.clone(),
-                message: message.to_string(),
-                pct,
-                done: false,
-                error: None,
-                outcome: None,
-            });
-        }
+        sink.emit(&OpProgress {
+            repo_id: self.repo_id.clone(),
+            op_id: self.op_id.clone(),
+            kind: self.kind.clone(),
+            message: message.to_string(),
+            pct,
+            done: false,
+            error: None,
+            outcome: None,
+        });
     }
 
     /// Stream one raw output line (`op-log`, unthrottled). Used for hook
@@ -1247,5 +1320,141 @@ mod tests {
         let (_id, rx2) = queue.enqueue("stage", move |_ctx| Ok(7u32));
         assert_eq!(recv(rx2).unwrap(), 7);
         queue.shutdown();
+    }
+
+    // -------------------------------------------------------------------
+    // Permit-bounded read pool (remote read concurrency)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn read_pool_runs_concurrently_up_to_permit_cap() {
+        let queue = queue();
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_mu = Arc::new(std::sync::Mutex::new(false));
+        let gate_cv = Arc::new(std::sync::Condvar::new());
+
+        let mut receivers = Vec::new();
+        for idx in 0..5usize {
+            let permits = Arc::clone(&permits);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let gate_mu = Arc::clone(&gate_mu);
+            let gate_cv = Arc::clone(&gate_cv);
+            let (_id, rx) = queue.enqueue_read_pool("status", permits, move |_ctx| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                let mut open = gate_mu.lock().unwrap();
+                while !*open {
+                    open = gate_cv.wait(open).unwrap();
+                }
+                drop(open);
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(idx)
+            });
+            receivers.push(rx);
+        }
+
+        // Wait until two jobs are executing simultaneously (a serial lane
+        // could never reach active == 2 while gated).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while active.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "two pooled reads never overlapped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(queue.depth(), 5, "all five pooled reads count toward depth");
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            2,
+            "permit cap holds the other three back"
+        );
+
+        *gate_mu.lock().unwrap() = true;
+        gate_cv.notify_all();
+
+        for (idx, rx) in receivers.into_iter().enumerate() {
+            assert_eq!(recv(rx).unwrap(), idx);
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "never exceeded permit cap");
+        assert_eq!(queue.depth(), 0, "depth returns to zero once drained");
+        queue.shutdown();
+    }
+
+    #[test]
+    fn read_pool_rejects_after_shutdown_and_handles_closed_semaphore() {
+        let closed_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        closed_sem.close();
+        let queue = queue();
+        let (op_id, rx) = queue.enqueue_read_pool("status", closed_sem, |_ctx| Ok(()));
+        let err = recv(rx).unwrap_err();
+        assert!(err.contains("closed before"), "got {err}");
+        assert_eq!(queue.depth(), 0, "depth cleaned up on closed semaphore");
+        assert!(!queue.cancel_op("test-repo", &op_id));
+
+        queue.shutdown();
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let (_id, rx2) = queue.enqueue_read_pool("status", permits, |_ctx| Ok(()));
+        let err2 = recv(rx2).unwrap_err();
+        assert!(
+            err2.contains("is closed") && err2.contains("rejected"),
+            "got {err2}"
+        );
+        assert_eq!(queue.depth(), 0);
+    }
+
+    #[test]
+    fn read_pool_allows_async_runtime_block_on_inside_job() {
+        let queue = queue();
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let (_id, rx) = queue.enqueue_read_pool("remote-read", permits, |_ctx| {
+            let v = tauri::async_runtime::block_on(async { 42u32 });
+            Ok(v)
+        });
+        assert_eq!(recv(rx).unwrap(), 42);
+        queue.shutdown();
+    }
+
+    #[test]
+    fn send_failure_cleans_up_depth_and_cancel_registry() {
+        let queue = queue();
+        // Plant a disconnected sender so `sender.send(job)` fails while
+        // `closed` is still false (the race window when a worker exits).
+        let (dead_tx, dead_rx) = mpsc::channel::<Job>();
+        drop(dead_rx);
+        *queue.inner.sender.lock() = Some(dead_tx);
+
+        let (op_id, rx) = queue.enqueue("stage", move |_ctx| Ok(()));
+        let err = recv(rx).unwrap_err();
+        assert!(err.contains("closed before"), "got: {err}");
+        assert_eq!(queue.depth(), 0, "depth decremented on send failure");
+        assert!(
+            !queue.cancel_op("test-repo", &op_id),
+            "cancel entry removed on send failure"
+        );
+        assert!(
+            queue.inner.cancels.lock().is_empty(),
+            "no leaked entries in cancels map"
+        );
+    }
+
+    #[test]
+    fn emit_progress_short_circuits_without_sink() {
+        let ctx = OpCtx {
+            repo_id: String::new(),
+            op_id: String::new(),
+            kind: String::new(),
+            sink: None,
+            last_emit: Mutex::new(None),
+            cancel: None,
+        };
+        ctx.emit_progress("ignored", Some(10.0));
+        assert!(
+            ctx.last_emit.lock().is_none(),
+            "short-circuit skips timestamp/mutex work when no sink is attached"
+        );
     }
 }

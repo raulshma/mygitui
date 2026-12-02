@@ -41,7 +41,10 @@
   /** Image-diff URLs per side; `$derived` keeps the identity stable. */
   const imageLoader = $derived(createImageLoader(repoId, sides));
 
-  let files = $state<FileDiff[]>([]);
+  // `$state.raw`: pages arrive as immutable IPC payloads and are always
+  // replaced (`[...files, ...page]`) — a large diff would otherwise be
+  // deep-proxied only for DiffViewer to read it back.
+  let files = $state.raw<FileDiff[]>([]);
   /** The current stream delivered at least its first page / settled. */
   let landed = $state(false);
   /** Failure message from the last stream (null = none): a failed load
@@ -89,6 +92,10 @@
         console.error("[OverviewFileDiff] diff stream failed:", err);
       });
     return () => {
+      // Invalidate the stale guard: pages of a torn-down stream (row
+      // collapsed, repo switched, Retry re-run) must not land after the
+      // effect closed — the next run bumps again, so its guard is fresh.
+      gen += 1;
       void run;
     };
   });

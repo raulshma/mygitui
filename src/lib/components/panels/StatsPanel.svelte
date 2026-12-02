@@ -34,6 +34,7 @@
   import { buildHeatmap, streaks, todayISO, totals } from "$lib/stats/heatmapModel";
   import { statsStore } from "$lib/stats/statsStore.svelte";
   import { primaryHex } from "$lib/components/graph/palette";
+  import { pageRows } from "$lib/git/branchListModel";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
 
@@ -57,6 +58,12 @@
   let newPattern = $state("");
   let newColor = $state("");
 
+  /** Delegated heatmap tooltip (replaces ~371 per-cell Hint components). */
+  let cellTip = $state<{ anchor: HTMLElement; label: string } | null>(null);
+  /** Contributors page guard: top 100 initial rows + "Show all". */
+  const CONTRIBUTOR_PAGE_SIZE = 100;
+  let showAllContributors = $state(false);
+
   // Hydrate the branch-color rules OUTSIDE derived reads (store contract),
   // and (re)load stats whenever the repo changes (never per author keystroke
   // — the filter re-fetches explicitly onchange).
@@ -66,16 +73,25 @@
   $effect(() => {
     void repoId;
     authorInput = "";
+    cellTip = null;
+    showAllContributors = false;
     if (supported) void statsStore.load(repoId);
   });
 
   const entry = $derived(statsStore.entry(repoId));
   const activity = $derived(statsStore.activity(repoId));
   const contributors = $derived(statsStore.contributors(repoId));
+  const contributorPage = $derived(
+    pageRows(contributors, showAllContributors, CONTRIBUTOR_PAGE_SIZE),
+  );
   const error = $derived(statsStore.error(repoId));
   const loading = $derived(statsStore.isLoading(repoId));
 
   const grid = $derived(buildHeatmap(activity));
+  /** Week-column → month label index (O(1) lookup per column header). */
+  const monthLabelByWeek = $derived(
+    new Map(grid.monthLabels.map((m) => [m.week, m.label])),
+  );
   const summary = $derived(totals(activity));
   const streakSummary = $derived(streaks(activity, todayISO()));
   /** Longest contributor count — the bar scale (0-safe). */
@@ -83,6 +99,27 @@
     contributors.reduce((max, c) => Math.max(max, c.count), 0),
   );
   const rules = $derived(branchColorStore.rules(root));
+
+  function showCellTip(event: Event): void {
+    const target = (event.target as Element | null)?.closest<HTMLElement>(
+      "td[data-tip]",
+    );
+    if (!target) {
+      cellTip = null;
+      return;
+    }
+    const label = target.dataset.tip ?? "";
+    if (!label) {
+      cellTip = null;
+      return;
+    }
+    if (cellTip?.anchor === target && cellTip.label === label) return;
+    cellTip = { anchor: target, label };
+  }
+
+  function clearCellTip(): void {
+    cellTip = null;
+  }
 
   function applyAuthorFilter(): void {
     void statsStore.load(repoId, { author: authorInput });
@@ -254,32 +291,50 @@
             <tr>
               {#each grid.weeks as _, week (week)}
                 <th class="min-w-[11px] whitespace-nowrap pb-px text-left font-normal" scope="col">
-                  {grid.monthLabels.find((m) => m.week === week)?.label ?? ""}
+                  {monthLabelByWeek.get(week) ?? ""}
                 </th>
               {/each}
             </tr>
           </thead>
-          <tbody>
+          <tbody
+            onmouseover={showCellTip}
+            onmouseleave={clearCellTip}
+            onfocusin={showCellTip}
+            onfocusout={(e) => {
+              if (
+                !(e.relatedTarget instanceof Node) ||
+                !e.currentTarget.contains(e.relatedTarget)
+              ) {
+                clearCellTip();
+              }
+            }}
+          >
             {#each [0, 1, 2, 3, 4, 5, 6] as dow (dow)}
               <tr>
                 {#each grid.weeks as column, week (week)}
                   {@const cell = column[dow]}
-                  <Hint label={cell ? cellLabel(cell.day, cell.count) : ""}>
-                    {#snippet child({ props })}
-                      <td
-                        {...props}
-                        tabindex="-1"
-                        class="cell h-[11px] w-[11px] min-w-[11px] rounded-[2px]"
-                        aria-label={cell ? cellLabel(cell.day, cell.count) : "No commits"}
-                        style:background={cell ? levelBackground(cell.level) : "transparent"}
-                      ></td>
-                    {/snippet}
-                  </Hint>
+                  {@const tip = cell ? cellLabel(cell.day, cell.count) : ""}
+                  <td
+                    tabindex="-1"
+                    class="cell h-[11px] w-[11px] min-w-[11px] rounded-[2px]"
+                    aria-label={cell ? tip : "No commits"}
+                    data-tip={tip || undefined}
+                    style:background={cell ? levelBackground(cell.level) : "transparent"}
+                  ></td>
                 {/each}
               </tr>
             {/each}
           </tbody>
         </table>
+        {#if cellTip}
+          <div
+            class="heatmap-tip pointer-events-none invisible fixed left-0 top-0 z-50 w-fit max-w-xs rounded-sm bg-primary px-[0.55rem] py-1 text-xs leading-[1.3] text-primary-foreground shadow-sm whitespace-pre-line [overflow-wrap:anywhere]"
+            role="tooltip"
+            use:floating={{ anchor: cellTip.anchor, above: true, gap: 6 }}
+          >
+            {cellTip.label}
+          </div>
+        {/if}
         <div class="legend mt-1 flex items-center gap-[3px] text-ui-meta text-muted-foreground" aria-hidden="true">
           <span>Less</span>
           {#each [0, 1, 2, 3, 4] as level (level)}
@@ -296,7 +351,7 @@
           <p class="note m-0 flex-none text-muted-foreground">No commits in the last {entry.maxDays} days.</p>
         {:else}
           <ul class="contributor-list m-0 flex list-none flex-col gap-[3px] p-0">
-            {#each contributors as c (c.name + c.email)}
+            {#each contributorPage.visible as c (c.name + c.email)}
               <li class="contributor grid grid-cols-[minmax(6rem,10rem)_1fr_2.5rem_auto] items-center gap-2">
                 <Hint label={c.email}>
                   {#snippet child({ props })}
@@ -313,6 +368,19 @@
                 <span class="crange whitespace-nowrap text-ui-meta text-muted-foreground">{c.first_day} → {c.last_day}</span>
               </li>
             {/each}
+            {#if contributorPage.hidden > 0}
+              <li class="show-more pt-1">
+                <Button
+                  class="h-auto px-2 py-0.5 text-ui-meta text-muted-foreground hover:text-foreground"
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  onclick={() => (showAllContributors = true)}
+                >
+                  Show all {contributorPage.total} contributors
+                </Button>
+              </li>
+            {/if}
           </ul>
         {/if}
       </section>

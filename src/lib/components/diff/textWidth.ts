@@ -101,8 +101,18 @@ export function visualColumns(text: string, tabSize = TAB_SIZE): number {
 
 function computeVisualColumns(text: string, tabSize: number): number {
   let col = 0;
-  for (const ch of text) {
-    col = ch === "\t" ? (Math.floor(col / tabSize) + 1) * tabSize : col + 1;
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const cu = text.charCodeAt(i);
+    if (cu === 9) {
+      col = (Math.floor(col / tabSize) + 1) * tabSize;
+    } else {
+      if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < n) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+      col++;
+    }
   }
   return col;
 }

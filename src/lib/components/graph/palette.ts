@@ -76,11 +76,19 @@ function toHex(rgb: RGB): string {
   return `#${hex}`;
 }
 
+const WITH_ALPHA_CACHE_LIMIT = 256;
+const withAlphaCache = new Map<string, string>();
+
 /** `rgba()` string from a hex token; non-hex input is passed through as-is. */
 export function withAlpha(color: string, alpha: number): string {
+  const key = `${color}\0${alpha}`;
+  const hit = withAlphaCache.get(key);
+  if (hit !== undefined) return hit;
   const rgb = parseHex(color);
-  if (!rgb) return color;
-  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+  const result = rgb ? `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})` : color;
+  if (withAlphaCache.size >= WITH_ALPHA_CACHE_LIMIT) withAlphaCache.clear();
+  withAlphaCache.set(key, result);
+  return result;
 }
 
 /** Linear sRGB mix of two hex colors; `t=0` → a, `t=1` → b. */

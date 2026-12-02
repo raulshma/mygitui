@@ -521,8 +521,10 @@ pub async fn guard_checkpoint(
     .await
 }
 
-/// Verification status of one commit's signature (queued read, like the
-/// other engine reads).
+/// Verification status of one commit's signature. Extracts `(sha_hex, kind,
+/// workdir)` briefly under `repo.lock()`, drops the lock, and runs
+/// `git verify-commit --raw` on `spawn_blocking` so slow GPG/SSH agents never
+/// stall the shared repo mutex or the read lane.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn commit_signature(
     repo_id: RepoId,
@@ -539,12 +541,24 @@ pub async fn commit_signature(
         ))
         .await;
     }
-    let engine = handle.m12();
     let repo = handle.repo()?;
-    finish_op(enqueue_read(&handle, &repo, "commit", move |_ctx, repo| {
-        engine.commit_signature(repo, &sha)
-    }))
-    .await
+    tauri::async_runtime::spawn_blocking(move || commit_signature_local(&repo, &sha))
+        .await
+        .map_err(|e| format!("commit_signature task failed: {e}"))?
+}
+
+/// Local `commit_signature` body: inspect the commit's signature header under
+/// a brief `repo.lock()`, drop the lock, and verify off-lock (unsigned commits
+/// return immediately with zero process spawns).
+fn commit_signature_local(
+    repo: &Arc<Mutex<git2::Repository>>,
+    sha: &str,
+) -> Result<CommitSignature, String> {
+    let prep = {
+        let guard = repo.lock();
+        crate::engine::signing::prepare_commit_signature(&guard, sha).map_err(engine_err)?
+    };
+    Ok(crate::engine::signing::verify_prepared_signature(&prep))
 }
 
 /// Branches preserved under `refs/mygitui/trash/*`, newest first (read).
@@ -1230,6 +1244,35 @@ mod discard_tests {
                 .iter()
                 .any(|cp| cp.reason == "discard changes"),
             "no undo point was written"
+        );
+
+        manager.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_signature_local_handles_unsigned_and_invalid_sha() {
+        let root = discard_fixture("sig-local", true);
+        let manager = RepoManager::new();
+        let info = manager.open_unwatched(&root).unwrap();
+        let handle = manager.get(&info.repo_id).unwrap();
+        let repo = handle.repo().expect("local repo");
+        let head = {
+            let guard = repo.lock();
+            let sha = guard.head().unwrap().target().unwrap().to_string();
+            sha
+        };
+
+        let sig = commit_signature_local(&repo, &head).expect("unsigned commit resolves");
+        assert!(!sig.signed);
+        assert_eq!(sig.kind, None);
+        assert_eq!(sig.valid, None);
+        assert_eq!(sig.detail, "unsigned");
+
+        let err = commit_signature_local(&repo, "deadbeef").unwrap_err();
+        assert!(
+            err.contains("mygitui_error") && err.contains("cannot resolve"),
+            "invalid sha returns structured envelope: {err}"
         );
 
         manager.close(&info.repo_id);

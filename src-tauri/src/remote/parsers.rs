@@ -337,14 +337,15 @@ pub fn parse_log_records(raw: &str) -> Vec<CommitInfo> {
         let ct: i64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
         let ci = fields.next().unwrap_or("");
         let refs_field = fields.next().unwrap_or("");
-        // %B (full body) is parsed for the summary only: CommitInfo no
-        // longer carries the message — full bodies load on demand via the
-        // `repo_commit_message` command.
-        let body = fields.next().unwrap_or("");
+        // `%s` emits the single-line commit subject (matching libgit2's
+        // `commit.summary()`); `.lines().next()` still handles multi-line
+        // inputs defensively. Full bodies load on demand via
+        // `repo_commit_message`.
+        let subject = fields.next().unwrap_or("");
         // ISO tails carry the numeric timezone (%ai = 2024-01-02 10:20:30 +0530).
         let author_tz = ai.rsplit(' ').next().unwrap_or("");
         let committer_tz = ci.rsplit(' ').next().unwrap_or("");
-        let summary = body.lines().next().unwrap_or("").to_string();
+        let summary = subject.lines().next().unwrap_or("").to_string();
         commits.push(CommitInfo {
             sha,
             parents,

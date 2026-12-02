@@ -12,7 +12,8 @@
  *   - the assistant panel's Activity tab lists `history` with usage.
  *
  * Active jobs are reactive `$state` (deep) so incremental mutations —
- * phase updates, streamed text — re-render consumers. Terminal states are
+ * phase updates, streamed text — re-render consumers (streamed deltas are
+ * coalesced per animation frame before they land). Terminal states are
  * moved to a capped `history` ring (newest first) persisted under
  * `mygitui.ai.activity` in the versioned envelope
  * (`$lib/state/persist`). Stored text is capped (responses 20k, prompt
@@ -47,6 +48,14 @@ export type AiJobStatus = "done" | "cancelled" | "error";
 
 /** Cap for a stored/live agentic transcript (newest steps kept). */
 export const JOB_AGENTIC_STEP_CAP = 50;
+
+/**
+ * Streamed-delta flush window (ms): token chunks arrive 50–200/s and each
+ * used to land as its own deep-reactive write to `streamedText`. Chunks
+ * buffer in a plain string and land in one write per animation frame, with
+ * this timer as the backstop for hidden windows (where rAF pauses).
+ */
+export const JOB_STREAM_FLUSH_MS = 40;
 
 /**
  * Live agentic runtime attached to an in-flight job (agentic runs only,
@@ -279,14 +288,26 @@ export interface AiUsageSummary {
 export class AiJobStore {
   /** In-flight jobs by id (deep-reactive). */
   readonly active = $state<Record<string, AiJob>>({});
-  /** Finished runs, newest first, capped at {@link JOB_HISTORY_CAP}. */
-  history = $state<AiJobRecord[]>([]);
+  /**
+   * Finished runs, newest first, capped at {@link JOB_HISTORY_CAP}.
+   * `$state.raw`: records are frozen snapshots replaced wholesale (finished
+   * jobs never mutate again), and `usageSince`'s aggregation plus the
+   * persisted envelope write would otherwise walk 200 records through
+   * proxies.
+   */
+  history = $state.raw<AiJobRecord[]>([]);
 
   readonly #storage: StorageLike | null;
   readonly #mintId: () => string;
   readonly #now: () => number;
   readonly #controllers = new Map<string, AbortController>();
   readonly #cancelRequested = new Set<string>();
+  /** Buffered stream chunks per job id (flushed per frame; see `delta`). */
+  readonly #deltaBuffers = new Map<string, string>();
+  /** Pending rAF handles per job id. */
+  readonly #deltaFrames = new Map<string, number>();
+  /** Backstop timers per job id (rAF pauses in hidden windows). */
+  readonly #deltaTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(deps: AiJobStoreDeps = {}) {
     this.#storage = deps.storage === undefined ? defaultStorage() : deps.storage;
@@ -355,9 +376,16 @@ export class AiJobStore {
       delta(text) {
         const job = store.active[id];
         if (job === undefined) return;
-        // Cap the live buffer: a runaway model must not wedge the UI.
-        const next = (job.streamedText ?? "") + text;
-        job.streamedText = next.length > JOB_STREAM_CAP ? job.streamedText : next;
+        // Coalesced: chunks accumulate in a plain buffer and land in one
+        // `streamedText` write per frame (rAF, {@link JOB_STREAM_FLUSH_MS}
+        // backstop) — or immediately where no frame loop exists. The
+        // JOB_STREAM_CAP rule applies per chunk against live + buffered
+        // text so earlier valid chunks in the same frame are preserved.
+        const buffered = store.#deltaBuffers.get(id);
+        const currentLen = (job.streamedText?.length ?? 0) + (buffered?.length ?? 0);
+        if (currentLen + text.length > JOB_STREAM_CAP) return;
+        store.#deltaBuffers.set(id, buffered === undefined ? text : buffered + text);
+        store.#scheduleDeltaFlush(id);
       },
       usage(usage) {
         const job = store.active[id];
@@ -368,6 +396,8 @@ export class AiJobStore {
         store.#prompts.set(id, cap(text, JOB_PROMPT_PREVIEW_CAP));
       },
       done(outcome) {
+        // Terminal flush: nothing streamed is left pending past the run.
+        store.#flushDelta(id);
         store.#finish(id, "done", {
           backend: outcome.backend,
           model: outcome.model,
@@ -378,6 +408,9 @@ export class AiJobStore {
         });
       },
       cancelled() {
+        // Flush BEFORE reading `streamedText` — the buffered chunks are
+        // part of the partial text the history record keeps.
+        store.#flushDelta(id);
         const job = store.active[id];
         store.#finish(id, "cancelled", {
           backend: job?.backend ?? null,
@@ -389,6 +422,7 @@ export class AiJobStore {
         });
       },
       failed(message) {
+        store.#flushDelta(id);
         const job = store.active[id];
         store.#finish(id, "error", {
           backend: job?.backend ?? null,
@@ -492,6 +526,57 @@ export class AiJobStore {
   /** Prompt previews keyed by id (moved into the record at finish). */
   readonly #prompts = new Map<string, string>();
 
+  /** Arms the frame flush for a job's delta buffer (idempotent per frame). */
+  #scheduleDeltaFlush(id: string): void {
+    if (this.#deltaFrames.has(id) || this.#deltaTimers.has(id)) return;
+    if (typeof requestAnimationFrame !== "function") {
+      // No frame loop (tests / non-browser): apply synchronously.
+      this.#flushDelta(id);
+      return;
+    }
+    this.#deltaFrames.set(
+      id,
+      requestAnimationFrame(() => this.#flushDelta(id)),
+    );
+    // rAF pauses while the window is hidden — a token stream must still land.
+    this.#deltaTimers.set(
+      id,
+      setTimeout(() => this.#flushDelta(id), JOB_STREAM_FLUSH_MS),
+    );
+  }
+
+  /** Lands one job's buffered chunks into `streamedText` in one write. */
+  #flushDelta(id: string): void {
+    this.#clearDeltaHandles(id);
+    const buffered = this.#deltaBuffers.get(id);
+    if (buffered === undefined) return;
+    this.#deltaBuffers.delete(id);
+    const job = this.active[id];
+    if (job === undefined) return;
+    const next = (job.streamedText ?? "") + buffered;
+    // Same cap rule as the per-chunk path: keep the last-good text.
+    job.streamedText = next.length > JOB_STREAM_CAP ? job.streamedText : next;
+  }
+
+  #clearDeltaHandles(id: string): void {
+    const frame = this.#deltaFrames.get(id);
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      this.#deltaFrames.delete(id);
+    }
+    const timer = this.#deltaTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#deltaTimers.delete(id);
+    }
+  }
+
+  /** Drops one job's pending stream buffer + handles (job finished). */
+  #dropDelta(id: string): void {
+    this.#clearDeltaHandles(id);
+    this.#deltaBuffers.delete(id);
+  }
+
   #finish(
     id: string,
     status: AiJobStatus,
@@ -509,6 +594,7 @@ export class AiJobStore {
     delete this.active[id];
     this.#controllers.delete(id);
     this.#cancelRequested.delete(id);
+    this.#dropDelta(id);
     const record: AiJobRecord = {
       id,
       repoId: job.repoId,

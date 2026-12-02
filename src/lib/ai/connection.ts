@@ -80,6 +80,12 @@ export const RETRY_BASE_MS = 5_000;
 export const RETRY_MAX_MS = 5 * 60_000;
 /** A status older than this is re-probed before it is trusted (ms). */
 export const STALE_AFTER_MS = 60_000;
+/**
+ * Minimum gap between transport-event listener notifications per backend:
+ * opencode SSE frames arrive 50–200/s and every one used to clone the
+ * status map and wake every subscriber even while `ok`.
+ */
+export const TRANSPORT_NOTIFY_MIN_MS = 5_000;
 
 /**
  * Connection supervisor. One instance per app; construct your own for
@@ -104,6 +110,8 @@ export class ConnectionSupervisor {
   readonly #attempts = new Map<AiBackend, number>();
   /** Armed backoff timers per backend. */
   readonly #timers = new Map<AiBackend, unknown>();
+  /** Last transport-event listener emission per backend (throttle clock). */
+  readonly #lastTransportNotify = new Map<AiBackend, number>();
 
   constructor(options: SupervisorOptions) {
     this.#providers = options.providers;
@@ -151,6 +159,14 @@ export class ConnectionSupervisor {
    * probe when it reads down (probe-before-reconnect, so a server that
    * starts emitting events again recovers on the supervisor's normal
    * coalesced path instead of being trusted blindly).
+   *
+   * The timestamp lands IN PLACE (no emission) so `#fresh()` and snapshot
+   * readers see it immediately, while the listener fan-out is throttled to
+   * one emission per {@link TRANSPORT_NOTIFY_MIN_MS} while `ok` — a
+   * streaming run must not re-render every status subscriber per SSE
+   * frame. Status CHANGES still notify immediately (they go through
+   * `#setStatus`); `unauthenticated` is rare and keeps its immediate
+   * notification.
    */
   noteTransportEvent(backend: AiBackend): void {
     const status = this.statuses[backend];
@@ -159,7 +175,13 @@ export class ConnectionSupervisor {
       void this.check(backend);
       return;
     }
-    this.#setStatus(backend, { lastCheck: this.#now() });
+    const now = this.#now();
+    status.lastCheck = now;
+    const lastNotify = this.#lastTransportNotify.get(backend) ?? Number.NEGATIVE_INFINITY;
+    if (status.status !== "ok" || now - lastNotify >= TRANSPORT_NOTIFY_MIN_MS) {
+      this.#lastTransportNotify.set(backend, now);
+      this.#emit();
+    }
   }
 
   // -- probing ----------------------------------------------------------------

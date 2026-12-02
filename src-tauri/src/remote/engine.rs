@@ -13,8 +13,10 @@
 //! blocking threads (op queue workers); each bridges into the async russh
 //! world with `tauri::async_runtime::block_on`.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
 use super::parsers::{
@@ -71,11 +73,42 @@ pub struct RemoteGitEngine {
     pub session: Arc<DeviceSession>,
     /// Absolute POSIX workdir path on the device.
     pub root: String,
+    /// Shared cached `git rev-parse --absolute-git-dir` result (pre-populated
+    /// by `RemoteHandle` from discovery or populated lazily once).
+    git_dir: Arc<OnceLock<String>>,
 }
 
 impl RemoteGitEngine {
     pub fn new(session: Arc<DeviceSession>, root: String) -> Self {
-        Self { session, root }
+        Self::with_git_dir(session, root, Arc::new(OnceLock::new()))
+    }
+
+    pub fn with_git_dir(
+        session: Arc<DeviceSession>,
+        root: String,
+        git_dir: Arc<OnceLock<String>>,
+    ) -> Self {
+        Self {
+            session,
+            root,
+            git_dir,
+        }
+    }
+
+    /// Cached absolute `.git` directory on the device.
+    fn git_dir(&self) -> Result<&str, String> {
+        if let Some(dir) = self.git_dir.get() {
+            return Ok(dir.as_str());
+        }
+        let dir = self
+            .git_out("rev-parse --absolute-git-dir")?
+            .trim()
+            .to_string();
+        if dir.is_empty() {
+            return Err("rev-parse --absolute-git-dir returned empty path".to_string());
+        }
+        let _ = self.git_dir.set(dir);
+        Ok(self.git_dir.get().map(String::as_str).unwrap_or_default())
     }
 
     /// Discover the repo at/under `path` on the device: resolve the workdir
@@ -147,19 +180,27 @@ impl RemoteGitEngine {
         .checked(what)
     }
 
-    /// Binary stdout for output-producing git subcommands (`archive`,
-    /// `bundle create -`): long timeout, hard cap.
-    fn git_binary_out(&self, args: &str, what: &str) -> Result<Vec<u8>, String> {
-        let out = self.git_raw(args, LONG_EXEC_TIMEOUT)?.checked(what)?;
-        if out.stdout.len() > ARCHIVE_CAP {
-            return Err(format!("{what} exceeds 512 MiB"));
-        }
-        Ok(out.stdout)
-    }
-
-    /// `git archive`: binary stdout, long timeout, hard cap.
-    fn git_archive_bytes(&self, args: &str) -> Result<Vec<u8>, String> {
-        self.git_binary_out(args, "git archive")
+    /// Stream binary stdout for output-producing git subcommands (`archive`,
+    /// `bundle create -`) into a sibling temp file via `BufWriter<File>`,
+    /// enforcing `ARCHIVE_CAP` and optional leading-bytes validation without
+    /// buffering the entire payload in RAM, then rename over `destination`
+    /// only after the stream, exit-code check, magic check, and flush succeed.
+    fn git_stream_to_file(
+        &self,
+        args: &str,
+        what: &str,
+        destination: &std::path::Path,
+        write_label: &str,
+        magic_prefixes: Option<(&[&[u8]], &str)>,
+    ) -> Result<(), String> {
+        let cmd = self.command(args);
+        let mut stream = AtomicFileStream::new(what, destination, write_label, magic_prefixes)?;
+        let (exit_code, stderr) = self.block(self.session.exec_to_writer(
+            &cmd,
+            LONG_EXEC_TIMEOUT,
+            |chunk| stream.push_chunk(chunk),
+        ))?;
+        stream.finish(exit_code, stderr)
     }
 
     /// Probe a path's existence on the device (`[ -e ]`).
@@ -193,14 +234,15 @@ impl RemoteGitEngine {
     /// `MERGE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASING` /
     /// `BISECTING`.
     fn state_probe(&self) -> Result<Vec<String>, String> {
+        let gdir = self.git_dir()?;
         let cmd = format!(
-            "d=$(git -C {} rev-parse --absolute-git-dir 2>/dev/null) || exit 0; \
+            "d={}; \
              for n in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do \
                [ -f \"$d/$n\" ] && echo \"$n\"; done; \
              {{ [ -d \"$d/rebase-merge\" ] || [ -d \"$d/rebase-apply\" ]; }} && echo REBASING; \
              [ -f \"$d/BISECT_LOG\" ] && echo BISECTING; \
              exit 0",
-            shell_quote(&self.root)
+            shell_quote(gdir)
         );
         let out = self
             .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
@@ -215,10 +257,27 @@ impl RemoteGitEngine {
 
     pub fn status(&self) -> Result<RepoStatus, String> {
         // -uall matches the local engine: untracked directories are listed
-        // as individual files, not collapsed to `dir/`.
-        let raw = self.git_out("status --porcelain=v2 -z --branch -uall")?;
-        let (header, entries) = parse_status(&raw);
-        let states = self.state_probe()?;
+        // as individual files, not collapsed to `dir/`. Combine with the
+        // in-progress state probe in one compound exec using the cached git_dir.
+        let gdir = self.git_dir()?;
+        let cmd = format!(
+            "{} || exit $?; \
+             printf '\\0___MYGITUI_STATE___\\n'; \
+             d={}; \
+             for n in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do \
+               [ -f \"$d/$n\" ] && echo \"$n\"; done; \
+             {{ [ -d \"$d/rebase-merge\" ] || [ -d \"$d/rebase-apply\" ]; }} && echo REBASING; \
+             [ -f \"$d/BISECT_LOG\" ] && echo BISECTING; \
+             exit 0",
+            self.command("status --porcelain=v2 -z --branch -uall"),
+            shell_quote(gdir),
+        );
+        let combined = self
+            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .checked("status")?
+            .stdout_str();
+        let (raw, states) = parse_status_compound(&combined);
+        let (header, entries) = parse_status(raw);
         let probe = crate::engine::in_progress::Probe {
             merge_head: states.iter().any(|s| s == "MERGE_HEAD"),
             rebase_dirs: states.iter().any(|s| s == "REBASING"),
@@ -248,24 +307,32 @@ impl RemoteGitEngine {
         })
     }
 
-    /// Cheap change-detection snapshot for the poller: HEAD sha + a hash of
-    /// the porcelain status (string; the caller compares).
+    /// Cheap change-detection snapshot for the poller: HEAD sha + porcelain
+    /// status (string; the caller compares). Parses `# branch.oid` directly
+    /// from the `--branch` header to avoid a second SSH exec.
     pub fn change_fingerprint(&self) -> Result<Option<(String, String)>, String> {
         let status = self.git_out("status --porcelain=v2 --branch -uall")?;
-        let head = self.head_sha()?;
-        Ok(Some((head.unwrap_or_default(), status)))
+        let head = parse_porcelain_v2_branch_oid(&status);
+        Ok(Some((head, status)))
     }
 
     // ---------- refs / log / blame / diff ----------
 
     pub fn refs(&self) -> Result<Vec<(String, String)>, String> {
-        let mut out = parse_ref_pairs(&self.git_out(
-            "for-each-ref refs/heads refs/remotes refs/tags --format='%(refname:short)%09%(objectname)'",
-        )?);
-        if let Some(head) = self.head_sha()? {
-            out.push(("HEAD".to_string(), head));
-        }
-        Ok(out)
+        let cmd = format!(
+            "{} || exit $?; \
+             h=$({} 2>/dev/null) && [ -n \"$h\" ] && printf 'HEAD\\t%s\\n' \"$h\"; \
+             exit 0",
+            self.command(
+                "for-each-ref refs/heads refs/remotes refs/tags --format='%(refname:short)%09%(objectname)'"
+            ),
+            self.command("rev-parse -q --verify HEAD"),
+        );
+        let raw = self
+            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .checked("refs")?
+            .stdout_str();
+        Ok(parse_ref_pairs(&raw))
     }
 
     pub fn log(
@@ -274,7 +341,16 @@ impl RemoteGitEngine {
         limit: usize,
         after: Option<&str>,
     ) -> Result<(Vec<CommitInfo>, Option<String>), String> {
-        let args = log_args(filter, limit + 1, after);
+        // Hard stream cap (`LogFilter::limit`), mirroring the local engine:
+        // a capped page requests exactly the cap and emits no cursor, so the
+        // stream ends there and a resumed page yields nothing.
+        let stream_cap = filter.limit.filter(|l| *l > 0);
+        if stream_cap.is_some() && after.is_some() {
+            return Ok((Vec::new(), None));
+        }
+        let limit = stream_cap.map_or(limit, |cap| limit.min(cap));
+        let capped = stream_cap.is_some();
+        let args = log_args(filter, if capped { limit } else { limit + 1 }, after);
         let raw = self.git_out(&args)?;
         let mut commits = parse_log_records(&raw);
         let next_cursor = if commits.len() > limit {
@@ -358,24 +434,27 @@ impl RemoteGitEngine {
             DiffSide::Commit(at) => format!("{at}:{rel}"),
         };
         let spec = shell_quote(&spec);
-        let size = self
-            .git_raw(&format!("cat-file -s {spec}"), DEFAULT_EXEC_TIMEOUT)?
-            .checked("cat-file -s")?
-            .stdout_str()
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| format!("blob size for `{path}`: {e}"))?;
-        if size as u64 > READ_FILE_MAX_BYTES {
+        let cmd = format!(
+            "s=$({}) || exit $?; \
+             if [ \"$s\" -gt {READ_FILE_MAX_BYTES} ]; then printf '%s\\n' \"$s\" >&2; exit 66; fi; \
+             {}",
+            self.command(&format!("cat-file -s {spec}")),
+            self.command(&format!("cat-file blob {spec}")),
+        );
+        let out = self.block(self.session.exec(&cmd, LONG_EXEC_TIMEOUT))?;
+        if out.exit_code == 66 {
+            let size = out
+                .stderr_str()
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("blob size for `{path}`: {e}"))?;
             return Err(format!(
                 "`{path}` is {} MB — larger than the {} MB read limit",
                 size / (1024 * 1024),
                 READ_FILE_MAX_BYTES / (1024 * 1024)
             ));
         }
-        Ok(self
-            .git_raw(&format!("cat-file blob {spec}"), LONG_EXEC_TIMEOUT)?
-            .checked("cat-file blob")?
-            .stdout)
+        Ok(out.checked("cat-file blob")?.stdout)
     }
 
     pub fn diff(
@@ -400,11 +479,12 @@ impl RemoteGitEngine {
             "-c core.quotePath=false diff{ws} --no-color --no-ext-diff -U3 {range}{pathspec}"
         ))?;
         let patches = split_patch(&patch_raw);
-        let mut out = Vec::new();
+        let patch_by_path: HashMap<&str, _> =
+            patches.iter().map(|p| (p.path.as_str(), p)).collect();
+        let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let patch = patches.iter().find(|p| p.path == row.path);
             let mut hunks = Vec::new();
-            if let Some(patch) = patch {
+            if let Some(patch) = patch_by_path.get(row.path.as_str()) {
                 for raw_hunk in &patch.hunks {
                     if let Some(hunk) = parse_hunk(raw_hunk) {
                         hunks.push(hunk);
@@ -430,7 +510,7 @@ impl RemoteGitEngine {
     }
 
     /// List untracked (non-ignored) files and append a synthesized
-    /// all-added [`FileDiff`] for each, reading content over SFTP.
+    /// all-added [`FileDiff`] for each, reading content concurrently over SFTP.
     fn append_untracked_diffs(
         &self,
         out: &mut Vec<FileDiff>,
@@ -440,81 +520,51 @@ impl RemoteGitEngine {
             "ls-files --others --exclude-standard -z{pathspec}",
             pathspec = path_spec(paths)
         ))?;
-        for path in raw.split('\0').filter(|p| !p.is_empty()) {
-            if out.iter().any(|f| f.path == path) {
-                continue;
-            }
-            out.push(self.untracked_diff(path));
+        let existing: HashSet<String> = out.iter().map(|f| f.path.clone()).collect();
+        let untracked: Vec<String> = raw
+            .split('\0')
+            .filter(|p| !p.is_empty() && !existing.contains(*p))
+            .map(str::to_string)
+            .collect();
+        if untracked.is_empty() {
+            return Ok(());
+        }
+        let root = self.root.clone();
+        let bytes_list: Vec<(String, Option<Vec<u8>>)> = self.block(async {
+            use tokio::io::AsyncReadExt;
+            let Ok(sftp) = self.session.sftp().await else {
+                return untracked.into_iter().map(|p| (p, None)).collect();
+            };
+            stream::iter(untracked)
+                .map(move |rel| {
+                    let sftp = sftp.clone();
+                    let abs = format!("{root}/{rel}");
+                    async move {
+                        let bytes = async {
+                            let mut file = sftp.open(&abs).await.ok()?;
+                            let mut buf = Vec::new();
+                            let mut chunk = vec![0u8; 64 * 1024];
+                            while buf.len() <= UNTRACKED_SYNTH_LIMIT {
+                                let n = file.read(&mut chunk).await.ok()?;
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            Some(buf)
+                        }
+                        .await;
+                        (rel, bytes)
+                    }
+                })
+                .buffered(16)
+                .collect()
+                .await
+        });
+        for (path, bytes) in bytes_list {
+            out.push(synthesize_untracked_diff(&path, bytes));
         }
         Ok(())
-    }
-
-    /// All-added hunks from the device file, mirroring the local engine's
-    /// `untracked_file_hunk`: binary detection by NUL byte, 1 MiB cap.
-    fn untracked_diff(&self, path: &str) -> FileDiff {
-        let mut file = FileDiff {
-            path: path.to_string(),
-            old_path: None,
-            binary: false,
-            is_image: is_image_path(path),
-            additions: 0,
-            deletions: 0,
-            hunks: Vec::new(),
-        };
-        let Some(bytes) = self.read_worktree_file(path) else {
-            return file;
-        };
-        if bytes.len() > UNTRACKED_SYNTH_LIMIT {
-            return file;
-        }
-        if bytes.contains(&0) {
-            file.binary = true;
-            return file;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let mut split: Vec<&str> = text.split('\n').collect();
-        if text.ends_with('\n') {
-            split.pop();
-        }
-        let lines: Vec<DiffLine> = split
-            .iter()
-            .enumerate()
-            .map(|(i, line)| DiffLine {
-                old_no: None,
-                new_no: Some(i as u32 + 1),
-                origin: '+',
-                text: line.trim_end_matches('\r').to_owned(),
-                highlights: Vec::new(),
-            })
-            .collect();
-        file.additions = lines.len() as u32;
-        file.hunks = vec![DiffHunk {
-            old_start: 0,
-            new_start: 1,
-            lines,
-        }];
-        file
-    }
-
-    /// Read a workdir file over SFTP, capped one chunk past the synth limit
-    /// so the caller can detect oversize files.
-    fn read_worktree_file(&self, rel: &str) -> Option<Vec<u8>> {
-        let abs = format!("{}/{}", self.root, rel);
-        self.block(async {
-            use tokio::io::AsyncReadExt;
-            let sftp = self.session.sftp().await.ok()?;
-            let mut file = sftp.open(&abs).await.ok()?;
-            let mut buf = Vec::with_capacity(UNTRACKED_SYNTH_LIMIT);
-            let mut chunk = [0u8; 8192];
-            while buf.len() <= UNTRACKED_SYNTH_LIMIT {
-                let n = file.read(&mut chunk).await.ok()?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Some(buf)
-        })
     }
 
     // ---------- staging / discard / commit ----------
@@ -608,8 +658,8 @@ impl RemoteGitEngine {
                 StageTarget::Hunk { .. } | StageTarget::Lines { .. } => hunks.push(target),
             }
         }
-        for path in &paths {
-            self.discard_file(path)?;
+        if !paths.is_empty() {
+            self.discard_files(&paths)?;
         }
         for group in group_hunks_by_path(&hunks) {
             self.apply_hunk_patch(&group.0, &group.1, true, false)?;
@@ -617,32 +667,56 @@ impl RemoteGitEngine {
         Ok(())
     }
 
-    /// Whole-file discard with the local engine's semantics:
+    /// Batched whole-file discard with the local engine's semantics:
     /// * in HEAD — index and worktree return to HEAD;
     /// * not in HEAD — the index entry (if any) is dropped and the worktree
     ///   file deleted, so staged-new and plain untracked paths both work.
     ///
-    /// Every pathspec is literal: status paths may contain `*?[`, which a
-    /// bare pathspec would glob (or fail to match) — the reason some files
-    /// "cannot be discarded".
-    fn discard_file(&self, path: &str) -> Result<(), String> {
-        let spec = literal_spec(path);
-        let in_head = self
-            .git_raw(
-                &format!("cat-file -e HEAD:{}", shell_quote(path)),
+    /// Chunked at 200 paths per exec to stay well below `ARG_MAX`. Every
+    /// pathspec is literal (`literal_spec`) so `*?[` characters are never
+    /// globbed.
+    fn discard_files(&self, paths: &[String]) -> Result<(), String> {
+        const CHUNK_SIZE: usize = 200;
+        for chunk in paths.chunks(CHUNK_SIZE) {
+            let specs: String = chunk
+                .iter()
+                .map(|p| format!(" {}", literal_spec(p)))
+                .collect();
+            let ls_out = self.git_raw(
+                &format!("ls-tree -z --name-only HEAD --{specs}"),
                 DEFAULT_EXEC_TIMEOUT,
-            )?
-            .exit_code
-            == 0;
-        if in_head {
-            self.git_checked(&format!("checkout -q HEAD -- {spec}"), "discard")?;
-            return Ok(());
+            )?;
+            let in_head_raw = resolve_ls_tree_head_output(ls_out, || {
+                self.git_raw("rev-parse --verify -q HEAD", DEFAULT_EXEC_TIMEOUT)
+            })?;
+            let in_head: HashSet<&str> =
+                in_head_raw.split('\0').filter(|p| !p.is_empty()).collect();
+            let mut tracked_specs = String::new();
+            let mut untracked_specs = String::new();
+            for p in chunk {
+                if in_head.contains(p.as_str()) {
+                    tracked_specs.push(' ');
+                    tracked_specs.push_str(&literal_spec(p));
+                } else {
+                    untracked_specs.push(' ');
+                    untracked_specs.push_str(&literal_spec(p));
+                }
+            }
+            if !tracked_specs.is_empty() {
+                self.git_checked(&format!("checkout -q HEAD --{tracked_specs}"), "discard")?;
+            }
+            if !untracked_specs.is_empty() {
+                // `--ignore-unmatch`: plain untracked paths have no index entry;
+                // `clean` then removes untracked files that `rm` skipped.
+                let cmd = format!(
+                    "{} && {}",
+                    self.command(&format!("rm -q -f --ignore-unmatch --{untracked_specs}")),
+                    self.command(&format!("clean -q -f -d --{untracked_specs}")),
+                );
+                self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+                    .checked("discard")?;
+            }
         }
-        // `--ignore-unmatch`: a plain untracked path has no index entry.
-        self.git_checked(&format!("rm -q -f --ignore-unmatch -- {spec}"), "discard")?;
-        // `rm` deleted a staged-new file; this catches the untracked case
-        // (and is a silent no-op when the file is already gone).
-        self.git_checked(&format!("clean -q -f -d -- {spec}"), "discard")?;
         Ok(())
     }
 
@@ -670,23 +744,18 @@ impl RemoteGitEngine {
     }
 
     pub fn signing_info(&self) -> Result<SigningInfo, String> {
-        let config = |key: &str| -> Option<String> {
-            self.git_raw(
-                &format!("config --get {}", shell_quote(key)),
-                DEFAULT_EXEC_TIMEOUT,
-            )
-            .ok()
-            .filter(|o| o.exit_code == 0)
-            .map(|o| o.stdout_str().trim().to_string())
-            .filter(|v| !v.is_empty())
+        let out = self.git_raw(
+            "config --get-regexp '^(gpg\\.format|commit\\.gpgsign|user\\.signingkey)$'",
+            DEFAULT_EXEC_TIMEOUT,
+        )?;
+        // `git config --get-regexp` exits 1 when no keys match; treat that as
+        // empty config.
+        let raw = if out.exit_code == 0 {
+            out.stdout_str()
+        } else {
+            String::new()
         };
-        let format = config("gpg.format").unwrap_or_else(|| "openpgp".to_string());
-        let active = config("commit.gpgsign").as_deref() == Some("true");
-        Ok(SigningInfo {
-            active,
-            key_id: config("user.signingkey"),
-            format,
-        })
+        Ok(parse_signing_info(&raw))
     }
 
     pub fn hooks(&self) -> Result<Vec<HookInfo>, String> {
@@ -857,29 +926,29 @@ impl RemoteGitEngine {
     }
 
     pub fn remote_branches(&self) -> Result<Vec<RemoteBranchInfo>, String> {
-        let mut out: Vec<RemoteBranchInfo> = parse_remote_branches(
+        // Index local branches by their upstream ("origin/main") so mapping
+        // onto remote branches is O(L + R) instead of O(L * R).
+        let mut tracked_by_upstream: HashMap<String, String> = HashMap::new();
+        for branch in self.branches()? {
+            if let Some(upstream) = branch.upstream {
+                tracked_by_upstream.insert(upstream, branch.name);
+            }
+        }
+        let out: Vec<RemoteBranchInfo> = parse_remote_branches(
             &self.git_out("for-each-ref refs/remotes --format='%(refname)%09%(objectname)'")?,
         )
         .into_iter()
-        .map(|(remote, name, sha)| RemoteBranchInfo {
-            remote,
-            name,
-            sha,
-            tracked_by: None,
+        .map(|(remote, name, sha)| {
+            let key = format!("{remote}/{name}");
+            let tracked_by = tracked_by_upstream.get(&key).cloned();
+            RemoteBranchInfo {
+                remote,
+                name,
+                sha,
+                tracked_by,
+            }
         })
         .collect();
-        // Map local branches' upstreams onto the tracking info.
-        for branch in self.branches()? {
-            if let Some(upstream) = branch.upstream {
-                let upstream_full = format!("refs/remotes/{upstream}");
-                for info in out.iter_mut() {
-                    let full = format!("refs/remotes/{}/{}", info.remote, info.name);
-                    if full == upstream_full {
-                        info.tracked_by = Some(branch.name.clone());
-                    }
-                }
-            }
-        }
         Ok(out)
     }
 
@@ -1359,8 +1428,12 @@ impl RemoteGitEngine {
     /// sequencer kind.
     fn conflict_files(&self) -> Result<Vec<ConflictFile>, String> {
         let raw = self.git_out("ls-files -u -z")?;
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source = self.sequencer_source()?;
         let mut out: Vec<ConflictFile> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         for field in raw.split('\0').filter(|f| !f.is_empty()) {
             // <mode> <sha> <stage>\t<path>
             let Some((meta, path)) = field.split_once('\t') else {
@@ -1371,7 +1444,7 @@ impl RemoteGitEngine {
                 .nth(2)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            match seen.iter().position(|p| p == path) {
+            match seen.get(path).copied() {
                 Some(idx) => {
                     let entry = &mut out[idx];
                     match stage {
@@ -1382,13 +1455,14 @@ impl RemoteGitEngine {
                     }
                 }
                 None => {
-                    seen.push(path.to_string());
+                    let idx = out.len();
+                    seen.insert(path.to_string(), idx);
                     out.push(ConflictFile {
                         path: path.to_string(),
                         has_base: stage == 1,
                         has_ours: stage == 2,
                         has_theirs: stage == 3,
-                        source: self.sequencer_source()?,
+                        source: source.clone(),
                     });
                 }
             }
@@ -1555,81 +1629,29 @@ impl RemoteGitEngine {
     }
 
     pub fn rebase_state(&self) -> Result<RebaseState, String> {
-        let probe = self.state_probe()?;
-        if !probe.iter().any(|s| s == "REBASING") {
-            return Ok(RebaseState {
-                active: false,
-                plan: Vec::new(),
-                current: 0,
-                paused_for_edit: false,
-                paused_for_conflict: false,
-                paused_for_exec: false,
-                exec_error: None,
-                rewritten: Vec::new(),
-            });
-        }
-        let gdir = self
-            .git_out("rev-parse --absolute-git-dir")?
-            .trim()
-            .to_string();
-        let read_remote_file = |rel: &str| -> String {
-            let cmd = format!(
-                "[ -f {} ] && cat {} || true",
-                shell_quote(&format!("{gdir}/{rel}")),
-                shell_quote(&format!("{gdir}/{rel}"))
-            );
-            self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
-                .ok()
-                .map(|o| o.stdout_str())
-                .unwrap_or_default()
-        };
-        let done = parse_rebase_todo(&read_remote_file("rebase-merge/done"));
-        let todo = parse_rebase_todo(&read_remote_file("rebase-merge/git-rebase-todo"));
-        let stopped = read_remote_file("rebase-merge/stopped-sha")
-            .trim()
-            .to_string();
-        let amend = !read_remote_file("rebase-merge/amend").trim().is_empty();
-        // Unmerged index entries = the stopped step hit a conflict. Plain
-        // `rebase-merge/` files don't carry that, so ask the index.
-        let conflicted = self
-            .git_out("ls-files --unmerged")
-            .map(|out| !out.trim().is_empty())
-            .unwrap_or(false);
-        let mut plan: Vec<RebaseStep> = done
-            .into_iter()
-            .map(|(action, sha, message)| RebaseStep {
-                sha,
-                action,
-                new_message: if message.is_empty() {
-                    None
-                } else {
-                    Some(message)
-                },
-            })
-            .collect();
-        plan.extend(todo.into_iter().map(|(action, sha, message)| RebaseStep {
-            sha,
-            action,
-            new_message: if message.is_empty() {
-                None
-            } else {
-                Some(message)
-            },
-        }));
-        let current = plan
-            .iter()
-            .position(|s| !stopped.is_empty() && s.sha.starts_with(&stopped))
-            .unwrap_or_else(|| plan.len().saturating_sub(1));
-        Ok(RebaseState {
-            active: true,
-            plan,
-            current,
-            paused_for_edit: amend,
-            paused_for_conflict: conflicted,
-            paused_for_exec: false,
-            exec_error: None,
-            rewritten: Vec::new(),
-        })
+        let gdir = self.git_dir()?;
+        let cmd = format!(
+            "d={}; \
+             if [ ! -d \"$d/rebase-merge\" ] && [ ! -d \"$d/rebase-apply\" ]; then exit 0; fi; \
+             printf 'ACTIVE\\n___MYGITUI_SEP___\\n'; \
+             [ -f \"$d/rebase-merge/done\" ] && cat \"$d/rebase-merge/done\"; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             [ -f \"$d/rebase-merge/git-rebase-todo\" ] && cat \"$d/rebase-merge/git-rebase-todo\"; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             [ -f \"$d/rebase-merge/stopped-sha\" ] && cat \"$d/rebase-merge/stopped-sha\"; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             [ -f \"$d/rebase-merge/amend\" ] && cat \"$d/rebase-merge/amend\"; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             {} 2>/dev/null || true; \
+             exit 0",
+            shell_quote(gdir),
+            self.command("ls-files --unmerged"),
+        );
+        let raw = self
+            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .checked("rebase state")?
+            .stdout_str();
+        Ok(parse_rebase_state_compound(&raw))
     }
 
     pub fn rebase_continue(&self) -> Result<RebaseState, String> {
@@ -1706,74 +1728,45 @@ impl RemoteGitEngine {
     }
 
     pub fn bisect_state(&self) -> Result<BisectState, String> {
-        let probe = self.state_probe()?;
-        if !probe.iter().any(|s| s == "BISECTING") {
-            return Ok(BisectState::default());
+        let gdir = self.git_dir()?;
+        let cmd = format!(
+            "d={}; \
+             if [ ! -f \"$d/BISECT_LOG\" ]; then exit 0; fi; \
+             printf 'ACTIVE\\n___MYGITUI_SEP___\\n'; \
+             {} 2>/dev/null || true; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             {} 2>/dev/null || true; \
+             printf '\\n___MYGITUI_SEP___\\n'; \
+             [ -f \"$d/BISECT_START\" ] && cat \"$d/BISECT_START\"; \
+             exit 0",
+            shell_quote(gdir),
+            self.command("bisect log"),
+            self.command("rev-parse -q --verify HEAD"),
+        );
+        let raw = self
+            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .checked("bisect state")?
+            .stdout_str();
+        let mut state = parse_bisect_state_compound(&raw);
+        if !state.active {
+            return Ok(state);
         }
-        let marks = self.bisect_log()?;
-        let bad = marks
-            .iter()
-            .rev()
-            .find(|m| m.mark == "bad")
-            .map(|m| m.sha.clone())
-            .unwrap_or_default();
-        let good = marks
-            .iter()
-            .rev()
-            .find(|m| m.mark == "good")
-            .map(|m| m.sha.clone());
-        let skipped: Vec<String> = marks
-            .iter()
-            .filter(|m| m.mark == "skip")
-            .map(|m| m.sha.clone())
-            .collect();
-        let current = self.head_sha()?;
-        let remaining = match (&good, &bad) {
-            // g/b come from the device's BISECT_LOG — quoted like any
-            // remote-derived value, not trusted as rev syntax.
-            (Some(g), b) if !b.is_empty() => self
-                .git_out(&format!(
-                    "rev-list --count {}..{}",
-                    shell_quote(g),
-                    shell_quote(b)
-                ))?
-                .trim()
-                .parse()
-                .unwrap_or(0),
-            _ => 0,
-        };
-        // BISECT_START holds the ref (branch name or sha) HEAD had at start.
-        let gdir = self
-            .git_out("rev-parse --absolute-git-dir")?
-            .trim()
-            .to_string();
-        let start = {
-            let cmd = format!(
-                "[ -f {} ] && cat {} || true",
-                shell_quote(&format!("{gdir}/BISECT_START")),
-                shell_quote(&format!("{gdir}/BISECT_START"))
-            );
-            self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
-                .ok()
-                .map(|o| o.stdout_str().trim().to_string())
-                .unwrap_or_default()
-        };
-        let is_sha = start.len() == 40 && start.chars().all(|c| c.is_ascii_hexdigit());
-        Ok(BisectState {
-            active: true,
-            bad,
-            good,
-            current,
-            remaining,
-            skipped,
-            orig_head: start.clone(),
-            orig_branch: if start.is_empty() || is_sha {
-                None
-            } else {
-                Some(start)
-            },
-            log: marks,
-        })
+        // g/b come from the device's BISECT_LOG — quoted like any
+        // remote-derived value, not trusted as rev syntax.
+        if let (Some(g), b) = (&state.good, &state.bad) {
+            if !b.is_empty() {
+                state.remaining = self
+                    .git_out(&format!(
+                        "rev-list --count {}..{}",
+                        shell_quote(g),
+                        shell_quote(b)
+                    ))?
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+            }
+        }
+        Ok(state)
     }
 
     // ---------- checkpoints + previews ----------
@@ -1834,31 +1827,7 @@ impl RemoteGitEngine {
             "for-each-ref {} --format='%(refname)%09%(objectname)%09%(committerdate:unix)%09%(contents)'",
             shell_quote(&format!("{CHECKPOINT_PREFIX}*")),
         ))?;
-        let mut out: Vec<CheckpointInfo> = raw
-            .lines()
-            .filter_map(|line| {
-                let mut f = line.splitn(4, '\t');
-                let ref_name = f.next()?.strip_prefix(CHECKPOINT_PREFIX)?.to_string();
-                let _sha = f.next()?.to_string();
-                let created_at: i64 = f.next()?.parse().ok()?;
-                let message = f.next().unwrap_or("");
-                let (reason, branch) = parse_checkpoint_message(message);
-                Some(CheckpointInfo {
-                    id: ref_name.clone(),
-                    reason,
-                    ref_name,
-                    created_at,
-                    branch,
-                    has_worktree_state: true,
-                })
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.ref_name.cmp(&a.ref_name))
-        });
-        Ok(out)
+        Ok(parse_checkpoints_output(&raw))
     }
 
     pub fn checkpoint_restore(&self, id: &str) -> Result<(), String> {
@@ -1888,17 +1857,9 @@ impl RemoteGitEngine {
     pub fn checkpoint_gc(&self, older_than_days: u32) -> Result<u32, String> {
         let entries = self.checkpoints()?;
         let cutoff = unix_secs() - i64::from(older_than_days) * 86_400;
-        let mut deleted = 0u32;
-        for (index, ckpt) in entries.iter().enumerate() {
-            // The newest checkpoint always survives (safety floor).
-            if index == 0 || ckpt.created_at >= cutoff {
-                continue;
-            }
-            self.git_checked(
-                &format!("update-ref -d {}", shell_quote(&ckpt.ref_name)),
-                "checkpoint gc",
-            )?;
-            deleted += 1;
+        let (stdin, deleted) = build_checkpoint_gc_stdin(&entries, cutoff);
+        if deleted > 0 {
+            self.git_stdin("update-ref --stdin", stdin.into_bytes(), "checkpoint gc")?;
         }
         Ok(deleted)
     }
@@ -2067,7 +2028,7 @@ impl RemoteGitEngine {
         ))
     }
 
-    /// `git archive` to a LOCAL destination file (bytes stream over SSH).
+    /// `git archive` streamed directly to a LOCAL destination file over SSH.
     pub fn archive(
         &self,
         spec: &str,
@@ -2080,20 +2041,18 @@ impl RemoteGitEngine {
         {
             return Err("invalid archive format".to_string());
         }
-        let bytes = self.git_archive_bytes(&format!(
+        let args = format!(
             "archive --format={} {}",
             shell_quote(format),
             shell_quote(spec)
-        ))?;
-        std::fs::write(destination, bytes).map_err(|e| format!("write archive: {e}"))?;
-        Ok(())
+        );
+        self.git_stream_to_file(&args, "git archive", destination, "write archive", None)
     }
 
-    /// `git bundle create` streamed to a LOCAL destination file: the bundle
-    /// is written to the device's stdout (`git bundle create -`), travels
-    /// over SSH, and lands in the same local file the archive lane writes.
-    /// The exclusivity/precondition checks mirror
-    /// `crate::maintenance::bundle_create`; every value is shell-quoted.
+    /// `git bundle create` streamed directly to a LOCAL destination file: the
+    /// bundle is written to the device's stdout (`git bundle create -`),
+    /// travels over SSH, and streams into `out_path` without buffering the
+    /// whole bundle in memory.
     pub fn bundle(
         &self,
         out_path: &std::path::Path,
@@ -2114,14 +2073,17 @@ impl RemoteGitEngine {
             args.push(' ');
             args.push_str(&shell_quote(r));
         }
-        let bytes = self.git_binary_out(&args, "git bundle")?;
-        // A git too old for stdout bundles answers with an error message,
-        // not the bundle magic: fail instead of writing a junk file.
-        if !bytes.starts_with(b"# v2 git bundle") && !bytes.starts_with(b"# v3 git bundle") {
-            return Err("device git refused `bundle create -` (older git?)".into());
-        }
-        std::fs::write(out_path, bytes).map_err(|e| format!("write bundle: {e}"))?;
-        Ok(())
+        const BUNDLE_MAGICS: &[&[u8]] = &[b"# v2 git bundle", b"# v3 git bundle"];
+        self.git_stream_to_file(
+            &args,
+            "git bundle",
+            out_path,
+            "write bundle",
+            Some((
+                BUNDLE_MAGICS,
+                "device git refused `bundle create -` (older git?)",
+            )),
+        )
     }
 
     pub fn sparse_info(&self) -> Result<SparseInfo, String> {
@@ -2174,39 +2136,25 @@ impl RemoteGitEngine {
     }
 
     pub fn lfs_status(&self) -> Result<LfsStatus, String> {
-        let installed = self
-            .git_raw("lfs version", DEFAULT_EXEC_TIMEOUT)
-            .map(|o| o.exit_code == 0)
-            .unwrap_or(false);
-        let version = self
-            .git_out("lfs version")
-            .ok()
-            .map(|v| v.trim().to_string());
+        let ver_out = self.git_raw("lfs version", DEFAULT_EXEC_TIMEOUT).ok();
+        let installed = ver_out.as_ref().is_some_and(|o| o.exit_code == 0);
+        let version = ver_out
+            .filter(|o| o.exit_code == 0)
+            .map(|o| o.stdout_str().trim().to_string())
+            .filter(|v| !v.is_empty());
         let mut tracked = Vec::new();
         if installed {
-            // Patterns declared `filter=lfs` in tracked .gitattributes files.
-            let cmd = self.command("ls-files -- '*.gitattributes'");
-            let attrs = self
-                .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
-                .ok()
-                .filter(|o| o.exit_code == 0)
-                .map(|o| o.stdout_str())
-                .unwrap_or_default();
-            for file in attrs.lines().filter(|l| !l.trim().is_empty()) {
-                let cmd = format!(
-                    "grep -h \"filter=lfs\" {} 2>/dev/null || true",
-                    shell_quote(&format!("{}/{}", self.root, file.trim()))
-                );
-                if let Ok(out) = self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT)) {
-                    for line in out.stdout_str().lines() {
-                        if let Some(pattern) = line.split_whitespace().next() {
-                            let pattern = pattern.trim_matches('"').to_string();
-                            if !pattern.is_empty() && !tracked.contains(&pattern) {
-                                tracked.push(pattern);
-                            }
-                        }
-                    }
-                }
+            // Patterns declared `filter=lfs` in tracked .gitattributes files,
+            // collected in a single compound exec (grep exit code 1 = no match).
+            let cmd = format!(
+                "cd {} && {} | while IFS= read -r f; do \
+                   [ -n \"$f\" ] && grep -h 'filter=lfs' -- \"$f\" 2>/dev/null || true; \
+                 done; exit 0",
+                shell_quote(&self.root),
+                self.command("ls-files -- '*.gitattributes'"),
+            );
+            if let Ok(out) = self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT)) {
+                tracked = parse_lfs_tracked_patterns(&out.stdout_str());
             }
         }
         Ok(LfsStatus {
@@ -2435,21 +2383,21 @@ impl RemoteGitEngine {
     /// `git notes --ref <r> show <sha>` fails when that ref holds no note —
     /// the failure just skips the ref.
     pub fn commit_notes(&self, sha: &str) -> Result<Vec<NoteInfo>, String> {
-        let refs_raw = self.git_out("for-each-ref --format=%(refname) refs/notes/")?;
-        let mut out = Vec::new();
-        for r in refs_raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Ok(text) = self.git_out(&format!(
-                "notes --ref={} show {}",
-                shell_quote(r),
-                shell_quote(sha)
-            )) {
-                out.push(NoteInfo {
-                    r#ref: r.to_owned(),
-                    text,
-                });
-            }
-        }
-        Ok(out)
+        let cmd = format!(
+            "{} | while IFS= read -r r; do \
+               [ -z \"$r\" ] && continue; \
+               t=$({} --ref=\"$r\" show {} 2>/dev/null) || continue; \
+               printf '___MYGITUI_NOTE___%s\\n%s\\n___MYGITUI_NOTE_END___\\n' \"$r\" \"$t\"; \
+             done; exit 0",
+            self.command("for-each-ref --format='%(refname)' refs/notes/"),
+            self.command("notes"),
+            shell_quote(sha),
+        );
+        let raw = self
+            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .checked("commit notes")?
+            .stdout_str();
+        Ok(parse_commit_notes_compound(&raw))
     }
 
     /// `git notes add --ref <r> -m <text> <sha>` on the device. Multi-line
@@ -2559,29 +2507,7 @@ impl RemoteGitEngine {
             "log{} --branches --tags --remotes --since={max_days}.days.ago --date=short --format='%cd%x09%an%x09%ae'",
             internal_ref_exclude_args()
         ))?;
-        let needle = author.map(|a| a.to_ascii_lowercase());
-        let mut days: Vec<(String, u32)> = Vec::new();
-        for line in raw.lines() {
-            let mut f = line.split('\t');
-            let Some(day) = f.next() else { continue };
-            let name = f.next().unwrap_or("");
-            let email = f.next().unwrap_or("");
-            if let Some(needle) = &needle {
-                let hay = format!("{name} {email}").to_ascii_lowercase();
-                if !hay.contains(needle) {
-                    continue;
-                }
-            }
-            match days.iter_mut().find(|(d, _)| d == day) {
-                Some((_, count)) => *count += 1,
-                None => days.push((day.to_string(), 1)),
-            }
-        }
-        days.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(days
-            .into_iter()
-            .map(|(day, count)| DayCount { day, count })
-            .collect())
+        Ok(parse_commit_activity(&raw, author))
     }
 
     pub fn contributor_stats(&self, max_days: u32) -> Result<Vec<Contributor>, String> {
@@ -2589,33 +2515,7 @@ impl RemoteGitEngine {
             "log{} --branches --tags --remotes --since={max_days}.days.ago --date=short --format='%an%x09%ae%x09%cd'",
             internal_ref_exclude_args()
         ))?;
-        let mut out: Vec<Contributor> = Vec::new();
-        for line in raw.lines() {
-            let mut f = line.split('\t');
-            let Some(name) = f.next() else { continue };
-            let Some(email) = f.next() else { continue };
-            let Some(day) = f.next() else { continue };
-            match out.iter_mut().find(|c| c.name == name && c.email == email) {
-                Some(c) => {
-                    c.count += 1;
-                    if day < c.first_day.as_str() {
-                        c.first_day = day.to_string();
-                    }
-                    if day > c.last_day.as_str() {
-                        c.last_day = day.to_string();
-                    }
-                }
-                None => out.push(Contributor {
-                    name: name.to_string(),
-                    email: email.to_string(),
-                    count: 1,
-                    first_day: day.to_string(),
-                    last_day: day.to_string(),
-                }),
-            }
-        }
-        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        Ok(out)
+        Ok(parse_contributor_stats(&raw))
     }
 
     pub fn describe(&self, spec: &str) -> Result<String, String> {
@@ -2737,12 +2637,34 @@ impl RemoteGitEngine {
         Ok(())
     }
 
-    /// Append a whole template block to .gitignore (exact-line dedupe per
-    /// line).
+    /// Append a whole template block to .gitignore in one exec (exact-line
+    /// dedupe per line).
     pub fn gitignore_append_block(&self, text: &str) -> Result<(), String> {
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            self.gitignore_add(line.trim())?;
+        let mut payload = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                payload.push_str(trimmed);
+                payload.push('\n');
+            }
         }
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let cmd = format!(
+            "f={}; touch \"$f\" || exit $?; \
+             while IFS= read -r line; do \
+               [ -z \"$line\" ] && continue; \
+               grep -qxF -- \"$line\" \"$f\" || printf '%s\\n' \"$line\" >> \"$f\" || exit $?; \
+             done",
+            shell_quote(&format!("{}/.gitignore", self.root)),
+        );
+        self.block(self.session.exec_with_stdin(
+            &cmd,
+            Some(payload.into_bytes()),
+            DEFAULT_EXEC_TIMEOUT,
+        ))?
+        .checked("gitignore append block")?;
         Ok(())
     }
 
@@ -2907,11 +2829,331 @@ pub fn internal_ref_exclude_args() -> String {
     args
 }
 
+/// All-added hunks from an untracked device file, mirroring the local engine's
+/// `untracked_file_hunk`: binary detection by NUL byte, 1 MiB cap.
+fn synthesize_untracked_diff(path: &str, bytes: Option<Vec<u8>>) -> FileDiff {
+    let mut file = FileDiff {
+        path: path.to_string(),
+        old_path: None,
+        binary: false,
+        is_image: is_image_path(path),
+        additions: 0,
+        deletions: 0,
+        hunks: Vec::new(),
+    };
+    let Some(bytes) = bytes else {
+        return file;
+    };
+    if bytes.len() > UNTRACKED_SYNTH_LIMIT {
+        return file;
+    }
+    if bytes.contains(&0) {
+        file.binary = true;
+        return file;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut split: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        split.pop();
+    }
+    let lines: Vec<DiffLine> = split
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| DiffLine {
+            old_no: None,
+            new_no: Some((idx + 1) as u32),
+            origin: '+',
+            text: line.trim_end_matches('\r').to_owned(),
+            highlights: Vec::new(),
+        })
+        .collect();
+    file.additions = lines.len() as u32;
+    file.hunks = vec![DiffHunk {
+        old_start: 0,
+        new_start: 1,
+        lines,
+    }];
+    file
+}
+
+fn parse_status_compound(raw: &str) -> (&str, Vec<String>) {
+    const MARKER: &str = "\0___MYGITUI_STATE___\n";
+    let Some((status_raw, states_raw)) = raw.split_once(MARKER) else {
+        return (raw, Vec::new());
+    };
+    let states = states_raw
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    (status_raw, states)
+}
+
+fn parse_signing_info(raw: &str) -> SigningInfo {
+    let mut format = "openpgp".to_string();
+    let mut active = false;
+    let mut key_id: Option<String> = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(' ') else {
+            match line.trim() {
+                "gpg.format" => format = "openpgp".to_string(),
+                "commit.gpgsign" => active = false,
+                "user.signingkey" => key_id = None,
+                _ => {}
+            }
+            continue;
+        };
+        let v = v.trim();
+        match k {
+            "gpg.format" => {
+                format = if v.is_empty() {
+                    "openpgp".to_string()
+                } else {
+                    v.to_string()
+                };
+            }
+            "commit.gpgsign" => active = v == "true",
+            "user.signingkey" => key_id = (!v.is_empty()).then(|| v.to_string()),
+            _ => {}
+        }
+    }
+    SigningInfo {
+        active,
+        key_id,
+        format,
+    }
+}
+
+fn parse_rebase_state_compound(raw: &str) -> RebaseState {
+    const SEP: &str = "___MYGITUI_SEP___";
+    let mut sections = raw.split(SEP);
+    let active = sections.next().unwrap_or("").trim() == "ACTIVE";
+    if !active {
+        return RebaseState {
+            active: false,
+            plan: Vec::new(),
+            current: 0,
+            paused_for_edit: false,
+            paused_for_conflict: false,
+            paused_for_exec: false,
+            exec_error: None,
+            rewritten: Vec::new(),
+        };
+    }
+    let done = parse_rebase_todo(sections.next().unwrap_or(""));
+    let todo = parse_rebase_todo(sections.next().unwrap_or(""));
+    let stopped = sections.next().unwrap_or("").trim().to_string();
+    let amend = !sections.next().unwrap_or("").trim().is_empty();
+    let conflicted = !sections.next().unwrap_or("").trim().is_empty();
+    let mut plan: Vec<RebaseStep> = done
+        .into_iter()
+        .map(|(action, sha, message)| RebaseStep {
+            sha,
+            action,
+            new_message: if message.is_empty() {
+                None
+            } else {
+                Some(message)
+            },
+        })
+        .collect();
+    plan.extend(todo.into_iter().map(|(action, sha, message)| RebaseStep {
+        sha,
+        action,
+        new_message: if message.is_empty() {
+            None
+        } else {
+            Some(message)
+        },
+    }));
+    let current = plan
+        .iter()
+        .position(|s| !stopped.is_empty() && s.sha.starts_with(&stopped))
+        .unwrap_or_else(|| plan.len().saturating_sub(1));
+    RebaseState {
+        active: true,
+        plan,
+        current,
+        paused_for_edit: amend,
+        paused_for_conflict: conflicted,
+        paused_for_exec: false,
+        exec_error: None,
+        rewritten: Vec::new(),
+    }
+}
+
+fn parse_bisect_state_compound(raw: &str) -> BisectState {
+    const SEP: &str = "___MYGITUI_SEP___";
+    let mut sections = raw.split(SEP);
+    let active = sections.next().unwrap_or("").trim() == "ACTIVE";
+    if !active {
+        return BisectState::default();
+    }
+    let log_raw = sections.next().unwrap_or("");
+    let marks: Vec<BisectLogEntry> = parse_bisect_log(log_raw)
+        .into_iter()
+        .map(|(mark, sha)| BisectLogEntry { mark, sha, at: 0 })
+        .collect();
+    let bad = marks
+        .iter()
+        .rev()
+        .find(|m| m.mark == "bad")
+        .map(|m| m.sha.clone())
+        .unwrap_or_default();
+    let good = marks
+        .iter()
+        .rev()
+        .find(|m| m.mark == "good")
+        .map(|m| m.sha.clone());
+    let skipped: Vec<String> = marks
+        .iter()
+        .filter(|m| m.mark == "skip")
+        .map(|m| m.sha.clone())
+        .collect();
+    let head = sections.next().unwrap_or("").trim();
+    let current = if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    };
+    let start = sections.next().unwrap_or("").trim().to_string();
+    let is_sha = start.len() == 40 && start.chars().all(|c| c.is_ascii_hexdigit());
+    BisectState {
+        active: true,
+        bad,
+        good,
+        current,
+        remaining: 0,
+        skipped,
+        orig_head: start.clone(),
+        orig_branch: if start.is_empty() || is_sha {
+            None
+        } else {
+            Some(start)
+        },
+        log: marks,
+    }
+}
+
+fn parse_commit_notes_compound(raw: &str) -> Vec<NoteInfo> {
+    const START: &str = "___MYGITUI_NOTE___";
+    const END: &str = "\n___MYGITUI_NOTE_END___\n";
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(pos) = rest.find(START) {
+        let after_start = &rest[pos + START.len()..];
+        let Some((ref_name, body_and_rest)) = after_start.split_once('\n') else {
+            break;
+        };
+        let Some((text, next)) = body_and_rest.split_once(END) else {
+            break;
+        };
+        out.push(NoteInfo {
+            r#ref: ref_name.trim().to_string(),
+            text: format!("{text}\n"),
+        });
+        rest = next;
+    }
+    out
+}
+
+fn parse_lfs_tracked_patterns(raw: &str) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut tracked = Vec::new();
+    for line in raw.lines() {
+        if let Some(pattern) = line.split_whitespace().next() {
+            let pattern = pattern.trim_matches('"').to_string();
+            if !pattern.is_empty() && seen.insert(pattern.clone()) {
+                tracked.push(pattern);
+            }
+        }
+    }
+    tracked
+}
+
+/// Extract `# branch.oid <sha>` from `git status --porcelain=v2 --branch`
+/// output. Unborn repos (`(initial)`) and missing headers map to `""` so
+/// `PollEvent.head_moved` behaves identically to `rev-parse -q --verify HEAD`.
+fn parse_porcelain_v2_branch_oid(status: &str) -> String {
+    for line in status.lines() {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            let oid = oid.trim();
+            return if oid == "(initial)" {
+                String::new()
+            } else {
+                oid.to_string()
+            };
+        }
+        if !line.starts_with('#') {
+            break;
+        }
+    }
+    String::new()
+}
+
+fn parse_commit_activity(raw: &str, author: Option<&str>) -> Vec<DayCount> {
+    let needle = author.map(|a| a.to_ascii_lowercase());
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let mut f = line.split('\t');
+        let Some(day) = f.next() else { continue };
+        let name = f.next().unwrap_or("");
+        let email = f.next().unwrap_or("");
+        if let Some(needle) = &needle {
+            let hay = format!("{name} {email}").to_ascii_lowercase();
+            if !hay.contains(needle) {
+                continue;
+            }
+        }
+        *counts.entry(day.to_string()).or_insert(0) += 1;
+    }
+    let mut days: Vec<(String, u32)> = counts.into_iter().collect();
+    days.sort_by(|a, b| a.0.cmp(&b.0));
+    days.into_iter()
+        .map(|(day, count)| DayCount { day, count })
+        .collect()
+}
+
+fn parse_contributor_stats(raw: &str) -> Vec<Contributor> {
+    let mut by_author: std::collections::HashMap<(String, String), Contributor> =
+        std::collections::HashMap::new();
+    for line in raw.lines() {
+        let mut f = line.split('\t');
+        let Some(name) = f.next() else { continue };
+        let Some(email) = f.next() else { continue };
+        let Some(day) = f.next() else { continue };
+        match by_author.entry((name.to_string(), email.to_string())) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let c = entry.get_mut();
+                c.count += 1;
+                if day < c.first_day.as_str() {
+                    c.first_day = day.to_string();
+                }
+                if day > c.last_day.as_str() {
+                    c.last_day = day.to_string();
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Contributor {
+                    name: name.to_string(),
+                    email: email.to_string(),
+                    count: 1,
+                    first_day: day.to_string(),
+                    last_day: day.to_string(),
+                });
+            }
+        }
+    }
+    let mut out: Vec<Contributor> = by_author.into_values().collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
 /// Log args: format + filters + pagination (`limit` = page size; `after` =
 /// last sha of the previous page).
 pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String {
     let mut args = String::from(
-        "log --format='%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%D%x00%B%x01'",
+        "log --format='%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%D%x00%s%x01'",
     );
     if filter.regex {
         args.push_str(" -E");
@@ -3180,6 +3422,268 @@ fn parse_checkpoint_message(message: &str) -> (String, Option<String>) {
     (reason, branch)
 }
 
+/// Parse `git for-each-ref refs/mygitui/checkpoints/*` lines into sorted
+/// [`CheckpointInfo`] entries. Preserves the full `refs/mygitui/checkpoints/...`
+/// ref name in `ref_name` and the stripped suffix in `id` (matching
+/// `checkpoint_create` and the local engine).
+fn parse_checkpoints_output(raw: &str) -> Vec<CheckpointInfo> {
+    let mut out: Vec<CheckpointInfo> = raw
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.splitn(4, '\t');
+            let full_ref = f.next()?;
+            let id = full_ref.strip_prefix(CHECKPOINT_PREFIX)?.to_string();
+            let _sha = f.next()?;
+            let created_at: i64 = f.next()?.parse().ok()?;
+            let message = f.next().unwrap_or("");
+            let (reason, branch) = parse_checkpoint_message(message);
+            Some(CheckpointInfo {
+                id,
+                reason,
+                ref_name: full_ref.to_string(),
+                created_at,
+                branch,
+                has_worktree_state: true,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.ref_name.cmp(&a.ref_name))
+    });
+    out
+}
+
+/// Build the `git update-ref --stdin` delete batch and deleted count for
+/// [`RemoteGitEngine::checkpoint_gc`]. Keeps the newest entry (index 0) as the
+/// safety floor and always writes full `refs/mygitui/checkpoints/...` ref names.
+fn build_checkpoint_gc_stdin(entries: &[CheckpointInfo], cutoff: i64) -> (String, u32) {
+    let mut deleted = 0u32;
+    let mut stdin = String::new();
+    for (index, ckpt) in entries.iter().enumerate() {
+        // The newest checkpoint always survives (safety floor).
+        if index == 0 || ckpt.created_at >= cutoff {
+            continue;
+        }
+        stdin.push_str("delete ");
+        if ckpt.ref_name.starts_with(CHECKPOINT_PREFIX) {
+            stdin.push_str(&ckpt.ref_name);
+        } else {
+            stdin.push_str(CHECKPOINT_PREFIX);
+            stdin.push_str(&ckpt.id);
+        }
+        stdin.push('\n');
+        deleted += 1;
+    }
+    (stdin, deleted)
+}
+
+/// Interpret `git ls-tree -z --name-only HEAD -- ...` output for
+/// [`RemoteGitEngine::discard_files`].
+///
+/// Only an unborn `HEAD` (`rev-parse --verify -q HEAD` exits `1`) is allowed
+/// to yield an empty `in_head` list; if `HEAD` exists (`0`) or the probe
+/// itself errors (e.g. exit `128`), surface `ls-tree`'s error so tracked files
+/// are never misclassified as untracked and deleted.
+fn resolve_ls_tree_head_output(
+    ls_out: ExecOutput,
+    probe_head: impl FnOnce() -> Result<ExecOutput, String>,
+) -> Result<String, String> {
+    if ls_out.exit_code == 0 {
+        return Ok(ls_out.stdout_str());
+    }
+    let head_check = probe_head()?;
+    if head_check.exit_code == 1 {
+        Ok(String::new())
+    } else {
+        ls_out.checked("discard").map(|_| String::new())
+    }
+}
+
+fn make_sibling_temp_file(
+    destination: &std::path::Path,
+    write_label: &str,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".mygitui-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{write_label}: {e}")),
+        }
+    }
+    Err(format!("{write_label}: failed to allocate temporary file"))
+}
+
+fn commit_temp_file(
+    tmp_path: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    match std::fs::rename(tmp_path, destination) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(destination)?;
+            std::fs::rename(tmp_path, destination)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomic sibling-temp-file sink for [`RemoteGitEngine::git_stream_to_file`]:
+/// streams chunks into a unique temp file in `destination`'s directory,
+/// enforces `ARCHIVE_CAP` and optional leading magic bytes, and renames over
+/// `destination` only in [`Self::finish`] after exit-code check, magic check,
+/// and flush all succeed. Dropping before commit removes only the temp file,
+/// leaving any pre-existing `destination` intact.
+struct AtomicFileStream<'a> {
+    what: &'a str,
+    destination: &'a std::path::Path,
+    write_label: &'a str,
+    magic_prefixes: Option<(&'a [&'a [u8]], &'a str)>,
+    max_magic: usize,
+    prefix_buf: Vec<u8>,
+    magic_ok: bool,
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    tmp_path: Option<std::path::PathBuf>,
+    written: usize,
+}
+
+impl<'a> AtomicFileStream<'a> {
+    fn new(
+        what: &'a str,
+        destination: &'a std::path::Path,
+        write_label: &'a str,
+        magic_prefixes: Option<(&'a [&'a [u8]], &'a str)>,
+    ) -> Result<Self, String> {
+        let max_magic = magic_prefixes
+            .map(|(prefixes, _)| prefixes.iter().map(|p| p.len()).max().unwrap_or(0))
+            .unwrap_or(0);
+        let magic_ok = magic_prefixes.is_none();
+        let mut stream = Self {
+            what,
+            destination,
+            write_label,
+            magic_prefixes,
+            max_magic,
+            prefix_buf: Vec::with_capacity(max_magic),
+            magic_ok,
+            writer: None,
+            tmp_path: None,
+            written: 0,
+        };
+        if magic_ok {
+            stream.open_temp_writer()?;
+        }
+        Ok(stream)
+    }
+
+    fn open_temp_writer(&mut self) -> Result<(), String> {
+        let (path, file) = make_sibling_temp_file(self.destination, self.write_label)?;
+        self.tmp_path = Some(path);
+        self.writer = Some(std::io::BufWriter::with_capacity(64 * 1024, file));
+        Ok(())
+    }
+
+    fn magic_matches(&self, buf: &[u8]) -> bool {
+        match self.magic_prefixes {
+            Some((prefixes, _)) => prefixes.iter().any(|p| buf.starts_with(p)),
+            None => true,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        use std::io::Write as _;
+
+        self.written = self.written.saturating_add(chunk.len());
+        if self.written > ARCHIVE_CAP {
+            return Err(format!("{} exceeds 512 MiB", self.what));
+        }
+        if !self.magic_ok {
+            self.prefix_buf.extend_from_slice(chunk);
+            if self.prefix_buf.len() < self.max_magic {
+                return Ok(());
+            }
+            if !self.magic_matches(&self.prefix_buf) {
+                return Err(self.magic_prefixes.unwrap().1.to_string());
+            }
+            self.magic_ok = true;
+            self.open_temp_writer()?;
+            if let Some(w) = self.writer.as_mut() {
+                w.write_all(&self.prefix_buf)
+                    .map_err(|e| format!("{}: {e}", self.write_label))?;
+            }
+            self.prefix_buf.clear();
+            return Ok(());
+        }
+        if let Some(w) = self.writer.as_mut() {
+            w.write_all(chunk)
+                .map_err(|e| format!("{}: {e}", self.write_label))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, exit_code: u32, stderr: Vec<u8>) -> Result<(), String> {
+        use std::io::Write as _;
+
+        ExecOutput {
+            stdout: Vec::new(),
+            stderr,
+            exit_code,
+        }
+        .checked(self.what)?;
+        // Anything left in `prefix_buf` here means the stream ended (or was
+        // under `max_magic` bytes total) before validation ran in `push_chunk`.
+        if !self.magic_ok {
+            if !self.magic_matches(&self.prefix_buf) {
+                return Err(self.magic_prefixes.unwrap().1.to_string());
+            }
+            self.open_temp_writer()?;
+            if let Some(w) = self.writer.as_mut() {
+                w.write_all(&self.prefix_buf)
+                    .map_err(|e| format!("{}: {e}", self.write_label))?;
+            }
+        }
+        if let Some(mut w) = self.writer.take() {
+            w.flush()
+                .map_err(|e| format!("{}: {e}", self.write_label))?;
+            drop(w);
+        }
+        if let Some(path) = self.tmp_path.take() {
+            if let Err(e) = commit_temp_file(&path, self.destination) {
+                let _ = std::fs::remove_file(&path);
+                return Err(format!("{}: {e}", self.write_label));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFileStream<'_> {
+    fn drop(&mut self) {
+        // Close the file handle before unlinking (required on Windows).
+        drop(self.writer.take());
+        if let Some(path) = self.tmp_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3293,5 +3797,341 @@ mod tests {
         let args = log_args(&lone, 100, None);
         assert!(args.contains(" --follow"), "{args}");
         assert!(args.contains(" -- 'f.txt'"), "{args}");
+    }
+
+    #[test]
+    fn log_args_requests_subject_not_full_body() {
+        let args = log_args(&LogFilter::default(), 50, None);
+        assert!(args.contains("%x00%s%x01"), "expected %s in format: {args}");
+        assert!(!args.contains("%B"), "unexpected %B in format: {args}");
+    }
+
+    #[test]
+    fn parse_porcelain_v2_branch_oid_handles_normal_initial_and_missing() {
+        let normal = "# branch.oid 0123456789abcdef0123456789abcdef01234567\n# branch.head main\n";
+        assert_eq!(
+            parse_porcelain_v2_branch_oid(normal),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let unborn = "# branch.oid (initial)\n# branch.head main\n? README.md\n";
+        assert_eq!(parse_porcelain_v2_branch_oid(unborn), "");
+        let missing = "? untracked.txt\n";
+        assert_eq!(parse_porcelain_v2_branch_oid(missing), "");
+    }
+
+    #[test]
+    fn parse_status_compound_splits_porcelain_and_states() {
+        let raw = "# branch.head main\0? new.txt\0___MYGITUI_STATE___\nMERGE_HEAD\nBISECTING\n";
+        let (porcelain, states) = parse_status_compound(raw);
+        assert_eq!(porcelain, "# branch.head main\0? new.txt");
+        assert_eq!(states, vec!["MERGE_HEAD", "BISECTING"]);
+    }
+
+    #[test]
+    fn parse_signing_info_defaults_and_overrides() {
+        let empty = parse_signing_info("");
+        assert!(!empty.active);
+        assert_eq!(empty.key_id, None);
+        assert_eq!(empty.format, "openpgp");
+
+        let configured = parse_signing_info(
+            "gpg.format ssh\ncommit.gpgsign true\nuser.signingkey key1\nuser.signingkey key2\n",
+        );
+        assert!(configured.active);
+        assert_eq!(configured.format, "ssh");
+        assert_eq!(configured.key_id.as_deref(), Some("key2"));
+    }
+
+    #[test]
+    fn parse_rebase_state_compound_inactive_and_active() {
+        let inactive = parse_rebase_state_compound("");
+        assert!(!inactive.active);
+        assert!(inactive.plan.is_empty());
+
+        let active_raw = concat!(
+            "ACTIVE\n___MYGITUI_SEP___\n",
+            "pick aaaaaaa first\n",
+            "\n___MYGITUI_SEP___\n",
+            "reword bbbbbbb second\n",
+            "\n___MYGITUI_SEP___\n",
+            "bbbbbbb",
+            "\n___MYGITUI_SEP___\n",
+            "yes",
+            "\n___MYGITUI_SEP___\n",
+            "100644 deadbeef 1\tfile.rs\n",
+        );
+        let state = parse_rebase_state_compound(active_raw);
+        assert!(state.active);
+        assert_eq!(state.plan.len(), 2);
+        assert_eq!(state.current, 1);
+        assert!(state.paused_for_edit);
+        assert!(state.paused_for_conflict);
+    }
+
+    #[test]
+    fn parse_bisect_state_compound_inactive_and_active() {
+        let inactive = parse_bisect_state_compound("");
+        assert!(!inactive.active);
+
+        let active_raw = concat!(
+            "ACTIVE\n___MYGITUI_SEP___\n",
+            "git bisect start\n",
+            "git bisect bad 1111111111111111111111111111111111111111\n",
+            "git bisect good 2222222222222222222222222222222222222222\n",
+            "\n___MYGITUI_SEP___\n",
+            "3333333333333333333333333333333333333333\n",
+            "\n___MYGITUI_SEP___\n",
+            "main\n",
+        );
+        let state = parse_bisect_state_compound(active_raw);
+        assert!(state.active);
+        assert_eq!(state.bad, "1111111111111111111111111111111111111111");
+        assert_eq!(
+            state.good.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+        assert_eq!(
+            state.current.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+        assert_eq!(state.orig_branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn parse_commit_notes_compound_extracts_multiple_notes() {
+        let raw = concat!(
+            "___MYGITUI_NOTE___refs/notes/commits\nfirst line\nsecond line\n___MYGITUI_NOTE_END___\n",
+            "___MYGITUI_NOTE___refs/notes/review\nLGTM\n___MYGITUI_NOTE_END___\n",
+        );
+        let notes = parse_commit_notes_compound(raw);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].r#ref, "refs/notes/commits");
+        assert_eq!(notes[0].text, "first line\nsecond line\n");
+        assert_eq!(notes[1].r#ref, "refs/notes/review");
+        assert_eq!(notes[1].text, "LGTM\n");
+    }
+
+    #[test]
+    fn parse_lfs_tracked_patterns_dedupes_and_strips_quotes() {
+        let raw =
+            "\"*.psd\" filter=lfs diff=lfs merge=lfs -text\n*.bin filter=lfs\n*.psd filter=lfs\n";
+        assert_eq!(parse_lfs_tracked_patterns(raw), vec!["*.psd", "*.bin"]);
+    }
+
+    #[test]
+    fn parse_commit_activity_and_contributor_stats_aggregate_correctly() {
+        let activity = parse_commit_activity(
+            "2026-01-02\tAlice\ta@x.com\n2026-01-01\tBob\tb@x.com\n2026-01-02\tAlice\ta@x.com\n",
+            Some("alice"),
+        );
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].day, "2026-01-02");
+        assert_eq!(activity[0].count, 2);
+
+        let stats = parse_contributor_stats(
+            "Alice\ta@x.com\t2026-01-05\nBob\tb@x.com\t2026-01-02\nAlice\ta@x.com\t2026-01-01\n",
+        );
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].name, "Alice");
+        assert_eq!(stats[0].count, 2);
+        assert_eq!(stats[0].first_day, "2026-01-01");
+        assert_eq!(stats[0].last_day, "2026-01-05");
+        assert_eq!(stats[1].name, "Bob");
+        assert_eq!(stats[1].count, 1);
+    }
+
+    #[test]
+    fn parse_signing_info_empty_local_overrides_clear_global_values() {
+        let cleared_with_space = parse_signing_info(
+            "gpg.format ssh\ncommit.gpgsign true\nuser.signingkey key1\ngpg.format \nuser.signingkey \n",
+        );
+        assert!(cleared_with_space.active);
+        assert_eq!(cleared_with_space.format, "openpgp");
+        assert_eq!(cleared_with_space.key_id, None);
+
+        let cleared_bare = parse_signing_info(
+            "gpg.format ssh\ncommit.gpgsign true\nuser.signingkey key1\ngpg.format\nuser.signingkey\ncommit.gpgsign false\n",
+        );
+        assert!(!cleared_bare.active);
+        assert_eq!(cleared_bare.format, "openpgp");
+        assert_eq!(cleared_bare.key_id, None);
+    }
+
+    #[test]
+    fn parse_checkpoints_preserves_full_ref_name_and_gc_uses_full_refs() {
+        let raw = concat!(
+            "refs/mygitui/checkpoints/old-100\t1111111\t1000\tcheckpoint: old\n",
+            "refs/mygitui/checkpoints/mid-200\t2222222\t2000\tcheckpoint: mid\n",
+            "refs/mygitui/checkpoints/new-300\t3333333\t3000\tcheckpoint: new\n",
+        );
+        let parsed = parse_checkpoints_output(raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "new-300");
+        assert_eq!(parsed[0].ref_name, "refs/mygitui/checkpoints/new-300");
+        assert_eq!(parsed[2].id, "old-100");
+        assert_eq!(parsed[2].ref_name, "refs/mygitui/checkpoints/old-100");
+
+        // Cutoff 2500 deletes `mid-200` and `old-100`, keeping `new-300`.
+        let (stdin, deleted) = build_checkpoint_gc_stdin(&parsed, 2500);
+        assert_eq!(deleted, 2);
+        assert_eq!(
+            stdin,
+            "delete refs/mygitui/checkpoints/mid-200\ndelete refs/mygitui/checkpoints/old-100\n"
+        );
+
+        // Cutoff beyond all timestamps still keeps index 0 as the safety floor.
+        let (stdin_all_old, deleted_all_old) = build_checkpoint_gc_stdin(&parsed, 9999);
+        assert_eq!(deleted_all_old, 2);
+        assert!(
+            !stdin_all_old.contains("new-300"),
+            "newest checkpoint must survive GC: {stdin_all_old}"
+        );
+    }
+
+    #[test]
+    fn resolve_ls_tree_head_output_distinguishes_unborn_head_from_errors() {
+        let ok_out = ExecOutput {
+            exit_code: 0,
+            stdout: b"tracked.txt\0".to_vec(),
+            stderr: Vec::new(),
+        };
+        let resolved = resolve_ls_tree_head_output(ok_out, || {
+            panic!("HEAD probe must not run when ls-tree succeeds")
+        })
+        .expect("ok ls-tree");
+        assert_eq!(resolved, "tracked.txt\0");
+
+        // Unborn HEAD (`rev-parse --verify -q HEAD` exits 1) -> empty set.
+        let unborn_ls = ExecOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            stderr: b"fatal: Not a valid object name HEAD\n".to_vec(),
+        };
+        let unborn = resolve_ls_tree_head_output(unborn_ls, || {
+            Ok(ExecOutput {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .expect("unborn HEAD yields empty tracked set");
+        assert!(unborn.is_empty());
+
+        // Existing HEAD (`rev-parse` exits 0) -> ls-tree failure MUST error
+        // instead of treating tracked files as untracked.
+        let err_ls = ExecOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            stderr: b"fatal: unable to read tree\n".to_vec(),
+        };
+        let err = resolve_ls_tree_head_output(err_ls, || {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: b"0123456789abcdef0123456789abcdef01234567\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        })
+        .expect_err("ls-tree failure with valid HEAD must return Err");
+        assert!(err.contains("unable to read tree"), "got: {err}");
+
+        // Broken repo (`rev-parse` exits 128) -> must also error.
+        let broken_ls = ExecOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            stderr: b"fatal: not a git repository\n".to_vec(),
+        };
+        let broken = resolve_ls_tree_head_output(broken_ls, || {
+            Ok(ExecOutput {
+                exit_code: 128,
+                stdout: Vec::new(),
+                stderr: b"fatal: not a git repository\n".to_vec(),
+            })
+        })
+        .expect_err("broken repo probe must return Err");
+        assert!(broken.contains("not a git repository"), "got: {broken}");
+    }
+
+    #[test]
+    fn atomic_file_stream_preserves_existing_destination_on_failure_and_replaces_on_success() {
+        let dir =
+            std::env::temp_dir().join(format!("mygitui-remote-stream-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("export.bundle");
+        std::fs::write(&dest, b"pre-existing-precious-data").unwrap();
+
+        let temp_files_in = |d: &std::path::Path| -> usize {
+            std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".mygitui-tmp-"))
+                .count()
+        };
+
+        // 1) Non-zero exit after writing partial chunks must preserve `dest`
+        //    and leave zero temp files behind.
+        {
+            let mut stream =
+                AtomicFileStream::new("git archive", &dest, "write archive", None).unwrap();
+            stream.push_chunk(b"partial archive bytes").unwrap();
+            let err = stream
+                .finish(128, b"fatal: archive aborted".to_vec())
+                .expect_err("non-zero exit must fail");
+            assert!(err.contains("archive aborted"), "got: {err}");
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing-precious-data");
+        assert_eq!(temp_files_in(&dir), 0);
+
+        // 2) Transport drop mid-stream (stream dropped before finish) must
+        //    preserve `dest` and clean up the sibling temp file.
+        {
+            let mut stream =
+                AtomicFileStream::new("git archive", &dest, "write archive", None).unwrap();
+            stream.push_chunk(b"partial").unwrap();
+            assert_eq!(temp_files_in(&dir), 1);
+            // Drop without calling `finish` (simulates SSH drop / error).
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing-precious-data");
+        assert_eq!(temp_files_in(&dir), 0);
+
+        // 3) Invalid magic bytes must fail without touching `dest`.
+        const BUNDLE_MAGICS: &[&[u8]] = &[b"# v2 git bundle", b"# v3 git bundle"];
+        {
+            let mut stream = AtomicFileStream::new(
+                "git bundle",
+                &dest,
+                "write bundle",
+                Some((BUNDLE_MAGICS, "bad bundle header")),
+            )
+            .unwrap();
+            let err = stream
+                .push_chunk(b"not a git bundle header at all")
+                .expect_err("bad magic must fail");
+            assert_eq!(err, "bad bundle header");
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing-precious-data");
+        assert_eq!(temp_files_in(&dir), 0);
+
+        // 4) Successful multi-chunk stream atomically replaces `dest`.
+        {
+            let mut stream = AtomicFileStream::new(
+                "git bundle",
+                &dest,
+                "write bundle",
+                Some((BUNDLE_MAGICS, "bad bundle header")),
+            )
+            .unwrap();
+            stream.push_chunk(b"# v2 git ").unwrap();
+            stream.push_chunk(b"bundle\n").unwrap();
+            stream.push_chunk(b"PACK-PAYLOAD").unwrap();
+            stream.finish(0, Vec::new()).expect("valid stream succeeds");
+        }
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"# v2 git bundle\nPACK-PAYLOAD"
+        );
+        assert_eq!(temp_files_in(&dir), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

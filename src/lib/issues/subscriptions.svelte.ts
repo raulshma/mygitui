@@ -7,6 +7,7 @@
  * state/lanes; durable preferences and sync state deliberately survive.
  */
 
+import { SvelteMap } from "svelte/reactivity";
 import { describeError } from "$lib/errors";
 import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import type { StorageLike } from "$lib/state/persist";
@@ -241,7 +242,7 @@ export class IssueSubscriptionCoordinator {
   #manual = new Set<string>();
   #queue = new Set<string>();
   #draining: Promise<void> | null = null;
-  #states = $state<Record<string, IssueSyncState>>({});
+  #states = new SvelteMap<string, IssueSyncState>();
 
   constructor(options: SubscriptionCoordinatorOptions = {}) {
     this.#tabs = options.tabs ?? { list: getTabs, activeId: getActiveId, rootFor: repoRootFor };
@@ -358,7 +359,7 @@ export class IssueSubscriptionCoordinator {
       try {
         this.#save(key, retry);
       } catch {
-        this.#states = { ...this.#states, [key]: { ...state, phase: "storage-error", lastError: "storage-error" } };
+        this.#states.set(key, { ...state, phase: "storage-error", lastError: "storage-error" });
         this.#storageErrors.add(key);
         this.#activity.warnStorage(key);
         return;
@@ -410,7 +411,7 @@ export class IssueSubscriptionCoordinator {
     try {
       this.#save(root, next);
     } catch {
-      this.#states = { ...this.#states, [root]: { ...next, phase: "storage-error", lastError: "storage-error" } };
+      this.#states.set(root, { ...next, phase: "storage-error", lastError: "storage-error" });
       this.#storageErrors.add(root);
       this.#activity.warnStorage(root);
       throw new IssueStorageError("Issue subscription preferences could not be saved");
@@ -423,7 +424,7 @@ export class IssueSubscriptionCoordinator {
   /** Current durable snapshot hydrated for an open root (reactive). */
   state(root: string): IssueSyncState {
     const key = normalizeIssueRoot(root);
-    return this.#states[key] ?? defaultIssueSyncState();
+    return this.#states.get(key) ?? defaultIssueSyncState();
   }
 
   lane(repoId: string) {
@@ -449,7 +450,7 @@ export class IssueSubscriptionCoordinator {
     this.#repoRoots.clear();
     this.#manual.clear();
     this.#storageErrors.clear();
-    this.#states = {};
+    this.#states.clear();
   }
 
   /** Repo close/tab close: drop caches and lane only, never durable state. */
@@ -467,9 +468,7 @@ export class IssueSubscriptionCoordinator {
     const root = this.#repoRoots.get(repoId);
     this.#repoRoots.delete(repoId);
     if (root !== undefined) {
-      const states = { ...this.#states };
-      delete states[root];
-      this.#states = states;
+      this.#states.delete(root);
     }
   }
 
@@ -481,28 +480,30 @@ export class IssueSubscriptionCoordinator {
 
   #loadState(root: string): IssueSyncState {
     const key = normalizeIssueRoot(root);
-    const cached = this.#states[key];
+    const cached = this.#states.get(key);
     if (cached !== undefined) return cached;
     const loaded = boundIssueSyncState(readIssueSyncState(this.#storage, key), this.#now());
-    this.#states = { ...this.#states, [key]: loaded };
+    this.#states.set(key, loaded);
+    this.#activity.hydrate(key, loaded.outbox);
     return loaded;
   }
 
   #reloadState(root: string): IssueSyncState {
     const loaded = boundIssueSyncState(readIssueSyncState(this.#storage, root), this.#now());
-    this.#states = { ...this.#states, [root]: loaded };
+    this.#states.set(root, loaded);
+    this.#activity.hydrate(root, loaded.outbox);
     return loaded;
   }
 
   #save(root: string, state: IssueSyncState): void {
-    const next = boundIssueSyncState(state, this.#now());
+    let next: IssueSyncState;
     try {
-      writeIssueSyncState(this.#storage, root, next, this.#now());
+      next = writeIssueSyncState(this.#storage, root, state, this.#now());
     } catch (error) {
       throw new IssueStorageError(describeError(error));
     }
-    this.#states = { ...this.#states, [root]: next };
-    this.#activity.applyPersisted(root, next);
+    this.#states.set(root, next);
+    this.#activity.applyPersisted(root, next, true);
     this.#storageErrors.delete(root);
   }
 
@@ -594,7 +595,7 @@ export class IssueSubscriptionCoordinator {
         persist: (next) => this.#save(root, next),
       });
       if (!result.persisted) {
-        this.#states = { ...this.#states, [root]: { ...prior, phase: "storage-error", lastError: "storage-error" } };
+        this.#states.set(root, { ...prior, phase: "storage-error", lastError: "storage-error" });
         this.#storageErrors.add(root);
         this.#activity.warnStorage(root);
         throw new IssueStorageError("Issue activity cursor could not be saved");
@@ -651,7 +652,7 @@ export class IssueSubscriptionCoordinator {
       ? { phase: "storage-error" as const, lastError: "storage-error" as const }
       : classifyFailure(error);
     const next = { ...state, ...failure };
-    this.#states = { ...this.#states, [root]: next };
+    this.#states.set(root, next);
     try {
       this.#save(root, next);
     } catch {

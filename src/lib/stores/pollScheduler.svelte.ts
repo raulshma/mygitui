@@ -130,10 +130,9 @@ export class PollScheduler {
       this.#stop(key);
       this.#tasks.set(key, options);
       const interval = clampInterval(options.intervalMs);
-      this.lanes = {
-        ...this.lanes,
-        [key]: { running: false, erroring: false, consecutiveErrors: 0, backoffMs: 0 },
-      };
+      // Property assignment, not a whole-record spread: registering one
+      // lane must not invalidate every other lane's readers.
+      this.lanes[key] = { running: false, erroring: false, consecutiveErrors: 0, backoffMs: 0 };
       if (options.enabled !== false) {
         // First tick one interval out — callers own their on-open fetch.
         this.#schedule(key, interval);
@@ -147,11 +146,8 @@ export class PollScheduler {
     untrack(() => {
       this.#stop(key);
       this.#tasks.delete(key);
-      if (key in this.lanes) {
-        const next = { ...this.lanes };
-        delete next[key];
-        this.lanes = next;
-      }
+      // Property deletion (same reasoning as register's assignment).
+      delete this.lanes[key];
     });
   }
 

@@ -1956,6 +1956,18 @@ export function onActionOutput(
   return subscribe("action-output", cb);
 }
 
+/**
+ * Subscribes to `action-output-batch` events (batched non-done
+ * {@link ActionOutputEvent} arrays emitted by `action_run`, flushed every
+ * ~16 ms or 64 lines and before `done: true`). Same contract as
+ * {@link onActionOutput}: never throws, no-op unlisten outside Tauri.
+ */
+export function onActionOutputBatch(
+  cb: (events: ActionOutputEvent[]) => void,
+): Promise<() => void> {
+  return subscribe("action-output-batch", cb);
+}
+
 // ---------------------------------------------------------------------------
 // M6 (lane H1): OS-keyring secrets (appended; src-tauri keyring_store.rs).
 // Used exclusively for AI credentials — API keys / server passwords must

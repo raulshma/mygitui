@@ -10,6 +10,9 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { flushSync } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
+import { toStore } from "svelte/store";
 import {
   createHistoryScrollSync,
   MIN_HIDDEN_WINDOW_ROWS,
@@ -53,6 +56,7 @@ interface Harness {
   ownRange: ScrollWindow;
   canvasWindow: CanvasWindow | null;
   ownRangeWrites: number;
+  canvasWindowWrites: number;
   sync: ReturnType<typeof createHistoryScrollSync>;
 }
 
@@ -72,6 +76,7 @@ function harness(
     ownRange: { start: 0, end: 0 },
     canvasWindow: null,
     ownRangeWrites: 0,
+    canvasWindowWrites: 0,
     sync: createHistoryScrollSync({
       list: endpoint(list),
       graph: { ...endpoint(graph), scrollToRow } as GraphScrollPort,
@@ -84,7 +89,10 @@ function harness(
         h.ownRangeWrites++;
       },
       canvasWindow: () => h.canvasWindow,
-      setCanvasWindow: (w) => (h.canvasWindow = w),
+      setCanvasWindow: (w) => {
+        h.canvasWindow = w;
+        h.canvasWindowWrites++;
+      },
     }),
   };
   return h;
@@ -237,6 +245,69 @@ describe("onCanvasVisible (canvas → list)", () => {
     h.listEl.scrollTop = 480.5; // sub-pixel apart → within the guard
     h.sync.onCanvasVisible(20, 40);
     expect(h.listEl.scrollTop).toBe(480.5); // untouched
+  });
+
+  it("skips setCanvasWindow when first/last are unchanged while still syncing scrollTop", () => {
+    const h = harness({ listTop: 0, graphTop: 480 });
+    h.sync.onCanvasVisible(20, 40);
+    expect(h.canvasWindowWrites).toBe(1);
+    expect(h.listEl.scrollTop).toBe(480);
+
+    // Sub-row scroll: window bounds are identical, but pixel scrollTop advanced.
+    h.graph.el!.scrollTop = 486;
+    h.sync.onCanvasVisible(20, 40);
+    expect(h.canvasWindowWrites).toBe(1);
+    expect(h.listEl.scrollTop).toBe(486);
+
+    // Window actually shifts → writes once more.
+    h.graph.el!.scrollTop = 510;
+    h.sync.onCanvasVisible(21, 41);
+    expect(h.canvasWindowWrites).toBe(2);
+    expect(h.listEl.scrollTop).toBe(510);
+  });
+
+  it("does not track deps.canvasWindow() when called inside a Svelte effect", () => {
+    const reactive = new SvelteMap<string, CanvasWindow | null>([["win", null]]);
+    const trigger = new SvelteMap<string, number>([["tick", 0]]);
+    const list: ElementBox = { el: fakeElement(0) };
+    const graph: ElementBox = { el: fakeElement(0) };
+    const sync = createHistoryScrollSync({
+      list: endpoint(list),
+      graph: { ...endpoint(graph), scrollToRow: vi.fn() } as GraphScrollPort,
+      rowHeight: ROW_HEIGHT,
+      overscan: OVERSCAN,
+      totalRows: () => 1_000,
+      ownRange: () => ({ start: 0, end: 0 }),
+      setOwnRange: () => {},
+      canvasWindow: () => reactive.get("win") ?? null,
+      setCanvasWindow: (w) => {
+        reactive.set("win", w);
+      },
+    });
+
+    let effectRuns = 0;
+    const observed = toStore(() => {
+      const tick = trigger.get("tick") ?? 0;
+      effectRuns += 1;
+      sync.onCanvasVisible(tick, tick + 20);
+      return tick;
+    });
+    const unsub = observed.subscribe(() => {});
+    try {
+      const afterSubscribe = effectRuns;
+      // Mutating canvasWindow directly must not re-run the calling effect.
+      reactive.set("win", { first: 50, last: 70 });
+      flushSync();
+      expect(effectRuns).toBe(afterSubscribe);
+
+      // Mutating a tracked dependency re-runs the effect once without self-looping.
+      trigger.set("tick", 5);
+      flushSync();
+      expect(effectRuns).toBe(afterSubscribe + 1);
+      expect(reactive.get("win")).toEqual({ first: 5, last: 25 });
+    } finally {
+      unsub();
+    }
   });
 });
 

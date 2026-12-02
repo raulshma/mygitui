@@ -241,40 +241,47 @@
   {:else}
     <div class="log min-h-0 flex-1 overflow-y-auto px-2 pb-2 pt-1" role="list" aria-label="Reflog entries">
       {#each visibleGroups as group (group.label + group.entries[0].new_sha)}
-        <h3
-          class="day mb-1 mt-2 text-ui-micro font-semibold uppercase tracking-[0.05em] text-muted-foreground"
-        >
-          {group.label}
-        </h3>
-        <ul class="entries m-0 flex list-none flex-col p-0" role="list" aria-label={`Reflog entries for ${group.label}`}>
-          {#each group.entries as entry, i (`${entry.new_sha}:${i}`)}
-            <li>
-              <Hint label={`${entry.message} — click to copy ${shortSha(entry.new_sha)}`}>
-                {#snippet child({ props })}
-                  <button
-                    {...props}
-                    class="entry flex w-full cursor-pointer items-baseline gap-2 rounded-sm border-0 bg-transparent px-1.5 py-1 text-left font-[inherit] text-foreground hover:bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-                    type="button"
-                    onclick={() => copySha(entry)}
-                    oncontextmenu={(e) => entryMenu(e, entry)}
-                  >
-                    <span class="sha shrink-0 font-mono text-ui-meta text-primary-ink"
-                      >{shortSha(entry.new_sha)}</span
+        <!-- Variable-height day groups (interleaved headers + two-line rows)
+             make fixed-row virtualization awkward, so each group opts into
+             `content-visibility:auto`: offscreen groups skip layout/paint
+             while the scroll anchor geometry stays stable (a fixed intrinsic
+             size estimate). -->
+        <div class="daygroup [content-visibility:auto] [contain-intrinsic-size:auto_320px]">
+          <h3
+            class="day mb-1 mt-2 text-ui-micro font-semibold uppercase tracking-[0.05em] text-muted-foreground"
+          >
+            {group.label}
+          </h3>
+          <ul class="entries m-0 flex list-none flex-col p-0" role="list" aria-label={`Reflog entries for ${group.label}`}>
+            {#each group.entries as entry, i (`${entry.new_sha}:${i}`)}
+              <li class="[content-visibility:auto] [contain-intrinsic-size:auto_44px]">
+                <Hint label={`${entry.message} — click to copy ${shortSha(entry.new_sha)}`}>
+                  {#snippet child({ props })}
+                    <button
+                      {...props}
+                      class="entry flex w-full cursor-pointer items-baseline gap-2 rounded-sm border-0 bg-transparent px-1.5 py-1 text-left font-[inherit] text-foreground hover:bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+                      type="button"
+                      onclick={() => copySha(entry)}
+                      oncontextmenu={(e) => entryMenu(e, entry)}
                     >
-                    <span class="what flex min-w-0 flex-col">
-                      <span class="message overflow-hidden text-ellipsis whitespace-nowrap"
-                        >{entry.message}</span
+                      <span class="sha shrink-0 font-mono text-ui-meta text-primary-ink"
+                        >{shortSha(entry.new_sha)}</span
                       >
-                      <span class="meta text-ui-micro text-muted-foreground"
-                        >{entry.signature.name} · {relativeAge(entry.signature.time)}</span
-                      >
-                    </span>
-                  </button>
-                {/snippet}
-              </Hint>
-            </li>
-          {/each}
-        </ul>
+                      <span class="what flex min-w-0 flex-col">
+                        <span class="message overflow-hidden text-ellipsis whitespace-nowrap"
+                          >{entry.message}</span
+                        >
+                        <span class="meta text-ui-micro text-muted-foreground"
+                          >{entry.signature.name} · {relativeAge(entry.signature.time)}</span
+                        >
+                      </span>
+                    </button>
+                  {/snippet}
+                </Hint>
+              </li>
+            {/each}
+          </ul>
+        </div>
       {/each}
       {#if entries.length > REFLOG_DISPLAY_CAP}
         <p class="cap mb-0 mt-2 text-ui-micro text-muted-foreground" role="note">

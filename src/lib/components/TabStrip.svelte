@@ -132,11 +132,10 @@
    */
   let forgeNow = $state(Date.now());
   const issueUnreadByRoot = $derived(issueActivity.unreadCounts());
-  // Activity outboxes hydrate lazily; do that in an effect rather than inside
-  // the badge derivation/template, where the store's cache write is forbidden.
+  // Activity outboxes hydrate explicitly in an effect rather than on read.
   $effect(() => {
     for (const tab of tabStore.tabs) {
-      issueActivity.entries(repoRootFor(tab.id) ?? tab.root);
+      issueActivity.hydrate(repoRootFor(tab.id) ?? tab.root);
     }
   });
   const forgeAttentionById: Record<string, TabAttention | null> = $derived.by(() => {

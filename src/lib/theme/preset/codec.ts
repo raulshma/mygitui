@@ -11,6 +11,7 @@
  * stay under 53 bits.
  */
 import {
+	BASE_COLOR_NAMES,
 	BASE_COLORS,
 	FONTS,
 	FONT_HEADINGS,
@@ -29,7 +30,6 @@ import {
 	type RadiusName,
 	type StyleName,
 	type ThemeName,
-	getThemesForBaseColor,
 } from "./values.js";
 
 /** The full customizer state (one /create column). */
@@ -233,7 +233,7 @@ export function normalizeAppearance(
 		BASE_COLORS.map((b) => b.name),
 		DEFAULT_APPEARANCE.baseColor,
 	);
-	const available = getThemesForBaseColor(baseColor).map((t) => t.name);
+	const available = availableThemeNames(baseColor);
 
 	const theme = firstAvailable(merged.theme, available, baseColor);
 	const chartColor = firstAvailable(merged.chartColor, available, baseColor);
@@ -288,17 +288,24 @@ function normalizeRadius(style: StyleName, radius: RadiusName): RadiusName {
 	return radius;
 }
 
+/** Theme names selectable for a base color without importing the full token table. */
+function availableThemeNames(baseColor: BaseColorName): ThemeName[] {
+	return THEMES_FOR_CODEC.filter(
+		(name) => name === baseColor || !BASE_COLOR_NAMES.has(name),
+	);
+}
+
 /** Picks a random valid config (the "Shuffle" button). */
 export function randomAppearance(): AppearanceConfig {
 	const pick = <T>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)];
 	const style = pick(STYLES).name;
 	const baseColor = pick(BASE_COLORS).name;
-	const available = getThemesForBaseColor(baseColor);
+	const available = availableThemeNames(baseColor);
 	return normalizeAppearance({
 		style,
 		baseColor,
-		theme: pick(available).name,
-		chartColor: pick(available).name,
+		theme: pick(available),
+		chartColor: pick(available),
 		iconLibrary: pick(ICON_LIBRARIES).name,
 		font: pick(FONTS).name,
 		fontHeading: pick(FONT_HEADINGS.map((f) => f.name)),

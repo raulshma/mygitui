@@ -8,6 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "svelte";
 import {
   BACKOFF_MAX_MS,
   MIN_INTERVAL_MS,
@@ -374,5 +375,38 @@ describe("PollScheduler lifecycle", () => {
     expect(Object.keys(scheduler.lanes)).toEqual([]);
     await clock.advance(60_000);
     expect(work).not.toHaveBeenCalled();
+  });
+
+  it("register/unregister touch only their lane's key (no cross-lane invalidation)", async () => {
+    const scheduler = new PollScheduler({ clock, visibility });
+    const work = vi.fn();
+    const unsubscribeA = scheduler.register("a", { intervalMs: 60_000, work });
+
+    let reads = 0;
+    const dispose = $effect.root(() => {
+      $effect(() => {
+        void scheduler.lanes["a"];
+        reads += 1;
+      });
+    });
+    flushSync();
+    expect(reads).toBe(1);
+
+    // Registering lane B must not re-run a reader of lane A (property
+    // assignment, not a whole-record spread).
+    scheduler.register("b", { intervalMs: 60_000, work: vi.fn() });
+    flushSync();
+    expect(reads).toBe(1);
+
+    // Unregistering B neither.
+    scheduler.unregister("b");
+    flushSync();
+    expect(reads).toBe(1);
+
+    // A's own state dropping is the one legitimate invalidation.
+    unsubscribeA();
+    flushSync();
+    expect(reads).toBe(2);
+    dispose();
   });
 });

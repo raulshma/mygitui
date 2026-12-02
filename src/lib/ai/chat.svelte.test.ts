@@ -1164,3 +1164,143 @@ describe("isRetryableWithoutTools (chunk 6)", () => {
     expect(isRetryableWithoutTools(null, true)).toBe(false);
   });
 });
+
+describe("ChatStore split persistence & parallel context gather", () => {
+  it("persists messages and sessions independently without double-writing messages on agentic reply", async () => {
+    const writes: string[] = [];
+    const base = memStorage();
+    const storage = {
+      ...base,
+      setItem: (k: string, v: string) => {
+        writes.push(k);
+        base.setItem(k, v);
+      },
+    };
+    const h = makeHarness({ storage, withAgentic: true });
+    (h.agentic as ReturnType<typeof vi.fn>).mockResolvedValue(runnerResult("ans", "sess-1"));
+
+    await h.store.send({
+      repoId: "r1",
+      root: "/repo",
+      question: "first",
+      context: CONTEXT,
+      agentic: true,
+    });
+
+    // User bubble (messages) + assistant reply (messages) + new binding (sessions).
+    expect(writes).toEqual([CHAT_STORAGE_KEY, CHAT_STORAGE_KEY, CHAT_SESSIONS_KEY]);
+
+    writes.length = 0;
+    await h.store.send({
+      repoId: "r1",
+      root: "/repo",
+      question: "second",
+      context: CONTEXT,
+      agentic: true,
+    });
+    // Same session binding: no redundant sessions write and no double messages write.
+    expect(writes).toEqual([CHAT_STORAGE_KEY, CHAT_STORAGE_KEY]);
+  });
+
+  it("gathers staged, commits, and path in parallel with [selection.path] and preserves block order", async () => {
+    const started: string[] = [];
+    const diffCalls: Array<{ oldSide: string; newSide: string; paths?: string[] }> = [];
+    let releaseAll!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseAll = resolve));
+
+    const git: ChatGitClient = {
+      repoDiff: vi.fn(async (_repoId, oldSide, newSide, paths) => {
+        diffCalls.push({ oldSide, newSide, paths });
+        started.push(`diff:${oldSide}->${newSide}`);
+        await gate;
+        if (newSide === "index") {
+          return [{
+            path: "staged.ts",
+            old_path: null,
+            status: "modified" as const,
+            binary: false,
+            is_image: false,
+            additions: 1,
+            deletions: 0,
+            hunks: [{ old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, header: "@@ -1 +1 @@", lines: [{ old_no: null, new_no: 1, origin: "+", text: "staged line", highlights: [] }] }],
+          }];
+        }
+        return [{
+          path: "src/app.ts",
+          old_path: null,
+          status: "modified" as const,
+          binary: false,
+          is_image: false,
+          additions: 1,
+          deletions: 0,
+          hunks: [{ old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, header: "@@ -1 +1 @@", lines: [{ old_no: null, new_no: 1, origin: "+", text: "file line", highlights: [] }] }],
+        }];
+      }),
+      streamLog: vi.fn(async (_repoId, _filter, onPage) => {
+        started.push("log");
+        await gate;
+        onPage({
+          commits: [{
+            sha: "1234567890abcdef1234567890abcdef12345678",
+            parents: [],
+            author: { name: "dev", email: "dev@example.com", time: 1, offset_minutes: 0 },
+            committer: { name: "dev", email: "dev@example.com", time: 1, offset_minutes: 0 },
+            message: "feat: init",
+            summary: "feat: init",
+            refs: [],
+          }],
+          rows: [],
+          next_cursor: null,
+          generation: 0,
+        });
+      }),
+    };
+
+    let capturedPrompt = "";
+    const store = new ChatStore({
+      storage: null,
+      git,
+      router: {
+        generate: async (req) => {
+          capturedPrompt = req.prompt;
+          return aiResult("done");
+        },
+      },
+      id: () => "m-1",
+      now: () => 1_000,
+    });
+
+    const pending = store.send({
+      repoId: "r1",
+      root: "/repo",
+      question: "explain",
+      context: {
+        staged: true,
+        commits: true,
+        path: "src/app.ts",
+        pasted: "extra note",
+      },
+    });
+
+    // All three IPC gathers must start concurrently before any settles.
+    await vi.waitFor(() => expect(started).toHaveLength(3));
+    expect(started.sort()).toEqual(["diff:head->index", "diff:head->worktree", "log"]);
+    expect(diffCalls).toContainEqual({
+      oldSide: "head",
+      newSide: "worktree",
+      paths: ["src/app.ts"],
+    });
+
+    releaseAll();
+    await pending;
+
+    const iStaged = capturedPrompt.indexOf("### Staged changes");
+    const iCommits = capturedPrompt.indexOf("### Recent commits (newest first)");
+    const iFile = capturedPrompt.indexOf("### Current file: `src/app.ts`");
+    const iPasted = capturedPrompt.indexOf("### Pasted notes");
+    expect(iStaged).toBeGreaterThan(-1);
+    expect(iCommits).toBeGreaterThan(iStaged);
+    expect(iFile).toBeGreaterThan(iCommits);
+    expect(iPasted).toBeGreaterThan(iFile);
+  });
+});

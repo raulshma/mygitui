@@ -8,7 +8,11 @@
 //! validated by [`validate_rel_posix`] (no absolute form, no `..`, no `.git`
 //! for mutations — same rules as the local `validate_rel_path`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
+
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use russh_sftp::protocol::{OpenFlags, StatusCode};
 
 use super::quoting::shell_quote;
 use super::transport::{DeviceSession, DEFAULT_EXEC_TIMEOUT};
@@ -73,6 +77,119 @@ fn join_abs(root: &str, rel: &str) -> String {
     }
 }
 
+/// Internal error classification for [`RemoteWorkspace::sftp_op`].
+/// Protocol-level SFTP status errors (e.g. `ENOENT`, `EACCES`) leave the
+/// shared SFTP channel healthy; only transport/EOF/IO/timeout/session errors
+/// warrant invalidating it.
+enum SftpOpError {
+    Protocol(String),
+    Transport(String),
+}
+
+impl SftpOpError {
+    fn from_sftp(context: &str, err: russh_sftp::client::error::Error) -> Self {
+        let msg = format!("{context}: {err}");
+        if is_sftp_protocol_error(&err) {
+            Self::Protocol(msg)
+        } else {
+            Self::Transport(msg)
+        }
+    }
+
+    fn from_io(context: &str, err: std::io::Error) -> Self {
+        Self::Transport(format!("{context}: {err}"))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Protocol(m) | Self::Transport(m) => m,
+        }
+    }
+
+    fn should_invalidate(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+fn is_sftp_protocol_error(err: &russh_sftp::client::error::Error) -> bool {
+    matches!(err, russh_sftp::client::error::Error::Status(_))
+}
+
+fn meta_mtime_ms(meta: &russh_sftp::client::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn classify_content_kind(rel: &str, head: &[u8]) -> FileContentKind {
+    if is_image_path(rel) {
+        FileContentKind::Image
+    } else if head.contains(&0) {
+        FileContentKind::Binary
+    } else {
+        FileContentKind::Text
+    }
+}
+
+/// Unquote a git C-quoted path (surrounded by `"..."`) when control characters
+/// are present despite `-c core.quotepath=false`.
+fn unquote_git_c_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b't' => out.push(b'\t'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'v' => out.push(0x0b),
+                b'0'..=b'7' if i + 2 < bytes.len() => {
+                    let (b0, b1, b2) = (bytes[i], bytes[i + 1], bytes[i + 2]);
+                    if (b'0'..=b'7').contains(&b1) && (b'0'..=b'7').contains(&b2) {
+                        let val = u16::from(b0 - b'0') * 64
+                            + u16::from(b1 - b'0') * 8
+                            + u16::from(b2 - b'0');
+                        if val <= 255 {
+                            out.push(val as u8);
+                            i += 2;
+                        } else {
+                            out.push(b0);
+                        }
+                    } else {
+                        out.push(b0);
+                    }
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse `git ls-files -s` lines filtered to mode `160000` into a set of
+/// repo-relative submodule paths.
+fn parse_gitlink_lines(raw: &str) -> HashSet<String> {
+    raw.lines()
+        .filter(|line| line.starts_with("160000 "))
+        .filter_map(|line| line.split_once('\t').map(|(_, p)| unquote_git_c_path(p)))
+        .collect()
+}
+
 /// One remote repo's SFTP-backed file surface.
 pub struct RemoteWorkspace {
     pub session: Arc<DeviceSession>,
@@ -89,31 +206,45 @@ impl RemoteWorkspace {
         tauri::async_runtime::block_on(fut)
     }
 
-    /// Run one SFTP-backed operation. A failure invalidates the device's
-    /// cached SFTP session — the shared channel may be dead — so the next
-    /// op re-opens instead of failing forever.
+    /// Run one SFTP-backed operation. Transport/EOF/IO/timeout errors
+    /// invalidate the device's cached SFTP session so the next op re-opens;
+    /// SFTP protocol status errors (`ENOENT`, `EACCES`, etc.) leave the
+    /// shared channel intact.
     fn sftp_op<T>(
         &self,
-        fut: impl std::future::Future<Output = Result<T, String>>,
+        fut: impl std::future::Future<Output = Result<T, SftpOpError>>,
     ) -> Result<T, String> {
-        let result = self.block(fut);
-        if result.is_err() {
-            self.session.sftp_invalidate();
+        match self.block(fut) {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if err.should_invalidate() {
+                    self.session.sftp_invalidate();
+                }
+                Err(err.into_message())
+            }
         }
-        result
     }
 
     // ---------- listing ----------
 
     pub fn list_dir(&self, path: &str, include_ignored: bool) -> Result<DirListing, String> {
+        self.list_dir_with_gitlinks(path, include_ignored, true)
+    }
+
+    pub fn list_dir_with_gitlinks(
+        &self,
+        path: &str,
+        include_ignored: bool,
+        check_gitlinks: bool,
+    ) -> Result<DirListing, String> {
         let rel = validate_rel_posix(path)?;
         let abs = join_abs(&self.root, &rel);
         let entries = self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
             let read_dir = sftp
                 .read_dir(&abs)
                 .await
-                .map_err(|e| format!("read_dir {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("read_dir {rel}"), e))?;
             let mut out: Vec<(String, bool, bool, Option<u64>)> = Vec::new(); // name, is_dir, is_symlink, size
             for entry in read_dir {
                 let name = entry.file_name();
@@ -127,7 +258,7 @@ impl RemoteWorkspace {
                 };
                 out.push((name, is_dir, is_symlink, size));
             }
-            Ok::<_, String>(out)
+            Ok(out)
         })?;
         if entries.len() > MAX_LIST_ENTRIES {
             return Ok(DirListing {
@@ -137,7 +268,11 @@ impl RemoteWorkspace {
             });
         }
         // Submodule marking: index entries with mode 160000 under this dir.
-        let gitlinks = self.gitlink_paths(&rel, &entries)?;
+        let gitlinks = if check_gitlinks {
+            self.gitlink_paths(&rel, &entries)?
+        } else {
+            HashSet::new()
+        };
         let mut rows: Vec<DirEntryInfo> = entries
             .into_iter()
             .map(|(name, is_dir, is_symlink, size)| {
@@ -175,12 +310,13 @@ impl RemoteWorkspace {
     }
 
     /// Paths under `rel` that are gitlinks (submodule checkouts) according
-    /// to the index.
+    /// to the index. Filters `^160000 ` server-side so monorepos don't stream
+    /// the entire tracked index over SSH.
     fn gitlink_paths(
         &self,
         rel: &str,
         entries: &[(String, bool, bool, Option<u64>)],
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<HashSet<String>, String> {
         let dir_prefix = if rel.is_empty() {
             String::new()
         } else {
@@ -192,25 +328,16 @@ impl RemoteWorkspace {
             .map(|(name, _, _, _)| name.clone())
             .collect();
         if dir_names.is_empty() {
-            return Ok(Vec::new());
+            return Ok(HashSet::new());
         }
         let specs: String = dir_names
             .iter()
             .map(|d| format!(" {}", shell_quote(&format!("{dir_prefix}{d}"))))
             .collect();
-        let args = format!("ls-files -s -z --{specs}");
+        let args =
+            format!("-c core.quotepath=false ls-files -s --{specs} | grep '^160000 ' || true");
         let raw = self.git_raw(&args)?.stdout_str();
-        Ok(raw
-            .split('\0')
-            .filter(|f| !f.is_empty())
-            .filter(|f| {
-                f.split_whitespace()
-                    .next()
-                    .map(|mode| mode == "160000")
-                    .unwrap_or(false)
-            })
-            .filter_map(|f| f.split_once('\t').map(|(_, p)| p.to_string()))
-            .collect())
+        Ok(parse_gitlink_lines(&raw))
     }
 
     fn git_raw(&self, args: &str) -> Result<super::transport::ExecOutput, String> {
@@ -226,20 +353,16 @@ impl RemoteWorkspace {
         let meta = self.sftp_op(async {
             self.session
                 .sftp()
-                .await?
+                .await
+                .map_err(SftpOpError::Transport)?
                 .metadata(&abs)
                 .await
-                .map_err(|e| format!("stat {rel}: {e}"))
+                .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))
         })?;
         let is_dir = meta.file_type().is_dir();
         let size = meta.len();
         let readonly = meta.permissions().is_readonly();
-        let mtime_ms: u128 = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
+        let mtime_ms = meta_mtime_ms(&meta);
         let kind = if is_dir {
             FileContentKind::Binary
         } else if is_image_path(&rel) {
@@ -247,11 +370,7 @@ impl RemoteWorkspace {
         } else {
             // Sniff the head for NUL bytes (binary indicator), same as local.
             let head = self.read_head(&rel, BINARY_SNIFF_LEN)?;
-            if head.contains(&0) {
-                FileContentKind::Binary
-            } else {
-                FileContentKind::Text
-            }
+            classify_content_kind(&rel, &head)
         };
         Ok(FileMeta {
             path: rel,
@@ -265,19 +384,19 @@ impl RemoteWorkspace {
     fn read_head(&self, rel: &str, cap: usize) -> Result<Vec<u8>, String> {
         let abs = join_abs(&self.root, rel);
         self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
             let mut file = sftp
                 .open(&abs)
                 .await
-                .map_err(|e| format!("open {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("open {rel}"), e))?;
             use tokio::io::AsyncReadExt;
             let mut buf = vec![0u8; cap];
             let n = file
                 .read(&mut buf)
                 .await
-                .map_err(|e| format!("read {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_io(&format!("read {rel}"), e))?;
             buf.truncate(n);
-            Ok::<_, String>(buf)
+            Ok(buf)
         })
     }
 
@@ -285,31 +404,48 @@ impl RemoteWorkspace {
         let rel = validate_rel_posix(path)?;
         let abs = join_abs(&self.root, &rel);
         self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
             let mut file = sftp
                 .open(&abs)
                 .await
-                .map_err(|e| format!("open {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("open {rel}"), e))?;
+            // Pre-size buffer from fstat metadata and reject oversized files
+            // before transferring bytes. Note: russh-sftp 3.0.1 does not
+            // expose raw_session() or positional read_at on File, so reads
+            // proceed sequentially through AsyncRead.
+            let initial_cap = match file.metadata().await {
+                Ok(meta) => {
+                    let len = meta.len();
+                    if len > MAX_READ_BYTES as u64 {
+                        return Err(SftpOpError::Protocol(format!(
+                            "{rel} exceeds {} MiB",
+                            MAX_READ_BYTES / 1024 / 1024
+                        )));
+                    }
+                    len as usize
+                }
+                Err(_) => 0,
+            };
             use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(initial_cap);
             let mut chunk = [0u8; 64 * 1024];
             loop {
                 let n = file
                     .read(&mut chunk)
                     .await
-                    .map_err(|e| format!("read {rel}: {e}"))?;
+                    .map_err(|e| SftpOpError::from_io(&format!("read {rel}"), e))?;
                 if n == 0 {
                     break;
                 }
                 if buf.len() + n > MAX_READ_BYTES {
-                    return Err(format!(
+                    return Err(SftpOpError::Protocol(format!(
                         "{rel} exceeds {} MiB",
                         MAX_READ_BYTES / 1024 / 1024
-                    ));
+                    )));
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            Ok::<_, String>(buf)
+            Ok(buf)
         })
     }
 
@@ -328,32 +464,48 @@ impl RemoteWorkspace {
             return Err(format!("refusing to write inside .git: `{rel}`"));
         }
         let abs = join_abs(&self.root, &rel);
-        // mtime guard (optimistic concurrency like the local editor save).
-        if let Some(expected) = expected_mtime {
-            let current = self.stat_file(&rel)?;
-            if current.mtime_ms != expected {
-                return Err(format!(
-                    "file changed on the device since it was opened (expected mtime {expected}, found {})",
-                    current.mtime_ms
-                ));
+        let post_meta = self.sftp_op(async {
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            // mtime guard (optimistic concurrency like the local editor save):
+            // stat directly via metadata instead of stat_file (avoids reading 8 KiB).
+            if let Some(expected) = expected_mtime {
+                let current = sftp
+                    .metadata(&abs)
+                    .await
+                    .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))?;
+                let current_mtime = meta_mtime_ms(&current);
+                if current_mtime != expected {
+                    return Err(SftpOpError::Protocol(format!(
+                        "file changed on the device since it was opened (expected mtime {expected}, found {current_mtime})"
+                    )));
+                }
             }
-        }
-        self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
             let mut file = sftp
                 .create(&abs)
                 .await
-                .map_err(|e| format!("write {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("write {rel}"), e))?;
             use tokio::io::AsyncWriteExt;
             file.write_all(content)
                 .await
-                .map_err(|e| format!("write {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_io(&format!("write {rel}"), e))?;
             file.flush()
                 .await
-                .map_err(|e| format!("write {rel}: {e}"))?;
-            Ok::<_, String>(())
+                .map_err(|e| SftpOpError::from_io(&format!("write {rel}"), e))?;
+            drop(file);
+            sftp.metadata(&abs)
+                .await
+                .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))
         })?;
-        self.stat_file(&rel)
+        // Sniff FileContentKind from in-memory content instead of re-reading over SFTP.
+        let sniff_len = content.len().min(BINARY_SNIFF_LEN);
+        let kind = classify_content_kind(&rel, &content[..sniff_len]);
+        Ok(FileMeta {
+            path: rel,
+            size: post_meta.len(),
+            kind,
+            readonly: post_meta.permissions().is_readonly(),
+            mtime_ms: meta_mtime_ms(&post_meta),
+        })
     }
 
     // ---------- create / rename / delete ----------
@@ -366,24 +518,41 @@ impl RemoteWorkspace {
         let abs = join_abs(&self.root, &rel);
         match kind {
             NewEntryKind::File => {
-                if self.exists(&rel)? {
-                    return Err(format!("already exists: `{rel}`"));
-                }
                 self.sftp_op(async {
-                    let sftp = self.session.sftp().await?;
-                    sftp.create(&abs)
+                    let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+                    match sftp
+                        .open_with_flags(
+                            &abs,
+                            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                        )
                         .await
-                        .map_err(|e| format!("create {rel}: {e}"))?;
-                    Ok::<_, String>(())
+                    {
+                        Ok(_) => Ok(()),
+                        Err(russh_sftp::client::error::Error::Status(status))
+                            if status.status_code == StatusCode::Failure =>
+                        {
+                            // SFTP v3 maps EEXIST on O_CREAT|O_EXCL to StatusCode::Failure;
+                            // verify existence to distinguish it from other failures.
+                            if sftp.metadata(&abs).await.is_ok() {
+                                Err(SftpOpError::Protocol(format!("already exists: `{rel}`")))
+                            } else {
+                                Err(SftpOpError::from_sftp(
+                                    &format!("create {rel}"),
+                                    russh_sftp::client::error::Error::Status(status),
+                                ))
+                            }
+                        }
+                        Err(e) => Err(SftpOpError::from_sftp(&format!("create {rel}"), e)),
+                    }
                 })?;
             }
             NewEntryKind::Dir => {
                 self.sftp_op(async {
-                    let sftp = self.session.sftp().await?;
+                    let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
                     sftp.create_dir(&abs)
                         .await
-                        .map_err(|e| format!("mkdir {rel}: {e}"))?;
-                    Ok::<_, String>(())
+                        .map_err(|e| SftpOpError::from_sftp(&format!("mkdir {rel}"), e))?;
+                    Ok(())
                 })?;
             }
         }
@@ -402,11 +571,11 @@ impl RemoteWorkspace {
         let abs = join_abs(&self.root, &rel);
         let new_abs = join_abs(&self.root, &new_rel);
         self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
             sftp.rename(&abs, &new_abs)
                 .await
-                .map_err(|e| format!("rename {rel} → {new_rel}: {e}"))?;
-            Ok::<_, String>(())
+                .map_err(|e| SftpOpError::from_sftp(&format!("rename {rel} → {new_rel}"), e))?;
+            Ok(())
         })
     }
 
@@ -415,37 +584,36 @@ impl RemoteWorkspace {
         if rel.is_empty() || rel.split('/').any(|c| c == ".git") {
             return Err(format!("refusing to delete `{rel}`"));
         }
-        // (empty root + .git components are both rejected above)
-        // A directory with its own .git is a submodule checkout — refuse
-        // (same rule as local; open the submodule as a repo instead).
-        if self.exists(&format!("{rel}/.git"))? {
-            return Err(format!(
-                "`{rel}` is a submodule checkout; open it as a repository instead"
-            ));
-        }
         let abs = join_abs(&self.root, &rel);
         self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
             let meta = sftp
                 .metadata(&abs)
                 .await
-                .map_err(|e| format!("stat {rel}: {e}"))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))?;
             if meta.file_type().is_dir() {
+                // A directory with its own .git is a submodule checkout — refuse
+                // (same rule as local; open the submodule as a repo instead).
+                if sftp.metadata(&format!("{abs}/.git")).await.is_ok() {
+                    return Err(SftpOpError::Protocol(format!(
+                        "`{rel}` is a submodule checkout; open it as a repository instead"
+                    )));
+                }
                 remove_dir_recursive(&sftp, &abs, &rel, 0).await?;
             } else {
                 sftp.remove_file(&abs)
                     .await
-                    .map_err(|e| format!("delete {rel}: {e}"))?;
+                    .map_err(|e| SftpOpError::from_sftp(&format!("delete {rel}"), e))?;
             }
-            Ok::<_, String>(())
+            Ok(())
         })
     }
 
     pub fn exists(&self, rel: &str) -> Result<bool, String> {
         let abs = join_abs(&self.root, rel);
         self.sftp_op(async {
-            let sftp = self.session.sftp().await?;
-            Ok::<_, String>(sftp.metadata(&abs).await.is_ok())
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            Ok(sftp.metadata(&abs).await.is_ok())
         })
     }
 
@@ -511,73 +679,86 @@ impl RemoteWorkspace {
     }
 }
 
-/// Recursive SFTP rmdir with a depth fuse.
+/// Recursive SFTP rmdir with a depth fuse and bounded concurrent file deletes.
 fn remove_dir_recursive<'a>(
     sftp: &'a russh_sftp::client::SftpSession,
     abs: &'a str,
     rel: &'a str,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SftpOpError>> + Send + 'a>> {
     Box::pin(async move {
         if depth > 64 {
-            return Err(format!("delete {rel}: directory nesting too deep"));
+            return Err(SftpOpError::Protocol(format!(
+                "delete {rel}: directory nesting too deep"
+            )));
         }
         let read_dir = sftp
             .read_dir(abs)
             .await
-            .map_err(|e| format!("read_dir {rel}: {e}"))?;
-        let mut names: Vec<(String, bool)> = Vec::new();
+            .map_err(|e| SftpOpError::from_sftp(&format!("read_dir {rel}"), e))?;
+        let mut dirs: Vec<(String, String)> = Vec::new();
+        let mut files: Vec<(String, String)> = Vec::new();
         for entry in read_dir {
             let name = entry.file_name();
-            let is_dir = entry.file_type().is_dir();
-            names.push((name, is_dir));
-        }
-        for (name, is_dir) in names {
             let child_abs = format!("{abs}/{name}");
             let child_rel = format!("{rel}/{name}");
-            if is_dir {
-                remove_dir_recursive(sftp, &child_abs, &child_rel, depth + 1).await?;
+            if entry.file_type().is_dir() {
+                dirs.push((child_abs, child_rel));
             } else {
+                files.push((child_abs, child_rel));
+            }
+        }
+        stream::iter(files)
+            .map(|(child_abs, child_rel)| async move {
                 sftp.remove_file(&child_abs)
                     .await
-                    .map_err(|e| format!("delete {child_rel}: {e}"))?;
-            }
+                    .map_err(|e| SftpOpError::from_sftp(&format!("delete {child_rel}"), e))
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<()>>()
+            .await?;
+        for (child_abs, child_rel) in dirs {
+            remove_dir_recursive(sftp, &child_abs, &child_rel, depth + 1).await?;
         }
         sftp.remove_dir(abs)
             .await
-            .map_err(|e| format!("rmdir {rel}: {e}"))?;
+            .map_err(|e| SftpOpError::from_sftp(&format!("rmdir {rel}"), e))?;
         Ok(())
     })
 }
 
 /// Natural sort (digits by value) — mirrors the file tree ordering.
+/// Zero-allocation slice-scanning comparator preserving exact `u64` / byte tie-breaking.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    fn chunks(s: &str) -> Vec<std::string::String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut last_digit: Option<bool> = None;
-        for c in s.chars() {
-            let digit = c.is_ascii_digit();
-            if last_digit == Some(!digit) && !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            cur.push(c);
-            last_digit = Some(digit);
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < ab.len() && ib < bb.len() {
+        let a_digit = ab[ia].is_ascii_digit();
+        let b_digit = bb[ib].is_ascii_digit();
+        let a_start = ia;
+        while ia < ab.len() && ab[ia].is_ascii_digit() == a_digit {
+            ia += 1;
         }
-        out.push(cur);
-        out
-    }
-    let (ac, bc) = (chunks(a), chunks(b));
-    for (a, b) in ac.iter().zip(bc.iter()) {
-        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            _ => a.cmp(b),
+        let b_start = ib;
+        while ib < bb.len() && bb[ib].is_ascii_digit() == b_digit {
+            ib += 1;
+        }
+        let a_chunk = &a[a_start..ia];
+        let b_chunk = &b[b_start..ib];
+        let ord = if a_digit && b_digit {
+            match (a_chunk.parse::<u64>(), b_chunk.parse::<u64>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                _ => a_chunk.cmp(b_chunk),
+            }
+        } else {
+            a_chunk.cmp(b_chunk)
         };
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
     }
-    ac.len().cmp(&bc.len())
+    (ab.len() - ia).cmp(&(bb.len() - ib))
 }
 
 #[cfg(test)]
@@ -621,5 +802,105 @@ mod tests {
     fn image_detection() {
         assert!(is_image_path("x/logo.PNG"));
         assert!(!is_image_path("README.md"));
+    }
+
+    #[test]
+    fn sftp_error_classification_protocol_vs_transport() {
+        use russh_sftp::client::error::Error as SftpError;
+        use russh_sftp::protocol::{Status, StatusCode};
+
+        let make_status = |code: StatusCode, msg: &str| {
+            SftpError::Status(Status {
+                id: 1,
+                status_code: code,
+                error_message: msg.to_string(),
+                language_tag: String::new(),
+            })
+        };
+
+        // Protocol status errors must NOT invalidate the shared SFTP session.
+        for code in [
+            StatusCode::NoSuchFile,
+            StatusCode::PermissionDenied,
+            StatusCode::Failure,
+        ] {
+            let err = SftpOpError::from_sftp("stat foo", make_status(code, "denied"));
+            assert!(!err.should_invalidate(), "{code:?} should not invalidate");
+            assert!(err.into_message().starts_with("stat foo: "));
+        }
+
+        // Transport / IO / timeout errors MUST invalidate the shared SFTP session.
+        let transport_errs = [
+            SftpOpError::from_sftp("read foo", SftpError::Timeout),
+            SftpOpError::from_sftp("read foo", SftpError::IO("eof".to_string())),
+            SftpOpError::from_sftp("read foo", SftpError::UnexpectedPacket),
+            SftpOpError::from_io(
+                "read foo",
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "channel closed"),
+            ),
+            SftpOpError::Transport("sftp open failed".to_string()),
+        ];
+        for err in transport_errs {
+            assert!(err.should_invalidate(), "transport error must invalidate");
+        }
+    }
+
+    #[test]
+    fn parse_gitlink_lines_and_unquote() {
+        let raw = "\
+160000 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 0\tsub/mod-a
+100644 cafebabecafebabecafebabecafebabecafebabe 0\tsub/file.rs
+160000 1234567890abcdef1234567890abcdef12345678 0\t\"sub/has\\ttab\\\"quote\\\\bs\\303\\251\"
+";
+        let set = parse_gitlink_lines(raw);
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("sub/mod-a"));
+        assert!(set.contains("sub/has\ttab\"quote\\bsé"));
+        assert!(!set.contains("sub/file.rs"));
+
+        // Empty output (e.g. grep exit 1 masked by `|| true`) yields empty set.
+        assert!(parse_gitlink_lines("").is_empty());
+    }
+
+    #[test]
+    fn unquote_git_c_path_handles_multibyte_utf8_after_short_octal_without_panic() {
+        assert_eq!(unquote_git_c_path("\"\\12é\""), "12é");
+        assert_eq!(unquote_git_c_path("\"\\1€\""), "1€");
+        assert_eq!(unquote_git_c_path("\"\\777\""), "777");
+        assert_eq!(unquote_git_c_path("\"\\101bc\""), "Abc");
+    }
+
+    #[test]
+    fn classify_content_kind_in_memory() {
+        assert_eq!(
+            classify_content_kind("img/a.png", b"\x89PNG\0\0"),
+            FileContentKind::Image
+        );
+        assert_eq!(
+            classify_content_kind("bin/a.dat", b"abc\0def"),
+            FileContentKind::Binary
+        );
+        assert_eq!(
+            classify_content_kind("src/a.rs", b"fn main() {}\n"),
+            FileContentKind::Text
+        );
+    }
+
+    #[test]
+    fn natural_cmp_edge_cases() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("", ""), Equal);
+        assert_eq!(natural_cmp("", "a"), Less);
+        assert_eq!(natural_cmp("a", ""), Greater);
+        assert_eq!(natural_cmp("a02", "a2"), Equal);
+        assert_eq!(natural_cmp("a10", "a2"), Greater);
+        assert_eq!(natural_cmp("A1", "a1"), Less); // ASCII case tie-breaking
+        assert_eq!(natural_cmp("file1", "file1a"), Less);
+        assert_eq!(natural_cmp("café2", "café10"), Less);
+        // u64 overflow falls back to lexicographical string comparison.
+        assert_eq!(
+            natural_cmp("999999999999999999999", "1000000000000000000000"),
+            Greater
+        );
     }
 }
