@@ -32,6 +32,7 @@
 
 import { terminals, terminalTheme, type TerminalTheme } from "./terminalStore.svelte";
 import { THEME_SCHEME_EVENT } from "$lib/theme";
+import { APPEARANCE_EVENT } from "$lib/theme/appearance.svelte";
 
 /** What the terminal should do about its colors (persisted choice). */
 export type TerminalThemePreference = "system" | "light" | "dark";
@@ -206,9 +207,11 @@ export function startTerminalThemeSync(): () => void {
   try {
     if (typeof window === "undefined") return () => {};
     window.addEventListener(THEME_SCHEME_EVENT, applyTerminalThemeToAllSessions);
+    window.addEventListener(APPEARANCE_EVENT, applyTerminalThemeToAllSessions);
     return () => {
       try {
         window.removeEventListener(THEME_SCHEME_EVENT, applyTerminalThemeToAllSessions);
+        window.removeEventListener(APPEARANCE_EVENT, applyTerminalThemeToAllSessions);
       } catch {
         // Nothing to unwind.
       }

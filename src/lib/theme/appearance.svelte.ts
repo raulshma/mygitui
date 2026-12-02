@@ -28,6 +28,9 @@ import {
 	type AppearanceConfig,
 } from "./preset/codec.js";
 import { getFont, type FontHeadingName } from "./preset/values.js";
+import { hoverShift, inkFor } from "./contrast.js";
+import { tweakcnThemes } from "./tweakcn/store.svelte.js";
+import type { CustomTheme } from "./tweakcn/types.js";
 import { appSettings } from "$lib/state/appSettings.svelte";
 
 /** localStorage key holding the serialized {@link AppearanceConfig}. */
@@ -188,11 +191,66 @@ class AppearanceStore {
 	/** Init from storage and apply. Safe to call again (re-applies). */
 	init(): void {
 		this.#initialized = true;
+		tweakcnThemes.init();
 		const stored = loadStoredConfig();
 		if (stored) {
 			this.#config = stored;
 		}
 		this.#applyToDocument();
+	}
+
+	/** Currently active tweakcn custom theme, if any. */
+	get activeCustomTheme(): CustomTheme | null {
+		return tweakcnThemes.activeTheme;
+	}
+
+	/** Id of the currently active tweakcn custom theme, if any. */
+	get activeCustomThemeId(): string | null {
+		return tweakcnThemes.activeId;
+	}
+
+	/**
+	 * Saves (if new/updated) and activates a tweakcn custom theme.
+	 * If the theme declares a `--font-sans` matching one of the bundled fonts,
+	 * it is selected automatically; style, icons, menu, and UI scale are preserved.
+	 */
+	applyCustomTheme(theme: CustomTheme): void {
+		tweakcnThemes.upsert(theme);
+		tweakcnThemes.setActive(theme.id);
+		const matchedFont = matchBundledFont(theme.fontSans);
+		if (matchedFont && this.#config.font !== matchedFont) {
+			this.#config = normalizeAppearance({ ...this.#config, font: matchedFont });
+		}
+		this.#persistAndApply();
+	}
+
+	/** Activates an already-saved custom theme by id. */
+	selectCustomTheme(id: string): boolean {
+		const theme = tweakcnThemes.getById(id);
+		if (!theme) return false;
+		tweakcnThemes.setActive(id);
+		const matchedFont = matchBundledFont(theme.fontSans);
+		if (matchedFont && this.#config.font !== matchedFont) {
+			this.#config = normalizeAppearance({ ...this.#config, font: matchedFont });
+		}
+		this.#persistAndApply();
+		return true;
+	}
+
+	/** Clears the active custom theme and returns to the /create customizer tokens. */
+	clearCustomTheme(): void {
+		if (tweakcnThemes.activeId === null) return;
+		tweakcnThemes.setActive(null);
+		this.#persistAndApply();
+	}
+
+	/** Removes a saved custom theme; falls back to /create tokens if it was active. */
+	removeCustomTheme(id: string): void {
+		const wasActive = tweakcnThemes.activeId === id;
+		if (!tweakcnThemes.remove(id)) return;
+		if (wasActive) {
+			this.#persistAndApply();
+		}
 	}
 
 	/**
@@ -201,6 +259,14 @@ class AppearanceStore {
 	 * config after normalization.
 	 */
 	set(patch: Partial<AppearanceConfig>): AppearanceConfig {
+		// Picking a /create color or radius control returns from any active
+		// tweakcn theme so the user's click takes effect immediately.
+		if (
+			tweakcnThemes.activeId !== null &&
+			("baseColor" in patch || "theme" in patch || "chartColor" in patch)
+		) {
+			tweakcnThemes.setActive(null);
+		}
 		this.#config = normalizeAppearance({ ...this.#config, ...patch });
 		this.#persistAndApply();
 		return this.#config;
@@ -213,6 +279,9 @@ class AppearanceStore {
 	applyPresetCode(code: string): boolean {
 		const config = decodeAppearance(code.trim());
 		if (!config) return false;
+		if (tweakcnThemes.activeId !== null) {
+			tweakcnThemes.setActive(null);
+		}
 		this.#config = config;
 		this.#persistAndApply();
 		return true;
@@ -220,12 +289,18 @@ class AppearanceStore {
 
 	/** Randomizes everything (the "Shuffle" button). */
 	shuffle(): void {
+		if (tweakcnThemes.activeId !== null) {
+			tweakcnThemes.setActive(null);
+		}
 		this.#config = randomAppearance();
 		this.#persistAndApply();
 	}
 
 	/** Resets to the app's default appearance. */
 	reset(): void {
+		if (tweakcnThemes.activeId !== null) {
+			tweakcnThemes.setActive(null);
+		}
 		this.#config = DEFAULT_APPEARANCE;
 		this.#persistAndApply();
 	}
@@ -338,9 +413,18 @@ class AppearanceStore {
 			// default tokens must not be duplicated), and it keeps the
 			// element alive whenever it differs from 100%.
 			const scaleCss = buildScaleCss(appSettings.uiScalePercent);
+			const customTheme = tweakcnThemes.activeTheme;
 			const code = encodeAppearance(config);
-			const isDefaultTokens = code === DEFAULT_CODE;
-			if (isDefaultTokens) {
+			const isDefaultTokens = customTheme === null && code === DEFAULT_CODE;
+			if (customTheme !== null) {
+				this.#pendingApply = null;
+				const tokenCss = formatThemeCss(buildCustomThemeVars(customTheme, config));
+				if (this.#initialized) saveCachedCss(`custom:${customTheme.id}:${config.menuAccent}`, tokenCss);
+				writeStyleElement(
+					STYLE_ELEMENT_ID,
+					[tokenCss, scaleCss].filter((block) => block !== "").join("\n"),
+				);
+			} else if (isDefaultTokens) {
 				this.#pendingApply = null;
 				if (this.#initialized) clearCachedCss();
 				writeStyleElement(STYLE_ELEMENT_ID, scaleCss);
@@ -584,4 +668,64 @@ function schemeBlock(selector: string, vars: Record<string, string>): string {
 /** The CSS font-family value for a heading choice (UI preview labels). */
 export function fontPreviewFamily(name: FontHeadingName): string {
 	return getFont(name)?.family ?? FALLBACK_SANS;
+}
+
+const CUSTOM_CONTRAST_FILLS = ["primary", "secondary", "accent", "sidebar-primary"] as const;
+
+/**
+ * Composes `:root` / `.dark` vars for a tweakcn custom theme, honoring the
+ * user's menuAccent ("bold" mirrors primary onto accent) and running the same
+ * WCAG 4.5:1 contrast guardrails and `--primary-ink` / `--primary-hover`
+ * derivation as the built-in composer.
+ */
+export function buildCustomThemeVars(
+	theme: CustomTheme,
+	config: AppearanceConfig,
+): { light: Record<string, string>; dark: Record<string, string> } {
+	const light: Record<string, string> = { ...theme.light };
+	const dark: Record<string, string> = { ...theme.dark };
+
+	if (theme.radius) {
+		light.radius = theme.radius;
+	}
+
+	if (config.menuAccent === "bold") {
+		if (light.primary) light.accent = light.primary;
+		if (light["primary-foreground"]) light["accent-foreground"] = light["primary-foreground"];
+		if (dark.primary) dark.accent = dark.primary;
+		if (dark["primary-foreground"]) dark["accent-foreground"] = dark["primary-foreground"];
+	}
+
+	for (const scheme of [light, dark]) {
+		for (const fill of CUSTOM_CONTRAST_FILLS) {
+			const fgKey = `${fill}-foreground`;
+			if (scheme[fill] && scheme[fgKey]) {
+				scheme[fgKey] = inkFor(scheme[fgKey], scheme[fill]);
+			}
+		}
+		if (scheme.primary && scheme.background) {
+			scheme["primary-ink"] = inkFor(scheme.primary, scheme.background);
+		}
+		if (scheme.primary && scheme["primary-foreground"]) {
+			scheme["primary-hover"] = hoverShift(scheme.primary, scheme["primary-foreground"]);
+		}
+	}
+
+	return { light, dark };
+}
+
+/** Matches the primary family in a CSS `--font-sans` stack to a bundled font id. */
+function matchBundledFont(fontSans: string | undefined): AppearanceConfig["font"] | null {
+	if (!fontSans) return null;
+	const first = fontSans.split(",")[0]?.trim().replace(/^['"]+|['"]+$/g, "");
+	if (!first) return null;
+	const slug = first
+		.toLowerCase()
+		.replace(/\s+variable$/i, "")
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-|-$/g, "");
+	if (slug === "inter" || slug in FONT_LOADERS) {
+		return slug as AppearanceConfig["font"];
+	}
+	return null;
 }

@@ -29,6 +29,8 @@
 
 import { APP_SETTINGS_KEY } from "$lib/state/appSettings.svelte";
 import { APPEARANCE_STORAGE_KEY } from "$lib/theme/appearance.svelte";
+import { TWEAKCN_THEMES_STORAGE_KEY } from "$lib/theme/tweakcn/types";
+import { parsePersistedTweakcnThemes } from "$lib/theme/tweakcn/store.svelte";
 import {
   canonicalCombo,
   KEYBINDS_STORAGE_KEY,
@@ -100,6 +102,11 @@ const KEY_SPECS: readonly KeySpec[] = [
     key: APPEARANCE_STORAGE_KEY,
     mode: "plain",
     validate: (data) => typeof data === "object" && data !== null,
+  },
+  {
+    key: TWEAKCN_THEMES_STORAGE_KEY,
+    mode: "envelope",
+    validate: (data) => parsePersistedTweakcnThemes(data) !== null,
   },
   {
     key: KEYBINDS_STORAGE_KEY,

@@ -48,6 +48,7 @@
   } from "$lib/theme/preset/values";
   import { isPresetCode, type AppearanceConfig } from "$lib/theme/preset/codec";
   import AppearancePill from "./AppearancePill.svelte";
+  import TweakcnThemesSection from "./TweakcnThemesSection.svelte";
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -147,6 +148,11 @@
 
     <ScrollArea class="max-h-[60vh]">
       <div class="flex flex-col gap-5 pr-3">
+        <!-- tweakcn custom themes -->
+        <TweakcnThemesSection {scheme} />
+
+        <Separator />
+
         <!-- Style -->
         <section class="flex flex-col gap-2">
           <h3 class="text-sm font-medium">Style</h3>
