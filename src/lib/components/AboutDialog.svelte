@@ -8,9 +8,9 @@
   AppearanceDialog / safety-dialog chrome.
 
   The version comes from the Tauri runtime (`getVersion()`, which reads the
-  Cargo/tauri.conf metadata) when running in the app; in plain-browser/e2e
-  runs — the same `isTauri()` guard the IPC/dragdrop seams use — it falls
-  back to the constant below. Keep that in sync with package.json.
+  tauri.conf.json -> ../package.json metadata) when running in the app; in
+  plain-browser/e2e runs — the same `isTauri()` guard the IPC/dragdrop seams
+  use — it falls back to `APP_VERSION` imported directly from `package.json`.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -18,12 +18,10 @@
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { isTauri } from "$lib/entry/dragdrop";
+  import { APP_VERSION } from "$lib/version";
   import { closeAboutDialog } from "./aboutDialog";
 
-  /** Fallback when no Tauri runtime answers (browser/e2e); = package.json. */
-  const FALLBACK_VERSION = "0.1.49";
-
-  let version = $state(FALLBACK_VERSION);
+  let version = $state(APP_VERSION);
 
   onMount(() => {
     if (!isTauri()) return;

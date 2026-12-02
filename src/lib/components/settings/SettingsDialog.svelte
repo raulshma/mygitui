@@ -116,10 +116,8 @@
     COMMIT_WIDTH_MIN,
   } from "$lib/commit/commitExtras.svelte";
   import { UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP } from "$lib/state/appSettings.svelte";
+  import { APP_VERSION } from "$lib/version";
   import iconChevronDown from "@ktibow/iconset-material-symbols/expand-more";
-
-  /** Fallback when no Tauri runtime answers (browser/e2e); = package.json. */
-  const FALLBACK_VERSION = "0.1.49";
 
   /** localStorage prefix the Advanced inspector / reset scope themselves to. */
   const APP_KEY_PREFIX = "mygitui.";
@@ -300,8 +298,8 @@
     return () => window.removeEventListener(THEME_PREFERENCE_EVENT, sync);
   });
 
-  /** App version (Tauri runtime; fallback constant in plain-browser runs). */
-  let version = $state(FALLBACK_VERSION);
+  /** App version (Tauri runtime; falls back to package.json in plain-browser runs). */
+  let version = $state(APP_VERSION);
   onMount(() => {
     if (!isTauri()) return;
     void getVersion()

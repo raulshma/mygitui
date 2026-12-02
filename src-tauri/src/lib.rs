@@ -407,7 +407,13 @@ pub fn run() {
         // serve tree, every remaining pty shell, and every live custom
         // action child explicitly on the graceful-exit path (otherwise a
         // local build/watch shell outlives the window that started it).
-        .build(tauri::generate_context!())
+        // Track `package.json` directly in rustc dep-info so `generate_context!`
+        // (which resolves `tauri.conf.json` `"version": "../package.json"`)
+        // always re-evaluates on version bumps even under incremental builds.
+        .build({
+            const _: &str = include_str!("../../package.json");
+            tauri::generate_context!()
+        })
         .expect("error while building mygitui")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
@@ -422,4 +428,44 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// `package.json` read at RUNTIME — deliberately not `include_str!`, which
+    /// the compiler would freeze alongside the embed under test and leave the
+    /// comparison unable to notice a stale build.
+    fn package_json_version() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("package.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let pkg: serde_json::Value = serde_json::from_str(&text).expect("valid package.json");
+        pkg.get("version")
+            .and_then(|v| v.as_str())
+            .expect("package.json has a string version")
+            .to_string()
+    }
+
+    /// The version compiled into the app must be the one in the root
+    /// `package.json` (single source of truth via tauri.conf.json): never the
+    /// `0.0.0` Cargo.toml placeholder, and never stale relative to the file.
+    #[test]
+    fn tauri_context_version_matches_package_json() {
+        let ctx: tauri::Context = tauri::generate_context!("tauri.conf.json", test = true);
+        let embedded = ctx.package_info().version.to_string();
+
+        assert_ne!(
+            embedded, "0.0.0",
+            "Tauri context resolved the Cargo.toml placeholder instead of package.json"
+        );
+        assert_eq!(
+            embedded,
+            package_json_version(),
+            "stale compile-time embed: this crate was not recompiled after a version bump"
+        );
+    }
 }
