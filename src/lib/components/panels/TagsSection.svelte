@@ -4,7 +4,9 @@
   Lists tags (annotated chips + tagger/date + message tooltip), creates
   lightweight or annotated tags (signed via the git CLI), deletes with a
   confirm, and pushes all tags to a remote. Every mutation reloads and
-  notifies the owner.
+  notifies the owner. Release-heavy repos can carry thousands of tags, so
+  the list pages like the branch sections: the first TAG_PAGE_SIZE rows
+  render behind a "Show all N" expander ({@link pageRows}).
 -->
 <script lang="ts">
   import {
@@ -29,6 +31,7 @@
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import EmptyState from "../layout/EmptyState.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
+  import { pageRows, TAG_PAGE_SIZE } from "$lib/git/branchListModel";
 
   let {
     repoId,
@@ -60,6 +63,9 @@
   let pushing = $state(false);
   /** True while the tag-create IPC runs; the Create button disables. */
   let creating = $state(false);
+  /** Show-more expander for release-heavy repos (thousands of tags). */
+  let showAllTags = $state(false);
+  const tagPage = $derived(pageRows(list, showAllTags, TAG_PAGE_SIZE));
 
   $effect(() => {
     void repoId;
@@ -67,6 +73,7 @@
     newTarget = "";
     newMessage = "";
     newSigned = false;
+    showAllTags = false;
     if (open) void reload();
   });
 
@@ -304,7 +311,7 @@
       <EmptyState title="No tags." />
     {:else}
       <ul class="list m-0 list-none p-0 pb-2" role="list" aria-label="Tags">
-        {#each list as tag (tag.name)}
+        {#each tagPage.visible as tag (tag.name)}
           <li class="row flex items-center gap-1.5 px-2 py-0.5 text-ui-meta hover:bg-muted/60">
             <Hint label={tag.message ?? tag.name}>
               {#snippet child({ props })}
@@ -369,6 +376,19 @@
             </span>
           </li>
         {/each}
+        {#if tagPage.hidden > 0}
+          <li class="show-more px-2 py-0.5">
+            <Button
+              class="h-auto px-2 py-0.5 text-ui-meta text-muted-foreground hover:text-foreground"
+              variant="ghost"
+              size="sm"
+              type="button"
+              onclick={() => (showAllTags = true)}
+            >
+              Show all {tagPage.total} tags
+            </Button>
+          </li>
+        {/if}
       </ul>
     {/if}
   {/if}

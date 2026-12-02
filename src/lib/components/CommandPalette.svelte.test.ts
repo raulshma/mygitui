@@ -138,17 +138,34 @@ describe("CommandPalette", () => {
     expect(screen.getByText(/No commands match/)).toBeTruthy();
   });
 
-  it("highlights the matched title positions", async () => {
+  it("highlights the matched title positions (coalesced runs, plain text when empty)", async () => {
     await openRendered();
-    // "pop latest stash" matches exactly one command; its title chars all
-    // carry the .hl mark.
+    // Empty query renders plain command titles with no per-character <span>s.
+    const firstLabel = document.querySelector(".option .label")!;
+    expect(firstLabel.querySelectorAll("span").length).toBe(0);
+
+    // "pop latest stash" matches exactly one command; contiguous matched chars
+    // coalesce into a single .hl span carrying the full matched text.
     await fireEvent.input(searchInput(), { target: { value: "pop latest stash" } });
     const options = [...document.querySelectorAll(".option")];
     expect(options.length).toBe(1);
     const label = options[0]!.querySelector(".label")!;
     const hits = [...label.querySelectorAll(".hl")];
-    expect(hits.length).toBe("pop latest stash".length);
+    expect(hits.length).toBe(1);
     expect(hits.map((hit) => hit.textContent).join("")).toBe("Pop latest stash");
+    expect(label.textContent).toBe("Pop latest stash");
+
+    // Non-contiguous query produces separate coalesced .hl runs and plain
+    // text nodes for unmatched gaps.
+    await fireEvent.input(searchInput(), { target: { value: "pop stash" } });
+    const popOption = [...document.querySelectorAll(".option .label")].find(
+      (el) => el.textContent === "Pop latest stash",
+    )!;
+    const runs = [...popOption.querySelectorAll(".hl")];
+    expect(runs.length).toBeGreaterThan(1);
+    expect(runs.length).toBeLessThan("pop stash".length);
+    expect(runs.map((r) => r.textContent).join("").toLowerCase()).toBe("pop stash");
+    expect(popOption.querySelectorAll("span:not(.hl)").length).toBe(0);
   });
 
   it("Enter runs the top-ranked command and closes", async () => {

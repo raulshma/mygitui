@@ -345,13 +345,9 @@ pub async fn pr_template(
             "pr_template",
             move |_git, ws| {
                 Ok(forge::pick_pr_template(|rel| {
-                    if ws.exists(rel).unwrap_or(false) {
-                        ws.read_file(rel)
-                            .ok()
-                            .and_then(|bytes| String::from_utf8(bytes).ok())
-                    } else {
-                        None
-                    }
+                    ws.read_file(rel)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
                 }))
             },
         ))

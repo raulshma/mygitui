@@ -22,13 +22,20 @@
 //! spawned through the same platform shell wrapping as the custom shell
 //! actions ([`crate::actions::build_shell_command`]).
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use ts_rs::TS;
+
+/// TTL for the process-global editor detection cache.
+const DETECT_CACHE_TTL: Duration = Duration::from_secs(45);
+
+static DETECT_CACHE: Mutex<Option<(Instant, Vec<AppEntry>)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -296,59 +303,126 @@ fn push_win_install(win_rel: &str, roots: &Roots, probes: &mut Vec<PathBuf>) {
 }
 
 fn find_editor(def: &EditorDef, roots: &Roots) -> Option<PathBuf> {
-    let mut probes: Vec<PathBuf> = Vec::new();
+    let mut os_probes: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
         for rel in def.win_rel {
-            push_win_install(rel, roots, &mut probes);
+            push_win_install(rel, roots, &mut os_probes);
         }
     }
     if cfg!(target_os = "macos") {
         for app in def.mac_app {
-            push_mac_bundle(app, roots, &mut probes);
+            push_mac_bundle(app, roots, &mut os_probes);
         }
+    }
+    // Short-circuit before scanning PATH when a higher-priority OS install
+    // path or macOS .app bundle already exists.
+    if let Some(hit) = pick_existing(&os_probes) {
+        return Some(hit);
     }
     // PATH probing everywhere (windows too: PATH shims like `code` are
     // .cmd/.bat and never match the `.exe` names probed here; real exes
     // on PATH — zed, subl via chocolatey — are spawnable directly).
     for exe in def.path_exe {
         if let Some(p) = find_on_path(roots, exe) {
-            probes.push(p);
+            return Some(p);
         }
     }
-    pick_existing(&probes)
+    None
+}
+
+/// Non-IDE subdirectories inside a JetBrains installation tree that should
+/// never be descended when scanning for nested Toolbox channel layouts.
+#[cfg(any(windows, test))]
+const JETBRAINS_SKIP_SUBDIRS: [&str; 8] = [
+    "plugins", "lib", "jbr", "jre", "jre64", "help", "license", "redist",
+];
+
+/// True when `entry` is a directory or a symlink/junction resolving to one.
+/// Regular files short-circuit with zero extra syscalls while symlinks and
+/// Windows NTFS directory junctions (Toolbox / Scoop) are followed.
+#[cfg(any(windows, test))]
+fn is_dir_entry(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_file() => false,
+        Ok(_) => entry.path().is_dir(),
+        Err(_) => false,
+    }
 }
 
 /// Toolbox nests apps as `apps/<ide>/bin/<launcher>.exe`, older layouts as
 /// `apps/<ide>/ch-0/<version>/bin/<launcher>.exe`; standalone installs live
 /// under `%ProgramFiles%\JetBrains\<IDE>\bin\<launcher>.exe`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn find_jetbrains_windows(roots: &Roots) -> HashMap<&'static str, PathBuf> {
     let mut found = HashMap::new();
+    let probe_bin = |bin: &Path, found: &mut HashMap<&'static str, PathBuf>| {
+        if !bin.is_dir() {
+            return;
+        }
+        for def in JETBRAINS {
+            if found.contains_key(def.id) {
+                continue;
+            }
+            let exe = bin.join(def.win_launcher);
+            if exe.is_file() {
+                found.insert(def.id, exe);
+            }
+        }
+    };
     let mut scan_dir = |dir: &Path| {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for child in entries.flatten() {
-            let child = child.path();
-            // bin at the child, one level down (ch-0/<ver>), or two
-            // (future-proofing; the walk is bounded and cheap).
-            let mut bins = vec![child.join("bin")];
-            if let Ok(subs) = std::fs::read_dir(&child) {
-                for sub in subs.flatten() {
-                    bins.push(sub.path().join("bin"));
-                    if let Ok(subsubs) = std::fs::read_dir(sub.path()) {
-                        for subsub in subsubs.flatten() {
-                            bins.push(subsub.path().join("bin"));
-                        }
-                    }
-                }
+            if !is_dir_entry(&child) {
+                continue;
             }
-            for bin in bins {
-                for def in JETBRAINS {
-                    let exe = bin.join(def.win_launcher);
-                    if exe.is_file() {
-                        found.entry(def.id).or_insert(exe);
+            let child_path = child.path();
+            // Standalone & modern Toolbox layout: `<ide>/bin/<launcher>.exe`.
+            // When `bin/` is present directly under `child`, skip descending
+            // into `plugins/`, `lib/`, `jbr/`, etc.
+            let direct_bin = child_path.join("bin");
+            if direct_bin.is_dir() {
+                probe_bin(&direct_bin, &mut found);
+                continue;
+            }
+            // Legacy Toolbox layout: `<ide>/ch-0/<version>/bin/<launcher>.exe`.
+            let Ok(subs) = std::fs::read_dir(&child_path) else {
+                continue;
+            };
+            for sub in subs.flatten() {
+                if !is_dir_entry(&sub) {
+                    continue;
+                }
+                let sub_name = sub.file_name();
+                if sub_name
+                    .to_str()
+                    .is_some_and(|n| JETBRAINS_SKIP_SUBDIRS.contains(&n))
+                {
+                    continue;
+                }
+                let sub_path = sub.path();
+                let sub_bin = sub_path.join("bin");
+                if sub_bin.is_dir() {
+                    probe_bin(&sub_bin, &mut found);
+                    continue;
+                }
+                let Ok(subsubs) = std::fs::read_dir(&sub_path) else {
+                    continue;
+                };
+                for subsub in subsubs.flatten() {
+                    if !is_dir_entry(&subsub) {
+                        continue;
                     }
+                    let subsub_name = subsub.file_name();
+                    if subsub_name
+                        .to_str()
+                        .is_some_and(|n| JETBRAINS_SKIP_SUBDIRS.contains(&n))
+                    {
+                        continue;
+                    }
+                    probe_bin(&subsub.path().join("bin"), &mut found);
                 }
             }
         }
@@ -386,29 +460,80 @@ fn find_jetbrains(roots: &Roots) -> Vec<(&'static str, &'static str, PathBuf)> {
     #[cfg(not(windows))]
     {
         for def in JETBRAINS {
-            let mut probes: Vec<PathBuf> = Vec::new();
+            let mut os_probes: Vec<PathBuf> = Vec::new();
             if cfg!(target_os = "macos") {
                 for app in def.mac_apps {
-                    push_mac_bundle(app, roots, &mut probes);
+                    push_mac_bundle(app, roots, &mut os_probes);
                 }
+            }
+            if let Some(path) = pick_existing(&os_probes) {
+                out.push((def.id, def.name, path));
+                continue;
             }
             for exe in def.path_exes {
-                if let Some(p) = find_on_path(roots, exe) {
-                    probes.push(p);
+                if let Some(path) = find_on_path(roots, exe) {
+                    out.push((def.id, def.name, path));
+                    break;
                 }
-            }
-            if let Some(path) = pick_existing(&probes) {
-                out.push((def.id, def.name, path));
             }
         }
     }
     out
 }
 
-/// Probes the machine for all supported editors. Cheap (a handful of
-/// `stat`s); no subprocesses. Explorer/Finder is always first.
+/// Returns `(entries, from_cache)`: `from_cache == true` when served from the
+/// warm TTL cache, `false` when a fresh scan just populated it.
+fn detect_apps_cached() -> (Vec<AppEntry>, bool) {
+    {
+        let guard = DETECT_CACHE.lock();
+        if let Some((at, entries)) = guard.as_ref() {
+            if at.elapsed() < DETECT_CACHE_TTL {
+                return (entries.clone(), true);
+            }
+        }
+    }
+    (detect_apps_fresh(), false)
+}
+
+/// Probes the machine for all supported editors with a short TTL cache so
+/// repeated `detect_editors` / `open_with` calls do not re-walk install roots
+/// and `PATH`. Explorer/Finder is always first.
 pub fn detect_apps() -> Vec<AppEntry> {
-    detect_apps_with_roots(&roots_from_env())
+    detect_apps_cached().0
+}
+
+fn detect_apps_fresh() -> Vec<AppEntry> {
+    let entries = detect_apps_with_roots(&roots_from_env());
+    *DETECT_CACHE.lock() = Some((Instant::now(), entries.clone()));
+    entries
+}
+
+/// Resolve `app_id` through the cached list first (verifying the target still
+/// exists on disk), re-scanning once ONLY if the first lookup actually came
+/// from cache so a cold-cache miss never triggers a duplicate full scan.
+fn resolve_app_entry_with<FCached, FFresh>(
+    app_id: &str,
+    get_cached: FCached,
+    get_fresh: FFresh,
+) -> Result<AppEntry, String>
+where
+    FCached: FnOnce() -> (Vec<AppEntry>, bool),
+    FFresh: FnOnce() -> Vec<AppEntry>,
+{
+    let is_valid = |a: &AppEntry| a.id == "explorer" || Path::new(&a.path).exists();
+    let (entries, from_cache) = get_cached();
+    if let Some(entry) = entries.into_iter().find(|a| a.id == app_id && is_valid(a)) {
+        return Ok(entry);
+    }
+    if from_cache {
+        if let Some(entry) = get_fresh()
+            .into_iter()
+            .find(|a| a.id == app_id && is_valid(a))
+        {
+            return Ok(entry);
+        }
+    }
+    Err(format!("app {app_id:?} is not available"))
 }
 
 fn detect_apps_with_roots(roots: &Roots) -> Vec<AppEntry> {
@@ -615,10 +740,11 @@ pub async fn open_with(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let app_entry = detect_apps()
-            .into_iter()
-            .find(|a| a.id == app_id)
-            .ok_or_else(|| format!("app {app_id:?} is not available"))?;
+        // Resolve through the backend detection cache first (verifying the
+        // target still exists on disk), falling back to a fresh probe on miss
+        // only when the first lookup came from cache so only machine-verified
+        // paths ever spawn without double-scanning on a cold cache.
+        let app_entry = resolve_app_entry_with(&app_id, detect_apps_cached, detect_apps_fresh)?;
         let (resolved_device_id, resolved_path) = match &device_id {
             Some(did) => (Some(did.as_str()), clean_remote_path(&repo_root)),
             None => match parse_ssh_root(&repo_root) {
@@ -1033,5 +1159,104 @@ mod tests {
     fn custom_open_rejects_missing_root() {
         let err = open_custom_with("true {path}", Path::new("/definitely/not/a/dir")).unwrap_err();
         assert!(err.contains("does not exist"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_jetbrains_windows_discovers_symlinked_install_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("mygitui-editors-jb-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Real targets outside the Toolbox tree.
+        let target_idea = dir.join("targets/idea-real");
+        std::fs::create_dir_all(target_idea.join("bin")).unwrap();
+        std::fs::write(target_idea.join("bin/idea64.exe"), b"").unwrap();
+
+        let target_pycharm_ver = dir.join("targets/pycharm-241.1");
+        std::fs::create_dir_all(target_pycharm_ver.join("bin")).unwrap();
+        std::fs::write(target_pycharm_ver.join("bin/pycharm64.exe"), b"").unwrap();
+
+        let apps_dir = dir.join("local/JetBrains/Toolbox/apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        // Regular file (skipped without error) + symlinked direct `<ide>` dir.
+        std::fs::write(apps_dir.join("README.txt"), b"ignore").unwrap();
+        symlink(&target_idea, apps_dir.join("idea")).unwrap();
+        // Legacy `<ide>/ch-0/<version>` with symlinked version directory.
+        let pycharm_ch = apps_dir.join("pycharm/ch-0");
+        std::fs::create_dir_all(&pycharm_ch).unwrap();
+        symlink(&target_pycharm_ver, pycharm_ch.join("241.1")).unwrap();
+
+        let found = find_jetbrains_windows(&Roots {
+            local_app_data: Some(dir.join("local")),
+            program_files: None,
+            program_files_x86: None,
+            home: None,
+            path_dirs: vec![],
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            found.contains_key("idea"),
+            "symlinked direct JetBrains dir must be discovered"
+        );
+        assert!(
+            found.contains_key("pycharm"),
+            "symlinked legacy channel version dir must be discovered"
+        );
+        assert!(!found.contains_key("webstorm"));
+    }
+
+    #[test]
+    fn resolve_app_entry_skips_second_scan_on_cold_cache_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Cold cache (`from_cache == false`) miss: must NOT re-scan.
+        let fresh_calls = AtomicUsize::new(0);
+        let err = resolve_app_entry_with(
+            "missing-app",
+            || (vec![explorer_entry()], false),
+            || {
+                fresh_calls.fetch_add(1, Ordering::Relaxed);
+                vec![explorer_entry()]
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("missing-app"));
+        assert_eq!(
+            fresh_calls.load(Ordering::Relaxed),
+            0,
+            "cold-cache miss must not trigger a second full scan"
+        );
+
+        // Warm cache (`from_cache == true`) miss: falls back to fresh scan once.
+        let fresh_calls = AtomicUsize::new(0);
+        let entry = resolve_app_entry_with(
+            "explorer",
+            || (Vec::new(), true),
+            || {
+                fresh_calls.fetch_add(1, Ordering::Relaxed);
+                vec![explorer_entry()]
+            },
+        )
+        .expect("fresh fallback finds entry");
+        assert_eq!(entry.id, "explorer");
+        assert_eq!(fresh_calls.load(Ordering::Relaxed), 1);
+
+        // Warm cache hit: never invokes fresh scan.
+        let fresh_calls = AtomicUsize::new(0);
+        let entry = resolve_app_entry_with(
+            "explorer",
+            || (vec![explorer_entry()], true),
+            || {
+                fresh_calls.fetch_add(1, Ordering::Relaxed);
+                vec![explorer_entry()]
+            },
+        )
+        .expect("cache hit");
+        assert_eq!(entry.id, "explorer");
+        assert_eq!(fresh_calls.load(Ordering::Relaxed), 0);
     }
 }

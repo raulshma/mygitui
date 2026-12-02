@@ -33,6 +33,9 @@ export interface WidthTracker {
 export function createWidthTracker(threshold: number = NARROW_PANEL_PX): WidthTracker {
 	let el = $state<HTMLElement | undefined>(undefined);
 	let width = $state(0);
+	// `$derived` (not a plain getter expression): consumers re-run only when
+	// the boolean FLIPS, not on every resize pixel the observer reports.
+	let narrow = $derived(width > 0 && width < threshold);
 
 	$effect(() => {
 		const node = el;
@@ -59,7 +62,7 @@ export function createWidthTracker(threshold: number = NARROW_PANEL_PX): WidthTr
 			return width;
 		},
 		get narrow() {
-			return width > 0 && width < threshold;
+			return narrow;
 		},
 	};
 }

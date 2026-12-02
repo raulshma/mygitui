@@ -30,7 +30,7 @@
    * canvas, DiffViewer/GraphCanvas are bespoke canvas surfaces, and
    * BranchPanel pages ("Show all N") rather than virtualizing.
    */
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import { visibleRange } from "$lib/components/graph/layout";
 
   interface Props {
@@ -52,6 +52,8 @@
     scrollerClass?: string;
     /** Attributes/handlers spread onto the scrolling viewport. */
     scrollerProps?: Record<string, unknown>;
+    /** Optional stable key per item (defaults to flat index `rangeFirst + i`). */
+    itemKey?: (item: T, index: number) => unknown;
   }
 
   let {
@@ -66,42 +68,84 @@
     empty = undefined,
     scrollerClass = "",
     scrollerProps = {},
+    itemKey = undefined,
   }: Props = $props();
 
   let viewport: HTMLDivElement | undefined = $state();
-  let scrollTop = $state(0);
-  let viewportHeight = $state(0);
+  let scrollTop = 0;
+  let viewportHeight = 1;
+  let rangeFirst = $state(0);
+  let rangeLast = $state(0);
 
-  /** Tracks the scroller's viewport (rAF-free scroll/resize updates). */
+  /**
+   * Recomputes the visible window and writes scalar bounds only when they
+   * actually move — scrolling 1 px inside the same window leaves `rangeFirst`
+   * and `rangeLast` untouched, so `visible` does not re-slice or reconcile.
+   */
+  function syncRange() {
+    const next = visibleRange(
+      scrollTop,
+      viewportHeight,
+      items.length,
+      rowHeight,
+      overscan,
+    );
+    if (next.first !== rangeFirst) rangeFirst = next.first;
+    if (next.last !== rangeLast) rangeLast = next.last;
+  }
+
+  $effect.pre(() => {
+    void items.length;
+    void rowHeight;
+    void overscan;
+    untrack(() => syncRange());
+  });
+
+  /**
+   * Tracks the scroller's viewport: `ResizeObserver` updates synchronously,
+   * while `scroll` coalesces to one read per animation frame. Initial mount
+   * syncs immediately so jsdom tests and first paint see the right window.
+   */
   function trackViewport(node: HTMLDivElement) {
     viewport = node;
-    const update = () => {
+    let rafId = 0;
+    const syncFromNode = () => {
       scrollTop = node.scrollTop;
       // jsdom has no layout; a 1px floor keeps the window renderable in
       // tests (same guard as the panels this component replaces).
       viewportHeight = Math.max(1, node.clientHeight);
+      syncRange();
     };
-    const observer = new ResizeObserver(update);
+    const onScroll = () => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncFromNode();
+      });
+    };
+    const observer = new ResizeObserver(syncFromNode);
     observer.observe(node);
-    node.addEventListener("scroll", update, { passive: true });
-    update();
+    node.addEventListener("scroll", onScroll, { passive: true });
+    syncFromNode();
     return {
       destroy() {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
         observer.disconnect();
-        node.removeEventListener("scroll", update);
+        node.removeEventListener("scroll", onScroll);
         if (viewport === node) viewport = undefined;
       },
     };
   }
 
-  const range = $derived(
-    visibleRange(scrollTop, viewportHeight, items.length, rowHeight, overscan),
-  );
-  const visible = $derived(items.slice(range.first, range.last));
+  const visible = $derived(items.slice(rangeFirst, rangeLast));
 
   /**
    * Scrolls so row `index` is visible: "nearest" clamps to the edges (the
    * selectAndScroll math), "center" centers the row (the reveal math).
+   * Updates the visible window synchronously so jump-to-row renders immediately.
    */
   export function scrollToIndex(
     index: number,
@@ -116,14 +160,17 @@
     const top = clamped * rowHeight;
     if (align === "center") {
       node.scrollTop = Math.max(0, top + rowHeight / 2 - node.clientHeight / 2);
-      return;
+    } else {
+      const viewTop = node.scrollTop;
+      const viewBottom = viewTop + node.clientHeight;
+      if (top < viewTop) node.scrollTop = top;
+      else if (top + rowHeight > viewBottom) {
+        node.scrollTop = top + rowHeight - node.clientHeight;
+      }
     }
-    const viewTop = node.scrollTop;
-    const viewBottom = viewTop + node.clientHeight;
-    if (top < viewTop) node.scrollTop = top;
-    else if (top + rowHeight > viewBottom) {
-      node.scrollTop = top + rowHeight - node.clientHeight;
-    }
+    scrollTop = node.scrollTop;
+    viewportHeight = Math.max(1, node.clientHeight);
+    syncRange();
   }
 
   /** The scroller's client height (PageUp/Down row distances). */
@@ -159,8 +206,8 @@
       role={ariaRole}
       aria-label={ariaLabel}
     >
-      {#each visible as item, i (range.first + i)}
-        {@const index = range.first + i}
+      {#each visible as item, i (itemKey ? itemKey(item, rangeFirst + i) : rangeFirst + i)}
+        {@const index = rangeFirst + i}
         <div
           class="vl-row absolute inset-x-0"
           style:top={`${index * rowHeight}px`}

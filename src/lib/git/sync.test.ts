@@ -253,4 +253,13 @@ describe("messages", () => {
       "No current branch to push",
     );
   });
+
+  it("reuses cached remotes across repeated sync calls within TTL", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.fetchRepo.mockResolvedValue(STATS);
+
+    await fetchDefaultRemote("r-cached");
+    await fetchDefaultRemote("r-cached");
+    expect(mocks.remotes).toHaveBeenCalledTimes(1);
+  });
 });

@@ -24,11 +24,10 @@
   const sync = $derived(issueSubscriptions.state(root));
   let activityRoot = $state("");
   const issueUnreadByRoot = $derived(issueActivity.unreadCounts());
-  // The activity store hydrates an outbox on first read. Keep that cache write
-  // in an effect and only derive from roots already loaded by the effect.
+  // Hydrate the activity outbox in an effect so `entries()` remains a pure read.
   $effect(() => {
     const nextRoot = normalizeIssueRoot(root);
-    issueActivity.entries(root);
+    issueActivity.hydrate(root);
     activityRoot = nextRoot;
   });
   const unread = $derived(issueActivity.entries(activityRoot).filter((event) => event.readAt === null));

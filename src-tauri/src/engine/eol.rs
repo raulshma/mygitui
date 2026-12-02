@@ -38,6 +38,8 @@
 //! therefore inert for this helper's one caller: an untracked path has no
 //! stored blob.
 
+use std::borrow::Cow;
+
 use git2::Repository;
 
 /// git's `buffer_is_binary` window.
@@ -342,35 +344,45 @@ fn looks_binary(bytes: &[u8]) -> bool {
 
 /// Blob bytes as they belong in the WORKDIR for `path` under the repo's
 /// autocrlf/attributes configuration — what `git checkout` would write
-/// (smudge). Infallible: config/attribute read failures degrade to "no
-/// conversion".
-pub(crate) fn convert_to_workdir(repo: &Repository, path: &str, bytes: &[u8]) -> Vec<u8> {
+/// (smudge). Borrowed verbatim when no conversion applies (the common
+/// case), so writers skip the copy. Infallible: config/attribute read
+/// failures degrade to "no conversion".
+pub(crate) fn convert_to_workdir<'a>(
+    repo: &Repository,
+    path: &str,
+    bytes: &'a [u8],
+) -> Cow<'a, [u8]> {
     if bytes.is_empty() || looks_binary(bytes) {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
     let attrs = attrs_for(repo, path);
     if !converts_to_workdir(&attrs, autocrlf(repo)) {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
     // git's safe-autocrlf rule: content that already carries any CR is
     // left alone (no bare-LF rewrite of mixed files).
     if bytes.contains(&b'\r') {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
-    lf_to_crlf(bytes)
+    Cow::Owned(lf_to_crlf(bytes))
 }
 
 /// Workdir bytes as they belong in the INDEX for `path` — what `git add`
-/// stores (clean). Infallible like [`convert_to_workdir`].
-pub(crate) fn convert_to_index(repo: &Repository, path: &str, bytes: &[u8]) -> Vec<u8> {
+/// stores (clean). Borrowed verbatim when no conversion applies. Infallible
+/// like [`convert_to_workdir`].
+pub(crate) fn convert_to_index<'a>(
+    repo: &Repository,
+    path: &str,
+    bytes: &'a [u8],
+) -> Cow<'a, [u8]> {
     if bytes.is_empty() || looks_binary(bytes) {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
     let attrs = attrs_for(repo, path);
     if !converts_to_index(&attrs, autocrlf(repo)) {
-        return bytes.to_vec();
+        return Cow::Borrowed(bytes);
     }
-    crlf_to_lf(bytes)
+    Cow::Owned(crlf_to_lf(bytes))
 }
 
 /// Line-ending style a hunk-discard surgery should write back for `path`:
@@ -388,13 +400,14 @@ pub(crate) fn restore_lines_as_crlf(repo: &Repository, path: &str, workdir_bytes
 }
 
 /// Re-smudge one diff line (odb-normalized, LF) to the workdir's CRLF
-/// style. Lines without a trailing LF (final line, `\ No newline`) pass
-/// through unchanged.
-pub(crate) fn smudge_line(line: &[u8], crlf: bool) -> Vec<u8> {
+/// style. Borrowed verbatim when the file's style is LF (no copy); lines
+/// without a trailing LF (final line, `\ No newline`) also pass through
+/// unchanged.
+pub(crate) fn smudge_line<'a>(line: &'a [u8], crlf: bool) -> Cow<'a, [u8]> {
     if !crlf {
-        return line.to_vec();
+        return Cow::Borrowed(line);
     }
-    lf_to_crlf(line)
+    Cow::Owned(lf_to_crlf(line))
 }
 
 /// Convert every bare LF to CRLF. Idempotent: an LF already preceded by a
@@ -542,12 +555,12 @@ mod tests {
 
     #[test]
     fn smudge_line_only_touches_when_asked() {
-        assert_eq!(smudge_line(b"x\n", false), b"x\n");
-        assert_eq!(smudge_line(b"x\n", true), b"x\r\n");
+        assert_eq!(smudge_line(b"x\n", false).as_ref(), b"x\n".as_ref());
+        assert_eq!(smudge_line(b"x\n", true).as_ref(), b"x\r\n".as_ref());
         // final line without a newline passes through untouched
-        assert_eq!(smudge_line(b"x", true), b"x");
+        assert_eq!(smudge_line(b"x", true).as_ref(), b"x".as_ref());
         // an already-CRLF line stays single-ended
-        assert_eq!(smudge_line(b"x\r\n", true), b"x\r\n");
+        assert_eq!(smudge_line(b"x\r\n", true).as_ref(), b"x\r\n".as_ref());
     }
 
     // -- attrs file parsing --------------------------------------------------

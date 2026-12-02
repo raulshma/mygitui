@@ -12,8 +12,8 @@ use crate::engine::types::{BranchInfo, RemoteBranchInfo, RemoteInfo, RepoId, Tag
 use crate::repo::RepoManager;
 
 use super::{
-    emit_checkout_progress, engine_err, enqueue_mutation, enqueue_read, enqueue_remote_mutation,
-    enqueue_remote_read, finish_op, get_handle,
+    emit_checkout_progress, engine_err, enqueue_cli_mutation, enqueue_mutation, enqueue_read,
+    enqueue_remote_mutation, enqueue_remote_read, finish_op, get_handle,
 };
 
 #[tauri::command(rename_all = "snake_case")]
@@ -388,16 +388,10 @@ pub async fn tag_create_signed(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "branch",
-        move |_ctx, _repo| {
-            crate::mergetool::tag_sign_via_cli(&root, &name, target.as_deref(), &message)
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "branch", move |_ctx| {
+        crate::mergetool::tag_sign_via_cli(&root, &name, target.as_deref(), &message)
+            .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -528,14 +522,18 @@ pub async fn submodules(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_read(
-        &handle,
-        &repo,
-        "submodule",
-        move |_ctx, repo| engine.submodules(repo),
-    ))
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Fresh read-only handle off the single read-lane worker so scanning
+        // nested submodule worktrees never head-of-line blocks status/diff
+        // reads or holds `handle.repo.lock()`.
+        let repo = git2::Repository::open(&git_dir)
+            .map_err(EngineError::from)
+            .map_err(engine_err)?;
+        engine.submodules(&repo).map_err(engine_err)
+    })
     .await
+    .map_err(|e| format!("submodules task failed: {e}"))?
 }
 
 /// `git submodule update [--init] [--recursive] <path>` for one submodule.
@@ -562,17 +560,15 @@ pub async fn submodule_update(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "submodule",
-        move |_ctx, repo| {
-            crate::auth::with_netop_context(&repo_id, || {
-                engine.submodule_update(repo, &path, init, recursive)
-            })
-        },
-    ))
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "submodule", move |_ctx| {
+        // Fresh handle on the mutation lane (matching `ipc/net.rs`) so network
+        // fetches and auth prompts never hold the shared repo mutex.
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        crate::auth::with_netop_context(&repo_id, || {
+            engine.submodule_update(&repo, &path, init, recursive)
+        })
+    }))
     .await
 }
 
@@ -635,13 +631,11 @@ pub async fn submodule_add(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "submodule",
-        move |_ctx, repo| engine.submodule_add(repo, &url, &path, name.as_deref()),
-    ))
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "submodule", move |_ctx| {
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        engine.submodule_add(&repo, &url, &path, name.as_deref())
+    }))
     .await
 }
 
@@ -665,12 +659,10 @@ pub async fn submodule_deinit(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "submodule",
-        move |_ctx, repo| engine.submodule_deinit(repo, &path),
-    ))
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "submodule", move |_ctx| {
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        engine.submodule_deinit(&repo, &path)
+    }))
     .await
 }

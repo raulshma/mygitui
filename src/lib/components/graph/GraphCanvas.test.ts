@@ -274,4 +274,55 @@ describe("GraphCanvas", () => {
     });
     expect(getByRole("img").getAttribute("aria-label")).toBe("Commit graph, 1 commit");
   });
+
+  it("caches the 2D context across repaints", async () => {
+    const rendered = render(GraphCanvas, {
+      props: {
+        pages: [pageOf(10)],
+        onCommitClick: () => {},
+        onReachEnd: () => {},
+      },
+    });
+    giveViewport(320, 240);
+    await rendered.rerender({ pages: [pageOf(10), pageOf(10, 1, 10)] });
+    await rendered.rerender({ pages: [pageOf(10), pageOf(10, 1, 10), pageOf(10, 1, 20)] });
+    expect(getContextSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("throttles getBoundingClientRect inside the 30ms pointermove gate", () => {
+    vi.useFakeTimers();
+    try {
+      let now = 100;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+      const { getByRole } = render(GraphCanvas, {
+        props: {
+          pages: [pageOf(5)],
+          onCommitClick: () => {},
+          onReachEnd: () => {},
+        },
+      });
+      giveViewport(320, 240);
+      const canvas = getByRole("img");
+      const rectSpy = vi.spyOn(canvas, "getBoundingClientRect");
+
+      // Leading move passes the 30ms gate (100 - 0 >= 30).
+      fireEvent.pointerMove(canvas, { clientX: 10, clientY: 12 });
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Burst of moves within 30ms must NOT call getBoundingClientRect.
+      for (let i = 1; i <= 10; i += 1) {
+        now += 2;
+        fireEvent.pointerMove(canvas, { clientX: 10 + i, clientY: 12 });
+      }
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Trailing timer fires once for the latest coordinates.
+      now += 35;
+      vi.advanceTimersByTime(35);
+      expect(rectSpy).toHaveBeenCalledTimes(2);
+      nowSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

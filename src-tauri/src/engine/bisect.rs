@@ -119,26 +119,14 @@ fn midpoint<'r>(repo: &'r Repository, candidates: &[Oid]) -> EngineResult<git2::
     Ok(repo.find_commit(*mid)?)
 }
 
-fn to_public(repo: &Repository, st: &BisectFileState) -> EngineResult<BisectState> {
-    let bad = Oid::from_str(&st.bad)
-        .map_err(|e| EngineError::Invalid(format!("corrupt bisect bad tip: {e}")))?;
-    let good = if st.good.is_empty() {
-        None
-    } else {
-        Some(
-            Oid::from_str(&st.good)
-                .map_err(|e| EngineError::Invalid(format!("corrupt bisect good commit: {e}")))?,
-        )
-    };
-    // Untested probes: the walk from bad minus the (already known-bad) tip
-    // itself. 0 ⇒ `bad` is the first bad commit.
-    let remaining = candidates_between(repo, bad, good, &st.skipped)?
-        .into_iter()
-        .filter(|oid| *oid != bad)
-        .count();
+fn to_public_with_remaining(
+    repo: &Repository,
+    st: &BisectFileState,
+    remaining: usize,
+) -> BisectState {
     // The mark log travels with the state; the (inactive) caller-facing
     // struct carries it so the banner can show progress so far.
-    Ok(BisectState {
+    BisectState {
         active: true,
         bad: st.bad.clone(),
         good: if st.good.is_empty() {
@@ -156,7 +144,24 @@ fn to_public(repo: &Repository, st: &BisectFileState) -> EngineResult<BisectStat
         orig_head: st.orig_head.clone(),
         orig_branch: st.orig_branch.clone(),
         log: st.log.clone(),
-    })
+    }
+}
+
+fn to_public(repo: &Repository, st: &BisectFileState) -> EngineResult<BisectState> {
+    let bad = Oid::from_str(&st.bad)
+        .map_err(|e| EngineError::Invalid(format!("corrupt bisect bad tip: {e}")))?;
+    let good = if st.good.is_empty() {
+        None
+    } else {
+        Some(
+            Oid::from_str(&st.good)
+                .map_err(|e| EngineError::Invalid(format!("corrupt bisect good commit: {e}")))?,
+        )
+    };
+    // Untested probes: the walk from bad minus the (already known-bad) tip
+    // itself. 0 ⇒ `bad` is the first bad commit.
+    let remaining = probe_candidates(repo, bad, good, &st.skipped)?.len();
+    Ok(to_public_with_remaining(repo, st, remaining))
 }
 
 /// Probe selection: midpoint of the walk MINUS the bad tip (the known-bad
@@ -237,15 +242,17 @@ impl Libgit2Engine {
         save_state(repo, &st)?;
 
         // Probe the midpoint right away (no candidates without a good bound
-        // → probe the bad tip itself).
+        // → probe the bad tip itself). Reuse `candidates.len()` so we don't
+        // run the full revwalk a second time inside `to_public`.
         let candidates = probe_candidates(repo, bad_commit.id(), good_commit.map(|c| c.id()), &[])?;
+        let remaining = candidates.len();
         let probe = if candidates.is_empty() {
             bad_commit
         } else {
             midpoint(repo, &candidates)?
         };
         checkout_detached(repo, &probe, &mut |_| {})?;
-        to_public(repo, &st)
+        Ok(to_public_with_remaining(repo, &st, remaining))
     }
 
     pub(crate) fn bisect_state_impl(&self, repo: &Repository) -> EngineResult<BisectState> {
@@ -309,14 +316,15 @@ impl Libgit2Engine {
             )
         };
         let candidates = probe_candidates(repo, bad, good, &st.skipped)?;
+        let remaining = candidates.len();
         if candidates.is_empty() {
-            return to_public(repo, &st); // done — `bad` is the first bad commit
+            return Ok(to_public_with_remaining(repo, &st, 0)); // done — `bad` is the first bad commit
         }
         let probe = midpoint(repo, &candidates)?;
         if probe.id() != current.id() {
             checkout_detached(repo, &probe, &mut |_| {})?;
         }
-        to_public(repo, &st)
+        Ok(to_public_with_remaining(repo, &st, remaining))
     }
 
     pub(crate) fn bisect_reset_impl(&self, repo: &Repository) -> EngineResult<()> {
@@ -327,15 +335,15 @@ impl Libgit2Engine {
             Oid::from_str(&st.orig_head)
                 .map_err(|e| EngineError::Invalid(format!("corrupt bisect orig_head: {e}")))?,
         )?;
+        // Restore worktree+index directly from `orig` and update HEAD once
+        // instead of writing `.git/HEAD` three times through `checkout_detached`.
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_tree(orig.as_object(), Some(&mut checkout))?;
         if let Some(branch) = st.orig_branch.as_deref() {
             repo.set_head(branch)?;
         } else {
             repo.set_head_detached(orig.id())?;
-        }
-        checkout_detached(repo, &orig, &mut |_| {})?;
-        if let Some(branch) = st.orig_branch.as_deref() {
-            // checkout_detached detached HEAD; re-attach to the branch.
-            repo.set_head(branch)?;
         }
         remove_state(repo);
         // Archive the finished run (state + final log) so `bisect_log` can
@@ -389,4 +397,93 @@ fn head_commit(repo: &Repository) -> EngineResult<git2::Commit<'_>> {
         .map_err(|_| EngineError::Invalid("HEAD is unborn".into()))?
         .peel_to_commit()
         .map_err(|e| EngineError::Invalid(format!("HEAD is not a commit: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::types::BisectMark;
+
+    fn linear_repo(tag: &str, count: usize) -> (std::path::PathBuf, Repository, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-bisect-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("t", "t@example.test").unwrap();
+        let mut shas = Vec::with_capacity(count);
+        let mut parent: Option<Oid> = None;
+        for i in 0..count {
+            std::fs::write(dir.join("n.txt"), format!("{i}\n")).unwrap();
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("n.txt")).unwrap();
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            let parents: Vec<git2::Commit> = parent
+                .map(|o| repo.find_commit(o).unwrap())
+                .into_iter()
+                .collect();
+            let refs: Vec<&git2::Commit> = parents.iter().collect();
+            let oid = repo
+                .commit(Some("HEAD"), &sig, &sig, &format!("c{i}"), &tree, &refs)
+                .unwrap();
+            parent = Some(oid);
+            shas.push(oid.to_string());
+        }
+        (dir, repo, shas)
+    }
+
+    #[test]
+    fn start_and_mark_remaining_matches_to_public_and_reset_restores_branch() {
+        let (dir, repo, shas) = linear_repo("branch", 6);
+        let engine = Libgit2Engine::new();
+
+        let started = engine
+            .bisect_start_impl(&repo, Some(&shas[5]), Some(&shas[0]))
+            .unwrap();
+        let queried = engine.bisect_state_impl(&repo).unwrap();
+        assert_eq!(started.remaining, queried.remaining);
+        assert_eq!(started.current, queried.current);
+        assert_eq!(started.bad, queried.bad);
+        assert_eq!(started.good, queried.good);
+
+        let after_mark = engine.bisect_mark_impl(&repo, BisectMark::Good).unwrap();
+        let queried_after = engine.bisect_state_impl(&repo).unwrap();
+        assert_eq!(after_mark.remaining, queried_after.remaining);
+        assert_eq!(after_mark.current, queried_after.current);
+
+        engine.bisect_reset_impl(&repo).unwrap();
+        assert!(!repo.head_detached().unwrap(), "re-attached to branch");
+        assert_eq!(repo.head().unwrap().target().unwrap().to_string(), shas[5]);
+        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "5\n");
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_restores_detached_orig_head() {
+        let (dir, repo, shas) = linear_repo("detached", 4);
+        let orig_oid = Oid::from_str(&shas[3]).unwrap();
+        repo.set_head_detached(orig_oid).unwrap();
+
+        let engine = Libgit2Engine::new();
+        engine
+            .bisect_start_impl(&repo, Some(&shas[3]), Some(&shas[0]))
+            .unwrap();
+        engine.bisect_reset_impl(&repo).unwrap();
+
+        assert!(repo.head_detached().unwrap(), "remains detached");
+        assert_eq!(repo.head().unwrap().target().unwrap().to_string(), shas[3]);
+        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "3\n");
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -14,10 +14,45 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::actions::{ActionOutput, ActionRunOutcome, ActionSink};
+use crate::actions::{ActionOutput, ActionRunOutcome, ActionSink, MAX_OUTPUT_LINES};
 use crate::remote::engine::RemoteGitEngine;
 use crate::remote::parsers::redact_prompt;
 use crate::remote::quoting::shell_quote;
+
+/// Output line budget for remote actions (mirrors `actions.rs`'s cap).
+struct LineBudget {
+    max: usize,
+    emitted: usize,
+    truncated_notified: bool,
+}
+
+enum LineDecision {
+    Emit,
+    EmitTruncationMarker,
+    Drop,
+}
+
+impl LineBudget {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            emitted: 0,
+            truncated_notified: false,
+        }
+    }
+
+    fn take(&mut self) -> LineDecision {
+        if self.emitted < self.max {
+            self.emitted += 1;
+            LineDecision::Emit
+        } else if !self.truncated_notified {
+            self.truncated_notified = true;
+            LineDecision::EmitTruncationMarker
+        } else {
+            LineDecision::Drop
+        }
+    }
+}
 
 /// Process-global registry of remote action runs (tauri-managed state).
 #[derive(Default)]
@@ -52,19 +87,20 @@ impl RemoteActionRegistry {
             .lock()
             .insert(run_id.clone(), cancelled.clone());
 
-        let run_id_thread = run_id.clone();
+        let run_id_task = run_id.clone();
         let run_id_cleanup = run_id.clone();
         let registry = self.inner.clone();
         let repo_id = repo_id.to_string();
         let name = name.to_string();
         let command = command.to_string();
-        let reader = std::thread::Builder::new()
-            .name(format!("remote-action-{run_id}"))
-            .spawn(move || {
-                // Same trust model as local actions: the command comes from
-                // the user's own action config; the workdir is quoted.
-                let cmd = format!("cd {} && ({})", shell_quote(&git.root), command);
-                let result = tauri::async_runtime::block_on(git.session.exec_stream(
+        tauri::async_runtime::spawn(async move {
+            // Same trust model as local actions: the command comes from
+            // the user's own action config; the workdir is quoted.
+            let cmd = format!("cd {} && ({})", shell_quote(&git.root), command);
+            let mut budget = LineBudget::new(MAX_OUTPUT_LINES);
+            let result = git
+                .session
+                .exec_stream_uncaptured(
                     &cmd,
                     std::time::Duration::from_secs(60 * 60),
                     || cancelled.load(Ordering::SeqCst),
@@ -76,54 +112,66 @@ impl RemoteActionRegistry {
                         if cancelled.load(Ordering::SeqCst) {
                             return false;
                         }
-                        sink.emit(&ActionOutput {
-                            run_id: run_id_thread.clone(),
-                            repo_id: repo_id.clone(),
-                            name: name.clone(),
-                            line: redact_prompt(line),
-                            done: false,
-                            exit_code: None,
-                            outcome: None,
-                        });
+                        match budget.take() {
+                            LineDecision::Emit => {
+                                sink.emit(&ActionOutput {
+                                    run_id: run_id_task.clone(),
+                                    repo_id: repo_id.clone(),
+                                    name: name.clone(),
+                                    line: redact_prompt(line),
+                                    done: false,
+                                    exit_code: None,
+                                    outcome: None,
+                                });
+                            }
+                            LineDecision::EmitTruncationMarker => {
+                                sink.emit(&ActionOutput {
+                                    run_id: run_id_task.clone(),
+                                    repo_id: repo_id.clone(),
+                                    name: name.clone(),
+                                    line: format!(
+                                        "— output truncated at {MAX_OUTPUT_LINES} lines; still running —"
+                                    ),
+                                    done: false,
+                                    exit_code: None,
+                                    outcome: None,
+                                });
+                            }
+                            LineDecision::Drop => {}
+                        }
                         true
                     },
-                ));
-                // Cancel wins over the transport result: dropping the exec
-                // channel reads as an error/kill, but the user asked for it.
-                let outcome = if cancelled.load(Ordering::SeqCst) {
-                    ActionRunOutcome::Cancelled
-                } else {
-                    match &result {
-                        Ok(out) if out.exit_code == 0 => ActionRunOutcome::Completed,
-                        Ok(_) => ActionRunOutcome::Failed,
-                        Err(_) => ActionRunOutcome::Failed,
-                    }
-                };
-                let exit_code = match result {
-                    Ok(out) => i32::try_from(out.exit_code).unwrap_or(-1),
-                    Err(_) => -1,
-                };
-                sink.emit(&ActionOutput {
-                    run_id: run_id_thread.clone(),
-                    repo_id,
-                    name,
-                    line: String::new(),
-                    done: true,
-                    exit_code: Some(exit_code),
-                    outcome: Some(outcome),
-                });
-                // Finished runs leave the registry so a later `cancel`
-                // reports false (mirrors the local registry's done flag).
-                registry.runs.lock().remove(&run_id_cleanup);
-                let _ = &git;
+                )
+                .await;
+            // Cancel wins over the transport result: dropping the exec
+            // channel reads as an error/kill, but the user asked for it.
+            let outcome = if cancelled.load(Ordering::SeqCst) {
+                ActionRunOutcome::Cancelled
+            } else {
+                match &result {
+                    Ok(out) if out.exit_code == 0 => ActionRunOutcome::Completed,
+                    Ok(_) => ActionRunOutcome::Failed,
+                    Err(_) => ActionRunOutcome::Failed,
+                }
+            };
+            let exit_code = match result {
+                Ok(out) => i32::try_from(out.exit_code).unwrap_or(-1),
+                Err(_) => -1,
+            };
+            sink.emit(&ActionOutput {
+                run_id: run_id_task.clone(),
+                repo_id,
+                name,
+                line: String::new(),
+                done: true,
+                exit_code: Some(exit_code),
+                outcome: Some(outcome),
             });
-        if let Err(e) = reader {
-            // The run never started: drop the registry entry instead of
-            // leaking it (a stale flag would make `cancel` report true
-            // for a dead run forever).
-            self.inner.runs.lock().remove(&run_id);
-            return Err(format!("spawn remote action: {e}"));
-        }
+            // Finished runs leave the registry so a later `cancel`
+            // reports false (mirrors the local registry's done flag).
+            registry.runs.lock().remove(&run_id_cleanup);
+            let _ = &git;
+        });
         Ok(run_id)
     }
 
@@ -144,4 +192,19 @@ impl RemoteActionRegistry {
 #[ts(export)]
 pub struct RemoteActionRunInfo {
     pub run_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_budget_emits_up_to_cap_then_single_truncation_marker() {
+        let mut budget = LineBudget::new(2);
+        assert!(matches!(budget.take(), LineDecision::Emit));
+        assert!(matches!(budget.take(), LineDecision::Emit));
+        assert!(matches!(budget.take(), LineDecision::EmitTruncationMarker));
+        assert!(matches!(budget.take(), LineDecision::Drop));
+        assert!(matches!(budget.take(), LineDecision::Drop));
+    }
 }

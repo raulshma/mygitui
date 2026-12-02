@@ -343,6 +343,17 @@ pub struct LogFilter {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pickaxe_regex: Option<String>,
+    /// Hard cap on how many matching commits the WHOLE stream returns: the
+    /// page stops at the cap WITHOUT a cursor (so the stream ends there and a
+    /// resumed page yields nothing), and the engine walks lazily up to the
+    /// cap instead of materialising the full topological order of the head
+    /// set. `limit: 1` with `refs: [sha]` is therefore a single-commit lookup
+    /// that reads one commit rather than revwalking its whole ancestry (the
+    /// parent-commit probes in BlameView / EditorEmptyOverview). `None` or
+    /// `0` = uncapped, the default for every paginated log.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<usize>,
 }
 
 /// Options for `repo_blame` beyond the path. Every field is `#[serde(default)]`

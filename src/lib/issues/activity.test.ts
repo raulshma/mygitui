@@ -122,4 +122,35 @@ describe("Issues durable activity store", () => {
     store.warnStorage(ROOT);
     expect(showToast).toHaveBeenCalledTimes(2);
   });
+
+  it("writeIssueSyncState returns the bounded state and propagates setItem errors synchronously", () => {
+    const storage = new MemoryStorage();
+    const expired = event(1_000, { detectedAt: new Date(NOW - OUTBOX_MAX_AGE_MS - 1).toISOString() });
+    const fresh = event(1);
+    const bounded = writeIssueSyncState(storage, ROOT, state([expired, fresh]), NOW);
+    expect(bounded.outbox).toHaveLength(1);
+    expect(bounded.outbox[0]?.id).toBe(fresh.id);
+
+    const throwing = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("quota exceeded");
+      },
+    };
+    expect(() => writeIssueSyncState(throwing, ROOT, state([fresh]), NOW)).toThrow("quota exceeded");
+  });
+
+  it("entries() is a pure read and does not mutate reactive state on a cache miss", () => {
+    const storage = new MemoryStorage();
+    writeIssueSyncState(storage, ROOT, state([event(1), event(2)]), NOW);
+    const store = new IssueActivityStore({ storage, now: () => NOW });
+
+    // Reading entries() returns persisted entries without mutating #outboxes.
+    expect(store.entries(ROOT)).toHaveLength(2);
+    expect(store.unreadCounts()).toEqual({});
+
+    // Explicit hydrate() populates the reactive map.
+    store.hydrate(ROOT);
+    expect(store.unreadCounts()[ROOT]).toBe(2);
+  });
 });

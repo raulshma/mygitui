@@ -39,7 +39,7 @@
    * Keyboard: the list is a role="listbox" — j/k or arrows move the
    * selection (g/G/Home/End jump), and aria-activedescendant tracks it.
    */
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     archiveSpec,
     branchCreate,
@@ -270,6 +270,9 @@
   let selectedSha = $state<string | null>(null);
   /** Last known CommitInfo for the selection (survives filter restarts). */
   let selectedInfo = $state<CommitInfo | null>(null);
+  /** Row currently under the pointer or holding focus — mounts `.row-actions` on demand. */
+  let hoveredSha = $state<string | null>(null);
+  let focusSha = $state<string | null>(null);
   let detailOpen = $state(false);
   let showCompare = $state(false);
   let compare = $state<CompareResult | null>(null);
@@ -472,13 +475,19 @@
     return null;
   }
 
+  /** O(1) commit lookup via the store's sha index. */
+  function commitBySha(sha: string): CommitInfo | undefined {
+    const idx = store.indexOfSha(sha);
+    return idx >= 0 ? commits[idx] : undefined;
+  }
+
   /**
    * Opens the checkout confirmation for `sha` (hover action / menu entry /
    * refs popover). Without `branch`, the commit's first local branch is
    * resolved at open time (switch instead of detach — VSCode parity).
    */
   function requestCheckout(sha: string, branch?: string): void {
-    const row = commits.find((c) => c.sha === sha);
+    const row = commitBySha(sha);
     checkoutAt = openDialog({
       sha,
       summary: row?.summary ?? "",
@@ -586,8 +595,17 @@
    * overwrite the anchor with the wiped log.
    */
   let lastScroll = { sha: null as string | null, top: 0 };
+  let scrollRaf: number | null = null;
 
-  function onScroll(): void {
+  function cancelScrollRaf(): void {
+    if (scrollRaf !== null) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = null;
+    }
+  }
+
+  function flushScroll(): void {
+    scrollRaf = null;
     if (total > 0) {
       const top = scrollerEl?.scrollTop ?? 0;
       lastScroll = {
@@ -595,8 +613,27 @@
         top,
       };
     }
-    if (sync.onListScroll().end >= total) store.loadMore();
+    const win = sync.onListScroll();
+    if (hoveredSha !== null) {
+      const idx = store.indexOfSha(hoveredSha);
+      const rendered = sync.renderWindow();
+      if (idx < rendered.start || idx >= rendered.end) {
+        hoveredSha = null;
+      }
+    }
+    if (win.end >= total) store.loadMore();
   }
+
+  function onScroll(): void {
+    if (typeof requestAnimationFrame !== "function") {
+      flushScroll();
+      return;
+    }
+    if (scrollRaf !== null) return;
+    scrollRaf = requestAnimationFrame(flushScroll);
+  }
+
+  onDestroy(cancelScrollRaf);
 
   $effect(() => {
     // Splitter drags resize the scroller without a scroll event: re-window
@@ -744,7 +781,7 @@
       return;
     }
     const needle = raw.toLowerCase();
-    const exact = commits.find((c) => c.sha === needle);
+    const exact = commitBySha(needle);
     if (exact) {
       revealJumpSha(exact.sha);
       return;
@@ -835,6 +872,9 @@
         // declaration order).
         lastScroll = { sha: null, top: 0 };
         pendingScrollRestore = null;
+        hoveredSha = null;
+        focusSha = null;
+        cancelScrollRaf();
         sync.reset();
       });
     }
@@ -870,6 +910,7 @@
     // persisted selection owns the scroll instead.
     void store.restartEpoch;
     untrack(() => {
+      cancelScrollRaf();
       sync.reset();
       pendingScrollRestore =
         lastScroll.sha !== null && lastScroll.top > 0 && !restoreScroll
@@ -1379,7 +1420,7 @@
   function rangeCommits(): Array<{ summary: string; sha: string }> {
     const out: Array<{ summary: string; sha: string }> = [];
     for (const sha of multiShas) {
-      const row = commits.find((c) => c.sha === sha);
+      const row = commitBySha(sha);
       if (row) out.push({ summary: row.summary, sha: row.sha });
     }
     return out;
@@ -1604,7 +1645,7 @@
     // VSCode-parity checkout: hidden at HEAD; a branch tip switches to the
     // branch instead of detaching (labels travel with the target).
     if (sha !== headSha) {
-      const row = commits.find((c) => c.sha === sha);
+      const row = commitBySha(sha);
       const branch = row ? localBranchAt(row) : null;
       entries.unshift({
         id: "checkout",
@@ -1626,7 +1667,7 @@
    * instead of failing opaquely.
    */
   async function explainCommit(sha: string): Promise<void> {
-    const row = commits.find((c) => c.sha === sha);
+    const row = commitBySha(sha);
     const parent = row?.parents[0];
     if (!row || !parent) {
       toast("Root commit — nothing to diff against", { kind: "info" });
@@ -2025,6 +2066,8 @@
         : "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden"}"
       bind:this={scrollerEl}
       onscroll={onScroll}
+      onpointerleave={() => (hoveredSha = null)}
+      onmouseleave={() => (hoveredSha = null)}
       role="listbox"
       aria-label="Commits"
       aria-multiselectable="true"
@@ -2034,6 +2077,7 @@
     >
       <div class="spacer relative" style:height={`${total * ROW_HEIGHT}px`}>
         {#each visible as v (v.commit.sha)}
+          {@const rowActive = hoveredSha === v.commit.sha || focusSha === v.commit.sha}
           <div
             id={`commit-row-${v.idx}`}
             class="row group absolute inset-x-0 flex cursor-pointer items-center border-b border-border/45 py-0 text-ui-base {sidebar ? "gap-1 pr-2 pl-2" : "gap-1.5 pr-2.5 pl-3"} {v.idx === selectedIdx
@@ -2048,6 +2092,23 @@
             aria-selected={v.idx === selectedIdx || multiSet.has(v.commit.sha)}
             style:top={`${v.idx * ROW_HEIGHT}px`}
             style:height={`${ROW_HEIGHT}px`}
+            onpointerenter={() => (hoveredSha = v.commit.sha)}
+            onmouseenter={() => (hoveredSha = v.commit.sha)}
+            onpointerleave={() => {
+              if (hoveredSha === v.commit.sha) hoveredSha = null;
+            }}
+            onmouseleave={() => {
+              if (hoveredSha === v.commit.sha) hoveredSha = null;
+            }}
+            onfocusin={() => (focusSha = v.commit.sha)}
+            onfocusout={(e) => {
+              if (
+                focusSha === v.commit.sha &&
+                !e.currentTarget.contains(e.relatedTarget as Node | null)
+              ) {
+                focusSha = null;
+              }
+            }}
             onclick={(e) => onRowClick(v.commit.sha, v.idx, e)}
             oncontextmenu={(e) => commitMenu(e, v.commit.sha, v.idx)}
             onkeydown={(e) => {
@@ -2112,14 +2173,14 @@
                 +{v.commit.refs.length - 2}
               </button>
             {/if}
-            <!-- Hover actions: copy hash, checkout, create branch. `hidden`
-                 (not opacity) keeps the cluster out of hit-testing and the
-                 a11y tree until hover — an invisible button must never eat a
-                 row click. It overlays the row's right edge over the date
-                 (hidden while hovering), matching the row tint via bg-inherit;
-                 buttons stop propagation so the row click stays a pure
-                 selection. -->
-            <span class="row-actions absolute inset-y-0 right-1.5 hidden items-center gap-0.5 bg-inherit pl-1.5 group-hover:flex">
+            <!-- Hover/focus actions: copy hash, checkout, create branch.
+                 Mounted on demand only for the hovered or focused row so
+                 scrolled rows avoid mounting 3 buttons + 3 Hints + 2 Icons
+                 each. Overlays the row's right edge over the date (hidden
+                 while active), matching the row tint via bg-inherit; buttons
+                 stop propagation so the row click stays a pure selection. -->
+            {#if rowActive}
+            <span class="row-actions absolute inset-y-0 right-1.5 flex items-center gap-0.5 bg-inherit pl-1.5">
               <Hint label="Copy commit hash" side="top">
                 {#snippet child({ props })}
                   <button
@@ -2170,14 +2231,15 @@
                 {/snippet}
               </Hint>
             </span>
+            {/if}
             <Hint label={formatDateTime(v.commit.author.time)}>
               {#snippet child({ props })}
                 <!-- Relative label stays compact in the row; the exact local
                      timestamp rides on hover ("3 weeks ago" alone goes stale).
-                     Hidden while the hover-actions overlay covers it. -->
+                     Hidden while the hover/focus actions overlay covers it. -->
                 <span
                   {...props}
-                  class="date flex-none cursor-help text-ui-micro text-muted-foreground tabular-nums group-hover:invisible"
+                  class="date flex-none cursor-help text-ui-micro text-muted-foreground tabular-nums {rowActive ? 'invisible' : 'group-hover:invisible'}"
                   >{formatRelativeTime(v.commit.author.time)}</span
                 >
               {/snippet}

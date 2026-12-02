@@ -108,7 +108,14 @@ export class HistoryStore {
    */
   restartEpoch = $state(0);
 
-  readonly #index = new LogIndex();
+  /**
+   * The flattened commit+row cache. Reassigned (not reset in place) on
+   * stream restarts: the fresh walk appends into a brand-new LogIndex while
+   * the rendered `#flat` snapshot keeps the old instance's arrays — an O(1)
+   * detach instead of copying 50k+ commits/rows per restart. (LogIndex's
+   * own reset-in-place identity contract is pinned in history-logic tests.)
+   */
+  #index = new LogIndex();
   /** Rename-following walk (file-history mode). */
   readonly #follow: boolean;
   /**
@@ -117,7 +124,13 @@ export class HistoryStore {
    * walk, and concurrent views of the same repo keep theirs).
    */
   readonly #consumerId: string;
+  /** Buffered pages awaiting release; consumed from `#pendingHead` on. */
   #pending: LogPage[] = [];
+  /**
+   * Head cursor into `#pending`: released pages are skipped, not shifted —
+   * `Array#shift` moved every remaining page per release in a big buffer.
+   */
+  #pendingHead = 0;
   #releasedCommits = 0;
   #releaseCap = RELEASE_CHUNK_COMMITS;
   #repoId: RepoId | null = null;
@@ -163,6 +176,11 @@ export class HistoryStore {
   /** Repo this store is bound to, or null before `start`/after `destroy`. */
   get repoId(): RepoId | null {
     return this.#repoId;
+  }
+
+  /** Pages buffered but not yet released to `pages`/`flat`. */
+  get #bufferedPages(): number {
+    return this.#pending.length - this.#pendingHead;
   }
 
   /** Whether buffered pages remain that `loadMore()` can release. */
@@ -242,10 +260,10 @@ export class HistoryStore {
    * No-op when nothing is buffered — the stream may still deliver more.
    */
   loadMore(): void {
-    if (this.#pending.length === 0) return;
+    if (this.#bufferedPages === 0) return;
     this.#releaseCap += RELEASE_CHUNK_COMMITS;
     this.#release();
-    this.pendingCount = this.#pending.length;
+    this.pendingCount = this.#bufferedPages;
   }
 
   /** Manual restart (e.g. an error toast's "Retry" button). */
@@ -258,7 +276,7 @@ export class HistoryStore {
    * a commit beyond the current window). Returns whether it was found.
    */
   revealSha(sha: string): boolean {
-    while (this.#index.indexOf(sha) < 0 && this.#pending.length > 0) {
+    while (this.#index.indexOf(sha) < 0 && this.#bufferedPages > 0) {
       this.loadMore();
     }
     return this.#index.indexOf(sha) >= 0;
@@ -326,10 +344,11 @@ export class HistoryStore {
     untrack(() => (this.restartEpoch += 1));
     // Stale retention FIRST: keep the previous log on screen while the new
     // walk re-streams — a restart (new commit landed, filter tweak) must
-    // not blank the list into a spinner. Detach the rendered arrays before
-    // LogIndex.reset (it empties its arrays in place, and #flat still
-    // references them); #onPage swaps to the fresh walk atomically when
-    // its first page is accepted. Untracked reads AND the #flat write:
+    // not blank the list into a spinner. Detach in O(1): `#flat` keeps the
+    // OLD index's arrays (no 50k-element copies of commits/rows per
+    // restart) and the fresh walk appends into a brand-new LogIndex;
+    // #onPage swaps to the fresh walk atomically when its first page is
+    // accepted. Untracked reads AND the #flat write:
     // `start()` runs inside a view `$effect`, and a tracked read of
     // pages/#flat here would depend that effect on the very signals this
     // method writes — read → write → invalidate → re-run (cleanup destroys,
@@ -338,10 +357,11 @@ export class HistoryStore {
     // stream plumbing never enters the effect graph.
     untrack(() => {
       this.#staleRender = this.pages.length > 0;
-      this.flat = { commits: [...this.flat.commits], rows: [...this.flat.rows] };
+      this.flat = { commits: this.flat.commits, rows: this.flat.rows };
     });
-    this.#index.reset();
+    this.#index = new LogIndex();
     this.#pending = [];
+    this.#pendingHead = 0;
     this.#acceptedCursor = undefined;
     this.#releasedCommits = 0;
     this.#releaseCap = RELEASE_CHUNK_COMMITS;
@@ -433,20 +453,34 @@ export class HistoryStore {
     }
     this.#pending.push(page);
     this.#release();
-    this.pendingCount = this.#pending.length;
+    // Coalesced write: a big log delivers 100+ pages and each used to
+    // re-render the "N buffered" readers per page. Land immediately on
+    // 0→N, on drain (so `hasMore`/restore classification stay exact), and
+    // on the exhaustion page (the final exact count); in between the stale
+    // ≥1 value keeps `hasMore` true until the next boundary event.
+    const buffered = this.#bufferedPages;
+    if (this.pendingCount === 0 || buffered === 0 || page.next_cursor === null) {
+      this.pendingCount = buffered;
+    }
   }
 
   #release(): void {
     let released = false;
     while (
-      this.#pending.length > 0 &&
+      this.#pendingHead < this.#pending.length &&
       this.#releasedCommits < this.#releaseCap
     ) {
-      const page = this.#pending.shift() as LogPage;
+      const page = this.#pending[this.#pendingHead++]!;
       this.pages.push(page);
       this.#index.append(page);
       this.#releasedCommits += page.commits.length;
       released = true;
+    }
+    // Fully drained: drop the consumed prefix wholesale (the head cursor
+    // alone would otherwise retain every released page until the restart).
+    if (this.#pendingHead === this.#pending.length) {
+      this.#pending = [];
+      this.#pendingHead = 0;
     }
     if (released) {
       // Cheap wrapper swap (same inner arrays) → rune readers re-run.
@@ -520,8 +554,9 @@ export class HistoryStore {
   }
 
   #resetState(): void {
-    this.#index.reset();
+    this.#index = new LogIndex();
     this.#pending = [];
+    this.#pendingHead = 0;
     this.#acceptedCursor = undefined;
     this.#releasedCommits = 0;
     this.#releaseCap = RELEASE_CHUNK_COMMITS;

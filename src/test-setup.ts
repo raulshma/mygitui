@@ -62,4 +62,11 @@ for (const name of [
   if (globals[name] === undefined) globals[name] = streamWeb[name];
 }
 
+import { afterEach } from "vitest";
+
+const REFS_CACHE_RESET_HOOK = Symbol.for("mygitui.resetRefsCache");
+afterEach(() => {
+  (globalThis as Record<symbol, (() => void) | undefined>)[REFS_CACHE_RESET_HOOK]?.();
+});
+
 export {};

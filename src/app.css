@@ -456,7 +456,23 @@
     overflow: hidden;
     @apply bg-background text-foreground font-sans antialiased;
     accent-color: var(--primary);
+  }
+
+  /* Scope kerning/ligature shaping to headings so dense monospace diff, log,
+   * and code runs stay on the fast text-rendering: auto shaping path. */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
     text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    text-rendering: auto;
   }
 
   #app {
@@ -595,8 +611,10 @@
   outline-offset: 1px;
 }
 
-/* Scrollbars follow the theme tokens instead of the UA defaults. */
-* {
+/* Scrollbars follow the theme tokens instead of the UA defaults.
+ * `scrollbar-color` is inherited, so declaring it on :root avoids matching
+ * every DOM node through `*`. */
+:root {
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 

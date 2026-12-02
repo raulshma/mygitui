@@ -8,6 +8,7 @@
  * or comment bodies and never credentials.
  */
 
+import { SvelteMap } from "svelte/reactivity";
 import { loadVersioned, type StorageLike } from "$lib/state/persist";
 import { toast, type ToastOptions } from "$lib/toast.svelte";
 import {
@@ -286,14 +287,16 @@ export function writeIssueSyncState(
   root: string,
   state: IssueSyncState,
   now = Date.now(),
-): void {
+): IssueSyncState {
   if (storage === null) throw new Error("Issue activity storage is unavailable");
   const key = normalizeIssueRoot(root);
   if (key === "") throw new Error("Issue activity root is empty");
+  const bounded = boundIssueSyncState(state, now);
   storage.setItem(
     issueSyncKey(key),
-    JSON.stringify({ v: ISSUE_SYNC_VERSION, data: boundIssueSyncState(state, now) }),
+    JSON.stringify({ v: ISSUE_SYNC_VERSION, data: bounded }),
   );
+  return bounded;
 }
 
 function pushSeen(ids: readonly string[], id: string): string[] {
@@ -363,7 +366,7 @@ export class IssueActivityStore {
   #now: () => number;
   #showToast: (message: string, options?: ToastOptions) => void;
   #onRetry?: (root: string) => void;
-  #outboxes = $state<Record<string, IssueActivityEvent[]>>({});
+  #outboxes = new SvelteMap<string, IssueActivityEvent[]>();
   #warned = new Set<string>();
 
   constructor(options: ActivityStoreOptions = {}) {
@@ -373,14 +376,28 @@ export class IssueActivityStore {
     this.#onRetry = options.onRetry;
   }
 
+  /** Explicitly hydrates a root's outbox into reactive state (safe from effects/coordinator). */
+  hydrate(root: string, preloaded?: IssueActivityEvent[]): IssueActivityEvent[] {
+    const key = normalizeIssueRoot(root);
+    if (key === "") return [];
+    if (preloaded !== undefined) {
+      this.#outboxes.set(key, preloaded);
+      return preloaded;
+    }
+    const cached = this.#outboxes.get(key);
+    if (cached !== undefined) return cached;
+    const loaded = boundIssueSyncState(readIssueSyncState(this.#storage, key), this.#now()).outbox;
+    this.#outboxes.set(key, loaded);
+    return loaded;
+  }
+
   entries(root: string): IssueActivityEvent[] {
     const key = normalizeIssueRoot(root);
     if (key === "") return [];
-    const cached = this.#outboxes[key];
+    const cached = this.#outboxes.get(key);
     if (cached !== undefined) return cached;
-    const loaded = boundIssueSyncState(readIssueSyncState(this.#storage, key), this.#now()).outbox;
-    this.#outboxes = { ...this.#outboxes, [key]: loaded };
-    return loaded;
+    // Pure read: never mutate $state on a cache miss (safe inside $derived).
+    return boundIssueSyncState(readIssueSyncState(this.#storage, key), this.#now()).outbox;
   }
 
   unreadCount(root: string): number {
@@ -389,15 +406,23 @@ export class IssueActivityStore {
 
   unreadCounts(): Record<string, number> {
     const counts: Record<string, number> = {};
-    for (const root of Object.keys(this.#outboxes)) counts[root] = this.unreadCount(root);
+    for (const [root, list] of this.#outboxes) {
+      let unread = 0;
+      for (const event of list) {
+        if (event.readAt === null) unread += 1;
+      }
+      counts[root] = unread;
+    }
     return counts;
   }
 
   /** Applies an outbox only after its enclosing sync envelope was persisted. */
-  applyPersisted(root: string, state: IssueSyncState): void {
+  applyPersisted(root: string, state: IssueSyncState, alreadyBounded = false): void {
     const key = normalizeIssueRoot(root);
-    const outbox = boundIssueSyncState(state, this.#now()).outbox;
-    this.#outboxes = { ...this.#outboxes, [key]: outbox };
+    const outbox = alreadyBounded
+      ? state.outbox
+      : boundIssueSyncState(state, this.#now()).outbox;
+    this.#outboxes.set(key, outbox);
     this.#warned.delete(key);
   }
 
@@ -431,7 +456,7 @@ export class IssueActivityStore {
       return { ...event, readAt: new Date(now).toISOString() };
     });
     if (!changed) {
-      this.#outboxes = { ...this.#outboxes, [key]: outbox };
+      this.#outboxes.set(key, outbox);
       return true;
     }
     return this.#commit(key, { ...state, outbox });
@@ -484,14 +509,14 @@ export class IssueActivityStore {
 
   /** Test/teardown helper; durable data is intentionally untouched. */
   clear(): void {
-    this.#outboxes = {};
+    this.#outboxes.clear();
     this.#warned.clear();
   }
 
   #commit(root: string, state: IssueSyncState): boolean {
     try {
-      writeIssueSyncState(this.#storage, root, state, this.#now());
-      this.applyPersisted(root, state);
+      const bounded = writeIssueSyncState(this.#storage, root, state, this.#now());
+      this.applyPersisted(root, bounded, true);
       return true;
     } catch {
       this.warnStorage(root);

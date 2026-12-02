@@ -3,6 +3,7 @@ import {
   buildIndex,
   fuzzyScore,
   matchRanges,
+  pathTokens,
   searchPaths,
   type PathIndex,
 } from "./quickOpenModel";
@@ -17,6 +18,19 @@ describe("buildIndex", () => {
     const index = buildIndex([entry("src/App.ts"), entry("src", true), entry("README.md")]);
     expect(index.paths).toEqual(["src/App.ts", "README.md"]);
     expect(index.lower).toEqual(["src/app.ts", "readme.md"]);
+  });
+
+  it("precomputes basenameStart offsets", () => {
+    const index = buildIndex([
+      entry("src/App.ts"),
+      entry("README.md"),
+      entry("deeply/nested/dir/config.toml"),
+    ]);
+    // Int32Array offsets: first basename char per lowercased path.
+    expect(index.basenameStart).toBeInstanceOf(Int32Array);
+    expect([...index.basenameStart]).toEqual([4, 0, 18]);
+    expect(index.lower[0]!.slice(index.basenameStart[0]!)).toBe("app.ts");
+    expect(index.lower[2]!.slice(index.basenameStart[2]!)).toBe("config.toml");
   });
 });
 
@@ -45,6 +59,20 @@ describe("fuzzyScore", () => {
 
   it("empty query scores zero", () => {
     expect(fuzzyScore("", "anything")).toBe(0);
+  });
+
+  it("early-outs when the query cannot fit the path", () => {
+    // Longer-than-path queries can never be a subsequence.
+    expect(fuzzyScore("src/app/ts/extra", "src/app.ts")).toBeNull();
+    expect(fuzzyScore("app", "app")).not.toBeNull();
+    // Precomputed basenameStart yields identical scores.
+    const index = buildIndex([entry("src/App.ts"), entry("application/config.yaml")]);
+    expect(fuzzyScore("app", index.lower[0]!, index.basenameStart[0]!)).toBe(
+      fuzzyScore("app", "src/app.ts"),
+    );
+    expect(fuzzyScore("app", index.lower[1]!, index.basenameStart[1]!)).toBe(
+      fuzzyScore("app", "application/config.yaml"),
+    );
   });
 });
 
@@ -78,12 +106,78 @@ describe("searchPaths", () => {
 
   it("respects the limit", () => {
     expect(searchPaths(index, "s", 2)).toHaveLength(2);
+    expect(searchPaths(index, "s", 0)).toEqual([]);
+  });
+
+  it("matches full-sort score, length, and lexicographic tie-breaking under top-K heap", () => {
+    const candidates = [
+      "z/app.ts",
+      "a/app.ts",
+      "m/app.ts",
+      "ab/app.ts",
+      "aa/app.ts",
+      "src/app.ts",
+      "src/lib/app.ts",
+      "src/lib/app2.ts",
+      "src/lib/app1.ts",
+      "app.ts",
+      "app_b.ts",
+      "app_a.ts",
+      "dir/sub/apple.ts",
+      "dir/sub/apply.ts",
+      "zzz/yyy/xxx/app.ts",
+    ];
+    const tieIndex = buildIndex(candidates.map((p) => entry(p)));
+    const expectedFull = tieIndex.paths
+      .map((path, i) => ({ path, score: fuzzyScore("app", tieIndex.lower[i]!) }))
+      .filter((h): h is { path: string; score: number } => h.score !== null)
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.path.length - b.path.length ||
+          (a.path < b.path ? -1 : 1),
+      );
+
+    for (const k of [1, 3, 5, 10, expectedFull.length, 200]) {
+      expect(searchPaths(tieIndex, "app", k)).toEqual(expectedFull.slice(0, k));
+    }
   });
 });
 
 describe("matchRanges", () => {
   it("maps lowercase matches back to original indexes", () => {
     expect(matchRanges("app", "src/App.ts")).toEqual([[4, 5], [5, 6], [6, 7]]);
+  });
+});
+
+describe("pathTokens", () => {
+  it("coalesces unmarked runs and preserves separators when query is empty", () => {
+    expect(pathTokens("src/lib/App.ts", "")).toEqual([
+      { text: "src", marked: false, separator: false },
+      { text: "/", marked: false, separator: true },
+      { text: "lib", marked: false, separator: false },
+      { text: "/", marked: false, separator: true },
+      { text: "App.ts", marked: false, separator: false },
+    ]);
+  });
+
+  it("coalesces runs and aligns match marks accurately across nested separators", () => {
+    expect(pathTokens("src/lib/App.ts", "app")).toEqual([
+      { text: "src", marked: false, separator: false },
+      { text: "/", marked: false, separator: true },
+      { text: "lib", marked: false, separator: false },
+      { text: "/", marked: false, separator: true },
+      { text: "App", marked: true, separator: false },
+      { text: ".ts", marked: false, separator: false },
+    ]);
+
+    expect(pathTokens("src/App.ts", "sa")).toEqual([
+      { text: "s", marked: true, separator: false },
+      { text: "rc", marked: false, separator: false },
+      { text: "/", marked: false, separator: true },
+      { text: "A", marked: true, separator: false },
+      { text: "pp.ts", marked: false, separator: false },
+    ]);
   });
 });
 

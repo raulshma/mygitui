@@ -216,14 +216,120 @@ describe("CommitDetail file rows", () => {
 		expect(actions.className).toContain("group-focus-within:opacity-100");
 	});
 
-	it("blames via the keyboard `b` on a focused row", async () => {
-		mountDetail();
-		streams[0]?.onmessage(files());
-		await tick();
+		it("blames via the keyboard `b` on a focused row", async () => {
+			mountDetail();
+			streams[0]?.onmessage(files());
+			await tick();
 
-		const row = document.querySelector(".filelist li")!;
-		await fireEvent.keyDown(row, { key: "b" });
-		await tick();
-		expect(document.querySelector(".dtab")?.textContent).toContain("Blame: src/changed.ts");
+			const row = document.querySelector(".filelist li")!;
+			await fireEvent.keyDown(row, { key: "b" });
+			await tick();
+			expect(document.querySelector(".dtab")?.textContent).toContain("Blame: src/changed.ts");
+		});
+
+		it("virtualizes the wide changed-files column for large commits", async () => {
+			mountDetail();
+			const manyFiles: FileDiff[] = Array.from({ length: 500 }, (_, i) => ({
+				path: `src/file-${String(i).padStart(3, "0")}.ts`,
+				old_path: null,
+				binary: false,
+				is_image: false,
+				additions: 1,
+				deletions: 0,
+				hunks: [],
+			}));
+			streams[0]?.onmessage(manyFiles);
+			await tick();
+
+			// VirtualList mounts only the visible window + overscan (far fewer than 500),
+			// while sizing the inner spacer to all 500 rows (500 * 26px = 13000px).
+			const rows = document.querySelectorAll(".filelist li.frow");
+			expect(rows.length).toBeGreaterThan(0);
+			expect(rows.length).toBeLessThan(50);
+			const spacer = document.querySelector(".filelist .vl-rows") as HTMLElement | null;
+			expect(spacer?.style.height).toBe(`${500 * 26}px`);
+		});
+
+		it("flushes page 1 immediately and coalesces subsequent streamed pages per rAF", async () => {
+			const pendingRafs: FrameRequestCallback[] = [];
+			const cancelledIds = new Set<number>();
+			let nextRafId = 1;
+			const rafSpy = vi
+				.spyOn(window, "requestAnimationFrame")
+				.mockImplementation((cb) => {
+					const id = nextRafId++;
+					pendingRafs.push((ts) => {
+						if (!cancelledIds.has(id)) cb(ts);
+					});
+					return id;
+				});
+			const cancelSpy = vi
+				.spyOn(window, "cancelAnimationFrame")
+				.mockImplementation((id) => {
+					cancelledIds.add(id);
+				});
+
+			try {
+				const { unmount } = mountDetail();
+				const f1: FileDiff = {
+					path: "src/p1.ts",
+					old_path: null,
+					binary: false,
+					is_image: false,
+					additions: 1,
+					deletions: 0,
+					hunks: [],
+				};
+				const f2: FileDiff = {
+					path: "src/p2.ts",
+					old_path: null,
+					binary: false,
+					is_image: false,
+					additions: 2,
+					deletions: 0,
+					hunks: [],
+				};
+				const f3: FileDiff = {
+					path: "src/p3.ts",
+					old_path: null,
+					binary: false,
+					is_image: false,
+					additions: 3,
+					deletions: 0,
+					hunks: [],
+				};
+
+				// Page 1 paints immediately (no rAF wait).
+				streams[0]?.onmessage([f1]);
+				await tick();
+				expect(document.querySelector(".filelist")?.textContent).toContain("src/p1.ts");
+
+				// Pages 2 and 3 coalesce into a single rAF flush.
+				const rafCountBefore = pendingRafs.length;
+				streams[0]?.onmessage([f2]);
+				streams[0]?.onmessage([f3]);
+				await tick();
+				expect(pendingRafs.length - rafCountBefore).toBe(1);
+				expect(document.querySelector(".filelist")?.textContent).not.toContain("src/p2.ts");
+
+				// Run the queued animation frame -> both p2 and p3 land together.
+				for (const cb of pendingRafs.splice(0)) cb(16);
+				await tick();
+				const listText = document.querySelector(".filelist")?.textContent ?? "";
+				expect(listText).toContain("src/p1.ts");
+				expect(listText).toContain("src/p2.ts");
+				expect(listText).toContain("src/p3.ts");
+
+				// Queuing another page and unmounting cancels the pending rAF.
+				streams[0]?.onmessage([
+					{ ...f3, path: "src/p4.ts" },
+				]);
+				const cancelCountBefore = cancelSpy.mock.calls.length;
+				unmount();
+				expect(cancelSpy.mock.calls.length).toBeGreaterThan(cancelCountBefore);
+			} finally {
+				rafSpy.mockRestore();
+				cancelSpy.mockRestore();
+			}
+		});
 	});
-});

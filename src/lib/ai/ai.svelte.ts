@@ -29,6 +29,7 @@ import {
   opencodeServeStop,
 } from "$lib/ipc/client";
 import { isTauri } from "$lib/entry/dragdrop";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { SSH_SCHEME, tabStore } from "$lib/stores/tabs.svelte";
 import { ConnectionSupervisor } from "./connection";
 import type { SupervisorOptions } from "./connection";
@@ -999,6 +1000,13 @@ export class AiStore {
     return this.run("commit-message", { repoId }, git, opts);
   }
 
+  /** Drops cached per-repo feature-run state when not busy (tab/warm close). */
+  evictRepo(repoId: string): void {
+    const state = this.generateState[repoId];
+    if (state === undefined || state.busy) return;
+    delete this.generateState[repoId];
+  }
+
   /**
    * Convenience: one assistant turn. Fills the tab name for the job's
    * status-bar row (the same lookup `run` does) and delegates to the chat
@@ -1028,3 +1036,5 @@ async function defaultGitClient(): Promise<FeatureGitClient> {
 
 /** The application-wide AI store. */
 export const ai = new AiStore();
+
+registerRepoEvictor((repoId) => ai.evictRepo(repoId));

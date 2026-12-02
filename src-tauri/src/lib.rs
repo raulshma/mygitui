@@ -404,13 +404,17 @@ pub fn run() {
         })
         // Tauri does NOT drop managed state on exit (verified live: the
         // registries' Drop impls never fire) — kill the managed opencode
-        // serve tree and every remaining pty shell explicitly on the
-        // graceful-exit path.
+        // serve tree, every remaining pty shell, and every live custom
+        // action child explicitly on the graceful-exit path (otherwise a
+        // local build/watch shell outlives the window that started it).
         .build(tauri::generate_context!())
         .expect("error while building mygitui")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(registry) = app.try_state::<pty::PtyRegistry>() {
+                    registry.kill_all();
+                }
+                if let Some(registry) = app.try_state::<actions::ActionRegistry>() {
                     registry.kill_all();
                 }
                 if let Some(registry) = app.try_state::<opencode::OpenCodeServerRegistry>() {

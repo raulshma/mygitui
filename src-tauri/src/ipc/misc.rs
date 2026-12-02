@@ -65,40 +65,49 @@ fn windows_accent_color() -> Option<String> {
 use crate::actions::{ActionRegistry, ActionSpec, TauriActionSink};
 
 /// Run a user-defined shell action with cwd = repo root, streaming its
-/// output as `action-output` events. Returns the run id (cancel token).
-/// Remote repos run the action on the device over SSH exec through the
-/// remote registry (same `action-output` events, same Tauri sink).
+/// output as `action-output-batch` / `action-output` events. Returns the run
+/// id (cancel token). Remote repos run the action on the device over SSH exec
+/// through the remote registry (same events, same Tauri sink).
+///
+/// Async + `spawn_blocking`: `run_action` calls `shell_env::apply_resolved`
+/// (`OnceLock::get_or_init`) and spawns a child process, which must never
+/// block the Tauri GUI main thread.
 #[tauri::command(rename_all = "snake_case")]
-pub fn action_run(
+pub async fn action_run(
     repo_id: RepoId,
     name: String,
     command: String,
     app: tauri::AppHandle,
-    state: State<'_, RepoManager>,
-    runs: State<'_, ActionRegistry>,
-    remote_runs: State<'_, crate::remote::actions::RemoteActionRegistry>,
 ) -> Result<String, String> {
-    let handle = get_handle(&state, &repo_id)?;
-    if let Some(remote) = handle.remote() {
-        return remote_runs.run(
-            &repo_id.0,
-            &name,
-            &command,
-            Arc::new(remote.git()),
-            Arc::new(TauriActionSink::new(app)),
-        );
-    }
-    let launch = crate::actions::run_action(
-        &runs,
-        ActionSpec {
-            repo_id: repo_id.0,
-            name,
-            command,
-            cwd: handle.root.clone(),
-        },
-        Arc::new(TauriActionSink::new(app)),
-    )?;
-    Ok(launch.run_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<RepoManager>();
+        let handle = get_handle(&state, &repo_id)?;
+        if let Some(remote) = handle.remote() {
+            let remote_runs = app.state::<crate::remote::actions::RemoteActionRegistry>();
+            return remote_runs.run(
+                &repo_id.0,
+                &name,
+                &command,
+                Arc::new(remote.git()),
+                Arc::new(TauriActionSink::new(app.clone())),
+            );
+        }
+        let runs = app.state::<ActionRegistry>();
+        let launch = crate::actions::run_action(
+            &runs,
+            ActionSpec {
+                repo_id: repo_id.0,
+                name,
+                command,
+                cwd: handle.root.clone(),
+            },
+            Arc::new(TauriActionSink::new(app.clone())),
+        )?;
+        Ok(launch.run_id)
+    })
+    .await
+    .map_err(|e| format!("action_run task failed: {e}"))?
 }
 
 /// Kill a running action; `false` when the run is unknown or already done.

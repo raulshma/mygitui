@@ -14,7 +14,7 @@ are GENERATED from it (see "Type single-sourcing" below).
 | `repo_status` | `repo_id: string, paths?: string[]` | `RepoStatus` (gained additive `bisecting: bool` — a `BISECT_LOG` search no longer reads as "clean"; both engines share one precedence function, `engine/in_progress.rs`). `paths` (repo-relative, from a watcher batch's `paths`) gates an incremental refresh: only those pathspecs are rescanned and merged into a cached full snapshot keyed by the repo generation. Absent/empty `paths`, any generation move (stale cache), git-dir paths (`.git/…` — index churn can restage everything), or >200 touched paths fall back to a full rescan. Same shape and path-sorted entry order either way; remote repos always rescan fully | |
 | `repo_diff` | `repo_id, old: DiffSide, new: DiffSide, paths?: string[]` | `FileDiff[]` | small/medium diffs |
 | `repo_diff_stream` | `repo_id, old, new, paths?, consumer_id?: string, channel: Channel<FileDiff[]>` | `void` | pages of ~50 files; carries a per-consumer stream slot (cancels per page) |
-| `repo_log_stream` | `repo_id, filter: LogFilter, consumer_id?: string, channel: Channel<LogPage>` | `void` | pages of 500; see LogPage |
+| `repo_log_stream` | `repo_id, filter: LogFilter, consumer_id?: string, channel: Channel<LogPage>` | `void` | pages of 500; see LogPage. Additive `filter.limit?: number \| null` (`#[serde(default)]`): a hard cap on the whole stream — the page stops at the cap WITHOUT a `next_cursor` (the stream ends there; a resumed page yields nothing), and the engine walks lazily up to the cap instead of materialising the head set's full topological order. `limit: 1` + `refs: [sha]` is a single-commit lookup (parent-commit probes). `null`/`0` = uncapped (default) |
 | `repo_blame` | `repo_id, path: string, from?: string` | `BlameLine[]` | |
 | `repo_refs` | `repo_id` | `[string, string][]` | ref name → sha |
 | `repo_file_history` | `repo_id, path: string, consumer_id?: string, channel: Channel<LogPage>` | `void` | follow renames |
@@ -246,6 +246,7 @@ Checkpoints live at `refs/mygitui/checkpoints/<ts>-<reason>`; worktree state is 
 | Event | Payload |
 |---|---|
 | `action-output` | `{ run_id, repo_id, name, line, done: bool, exit_code: number \| null, outcome: "completed" \| "cancelled" \| "failed" \| null }` — `outcome` is set on the final event only (`null` while running): `cancelled` is reserved for runs aborted through `action_cancel` (exit_code stays `-1` there, so events predating the field still classify via the code) |
+| `action-output-batch` | `ActionOutput[]` — additive batched wire transport for non-done `action-output` lines (flushed every 16 ms or at ≥64 lines, and strictly before the terminal `done: true` event on `action-output`); FE listeners accept both `action-output-batch` and per-line `action-output` |
 
 Custom actions config lives FE-side (localStorage `mygitui.actions`), scope global or per-repo.
 Layout presets FE-side (localStorage `mygitui.layouts` + per-repo overlay `mygitui.layouts.<root>`).

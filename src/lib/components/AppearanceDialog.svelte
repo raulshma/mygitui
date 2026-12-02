@@ -32,6 +32,11 @@
   import { preloadIconSet } from "$lib/components/icons/library.svelte";
   import {
     ALL_THEMES,
+    getTheme,
+    getThemeSwatch,
+    getThemesForBaseColor,
+  } from "$lib/theme/preset/themes";
+  import {
     BASE_COLORS,
     FONT_HEADINGS,
     FONTS,
@@ -40,9 +45,6 @@
     MENU_COLORS,
     RADII,
     STYLES,
-    getTheme,
-    getThemeSwatch,
-    getThemesForBaseColor,
   } from "$lib/theme/preset/values";
   import { isPresetCode, type AppearanceConfig } from "$lib/theme/preset/codec";
   import AppearancePill from "./AppearancePill.svelte";

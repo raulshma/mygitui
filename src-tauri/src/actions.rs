@@ -32,8 +32,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -41,6 +41,12 @@ use ts_rs::TS;
 
 /// `action-output` event name (contracts.md, Events M4).
 pub const ACTION_OUTPUT_EVENT: &str = "action-output";
+
+/// `action-output-batch` event name: batched non-done [`ActionOutput`]
+/// records (`Vec<ActionOutput>`), flushed every 16 ms or at 64 lines and
+/// always flushed immediately before a `done: true` event on
+/// [`ACTION_OUTPUT_EVENT`].
+pub const ACTION_OUTPUT_BATCH_EVENT: &str = "action-output-batch";
 
 /// Max actions running at once per repository (further `action_run` calls
 /// reject until one finishes or is cancelled).
@@ -50,13 +56,24 @@ pub const MAX_CONCURRENT_PER_REPO: usize = 3;
 /// drained (the child must not block) but nothing more is emitted.
 pub const MAX_OUTPUT_LINES: usize = 10_000;
 
-/// Registered runs kept before finished ones are pruned on the next
-/// register (finished runs are only needed for the concurrency count).
-const MAX_TRACKED_RUNS: usize = 200;
+/// Max buffered non-done lines per `TauriActionSink` batch before flushing
+/// immediately.
+const BATCH_MAX_LINES: usize = 64;
 
-/// How often the waiter polls `try_wait` (short enough that cancel never
-/// feels late, cheap enough not to matter).
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Max time a non-empty `TauriActionSink` batch sits buffered before flushing.
+const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Stack buffer size for draining silenced streams (post-cap / post-cancel)
+/// without UTF-8 decoding or heap allocations.
+const SILENT_DRAIN_BUF_BYTES: usize = 16 * 1024;
+
+/// Adaptive `try_wait` poll schedule (`5 → 15 → 50 ms`): fast actions report
+/// exit quickly without spinning on long-running commands.
+const WAIT_POLL_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(5),
+    Duration::from_millis(15),
+    Duration::from_millis(50),
+];
 
 /// How long the waiter waits for the stream readers to hit EOF before
 /// emitting the done event anyway. Normally the readers close instantly
@@ -108,19 +125,34 @@ pub trait ActionSink: Send + Sync {
     fn emit(&self, event: &ActionOutput);
 }
 
-/// Production sink: emits [`ActionOutput`] on the app handle.
-pub struct TauriActionSink {
+/// Internal wire seam behind [`TauriActionSink`]: production emits via
+/// `tauri::AppHandle`; unit tests plug in an in-memory recorder to verify
+/// batch size, timer flush, flush-before-done ordering, and drop flush
+/// without needing an `AppHandle`.
+pub(crate) trait BatchEmitter: Send + Sync + 'static {
+    fn emit_batch(&self, batch: &[ActionOutput]);
+    fn emit_done(&self, event: &ActionOutput);
+}
+
+struct TauriBatchEmitter {
     app: tauri::AppHandle,
 }
 
-impl TauriActionSink {
-    pub fn new(app: tauri::AppHandle) -> Self {
-        Self { app }
+impl BatchEmitter for TauriBatchEmitter {
+    fn emit_batch(&self, batch: &[ActionOutput]) {
+        use tauri::Emitter;
+        if let Err(err) = self.app.emit(ACTION_OUTPUT_BATCH_EVENT, batch) {
+            let run = batch.first().map(|e| e.run_id.as_str()).unwrap_or("");
+            tracing::warn!(
+                run = %run,
+                count = batch.len(),
+                error = %err,
+                "emit action-output-batch failed"
+            );
+        }
     }
-}
 
-impl ActionSink for TauriActionSink {
-    fn emit(&self, event: &ActionOutput) {
+    fn emit_done(&self, event: &ActionOutput) {
         use tauri::Emitter;
         if let Err(err) = self.app.emit(ACTION_OUTPUT_EVENT, event) {
             tracing::warn!(
@@ -129,6 +161,241 @@ impl ActionSink for TauriActionSink {
                 "emit action-output failed"
             );
         }
+    }
+}
+
+struct BatchBuf {
+    pending: Vec<ActionOutput>,
+    first_buffered_at: Option<Instant>,
+    closed: bool,
+}
+
+struct BatchInner {
+    emitter: Arc<dyn BatchEmitter>,
+    max_lines: usize,
+    flush_interval: Duration,
+    /// Serializes wire emissions (`emit_batch` / `emit_done`) so a `done`
+    /// record can never overtake an in-flight batch flush.
+    ///
+    /// Lock order: ALWAYS acquire `emit_mu` before `buf` when flushing or
+    /// emitting `done`. Non-flushing `emit` calls acquire `buf` alone.
+    emit_mu: Mutex<()>,
+    buf: std::sync::Mutex<BatchBuf>,
+    cv: Condvar,
+    flusher_started: AtomicBool,
+}
+
+/// Wire-level batching core shared by [`TauriActionSink`] and unit tests.
+/// Non-done records buffer until `max_lines` or `flush_interval`, and are
+/// always flushed immediately before any `done == true` record (or on drop).
+pub(crate) struct BatchingSink {
+    inner: Arc<BatchInner>,
+    flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl BatchingSink {
+    pub(crate) fn new(
+        emitter: Arc<dyn BatchEmitter>,
+        max_lines: usize,
+        flush_interval: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(BatchInner {
+                emitter,
+                max_lines: max_lines.max(1),
+                flush_interval,
+                emit_mu: Mutex::new(()),
+                buf: std::sync::Mutex::new(BatchBuf {
+                    pending: Vec::new(),
+                    first_buffered_at: None,
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+                flusher_started: AtomicBool::new(false),
+            }),
+            flusher: Mutex::new(None),
+        }
+    }
+
+    fn ensure_flusher(&self) {
+        if self
+            .inner
+            .flusher_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let inner = Arc::clone(&self.inner);
+            match std::thread::Builder::new()
+                .name("action-output-batch".to_owned())
+                .spawn(move || run_batch_flusher(inner))
+            {
+                Ok(handle) => {
+                    *self.flusher.lock() = Some(handle);
+                }
+                // Let a later emit retry if thread spawn transiently failed
+                // instead of latching `flusher_started` forever.
+                Err(_) => {
+                    self.inner.flusher_started.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_flusher(&self) -> bool {
+        self.flusher.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner_strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    fn flush_now(&self) {
+        let _emit_guard = self.inner.emit_mu.lock();
+        let batch = {
+            let mut state = self.inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.is_empty() {
+                return;
+            }
+            state.first_buffered_at = None;
+            std::mem::take(&mut state.pending)
+        };
+        self.inner.emitter.emit_batch(&batch);
+    }
+}
+
+impl ActionSink for BatchingSink {
+    fn emit(&self, event: &ActionOutput) {
+        if event.done {
+            // Hold `emit_mu` across both the pending batch flush and the done
+            // emission so `done` never overtakes an in-flight timer flush.
+            {
+                let _emit_guard = self.inner.emit_mu.lock();
+                let batch = {
+                    let mut state = self.inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+                    state.first_buffered_at = None;
+                    state.closed = true;
+                    self.inner.cv.notify_all();
+                    std::mem::take(&mut state.pending)
+                };
+                if !batch.is_empty() {
+                    self.inner.emitter.emit_batch(&batch);
+                }
+                self.inner.emitter.emit_done(event);
+            }
+            // Join the flusher AFTER dropping `_emit_guard`: a flusher thread
+            // waiting on `emit_mu` will observe `pending.is_empty()` and
+            // `closed == true` and exit without deadlocking.
+            if let Some(handle) = self.flusher.lock().take() {
+                let _ = handle.join();
+            }
+            return;
+        }
+
+        let (was_empty, should_flush) = {
+            let mut state = self.inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = state.pending.is_empty();
+            state.pending.push(event.clone());
+            if was_empty {
+                state.first_buffered_at = Some(Instant::now());
+                self.inner.cv.notify_one();
+            }
+            (was_empty, state.pending.len() >= self.inner.max_lines)
+        };
+        if should_flush {
+            self.flush_now();
+        } else if was_empty {
+            self.ensure_flusher();
+        }
+    }
+}
+
+impl Drop for BatchingSink {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.flusher.lock().take() {
+            let _ = handle.join();
+        }
+        self.flush_now();
+    }
+}
+
+fn run_batch_flusher(inner: Arc<BatchInner>) {
+    loop {
+        let should_flush = {
+            let mut state = inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.closed {
+                    break false;
+                }
+                let Some(since) = state.first_buffered_at else {
+                    state = inner.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let elapsed = since.elapsed();
+                if elapsed >= inner.flush_interval {
+                    break true;
+                }
+                let remaining = inner.flush_interval - elapsed;
+                let (next, _) = inner
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+        };
+        if !should_flush {
+            break;
+        }
+        // Acquire `emit_mu` before `buf` (documented lock order).
+        let _emit_guard = inner.emit_mu.lock();
+        let batch = {
+            let mut state = inner.buf.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.is_empty() {
+                state.first_buffered_at = None;
+                continue;
+            }
+            if state
+                .first_buffered_at
+                .is_some_and(|t| t.elapsed() < inner.flush_interval)
+            {
+                continue;
+            }
+            state.first_buffered_at = None;
+            std::mem::take(&mut state.pending)
+        };
+        inner.emitter.emit_batch(&batch);
+    }
+}
+
+/// Production sink: batches non-done [`ActionOutput`] records onto
+/// [`ACTION_OUTPUT_BATCH_EVENT`] (flushed every 16 ms or at 64 lines, and
+/// always before `done: true`) and emits final `done: true` records on
+/// [`ACTION_OUTPUT_EVENT`].
+pub struct TauriActionSink {
+    inner: BatchingSink,
+}
+
+impl TauriActionSink {
+    pub fn new(app: tauri::AppHandle) -> Self {
+        Self {
+            inner: BatchingSink::new(
+                Arc::new(TauriBatchEmitter { app }),
+                BATCH_MAX_LINES,
+                BATCH_FLUSH_INTERVAL,
+            ),
+        }
+    }
+}
+
+impl ActionSink for TauriActionSink {
+    fn emit(&self, event: &ActionOutput) {
+        self.inner.emit(event);
     }
 }
 
@@ -171,7 +438,8 @@ pub struct ActionSpec {
     pub cwd: PathBuf,
 }
 
-/// One registered run (a live child plus its bookkeeping).
+/// One registered live run (a child plus its bookkeeping). Removed as soon as
+/// the run finishes or is aborted so finished sinks/handles are never retained.
 struct RunEntry {
     repo_id: String,
     /// Shared with the waiter thread; `cancel` locks it briefly to `kill`
@@ -181,7 +449,6 @@ struct RunEntry {
     /// from a killed process tree (surviving grandchildren holding the
     /// pipes) is dropped instead of arriving after the done event.
     ctx: Arc<RunContext>,
-    done: bool,
 }
 
 /// Process-global registry of action runs (tauri-managed state): run id
@@ -220,12 +487,16 @@ impl ActionRegistry {
             .runs
             .lock()
             .values()
-            .filter(|entry| entry.repo_id == repo_id && !entry.done)
+            .filter(|entry| entry.repo_id == repo_id)
             .count()
     }
 
-    /// Register a freshly spawned child under `run_id`. Prunes finished
-    /// entries when the map outgrows [`MAX_TRACKED_RUNS`].
+    #[cfg(test)]
+    pub(crate) fn tracked_count(&self) -> usize {
+        self.inner.runs.lock().len()
+    }
+
+    /// Register a freshly spawned child under `run_id`.
     pub fn register(
         &self,
         run_id: &str,
@@ -233,27 +504,24 @@ impl ActionRegistry {
         child: Arc<Mutex<std::process::Child>>,
         ctx: Arc<RunContext>,
     ) {
-        let mut runs = self.inner.runs.lock();
-        runs.insert(
+        let replaced = self.inner.runs.lock().insert(
             run_id.to_owned(),
             RunEntry {
                 repo_id: repo_id.to_owned(),
                 child,
                 ctx,
-                done: false,
             },
         );
-        if runs.len() > MAX_TRACKED_RUNS {
-            runs.retain(|_, entry| !entry.done);
-        }
+        // Drop any replaced entry after releasing `runs` so a sink's Drop
+        // (which may join a flusher thread) never runs under the registry lock.
+        drop(replaced);
     }
 
-    /// Mark a run finished (concurrency budget freed, cancel becomes a
-    /// no-op for it).
+    /// Mark a run finished (concurrency budget freed, entry dropped outside
+    /// the registry lock so its sink/flusher is released immediately).
     pub fn set_done(&self, run_id: &str) {
-        if let Some(entry) = self.inner.runs.lock().get_mut(run_id) {
-            entry.done = true;
-        }
+        let removed = self.inner.runs.lock().remove(run_id);
+        drop(removed);
     }
 
     /// Kill a running child. Returns `false` when the run is unknown or
@@ -263,13 +531,10 @@ impl ActionRegistry {
         let Some(entry) = runs.get(run_id) else {
             return false;
         };
-        if entry.done {
-            return false;
-        }
         // Late output from a killed process tree is dropped (grandchildren
         // may outlive the shell and hold the pipes).
         entry.ctx.cancelled.store(true, Ordering::Relaxed);
-        // Errors are fine: the child may have exited between the done check
+        // Errors are fine: the child may have exited between the lookup
         // and the kill.
         let _ = entry.child.lock().kill();
         true
@@ -277,16 +542,25 @@ impl ActionRegistry {
 
     /// Tear down a run whose launch wiring failed (reader/waiter thread
     /// spawn error): kill the child and drop the entry. Without this, the
-    /// entry stays `done = false` forever — `running_count_for` keeps
-    /// counting it, so 3 such failures would reject every later action for
-    /// the repo until app restart (the prune retains `!done` entries).
+    /// entry stays live forever — `running_count_for` keeps counting it, so 3
+    /// such failures would reject every later action for the repo until app
+    /// restart.
     pub fn abort(&self, run_id: &str) {
         let entry = self.inner.runs.lock().remove(run_id);
         if let Some(entry) = entry {
-            if !entry.done {
-                entry.ctx.cancelled.store(true, Ordering::Relaxed);
-                let _ = entry.child.lock().kill();
-            }
+            entry.ctx.cancelled.store(true, Ordering::Relaxed);
+            let _ = entry.child.lock().kill();
+        }
+    }
+
+    /// Kill every live child (graceful app exit). Tauri does not drop
+    /// managed state on exit, so without this a local build/watch shell
+    /// outlives the window that started it.
+    pub fn kill_all(&self) {
+        let runs = self.inner.runs.lock();
+        for entry in runs.values() {
+            entry.ctx.cancelled.store(true, Ordering::Relaxed);
+            let _ = entry.child.lock().kill();
         }
     }
 }
@@ -445,11 +719,26 @@ fn spawn_reader(
 }
 
 /// Read `stream` line-by-line (lossy UTF-8, \n / \r\n stripped), emitting
-/// each through the budget. Drains to EOF even past the emission cap.
-fn drain_stream(stream: impl Read, ctx: &RunContext) {
+/// each through the budget. Once `ctx.is_silenced()` (cancelled or cap +
+/// truncation marker already emitted), switches to draining raw bytes into a
+/// stack buffer so the child never blocks on a full pipe (0 UTF-8 decodes,
+/// 0 heap allocations).
+pub(crate) fn drain_stream(stream: impl Read, ctx: &RunContext) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
     loop {
+        if ctx.is_silenced() {
+            drop(buf);
+            let mut discard = [0u8; SILENT_DRAIN_BUF_BYTES];
+            loop {
+                match reader.read(&mut discard) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        }
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break, // EOF
@@ -462,19 +751,29 @@ fn drain_stream(stream: impl Read, ctx: &RunContext) {
     }
 }
 
-/// Wait for the process to exit (polling so the child lock is never held
-/// across the wait — cancel must always be able to reach `kill`), then give
-/// the readers a bounded grace to hit EOF. Returns the exit status code
-/// (-1 when the process has none, e.g. killed by a signal).
+/// Poll interval for `wait_for_exit` step `step` (`5 → 15 → 50 ms`).
+pub(crate) fn wait_poll_interval(step: usize) -> Duration {
+    WAIT_POLL_BACKOFF[step.min(WAIT_POLL_BACKOFF.len() - 1)]
+}
+
+/// Wait for the process to exit (polling with short adaptive backoff so the
+/// child lock is never held across the wait — cancel must always be able to
+/// reach `kill`), then give the readers a bounded grace to hit EOF. Returns
+/// the exit status code (-1 when the process has none, e.g. killed by a
+/// signal).
 fn wait_for_exit(
     child: &Arc<Mutex<std::process::Child>>,
     closed: Vec<mpsc::Receiver<()>>,
 ) -> std::io::Result<i32> {
+    let mut poll_step = 0usize;
     let status = loop {
         let polled = child.lock().try_wait();
         match polled {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(WAIT_POLL_INTERVAL),
+            Ok(None) => {
+                std::thread::sleep(wait_poll_interval(poll_step));
+                poll_step = poll_step.saturating_add(1);
+            }
             Err(err) => return Err(err),
         }
     };
@@ -501,6 +800,12 @@ pub(crate) struct RunContext {
 }
 
 impl RunContext {
+    /// True once no further output (neither lines nor the truncation marker)
+    /// can ever be emitted for this run: either cancelled or cap+marker spent.
+    pub(crate) fn is_silenced(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.budget.is_exhausted()
+    }
+
     fn emit(&self, event: ActionOutput) {
         self.sink.emit(&event);
     }
@@ -567,6 +872,12 @@ impl LineBudget {
         self.emitted.load(Ordering::Relaxed) > self.max
             && !self.marker_sent.swap(true, Ordering::Relaxed)
     }
+
+    /// `true` once the cap was crossed AND the single truncation marker has
+    /// already been claimed.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.marker_sent.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
@@ -574,13 +885,29 @@ impl RunContext {
     /// Registry-lifecycle tests need a context to register; the collector
     /// sink keeps it observable.
     pub(crate) fn for_test(repo_id: &str) -> Arc<RunContext> {
+        Self::for_test_with(
+            repo_id,
+            test_sink::CollectorActionSink::shared(),
+            MAX_OUTPUT_LINES,
+        )
+    }
+
+    pub(crate) fn for_test_with(
+        repo_id: &str,
+        sink: Arc<dyn ActionSink>,
+        max_lines: usize,
+    ) -> Arc<RunContext> {
         Arc::new(Self {
-            run_id: String::new(),
+            run_id: "act-test".to_owned(),
             repo_id: repo_id.to_owned(),
-            name: String::new(),
-            sink: test_sink::CollectorActionSink::shared(),
-            budget: LineBudget::new(MAX_OUTPUT_LINES),
+            name: "test".to_owned(),
+            sink,
+            budget: LineBudget::new(max_lines),
             cancelled: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }

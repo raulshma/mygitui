@@ -16,7 +16,7 @@
 //! [`FileTransferRegistry`] so the user can abort mid-flight via
 //! [`file_transfer_cancel`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,7 +178,7 @@ struct ProgressTracker {
     repo_id: String,
     direction: FileTransferDirection,
     sink: ProgressSink,
-    last_emit: Mutex<Option<Instant>>,
+    last_emit: Option<Instant>,
     bytes_transferred: u64,
     total_bytes: u64,
     files_completed: u64,
@@ -198,7 +198,7 @@ impl ProgressTracker {
             repo_id,
             direction,
             sink,
-            last_emit: Mutex::new(None),
+            last_emit: None,
             bytes_transferred: 0,
             total_bytes: 0,
             files_completed: 0,
@@ -239,7 +239,7 @@ impl ProgressTracker {
         self.total_files = total_files;
         self.total_bytes = total_bytes;
         self.current_file = first_file;
-        *self.last_emit.lock() = Some(Instant::now());
+        self.last_emit = Some(Instant::now());
         let ev = FileTransferProgress {
             transfer_id: self.transfer_id.clone(),
             repo_id: self.repo_id.clone(),
@@ -273,23 +273,18 @@ impl ProgressTracker {
         self.emit_throttled();
     }
 
-    fn emit_throttled(&self) {
+    fn emit_throttled(&mut self) {
         let now = Instant::now();
-        let should_emit = {
-            let mut last = self.last_emit.lock();
-            match *last {
-                None => {
-                    *last = Some(now);
-                    true
-                }
-                Some(prev)
-                    if now.duration_since(prev).as_millis() as u64 >= PROGRESS_THROTTLE_MS =>
-                {
-                    *last = Some(now);
-                    true
-                }
-                _ => false,
+        let should_emit = match self.last_emit {
+            None => {
+                self.last_emit = Some(now);
+                true
             }
+            Some(prev) if now.duration_since(prev).as_millis() as u64 >= PROGRESS_THROTTLE_MS => {
+                self.last_emit = Some(now);
+                true
+            }
+            _ => false,
         };
         if !should_emit {
             return;
@@ -546,6 +541,7 @@ struct LocalCopyFile {
     dst: PathBuf,
     display_name: String,
     size: u64,
+    permissions: Option<std::fs::Permissions>,
 }
 
 struct LocalCopyPlan {
@@ -608,6 +604,7 @@ fn collect_local_dir_entries(
                         dst: child_dst,
                         display_name: child_display,
                         size,
+                        permissions: Some(target_meta.permissions()),
                     });
                 }
             }
@@ -633,6 +630,7 @@ fn collect_local_dir_entries(
                 dst: child_dst,
                 display_name: child_display,
                 size,
+                permissions: Some(sym_meta.permissions()),
             });
         }
     }
@@ -704,6 +702,7 @@ pub(crate) fn copy_local_to_local_sync(
         .unwrap_or(first_label);
     tracker.begin_transfer(plan.files.len() as u64, plan.total_bytes, first_file);
 
+    let mut ensured_parents: HashSet<PathBuf> = HashSet::with_capacity(plan.dirs.len());
     for dir in &plan.dirs {
         if is_cancelled(&cancel) {
             tracker.emit_cancelled();
@@ -720,6 +719,7 @@ pub(crate) fn copy_local_to_local_sync(
             tracker.emit_failed(&msg);
             return Err(msg);
         }
+        ensured_parents.insert(dir.clone());
     }
 
     let mut buf = vec![0u8; LOCAL_CHUNK_BYTES];
@@ -735,10 +735,12 @@ pub(crate) fn copy_local_to_local_sync(
             });
         }
         if let Some(parent) = file.dst.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                let msg = format!("creating directory `{}`: {err}", parent.display());
-                tracker.emit_failed(&msg);
-                return Err(msg);
+            if ensured_parents.insert(parent.to_path_buf()) {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    let msg = format!("creating directory `{}`: {err}", parent.display());
+                    tracker.emit_failed(&msg);
+                    return Err(msg);
+                }
             }
         }
         let mut reader = match std::fs::File::open(&file.src) {
@@ -757,8 +759,8 @@ pub(crate) fn copy_local_to_local_sync(
                 return Err(msg);
             }
         };
-        // Preserve executable bit / file permissions best-effort.
-        let src_perms = std::fs::metadata(&file.src).ok().map(|m| m.permissions());
+        // Preserve executable bit / file permissions captured during planning.
+        let src_perms = file.permissions.clone();
 
         loop {
             if is_cancelled(&cancel) {
@@ -871,6 +873,7 @@ fn build_local_plan(
                 dst: target_path.clone(),
                 display_name: target_name.clone(),
                 size,
+                permissions: Some(meta.permissions()),
             });
         } else {
             return Err(format!("unsupported entry type at `{}`", src.display()));
@@ -902,10 +905,23 @@ async fn sftp_exists(sftp: &russh_sftp::client::SftpSession, abs: &str) -> bool 
     sftp.metadata(abs).await.is_ok()
 }
 
+/// Read the entry names of a remote directory in 1 SFTP RTT.
+/// Returns `None` on error so callers can fall back to per-path `sftp_exists`.
+/// Broken symlinks returned by `read_dir` are included in the set so they are
+/// treated as collisions rather than clobbered.
+async fn sftp_read_dir_names(
+    sftp: &russh_sftp::client::SftpSession,
+    abs: &str,
+) -> Option<HashSet<String>> {
+    let read_dir = sftp.read_dir(abs).await.ok()?;
+    Some(read_dir.into_iter().map(|e| e.file_name()).collect())
+}
+
 async fn ensure_sftp_dir(
     sftp: &russh_sftp::client::SftpSession,
     root: &str,
     rel: &str,
+    ensured: &mut HashSet<String>,
 ) -> Result<(), String> {
     if rel.is_empty() {
         return Ok(());
@@ -914,6 +930,9 @@ async fn ensure_sftp_dir(
     for comp in rel.split('/').filter(|c| !c.is_empty()) {
         cur.push('/');
         cur.push_str(comp);
+        if ensured.contains(&cur) {
+            continue;
+        }
         if !sftp_exists(sftp, &cur).await {
             if let Err(err) = sftp.create_dir(&cur).await {
                 if !sftp_exists(sftp, &cur).await {
@@ -921,6 +940,7 @@ async fn ensure_sftp_dir(
                 }
             }
         }
+        ensured.insert(cur.clone());
     }
     Ok(())
 }
@@ -1044,12 +1064,15 @@ async fn upload_local_to_remote(
         }
     };
 
-    if let Err(err) = ensure_sftp_dir(&sftp, &remote_root, &dest_dir_rel).await {
+    let mut ensured_dirs: HashSet<String> = HashSet::new();
+    if let Err(err) = ensure_sftp_dir(&sftp, &remote_root, &dest_dir_rel, &mut ensured_dirs).await {
         session.sftp_invalidate();
         tracker.emit_failed(&err);
         return Err(err);
     }
 
+    let dest_abs = posix_join(&remote_root, &dest_dir_rel);
+    let existing_names = sftp_read_dir_names(&sftp, &dest_abs).await;
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
@@ -1096,9 +1119,18 @@ async fn upload_local_to_remote(
         let target_name =
             match resolve_conflict_name_async(&raw_name, is_dir, policy, |candidate| {
                 let sftp = Arc::clone(&sftp);
-                let abs = posix_join(&posix_join(&remote_root, &dest_dir_rel), &candidate);
+                let abs = posix_join(&dest_abs, &candidate);
                 let in_reserved = reserved_names.contains(&candidate);
-                async move { Ok(in_reserved || sftp_exists(&sftp, &abs).await) }
+                let known = existing_names.as_ref().map(|set| set.contains(&candidate));
+                async move {
+                    if in_reserved {
+                        return Ok(true);
+                    }
+                    match known {
+                        Some(exists) => Ok(exists),
+                        None => Ok(sftp_exists(&sftp, &abs).await),
+                    }
+                }
             })
             .await
             {
@@ -1167,7 +1199,7 @@ async fn upload_local_to_remote(
                 cancelled: true,
             });
         }
-        if let Err(err) = ensure_sftp_dir(&sftp, &remote_root, dir_rel).await {
+        if let Err(err) = ensure_sftp_dir(&sftp, &remote_root, dir_rel, &mut ensured_dirs).await {
             session.sftp_invalidate();
             tracker.emit_failed(&err);
             return Err(err);
@@ -1778,12 +1810,16 @@ async fn copy_remote_to_remote(
         }
     };
 
-    if let Err(err) = ensure_sftp_dir(&dst_sftp, &dst_root, &dest_dir_rel).await {
+    let mut ensured_dirs: HashSet<String> = HashSet::new();
+    if let Err(err) = ensure_sftp_dir(&dst_sftp, &dst_root, &dest_dir_rel, &mut ensured_dirs).await
+    {
         dst_session.sftp_invalidate();
         tracker.emit_failed(&err);
         return Err(err);
     }
 
+    let dest_abs = posix_join(&dst_root, &dest_dir_rel);
+    let existing_names = sftp_read_dir_names(&dst_sftp, &dest_abs).await;
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
@@ -1840,9 +1876,18 @@ async fn copy_remote_to_remote(
         let target_name =
             match resolve_conflict_name_async(&raw_name, is_dir, policy, |candidate| {
                 let sftp = Arc::clone(&dst_sftp);
-                let abs = posix_join(&posix_join(&dst_root, &dest_dir_rel), &candidate);
+                let abs = posix_join(&dest_abs, &candidate);
                 let in_reserved = reserved_names.contains(&candidate);
-                async move { Ok(in_reserved || sftp_exists(&sftp, &abs).await) }
+                let known = existing_names.as_ref().map(|set| set.contains(&candidate));
+                async move {
+                    if in_reserved {
+                        return Ok(true);
+                    }
+                    match known {
+                        Some(exists) => Ok(exists),
+                        None => Ok(sftp_exists(&sftp, &abs).await),
+                    }
+                }
             })
             .await
             {
@@ -1923,7 +1968,7 @@ async fn copy_remote_to_remote(
                 cancelled: true,
             });
         }
-        if let Err(err) = ensure_sftp_dir(&dst_sftp, &dst_root, dir_rel).await {
+        if let Err(err) = ensure_sftp_dir(&dst_sftp, &dst_root, dir_rel, &mut ensured_dirs).await {
             dst_session.sftp_invalidate();
             tracker.emit_failed(&err);
             return Err(err);
@@ -2050,6 +2095,13 @@ pub async fn repo_check_transfer_conflicts(
             let sftp = remote.session.sftp().await.inspect_err(|_| {
                 remote.session.sftp_invalidate();
             })?;
+            if let Some(existing) = sftp_read_dir_names(&sftp, &dest_abs).await {
+                let conflicts = names
+                    .into_iter()
+                    .filter(|name| existing.contains(name))
+                    .collect();
+                return Ok(conflicts);
+            }
             let mut conflicts = Vec::new();
             for name in names {
                 let candidate = posix_join(&dest_abs, &name);

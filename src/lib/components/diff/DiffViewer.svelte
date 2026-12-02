@@ -66,7 +66,7 @@
     type MenuEntry,
   } from "$lib/components/menu/contextMenuStore.svelte";
   import {
-    isLineSelected,
+    selectedLineIndices,
     selectedLineTexts,
     selectedSet as toSelectedSet,
     selectionRanges,
@@ -77,7 +77,7 @@
     createSelectionController,
     type SplitSelection,
   } from "$lib/diff/selectionController";
-  import { pointFromEvent, rangeForSegment } from "$lib/diff/selectionDom";
+  import { pointFromEvent, rangesForSegments } from "$lib/diff/selectionDom";
   import { createWrapFeedback } from "$lib/diff/wrapFeedback";
   import DiffRow from "$lib/components/diff/DiffRow.svelte";
   import ExplainHunkPanel from "$lib/components/ai/ExplainHunkPanel.svelte";
@@ -285,31 +285,85 @@
   // the rendered text; Enter/Shift+Enter step next/prev and the viewport
   // scrolls to the active match's row.
 
+  const FIND_DEBOUNCE_THRESHOLD = 5000;
+  const FIND_DEBOUNCE_MS = 100;
+
   let findOpen = $state(false);
   let findQuery = $state("");
+  let debouncedFindQuery = $state("");
+  let findDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let findIdx = $state(0);
   let findInputEl = $state<HTMLInputElement | null>(null);
+  let pendingFindLanding: "last" | null = null;
 
-  const matches = $derived(findMatches(model.rows, findQuery));
+  function flushFindQuery(): boolean {
+    const prev = effectiveFindQuery;
+    if (findDebounceTimer !== null) {
+      clearTimeout(findDebounceTimer);
+      findDebounceTimer = null;
+    }
+    debouncedFindQuery = findQuery;
+    return effectiveFindQuery !== prev;
+  }
+
+  $effect(() => {
+    const q = findQuery;
+    const large = model.rows.length > FIND_DEBOUNCE_THRESHOLD;
+    if (!large || q === "") {
+      if (findDebounceTimer !== null) {
+        clearTimeout(findDebounceTimer);
+        findDebounceTimer = null;
+      }
+      debouncedFindQuery = q;
+      return;
+    }
+    if (findDebounceTimer !== null) clearTimeout(findDebounceTimer);
+    findDebounceTimer = setTimeout(() => {
+      findDebounceTimer = null;
+      debouncedFindQuery = q;
+    }, FIND_DEBOUNCE_MS);
+    return () => {
+      if (findDebounceTimer !== null) {
+        clearTimeout(findDebounceTimer);
+        findDebounceTimer = null;
+      }
+    };
+  });
+
+  /** Synchronous on small diffs (<= 5000 rows) or empty query; debounced on large diffs. */
+  const effectiveFindQuery = $derived(
+    model.rows.length <= FIND_DEBOUNCE_THRESHOLD || findQuery === ""
+      ? findQuery
+      : debouncedFindQuery,
+  );
+
+  const matches = $derived(findMatches(model.rows, effectiveFindQuery));
   /** `findIdx` clamped into the live match list (rows may have shrunk). */
   const activeFindIdx = $derived(
     matches.length === 0 ? -1 : Math.min(findIdx, matches.length - 1),
   );
+  /** Currently navigated match; tracked separately so stepping does not rebuild `findSpansByRow`. */
+  const activeFindMatch = $derived(
+    activeFindIdx >= 0 ? matches[activeFindIdx] : undefined,
+  );
 
-  /** Per-row highlight spans for DiffRow (active match marked). */
+  /** Per-row highlight spans for DiffRow (depends only on `matches`). */
   const findSpansByRow = $derived.by(() => {
     if (matches.length === 0) return null;
     const map = new Map<number, FindSpan[]>();
     for (let i = 0; i < matches.length; i++) {
       const match = matches[i];
-      const spans = map.get(match.rowIndex) ?? [];
+      let spans = map.get(match.rowIndex);
+      if (spans === undefined) {
+        spans = [];
+        map.set(match.rowIndex, spans);
+      }
       spans.push({
         side: match.side,
         start: match.start,
         end: match.end,
-        active: i === activeFindIdx,
+        active: false,
       });
-      map.set(match.rowIndex, spans);
     }
     return map;
   });
@@ -338,15 +392,22 @@
     findOpen = false;
   }
 
-  /** Find-as-you-type: reset to the first match and follow it. */
+  /** Find-as-you-type: reset to the first match (or last on reverse flush) and follow it. */
   $effect(() => {
-    const query = findQuery;
+    const query = effectiveFindQuery;
     const open = findOpen;
     if (!open) return;
-    findIdx = 0;
+    const landing = pendingFindLanding;
+    pendingFindLanding = null;
     untrack(() => {
-      const first = matches[0];
-      if (first !== undefined) scrollToRow(first.rowIndex);
+      if (matches.length === 0) {
+        findIdx = 0;
+        return;
+      }
+      const targetIdx = landing === "last" ? matches.length - 1 : 0;
+      findIdx = targetIdx;
+      const target = matches[targetIdx];
+      if (target !== undefined) scrollToRow(target.rowIndex);
     });
     void query;
   });
@@ -358,10 +419,28 @@
     if (match !== undefined) scrollToRow(match.rowIndex);
   }
 
+  function stepFind(delta: 1 | -1): void {
+    if (flushFindQuery()) {
+      if (delta < 0) {
+        pendingFindLanding = "last";
+        if (matches.length > 0) {
+          findIdx = matches.length - 1;
+          scrollToRow(matches[findIdx].rowIndex);
+        }
+      } else {
+        pendingFindLanding = null;
+        findIdx = 0;
+        if (matches.length > 0) scrollToRow(matches[0].rowIndex);
+      }
+      return;
+    }
+    findStep(delta);
+  }
+
   function findKeydown(event: KeyboardEvent): void {
     if (event.key === "Enter") {
       event.preventDefault();
-      findStep(event.shiftKey ? -1 : 1);
+      stepFind(event.shiftKey ? -1 : 1);
     } else if (event.key === "Escape") {
       event.preventDefault();
       closeFind();
@@ -731,25 +810,29 @@
 
   let selection = $state<LineSelection | null>(null);
   const selSet = $derived(toSelectedSet(selection));
+  const selectedIndices = $derived.by(() => {
+    if (!selection) return null;
+    const hunkLines = files[selection.fileIndex]?.hunks[selection.hunkIndex]?.lines;
+    if (!hunkLines) return null;
+    return selectedLineIndices(hunkLines, selSet);
+  });
 
   /** Selection is offered when any selection action is available. */
   const selectionEnabled = $derived(
     repoId !== undefined && (hunkStaging !== undefined || hunkDiscard),
   );
 
-  /** O(1)-ish per-row membership check handed down to DiffRow. */
+  /** O(1) per-row membership check handed down to DiffRow. */
   function selectedAt(
     fileIndex: number,
     hunkIndex: number,
     lineIndex: number | null,
   ): boolean {
-    if (lineIndex === null || !selection) return false;
+    if (lineIndex === null || !selection || !selectedIndices) return false;
     if (selection.fileIndex !== fileIndex || selection.hunkIndex !== hunkIndex) {
       return false;
     }
-    const hunkLines = files[fileIndex]?.hunks[hunkIndex]?.lines;
-    if (!hunkLines) return false;
-    return isLineSelected(hunkLines, lineIndex, selSet);
+    return selectedIndices.has(lineIndex);
   }
 
   function selectionCountFor(fileIndex: number, hunkIndex: number): number {
@@ -917,17 +1000,24 @@
    * mutations collapse any ranges painted against the old children.
    */
   $effect(() => {
-    void scrollTop;
-    void syntaxTick;
     const list = segs;
     const side = segSel?.side;
-    // jsdom (unit tests) has no Highlight API — guard at runtime.
+    // Early-return BEFORE reading scrollTop/syntaxTick so scrolling or syntax
+    // ticks do not re-run this effect when no split selection is active.
     if (list.length === 0 || !side || typeof Highlight === "undefined") return;
-    const ranges: Range[] = [];
-    for (const seg of list) {
-      const range = rangeForSegment(viewportEl, seg, side);
-      if (range) ranges.push(range);
-    }
+    void scrollTop;
+    void syntaxTick;
+    const currentSlices = slices;
+    const mountedRange =
+      currentSlices.length > 0
+        ? {
+            firstRow: currentSlices[0].firstRow,
+            endRow:
+              currentSlices[currentSlices.length - 1].firstRow +
+              currentSlices[currentSlices.length - 1].count,
+          }
+        : undefined;
+    const ranges = rangesForSegments(viewportEl, list, side, mountedRange);
     if (ranges.length === 0) return;
     CSS.highlights.set(SELECTION_HL, new Highlight(...ranges));
     return () => {
@@ -1094,17 +1184,36 @@
   });
 
   // Viewport size via ResizeObserver (plus an immediate baseline read).
+  // Coalesce resize updates with rAF when wrap is enabled so splitter drags
+  // don't recompute wrap heights multiple times per frame.
   $effect(() => {
     const el = viewportEl;
     if (!el) return;
     viewportH = el.clientHeight;
     viewportW = el.clientWidth;
+    let resizeRaf = 0;
+    let pendingW = viewportW;
+    let pendingH = viewportH;
     const ro = new ResizeObserver((entries) => {
-      viewportH = entries[0]?.contentRect.height ?? el.clientHeight;
-      viewportW = entries[0]?.contentRect.width ?? el.clientWidth;
+      pendingH = entries[0]?.contentRect.height ?? el.clientHeight;
+      pendingW = entries[0]?.contentRect.width ?? el.clientWidth;
+      if (untrack(() => effWrap)) {
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          viewportH = pendingH;
+          viewportW = pendingW;
+        });
+      } else {
+        viewportH = pendingH;
+        viewportW = pendingW;
+      }
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      ro.disconnect();
+    };
   });
 
   // Scroll → visible window, throttled to animation frames.
@@ -1175,7 +1284,7 @@
               class="find-prev h-6 shrink-0 cursor-pointer rounded-sm border border-border bg-background px-2 text-ui-meta leading-[1.5] text-foreground disabled:cursor-not-allowed disabled:opacity-50"
               aria-label="Previous match"
               disabled={matches.length === 0}
-              onclick={() => findStep(-1)}
+              onclick={() => stepFind(-1)}
             >↑</button>
           {/snippet}
         </Hint>
@@ -1187,7 +1296,7 @@
               class="find-next h-6 shrink-0 cursor-pointer rounded-sm border border-border bg-background px-2 text-ui-meta leading-[1.5] text-foreground disabled:cursor-not-allowed disabled:opacity-50"
               aria-label="Next match"
               disabled={matches.length === 0}
-              onclick={() => findStep(1)}
+              onclick={() => stepFind(1)}
             >↓</button>
           {/snippet}
         </Hint>
@@ -1242,6 +1351,9 @@
                 syntaxRevision={syntaxTick}
                 wordHighlights={diffPrefs.wordHighlights}
                 findSpans={findSpansByRow?.get(slice.firstRow + i)}
+                activeFindMatch={activeFindMatch?.rowIndex === slice.firstRow + i
+                  ? activeFindMatch
+                  : undefined}
                 onRowMenu={(event) => rowMenu(event, slice.firstRow + i)}
                 selectedAt={selectionEnabled ? selectedAt : undefined}
                 onGutterClick={selectionEnabled ? selectionCtl.gutterClick : undefined}

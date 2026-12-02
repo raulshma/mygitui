@@ -456,6 +456,7 @@ fn untracked_hunks(repo: &Repository, path: &str) -> EngineResult<Vec<RawHunk>> 
         .workdir()
         .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
     let raw = std::fs::read(workdir.join(path))?;
+    // Borrowed verbatim when no conversion applies.
     let bytes = eol::convert_to_index(repo, path, &raw);
     if bytes.contains(&0) {
         return Err(EngineError::Invalid(format!(
@@ -463,7 +464,7 @@ fn untracked_hunks(repo: &Repository, path: &str) -> EngineResult<Vec<RawHunk>> 
         )));
     }
     let mut lines = Vec::new();
-    let mut rest = bytes.as_slice();
+    let mut rest: &[u8] = &bytes;
     let mut new_no = 1u32;
     while !rest.is_empty() {
         let (line, tail) = match rest.iter().position(|&b| b == b'\n') {
@@ -546,36 +547,28 @@ fn mark_kept(hunk: &mut RawHunk, subset: &HunkSubset) {
 /// header + body), reversing line directions for the unstage flow. `None`
 /// when no +/- line is kept (nothing to apply for this hunk).
 fn render_hunk(hunk: &RawHunk, unstage: bool) -> Option<RenderedHunk> {
-    struct OutLine {
+    // Lines borrow their content from the source hunk: no per-line copy.
+    struct OutLine<'a> {
         origin: char,
         old_no: Option<u32>,
         new_no: Option<u32>,
-        content: Vec<u8>,
+        content: &'a [u8],
     }
-    let out_lines: Vec<OutLine> = hunk
+    let out_lines: Vec<OutLine<'_>> = hunk
         .lines
         .iter()
         .filter(|l| l.kept)
-        .map(|l| {
-            if unstage {
-                OutLine {
-                    origin: match l.origin {
-                        '+' => '-',
-                        '-' => '+',
-                        other => other,
-                    },
-                    old_no: l.new_no,
-                    new_no: l.old_no,
-                    content: l.content.clone(),
-                }
-            } else {
-                OutLine {
-                    origin: l.origin,
-                    old_no: l.old_no,
-                    new_no: l.new_no,
-                    content: l.content.clone(),
-                }
-            }
+        .map(|l| OutLine {
+            // Unstage renders the reversed patch: directions and numbers
+            // swap.
+            origin: match (unstage, l.origin) {
+                (true, '+') => '-',
+                (true, '-') => '+',
+                (_, other) => other,
+            },
+            old_no: if unstage { l.new_no } else { l.old_no },
+            new_no: if unstage { l.old_no } else { l.new_no },
+            content: &l.content,
         })
         .collect();
     if !out_lines.iter().any(|l| matches!(l.origin, '+' | '-')) {
@@ -620,7 +613,7 @@ fn render_hunk(hunk: &RawHunk, unstage: bool) -> Option<RenderedHunk> {
     );
     for line in &out_lines {
         body.push(line.origin as u8);
-        body.extend_from_slice(&line.content);
+        body.extend_from_slice(line.content);
         // A line without a trailing newline is by definition the last line
         // of its side; git marks it immediately after the line itself.
         if !line.content.ends_with(b"\n") {

@@ -2,14 +2,18 @@
 //!
 //! Wraps `notify::recommended_watcher` behind a debounce thread: events are
 //! collected and collapsed until the filesystem has been quiet for
-//! [`DEBOUNCE`] (200 ms), then one batch is emitted. Batches are pre-filtered
-//! so clients never see noise: git object-store churn is dropped, only the
-//! `.git` metadata entries that can change HEAD/status pass through, and
-//! M12 adds real gitignore matching — a `Gitignore` matcher is built per
-//! repo from the root `.gitignore`, nested `.gitignore` files (up to depth
-//! 3), `.git/info/exclude`, and the global `core.excludesFile`, rebuilt
-//! lazily whenever those sources change (mtime check per window + forced
-//! rebuild when a `.gitignore` event itself arrives).
+//! [`DEBOUNCE`] (200 ms), then one batch is emitted. A burst that never
+//! goes quiet force-flushes at most [`MAX_WINDOW`] (2 s) after its FIRST
+//! event (the deadline arms at burst start, not at window open, so an
+//! event after a long idle still gets the full debounce). Batches are
+//! pre-filtered so clients never see noise: git object-store churn is
+//! dropped, only the `.git` metadata entries that can change HEAD/status
+//! pass through, and M12 adds real gitignore matching — a `Gitignore`
+//! matcher is built per repo from the root `.gitignore`, nested
+//! `.gitignore` files (up to depth 3), `.git/info/exclude`, and the global
+//! `core.excludesFile`, rebuilt lazily whenever those sources change
+//! (mtime check per window + forced rebuild when a `.gitignore` event
+//! itself arrives).
 //!
 //! # Robustness: restart backoff and the poll fallback
 //!
@@ -39,6 +43,7 @@
 //! test seam ([`WatcherFactory`]): tests can force the recommended backend
 //! to fail and drive the poll fallback for real.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -145,6 +150,20 @@ pub struct RepoChangedEvent {
     pub full: bool,
 }
 
+/// One debounced batch as handed to [`RepoWatcher::start`]'s consumer:
+/// the wire payload plus watcher-side context that never goes on the wire.
+/// `truncated` marks a batch cut short by [`MAX_PENDING_PATHS`] — paths
+/// beyond the cap may exist, so the list is NOT an exhaustive change set
+/// (clients react to any batch with a resync, so it stays correct, but a
+/// cache must not treat the list as complete).
+#[derive(Debug, Clone)]
+pub struct WatcherBatch {
+    /// Exactly what the FE sees on the `repo-changed` event.
+    pub event: RepoChangedEvent,
+    /// The pending path list hit [`MAX_PENDING_PATHS`] and shipped early.
+    pub truncated: bool,
+}
+
 /// Dependency/build directory names for the fallback flood guard:
 /// untracked churn under these (`node_modules` installs, `target` builds,
 /// `dist`/`build`/`.next` outputs) never reaches clients. Not a hard drop —
@@ -185,10 +204,14 @@ pub fn is_git_entry_allowed(name: &str) -> bool {
 /// does not cover, and the tracked-path exemption ([`TrackedIndex`]) that
 /// keeps versioned files under e.g. `build/` reportable.
 pub fn is_ignored_rel(rel: &str) -> bool {
-    let comps: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
-    for (i, comp) in comps.iter().enumerate() {
-        if *comp == ".git" {
-            match comps.get(i + 1) {
+    // Zero-allocation iterator: this runs for every raw FS event, several
+    // times per file during a build flood. (An allowed entry can never be
+    // `.git` itself, so consuming the successor component in the match is
+    // equivalent to re-examining it in the loop.)
+    let mut comps = rel.split('/').filter(|c| !c.is_empty());
+    while let Some(comp) = comps.next() {
+        if comp == ".git" {
+            match comps.next() {
                 // The `.git` entry itself carries no signal.
                 None => return true,
                 Some(next) if !is_git_entry_allowed(next) => return true,
@@ -419,12 +442,16 @@ impl TrackedIndex {
         let index_path = git_dir_of(root).map(|git_dir| git_dir.join("index"));
         let seen = index_path.as_deref().and_then(mtime_of);
         let mut paths = Vec::new();
-        // Best-effort like the ignore sources: a repo that will not open
-        // (bare, locked, mid-clone) contributes no tracked paths, and the
-        // fallback stays fully conservative (drops everything under
-        // IGNORED_DIRS it does not know to be tracked).
-        if let Ok(repo) = git2::Repository::open(root) {
-            if let Ok(index) = repo.index() {
+        // Open the index file directly (`git_dir_of` already resolves the
+        // `gitdir:` file of linked worktrees): no full `Repository::open`
+        // per rebuild, and the entry count pre-sizes the vector. Best-effort
+        // like the ignore sources: an index that will not open (bare,
+        // locked, mid-clone) contributes no tracked paths, and the fallback
+        // stays fully conservative (drops everything under IGNORED_DIRS it
+        // does not know to be tracked).
+        if let Some(index_path) = index_path.as_deref() {
+            if let Ok(index) = git2::Index::open(index_path) {
+                paths = Vec::with_capacity(index.len());
                 for entry in index.iter() {
                     paths.push(String::from_utf8_lossy(&entry.path).into_owned());
                 }
@@ -466,6 +493,23 @@ pub fn strip_verbatim(p: &Path) -> PathBuf {
     }
 }
 
+/// Canonicalize `path` with verbatim prefix stripped; if the leaf itself no
+/// longer exists (a delete event), canonicalize its parent and reattach the
+/// file name so symlinked prefixes still resolve.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim(path);
+    let canon = stripped.canonicalize().unwrap_or_else(|_| {
+        match (stripped.parent(), stripped.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
+                .canonicalize()
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| stripped.clone()),
+            _ => stripped.clone(),
+        }
+    });
+    strip_verbatim(&canon)
+}
+
 /// Repo-relative, forward-slash rendering of an absolute event path.
 /// Paths outside `root` (or with unmatchable prefixes) are returned as-is.
 ///
@@ -475,24 +519,70 @@ pub fn strip_verbatim(p: &Path) -> PathBuf {
 /// `canonicalize()` adds a `\\?\` prefix. Canonicalizing both sides first
 /// keeps `strip_prefix` working, so downstream path matching (staging,
 /// status refresh) sees `"src/main.py"`, never an absolute path.
+///
+/// This is the canonicalize-both-sides reference implementation; the event
+/// loop uses [`Relativizer`], which precomputes the root forms once and
+/// reaches the same result without per-event syscalls.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn relativize(root: &Path, path: &Path) -> String {
-    let root = strip_verbatim(root);
-    let path = strip_verbatim(path);
-    let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-    // An event may reference a path that was already deleted; its parent
-    // usually still exists, so canonicalize that and re-attach the name.
-    let canon_path =
-        path.canonicalize()
-            .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
-                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
-                    .canonicalize()
-                    .map(|p| p.join(name))
-                    .unwrap_or_else(|_| path.clone()),
-                _ => path.clone(),
-            });
-    let canon_root = strip_verbatim(&canon_root);
-    let canon_path = strip_verbatim(&canon_path);
+    let canon_root = canonicalize_best_effort(root);
+    let canon_path = canonicalize_best_effort(path);
     let rel = canon_path.strip_prefix(&canon_root).unwrap_or(&canon_path);
+    render_rel(rel)
+}
+
+/// Precomputed root spellings for the event hot path. `relativize`
+/// canonicalizes BOTH sides on every call — tens of thousands of `realpath`
+/// syscalls per build flood, on a root that never changes. Here the root is
+/// resolved once at watcher startup; an event path is relativized with zero
+/// syscalls when it already sits under one of the two precomputed spellings
+/// (inotify/fanotify report paths under the configured root, FSEvents under
+/// its canonical form), and only falls back to canonicalizing the event
+/// path when neither matches.
+struct Relativizer {
+    /// The watcher root as configured (verbatim prefix stripped).
+    raw_root: PathBuf,
+    /// `raw_root.canonicalize()` at startup (macOS `/var` →
+    /// `/private/var`; verbatim prefix stripped again on Windows).
+    canon_root: PathBuf,
+}
+
+impl Relativizer {
+    fn new(root: &Path) -> Relativizer {
+        let raw_root = strip_verbatim(root);
+        let canon_root =
+            strip_verbatim(&raw_root.canonicalize().unwrap_or_else(|_| raw_root.clone()));
+        Relativizer {
+            raw_root,
+            canon_root,
+        }
+    }
+
+    fn relativize(&self, path: &Path) -> String {
+        let stripped = strip_verbatim(path);
+        // Fast paths: component-wise prefix matches on the raw event path,
+        // no syscalls. (`strip_prefix` compares whole components, so a
+        // sibling like `repo-2` never falsely matches a `repo` root.)
+        if let Ok(rel) = stripped.strip_prefix(&self.canon_root) {
+            return render_rel(rel);
+        }
+        if let Ok(rel) = stripped.strip_prefix(&self.raw_root) {
+            return render_rel(rel);
+        }
+        // Slow path (rare): canonicalize the event — its parent usually
+        // still exists even when the path itself was deleted — and match
+        // against the root spellings again.
+        let canon_path = canonicalize_best_effort(&stripped);
+        let rel = canon_path
+            .strip_prefix(&self.canon_root)
+            .or_else(|_| canon_path.strip_prefix(&self.raw_root))
+            .unwrap_or(&canon_path);
+        render_rel(rel)
+    }
+}
+
+/// Forward-slash rendering of a path relative to the repo root.
+fn render_rel(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
@@ -529,13 +619,14 @@ pub struct RepoWatcher {
 impl RepoWatcher {
     /// Watch `root` recursively and call `on_batch` for every debounced,
     /// filtered batch; call `on_state` once per watcher health transition
-    /// (`repo-watch-state`, change-only). `generation` is bumped (by one) on
-    /// every emitted batch so stream consumers can detect staleness.
+    /// (`repo-watch-state`, change-only). `generation` is bumped (by one)
+    /// BEFORE `on_batch` runs, so stream consumers and cache bookkeeping
+    /// can detect staleness against the batch's own generation.
     pub fn start(
         repo_id: RepoId,
         root: PathBuf,
         generation: Arc<AtomicU64>,
-        on_batch: impl Fn(RepoChangedEvent) + Send + 'static,
+        on_batch: impl Fn(WatcherBatch) + Send + 'static,
         on_state: impl Fn(RepoWatchStateEvent) + Send + 'static,
     ) -> RepoWatcher {
         RepoWatcher::spawn(
@@ -558,7 +649,7 @@ impl RepoWatcher {
         repo_id: RepoId,
         root: PathBuf,
         generation: Arc<AtomicU64>,
-        on_batch: Box<dyn Fn(RepoChangedEvent) + Send>,
+        on_batch: Box<dyn Fn(WatcherBatch) + Send>,
         on_state: Box<dyn Fn(RepoWatchStateEvent) + Send>,
         factory: Box<WatcherFactory>,
         upgrade_after: Duration,
@@ -578,7 +669,7 @@ impl RepoWatcher {
         repo_id: RepoId,
         root: PathBuf,
         generation: Arc<AtomicU64>,
-        on_batch: Box<dyn Fn(RepoChangedEvent) + Send>,
+        on_batch: Box<dyn Fn(WatcherBatch) + Send>,
         on_state: Box<dyn Fn(RepoWatchStateEvent) + Send>,
         factory: Box<WatcherFactory>,
         upgrade_after: Duration,
@@ -643,7 +734,7 @@ struct BatchCtx {
     repo_id: RepoId,
     root: PathBuf,
     generation: Arc<AtomicU64>,
-    on_batch: Box<dyn Fn(RepoChangedEvent) + Send>,
+    on_batch: Box<dyn Fn(WatcherBatch) + Send>,
     /// Watcher health transitions (`repo-watch-state`, change-only).
     on_state: Box<dyn Fn(RepoWatchStateEvent) + Send>,
     /// Watcher construction seam (production: [`real_factory`]).
@@ -763,7 +854,7 @@ fn restart(
         tries = RETRY_BACKOFF.len(),
         "watcher: recommended backend dead after exhausted restarts; falling back to polling"
     );
-    emit(ctx, Vec::new(), false, true);
+    emit(ctx, HashSet::new(), false, true, false);
     None
 }
 
@@ -785,17 +876,161 @@ fn enter_poll_mode(ctx: &BatchCtx, tx: &Sender<Feed>) -> Option<Box<dyn Watcher 
     watcher
 }
 
-/// Sort, dedupe, bump the generation, and deliver one batch.
-fn emit(ctx: &BatchCtx, mut paths: Vec<String>, head_moved: bool, full: bool) {
+/// Sort the batch's paths, bump the generation, and deliver it. The pending
+/// set arrives deduplicated (a [`HashSet`]); sorting here keeps the
+/// contracted `paths` order stable for clients.
+fn emit(ctx: &BatchCtx, paths: HashSet<String>, head_moved: bool, full: bool, truncated: bool) {
+    let mut paths: Vec<String> = paths.into_iter().collect();
     paths.sort();
-    paths.dedup();
+    // The bump lands BEFORE on_batch: consumers reading the generation
+    // inside the callback must see the batch's own generation.
     ctx.generation.fetch_add(1, Ordering::Relaxed);
-    (ctx.on_batch)(RepoChangedEvent {
-        repo_id: ctx.repo_id.clone(),
-        paths,
-        head_moved,
-        full,
+    (ctx.on_batch)(WatcherBatch {
+        event: RepoChangedEvent {
+            repo_id: ctx.repo_id.clone(),
+            paths,
+            head_moved,
+            full,
+        },
+        truncated,
     });
+}
+
+/// Why a window stopped collecting and ships its batch early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushReason {
+    /// The pending set hit [`MAX_PENDING_PATHS`]: the batch is truncated
+    /// (paths beyond the cap may exist).
+    PathCap,
+    /// The force-flush deadline armed at burst start expired.
+    Deadline,
+}
+
+/// One debounce window's accumulation state and timing decisions, extracted
+/// from the OS-watcher thread loop so the batching rules stay unit-testable
+/// without a real backend.
+///
+/// The force-flush deadline arms when the FIRST change enters the window —
+/// never at window open. Computing it at open used to leave the deadline
+/// already expired after any ≥ [`MAX_WINDOW`] idle gap (`recv` blocks
+/// indefinitely on a quiet tree), so the first event after an idle flushed
+/// with zero debounce.
+struct BatchWindow {
+    /// Distinct repo-relative paths seen in this window. Deduplicated: an
+    /// editor save fires several raw events per file, and undeduplicated
+    /// repeated writes to a few hot files would prematurely hit the path
+    /// cap and truncate the batch.
+    pending: HashSet<String>,
+    head_moved: bool,
+    /// The watcher errored: the window ships as a full resync.
+    errored: bool,
+    /// The batch was cut short by the path cap.
+    truncated: bool,
+    /// Force-flush deadline, armed at the first change (or error).
+    deadline: Option<Instant>,
+}
+
+impl BatchWindow {
+    fn new() -> BatchWindow {
+        BatchWindow {
+            pending: HashSet::new(),
+            head_moved: false,
+            errored: false,
+            truncated: false,
+            deadline: None,
+        }
+    }
+
+    /// True while nothing waits in the window: the loop may then block
+    /// indefinitely (`recv`) instead of polling on the [`DEBOUNCE`] quiet
+    /// period.
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty() && !self.errored
+    }
+
+    /// Fold one flowing path into the window and arm the force-flush
+    /// deadline at the burst start (`now` is injected so tests can simulate
+    /// arbitrary timelines).
+    fn add(&mut self, rel: String, head_move: bool, now: Instant) {
+        self.pending.insert(rel);
+        if head_move {
+            self.head_moved = true;
+        }
+        self.deadline.get_or_insert_with(|| now + MAX_WINDOW);
+    }
+
+    /// The watcher errored: ship a full resync after the same force-flush
+    /// window.
+    fn mark_errored(&mut self, now: Instant) {
+        self.errored = true;
+        self.deadline.get_or_insert_with(|| now + MAX_WINDOW);
+    }
+
+    /// Whether the window must ship NOW regardless of further traffic.
+    fn flush_due(&self, now: Instant) -> Option<FlushReason> {
+        if self.pending.len() >= MAX_PENDING_PATHS {
+            Some(FlushReason::PathCap)
+        } else if self.deadline.is_some_and(|d| now >= d) {
+            Some(FlushReason::Deadline)
+        } else {
+            None
+        }
+    }
+
+    /// Record why the window is shipping early (the path cap truncates the
+    /// batch; the deadline does not).
+    fn note_flush_reason(&mut self, reason: FlushReason) {
+        if reason == FlushReason::PathCap {
+            self.truncated = true;
+        }
+    }
+
+    /// Drain the window into its batch parts.
+    fn take(&mut self) -> (HashSet<String>, bool, bool, bool) {
+        (
+            std::mem::take(&mut self.pending),
+            std::mem::take(&mut self.head_moved),
+            std::mem::take(&mut self.errored),
+            std::mem::take(&mut self.truncated),
+        )
+    }
+}
+
+/// Once-per-batch rebuild latch: the first `.git/index` / `.gitignore`
+/// event in a window rebuilds its cache (a rebuild rescans every source, so
+/// it also covers any other source the same burst touched); later events in
+/// the SAME window do not rebuild again, but record `missed = true` so the
+/// next window forces a rebuild even when coarse filesystem mtime ticks make
+/// two writes in the same tick look unchanged.
+struct RebuildLatch {
+    done: bool,
+    missed: bool,
+}
+
+impl RebuildLatch {
+    fn new() -> RebuildLatch {
+        RebuildLatch {
+            done: false,
+            missed: false,
+        }
+    }
+
+    /// True once per window; subsequent calls in the same window return
+    /// `false` and mark the latch dirty for the next window.
+    fn needs_rebuild(&mut self) -> bool {
+        if self.done {
+            self.missed = true;
+            return false;
+        }
+        self.done = true;
+        true
+    }
+
+    /// Returns and clears whether a follow-up rebuild event was suppressed
+    /// in this window.
+    fn take_missed(&mut self) -> bool {
+        std::mem::take(&mut self.missed)
+    }
 }
 
 /// Debounce-thread main loop.
@@ -806,6 +1041,9 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
     // P2: the git index's tracked paths, for the IGNORED_DIRS fallback —
     // a tracked file under build/ must still produce events.
     let mut tracked = TrackedIndex::build(&ctx.root);
+    // Root spellings resolved once: relativizing an event costs zero
+    // syscalls unless it matches neither known form.
+    let relativizer = Relativizer::new(&ctx.root);
 
     let mut attempts = 0usize;
     let mut mode = WatchMode::Recommended;
@@ -834,6 +1072,11 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
         }
     }
 
+    // Carry suppressed same-window rebuild requests into the next window so
+    // coarse filesystem mtime ticks cannot hide a second write.
+    let mut ignore_rebuild_missed = false;
+    let mut index_rebuild_missed = false;
+
     'events: loop {
         // Poll fallback: periodically attempt to upgrade back to the
         // recommended backend (a quiet tree only wakes the loop via the
@@ -857,18 +1100,24 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
         }
 
         // Re-check the ignore sources and the git index once per debounce
-        // window.
-        ignores.refresh_if_changed();
-        tracked.refresh_if_changed(&ctx.root);
+        // window; force a rebuild if the previous window suppressed a repeat
+        // rebuild event within the same mtime tick.
+        if std::mem::take(&mut ignore_rebuild_missed) {
+            ignores.force_rebuild();
+        } else {
+            ignores.refresh_if_changed();
+        }
+        if std::mem::take(&mut index_rebuild_missed) {
+            tracked = TrackedIndex::build(&ctx.root);
+        } else {
+            tracked.refresh_if_changed(&ctx.root);
+        }
 
-        let mut pending: Vec<String> = Vec::new();
-        let mut head_moved = false;
-        let mut errored = false;
-        // Force-flush bounds: the quiet-window debounce alone lets a burst
-        // that never stays quiet (a build writing every <DEBOUNCE) defer
-        // its batch forever while `pending` grows. Ship the batch after
-        // MAX_WINDOW regardless, or earlier when the path list is full.
-        let window_deadline = Instant::now() + MAX_WINDOW;
+        let mut window = BatchWindow::new();
+        // Force-rebuild latches: at most one `.gitignore` / one index
+        // rebuild per window, however many such events the burst contains.
+        let mut ignore_rebuild = RebuildLatch::new();
+        let mut index_rebuild = RebuildLatch::new();
 
         // Collect one debounce window: the first feed blocks, then we keep
         // folding events until DEBOUNCE passes with no traffic (or a
@@ -876,7 +1125,7 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
         // waits at most POLL_IDLE_SLICE instead: a quiet tree would
         // otherwise block forever, starving the upgrade probe above.
         loop {
-            let feed = if pending.is_empty() && !errored {
+            let feed = if window.is_idle() {
                 if mode == WatchMode::Poll {
                     match rx.recv_timeout(POLL_IDLE_SLICE) {
                         Ok(feed) => feed,
@@ -898,55 +1147,69 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
             };
             match feed {
                 Feed::Shutdown => {
-                    if !pending.is_empty() || errored {
-                        emit(&ctx, std::mem::take(&mut pending), head_moved, errored);
+                    if !window.is_idle() {
+                        let (pending, head_moved, errored, truncated) = window.take();
+                        emit(&ctx, pending, head_moved, errored, truncated);
                     }
                     return;
                 }
                 Feed::Error(err) => {
                     tracing::warn!(root = %ctx.root.display(), error = %err, "watcher error");
-                    errored = true;
+                    window.mark_errored(Instant::now());
                 }
                 Feed::Event(event) => {
                     for path in &event.paths {
-                        let rel = relativize(&ctx.root, path);
+                        let rel = relativizer.relativize(path);
                         if is_ignored_rel(&rel) {
                             continue;
                         }
-                        if is_ignore_source_rel(&rel) {
+                        if is_ignore_source_rel(&rel) && ignore_rebuild.needs_rebuild() {
                             // A (new?) ignore source changed: rebuild before
-                            // filtering the rest of the window with it.
+                            // filtering the rest of the window with it (the
+                            // rebuild rescans every source, so it covers the
+                            // whole burst).
                             ignores.force_rebuild();
                         }
-                        if rel == ".git/index" {
+                        if rel == ".git/index" && index_rebuild.needs_rebuild() {
                             // Staging changed the tracked set: rebuild
                             // before filtering the rest of the window
                             // (mtime granularity is too coarse to catch
                             // fast successive index writes).
                             tracked = TrackedIndex::build(&ctx.root);
                         }
-                        let is_dir = std::fs::metadata(strip_verbatim(path))
-                            .map(|m| m.is_dir())
-                            .unwrap_or(false);
-                        if ignores.drops(&rel, is_dir, tracked.contains(&rel)) {
+                        // Tracked paths flow regardless (`drops`
+                        // short-circuits without consulting `is_dir`), so
+                        // only untracked paths pay the stat.
+                        let is_tracked = tracked.contains(&rel);
+                        let is_dir = if is_tracked {
+                            false
+                        } else {
+                            std::fs::metadata(strip_verbatim(path))
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false)
+                        };
+                        if ignores.drops(&rel, is_dir, is_tracked) {
                             continue;
                         }
-                        if is_head_move_rel(&rel) {
-                            head_moved = true;
-                        }
-                        pending.push(rel);
-                    }
-                    if pending.len() >= MAX_PENDING_PATHS || Instant::now() >= window_deadline {
-                        break;
+                        let head_move = is_head_move_rel(&rel);
+                        window.add(rel, head_move, Instant::now());
                     }
                 }
             }
+            if let Some(reason) = window.flush_due(Instant::now()) {
+                window.note_flush_reason(reason);
+                break;
+            }
         }
 
-        if pending.is_empty() && !errored {
+        ignore_rebuild_missed |= ignore_rebuild.take_missed();
+        index_rebuild_missed |= index_rebuild.take_missed();
+
+        if window.is_idle() {
             continue; // only ignorable events happened in this window
         }
-        emit(&ctx, std::mem::take(&mut pending), head_moved, errored);
+        let (pending, head_moved, errored, truncated) = window.take();
+        emit(&ctx, pending, head_moved, errored, truncated);
 
         if errored {
             // Clients were told to resync (full = true); drop the broken
@@ -1161,9 +1424,12 @@ mod tests {
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match batch_rx.recv_timeout(remaining) {
                 Ok(batch) => {
-                    if batch.paths.iter().any(|p| p == "src/new.py") {
-                        assert!(!batch.full, "plain file write must not be a full resync");
-                        assert!(!batch.head_moved);
+                    if batch.event.paths.iter().any(|p| p == "src/new.py") {
+                        assert!(
+                            !batch.event.full,
+                            "plain file write must not be a full resync"
+                        );
+                        assert!(!batch.event.head_moved);
                         found = true;
                         break;
                     }
@@ -1556,7 +1822,7 @@ mod tests {
         while Instant::now() < deadline {
             match batch_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(batch) => {
-                    if batch.paths.iter().any(|p| p == "poll-watched.txt") {
+                    if batch.event.paths.iter().any(|p| p == "poll-watched.txt") {
                         found = true;
                         break;
                     }
@@ -1617,7 +1883,12 @@ mod tests {
                 .min(Duration::from_millis(700));
             match batch_rx.recv_timeout(wait) {
                 Ok(batch) => {
-                    if batch.paths.iter().any(|p| names.iter().any(|n| n == p)) {
+                    if batch
+                        .event
+                        .paths
+                        .iter()
+                        .any(|p| names.iter().any(|n| n == p))
+                    {
                         found = true;
                         break;
                     }
@@ -1628,5 +1899,403 @@ mod tests {
         }
         assert!(found, "watching must continue after the upgrade");
         drop(watcher);
+    }
+
+    // ===== perf: R2 =====
+    //
+    // The debounce/batching decision lives in [`BatchWindow`] (extracted
+    // from the OS-watcher thread loop), so these drive the window directly
+    // with injected clocks — no real backend, plain `cargo test`.
+
+    /// An event arriving more than 2 s after an idle must still wait the
+    /// 200 ms debounce: the force-flush deadline may not be armed while the
+    /// loop blocks in `recv` (it arms at the FIRST event), and the first
+    /// event must flip the window out of idle so the loop polls the
+    /// [`DEBOUNCE`] quiet period instead of flushing immediately.
+    #[test]
+    fn event_after_long_idle_still_debounces() {
+        let mut window = BatchWindow::new();
+        let t0 = Instant::now();
+        // Idle: nothing armed — the pre-fix code computed the deadline here
+        // (at window open), so it was already expired when the event below
+        // arrived and the batch flushed with 0 ms debounce.
+        assert!(window.is_idle(), "fresh window blocks in recv");
+        assert_eq!(
+            window.flush_due(t0 + Duration::from_secs(10)),
+            None,
+            "an idle window must never force-flush"
+        );
+
+        // First event after > 2 s of idle.
+        let arrival = t0 + Duration::from_millis(2500);
+        window.add("a.txt".to_owned(), false, arrival);
+        assert!(
+            !window.is_idle(),
+            "pending traffic polls the DEBOUNCE quiet period"
+        );
+        assert_eq!(
+            window.flush_due(arrival),
+            None,
+            "the first event must not flush immediately (0 ms debounce)"
+        );
+        assert_eq!(
+            window.flush_due(arrival + DEBOUNCE),
+            None,
+            "the quiet-period expiry alone does not force-flush"
+        );
+        assert_eq!(
+            window.flush_due(arrival + MAX_WINDOW),
+            Some(FlushReason::Deadline),
+            "force-flush arms at MAX_WINDOW from burst START"
+        );
+    }
+
+    /// Rapid multi-event saves (write temp + rename + metadata per file)
+    /// coalesce into ONE batch: events dedupe per path, nothing flushes
+    /// under continuous sub-2s traffic, and the drained batch carries the
+    /// distinct paths sorted.
+    #[test]
+    fn rapid_multi_event_save_coalesces_into_one_batch() {
+        let mut window = BatchWindow::new();
+        let t0 = Instant::now();
+        let save = [
+            ("a.txt", Duration::from_millis(0)),
+            ("a.txt", Duration::from_millis(30)),
+            ("a.txt", Duration::from_millis(60)),
+            ("b.txt", Duration::from_millis(90)),
+            ("b.txt", Duration::from_millis(120)),
+        ];
+        for (path, offset) in save {
+            let at = t0 + offset;
+            window.add(path.to_owned(), false, at);
+            assert_eq!(window.flush_due(at), None, "traffic keeps the window open");
+        }
+        assert_eq!(window.pending.len(), 2, "raw events dedupe per path");
+
+        // DEBOUNCE of quiet ends the window: exactly one batch, sorted.
+        let (pending, head_moved, errored, truncated) = window.take();
+        let mut paths: Vec<String> = pending.into_iter().collect();
+        paths.sort();
+        assert_eq!(paths, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
+        assert!(!head_moved);
+        assert!(!errored);
+        assert!(!truncated);
+        assert!(window.is_idle(), "the drained window is idle again");
+    }
+
+    /// A continuous burst (a build writing every < DEBOUNCE) still
+    /// force-flushes at MAX_WINDOW from the burst start.
+    #[test]
+    fn continuous_burst_force_flushes_two_seconds_after_burst_start() {
+        let mut window = BatchWindow::new();
+        let t0 = Instant::now();
+        for i in 0..100 {
+            let at = t0 + Duration::from_millis(20 * i as u64);
+            window.add(format!("f{i}.o"), false, at);
+            assert_eq!(
+                window.flush_due(at),
+                None,
+                "sub-MAX_WINDOW traffic must not flush early"
+            );
+        }
+        assert_eq!(window.flush_due(t0 + Duration::from_millis(1900)), None);
+        assert_eq!(
+            window.flush_due(t0 + MAX_WINDOW),
+            Some(FlushReason::Deadline),
+            "the burst ships at 2 s from its start, not from the last event"
+        );
+    }
+
+    /// Deduplicated pending: repeated writes to the same few files never
+    /// hit [`MAX_PENDING_PATHS`] (the undeduplicated Vec used to truncate
+    /// exactly this way), while genuinely distinct paths still cap out and
+    /// mark the batch truncated.
+    #[test]
+    fn path_cap_counts_distinct_paths_only() {
+        let t0 = Instant::now();
+        let mut window = BatchWindow::new();
+        for _ in 0..(MAX_PENDING_PATHS * 2) {
+            window.add("hot.file".to_owned(), false, t0);
+        }
+        assert_eq!(window.pending.len(), 1);
+        assert_eq!(
+            window.flush_due(t0),
+            None,
+            "repeated writes to one file must not truncate the batch"
+        );
+
+        let mut window = BatchWindow::new();
+        for i in 0..MAX_PENDING_PATHS {
+            window.add(format!("p{i}"), false, t0);
+        }
+        assert_eq!(
+            window.flush_due(t0),
+            Some(FlushReason::PathCap),
+            "distinct paths cap out and ship early"
+        );
+        window.note_flush_reason(FlushReason::PathCap);
+        assert!(window.truncated, "the cap marks the batch truncated");
+        let (_, _, _, truncated) = window.take();
+        assert!(truncated);
+    }
+
+    /// A watcher error alone arms the force-flush window: the full-resync
+    /// batch ships even if no further event ever arrives (the DEBOUNCE
+    /// recv timeout breaks the wait, the deadline bounds it).
+    #[test]
+    fn watcher_error_alone_arms_the_force_flush_window() {
+        let mut window = BatchWindow::new();
+        let t0 = Instant::now();
+        window.mark_errored(t0);
+        assert!(!window.is_idle(), "an errored window ships a full resync");
+        assert_eq!(window.flush_due(t0), None);
+        assert_eq!(
+            window.flush_due(t0 + MAX_WINDOW),
+            Some(FlushReason::Deadline)
+        );
+    }
+
+    /// Delivery contract: `emit` sorts the (set-derived) paths, bumps the
+    /// generation before invoking the consumer, and carries the truncation
+    /// flag on the batch without touching the wire payload.
+    #[test]
+    fn emit_sorts_paths_and_carries_truncation() {
+        let (tx, rx) = mpsc::channel();
+        let ctx = BatchCtx {
+            repo_id: RepoId("emit-test".to_owned()),
+            root: PathBuf::from("."),
+            generation: Arc::new(AtomicU64::new(0)),
+            on_batch: Box::new(move |batch| {
+                let _ = tx.send(batch);
+            }),
+            on_state: Box::new(|_| {}),
+            factory: Box::new(|_, _, _| None),
+            upgrade_after: Duration::from_secs(60),
+            mode_slot: Arc::new(Mutex::new(WatchMode::Recommended)),
+        };
+        let paths: HashSet<String> = ["b.txt", "a.txt", "c.txt"]
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect();
+        emit(&ctx, paths, false, false, true);
+        let batch = rx.recv_timeout(Duration::from_secs(1)).expect("batch");
+        assert_eq!(batch.event.paths, vec!["a.txt", "b.txt", "c.txt"]);
+        assert!(!batch.event.full);
+        assert!(!batch.event.head_moved);
+        assert!(batch.truncated, "the watcher-side flag rides along");
+        assert_eq!(
+            ctx.generation.load(Ordering::Relaxed),
+            1,
+            "generation bumps before the consumer runs"
+        );
+    }
+
+    // ===== perf: R3 =====
+
+    /// The hot-path [`Relativizer`] must agree with the canonicalizing
+    /// reference ([`relativize`]) on the paths that matter: an existing
+    /// file (raw-root fast path), a deleted file (slow path with the
+    /// parent-canonicalize fallback), and a path outside the root.
+    #[test]
+    fn relativizer_matches_relativize_reference() {
+        let base = std::env::temp_dir().join(format!("mygitui-relativizer-{}", std::process::id()));
+        let root = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("src")).expect("create temp tree");
+        std::fs::write(root.join("src/main.py"), b"x").expect("write file");
+
+        let rz = Relativizer::new(&root);
+        let existing = root.join("src/main.py");
+        assert_eq!(rz.relativize(&existing), "src/main.py");
+        assert_eq!(rz.relativize(&existing), relativize(&root, &existing));
+
+        // Deleted event: no stat possible, still relativizes.
+        let deleted = root.join("src/gone.py");
+        assert_eq!(rz.relativize(&deleted), "src/gone.py");
+        assert_eq!(rz.relativize(&deleted), relativize(&root, &deleted));
+
+        // Outside the root: returned as-is, matching the reference.
+        let outside = base.join("elsewhere.txt");
+        std::fs::write(&outside, b"x").expect("write outside");
+        assert_eq!(rz.relativize(&outside), relativize(&root, &outside));
+        assert!(
+            rz.relativize(&outside).starts_with('/'),
+            "absolute fallback"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Symlinked repo roots (macOS `/var` → `/private/var`): events
+    /// reported under EITHER spelling relativize with zero syscalls via the
+    /// precomputed `canon_root` + `raw_root` pair.
+    #[cfg(unix)]
+    #[test]
+    fn relativizer_covers_canonical_and_raw_root_spellings() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mygitui-relativizer-sym-{}", std::process::id()));
+        let real = base.join("real");
+        let alias = base.join("alias");
+        let other_alias = base.join("other-alias");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(real.join("src")).expect("create temp tree");
+        symlink(&real, &alias).expect("symlink alias");
+        symlink(&real, &other_alias).expect("symlink other_alias");
+
+        // The watcher root is the alias; the canonical spelling is `real`.
+        let rz = Relativizer::new(&alias);
+        assert_eq!(
+            rz.relativize(&alias.join("src/a.py")),
+            "src/a.py",
+            "raw spelling"
+        );
+        assert_eq!(
+            rz.relativize(&real.join("src/b.py")),
+            "src/b.py",
+            "canonical spelling (FSEvents)"
+        );
+        assert_eq!(
+            rz.relativize(&real.join("src/gone.py")),
+            relativize(&alias, &real.join("src/gone.py")),
+            "agrees with the reference on the symlinked root"
+        );
+        // Deleted path under an unrelated symlink spelling misses both fast
+        // paths and exercises the parent-canonicalize fallback.
+        let deleted_via_other = other_alias.join("src/gone.py");
+        assert_eq!(rz.relativize(&deleted_via_other), "src/gone.py");
+        assert_eq!(
+            rz.relativize(&deleted_via_other),
+            relativize(&alias, &deleted_via_other),
+            "slow parent-canonicalize path matches canonicalize-both-sides reference"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The `.gitignore` / `.git/index` rebuild latch fires exactly once per
+    /// window, however many such events the burst carries; a fresh window
+    /// latches again.
+    #[test]
+    fn rebuild_latch_fires_once_per_window() {
+        let mut latch = RebuildLatch::new();
+        assert!(latch.needs_rebuild(), "first event rebuilds");
+        assert!(
+            !latch.needs_rebuild(),
+            "second event in the same window does not"
+        );
+        assert!(!latch.needs_rebuild(), "nor a third");
+        let mut fresh = RebuildLatch::new();
+        assert!(fresh.needs_rebuild(), "a new window latches again");
+    }
+
+    /// Follow-up rebuild requests suppressed within the same window set
+    /// `missed` so the next window forces a rebuild even when coarse FS mtime
+    /// ticks hide a second write.
+    #[test]
+    fn rebuild_latch_records_missed_events_for_next_window() {
+        let mut latch = RebuildLatch::new();
+        assert!(!latch.take_missed(), "fresh latch has no missed rebuilds");
+        assert!(latch.needs_rebuild(), "first request runs immediately");
+        assert!(
+            !latch.take_missed(),
+            "single request in a window was not suppressed"
+        );
+        assert!(!latch.needs_rebuild(), "second request is suppressed");
+        assert!(
+            latch.take_missed(),
+            "suppression is reported for next window"
+        );
+        assert!(!latch.take_missed(), "take_missed clears the flag");
+        assert!(!latch.needs_rebuild(), "later suppression re-arms the flag");
+        assert!(latch.take_missed());
+    }
+
+    /// Continuous `Feed::Error` traffic arriving faster than [`DEBOUNCE`] must
+    /// still hit [`MAX_WINDOW`], flush a `full = true` batch, and run watcher
+    /// recovery instead of starving recovery indefinitely.
+    #[test]
+    fn continuous_watcher_errors_force_flush_at_max_window_and_recover() {
+        use std::sync::atomic::AtomicUsize;
+
+        let repo = TempRepo::new("error-flood");
+        let (tx, rx) = mpsc::channel::<Feed>();
+        let (batch_tx, batch_rx) = mpsc::channel::<WatcherBatch>();
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls_clone = Arc::clone(&factory_calls);
+        let ctx = BatchCtx {
+            repo_id: RepoId("err-flood".to_owned()),
+            root: repo.0.clone(),
+            generation: Arc::new(AtomicU64::new(0)),
+            on_batch: Box::new(move |batch| {
+                let _ = batch_tx.send(batch);
+            }),
+            on_state: Box::new(|_| {}),
+            factory: Box::new(move |_root, _tx, mode| {
+                if mode != WatchMode::Recommended {
+                    return None;
+                }
+                factory_calls_clone.fetch_add(1, Ordering::SeqCst);
+                PollWatcher::new(
+                    |_| {},
+                    notify::Config::default().with_poll_interval(Duration::from_secs(600)),
+                )
+                .ok()
+                .map(|w| Box::new(w) as Box<dyn Watcher + Send>)
+            }),
+            upgrade_after: Duration::from_secs(60),
+            mode_slot: Arc::new(Mutex::new(WatchMode::Recommended)),
+        };
+
+        let loop_tx = tx.clone();
+        let handle = thread::spawn(move || run(rx, loop_tx, ctx));
+
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let stop_flood_worker = Arc::clone(&stop_flood);
+        let flood_tx = tx.clone();
+        let flooder = thread::spawn(move || {
+            while !stop_flood_worker.load(Ordering::Relaxed) {
+                if flood_tx
+                    .send(Feed::Error(notify::Error::generic("simulated error")))
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let batch = batch_rx
+            .recv_timeout(MAX_WINDOW + Duration::from_secs(2))
+            .expect("continuous errors must force-flush at MAX_WINDOW");
+        assert!(batch.event.full, "error flush emits a full resync");
+
+        stop_flood.store(true, Ordering::Relaxed);
+        let _ = flooder.join();
+
+        // Wait briefly for restart() (first backoff step is 200 ms) to invoke
+        // the factory a second time, confirming recovery ran.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while factory_calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            factory_calls.load(Ordering::SeqCst) >= 2,
+            "watcher recovery must re-invoke factory after error flush"
+        );
+
+        let _ = tx.send(Feed::Shutdown);
+        handle.join().expect("watcher loop exits cleanly");
+    }
+
+    /// Empty path components (double slashes) never fake a `.git` match in
+    /// the zero-allocation filter.
+    #[test]
+    fn ignore_filter_tolerates_empty_components() {
+        assert!(!is_ignored_rel(".git//index"), "empty component is skipped");
+        assert!(!is_ignored_rel("src//main.py"));
+        assert!(is_ignored_rel("a//.git//objects//ab//cd"));
+        assert!(is_ignored_rel("//.git"));
+        assert!(!is_ignored_rel("//src//main.py"));
     }
 }

@@ -498,6 +498,42 @@ describe("startKeybinds (window listener)", () => {
     }
   });
 
+  it("preserves first-entry precedence when two commands share a combo", () => {
+    const onAction = vi.fn();
+    const stop = startKeybinds(onAction);
+    try {
+      // repo.refresh appears after app.palette in DEFAULT_BINDINGS: binding
+      // repo.refresh to ctrl+k must still resolve to app.palette (first entry).
+      setBinding("repo.refresh", "ctrl+k");
+      dispatchKeydown({ key: "k", ctrlKey: true });
+      expect(onAction).toHaveBeenLastCalledWith("app.palette");
+
+      // Rebinding app.palette away frees ctrl+k for repo.refresh immediately.
+      setBinding("app.palette", "ctrl+alt+k");
+      dispatchKeydown({ key: "k", ctrlKey: true });
+      expect(onAction).toHaveBeenLastCalledWith("repo.refresh");
+
+      // Clearing app.palette restores its default ctrl+k and precedence.
+      clearBinding("app.palette");
+      dispatchKeydown({ key: "k", ctrlKey: true });
+      expect(onAction).toHaveBeenLastCalledWith("app.palette");
+
+      // Two non-default overrides sharing a combo keep insertion order.
+      setBinding("custom.first", "ctrl+alt+q");
+      setBinding("custom.second", "ctrl+alt+q");
+      dispatchKeydown({ key: "q", ctrlKey: true, altKey: true });
+      expect(onAction).toHaveBeenLastCalledWith("custom.first");
+
+      // Resetting restores defaults and clears custom lookup entries.
+      resetBindings();
+      onAction.mockClear();
+      dispatchKeydown({ key: "q", ctrlKey: true, altKey: true });
+      expect(onAction).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
   it("isEditableTarget covers inputs, textareas and contenteditable", () => {
     expect(isEditableTarget(document.createElement("input"))).toBe(true);
     expect(isEditableTarget(document.createElement("textarea"))).toBe(true);
@@ -512,8 +548,29 @@ describe("startKeybinds (window listener)", () => {
 });
 
 describe("detectPlatform", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    __resetKeybindsForTests();
+  });
+
   it("classifies the jsdom user agent as pc", () => {
     // jsdom's UA has no Mac token; guard against environment drift anyway.
     expect(["mac", "pc"]).toContain(detectPlatform());
+  });
+
+  it("caches detectedPlatform across calls until test reset", () => {
+    __resetKeybindsForTests();
+    const uaGetter = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X)");
+    expect(detectPlatform()).toBe("mac");
+    expect(detectPlatform()).toBe("mac");
+    expect(formatCombo("ctrl+k")).toBe("⌘K");
+    expect(uaGetter).toHaveBeenCalledTimes(1);
+
+    __resetKeybindsForTests();
+    uaGetter.mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+    expect(detectPlatform()).toBe("pc");
+    expect(uaGetter).toHaveBeenCalledTimes(2);
   });
 });

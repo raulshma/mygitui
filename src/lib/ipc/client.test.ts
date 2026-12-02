@@ -34,6 +34,8 @@ import {
   noteAdd,
   noteRemove,
   commitNotes,
+  onActionOutput,
+  onActionOutputBatch,
   onAuthRequest,
   onCloneProgress,
   onOpProgress,
@@ -1064,11 +1066,17 @@ describe("ipc client M2 mutation wrappers", () => {
     const unAuth = await onAuthRequest(() => {
       auths += 1;
     });
+    const unAction = await onActionOutput(() => {});
+    const unActionBatch = await onActionOutputBatch(() => {});
     expect(typeof unOps).toBe("function");
     expect(typeof unAuth).toBe("function");
+    expect(typeof unAction).toBe("function");
+    expect(typeof unActionBatch).toBe("function");
     expect(() => {
       unOps();
       unAuth();
+      unAction();
+      unActionBatch();
     }).not.toThrow();
     expect(ops).toBe(0);
     expect(auths).toBe(0);

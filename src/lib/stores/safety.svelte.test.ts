@@ -168,4 +168,44 @@ describe("standalone delegates", () => {
 
     safetyStore.drop("repo-1");
   });
+
+  it("load sequence guard drops out-of-order and post-drop completions", async () => {
+    const store = new SafetyStore();
+    let resolveFirst!: (list: ReturnType<typeof cp>[]) => void;
+    let resolveSecond!: (list: ReturnType<typeof cp>[]) => void;
+    mockCheckpoints
+      .mockImplementationOnce(() => new Promise((r) => (resolveFirst = r)))
+      .mockImplementationOnce(() => new Promise((r) => (resolveSecond = r)));
+
+    const first = store.load("repo-1");
+    const second = store.load("repo-1");
+
+    resolveSecond([cp("fresh", 200)]);
+    await second;
+    expect(store.stateFor("repo-1").checkpoints.map((c) => c.id)).toEqual(["fresh"]);
+
+    // Stale first load resolves afterwards: must not overwrite newer data.
+    resolveFirst([cp("stale", 100)]);
+    await first;
+    expect(store.stateFor("repo-1").checkpoints.map((c) => c.id)).toEqual(["fresh"]);
+
+    // A load in flight when drop() runs must not resurrect the dropped entry.
+    let resolveDropped!: (list: ReturnType<typeof cp>[]) => void;
+    mockCheckpoints.mockImplementationOnce(() => new Promise((r) => (resolveDropped = r)));
+    const pending = store.load("repo-1");
+    store.drop("repo-1");
+    resolveDropped([cp("zombie", 300)]);
+    await pending;
+    expect("repo-1" in store.states).toBe(false);
+  });
+
+  it("runRepoEvictors drops safetyStore state for the evicted repo", async () => {
+    const { runRepoEvictors } = await import("$lib/state/repoEvictors");
+    mockCheckpoints.mockResolvedValue([cp("ev", 10)]);
+    await loadUndo("repo-evict");
+    expect("repo-evict" in safetyStore.states).toBe(true);
+
+    runRepoEvictors("repo-evict");
+    expect("repo-evict" in safetyStore.states).toBe(false);
+  });
 });

@@ -6,7 +6,7 @@
    * repositories; clicking one (or dropping a folder / passing CLI paths)
    * opens it as a tab via the tab store.
    */
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { initTheme } from "$lib/theme";
   import { appearance } from "$lib/theme/appearance.svelte";
@@ -32,7 +32,6 @@
   import { issueSubscriptions } from "$lib/issues/subscriptions.svelte";
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { syncGithubSettings } from "$lib/state/githubSync";
-  import OverviewView from "$lib/overview/OverviewView.svelte";
   import OverviewToggle from "$lib/overview/OverviewToggle.svelte";
   import { overviewStore, wipeLegacyAgentKeys } from "$lib/overview/overviewStore.svelte";
   import {
@@ -115,22 +114,35 @@
   function lazyOverlay<T>(load: () => Promise<T>) {
     let promise: Promise<T> | null = null;
     let landed = $state(false);
+    let mod = $state.raw<T | null>(null);
     return {
       chunk: (): Promise<T> => {
         if (!promise) {
-          promise = load();
-          void promise.then(() => {
-            landed = true;
-          });
+          const next = load().then(
+            (resolved) => {
+              mod = resolved;
+              landed = true;
+              return resolved;
+            },
+            (err) => {
+              if (promise === next) promise = null;
+              throw err;
+            },
+          );
+          promise = next;
         }
         return promise;
       },
       get landed(): boolean {
         return landed;
       },
+      get module(): T | null {
+        return mod;
+      },
     };
   }
 
+  const overviewOverlay = lazyOverlay(() => import("$lib/overview/OverviewView.svelte"));
   const switcherOverlay = lazyOverlay(() => import("$lib/components/QuickSwitcher.svelte"));
   const paletteOverlay = lazyOverlay(() => import("$lib/components/CommandPalette.svelte"));
   const contextMenuOverlay = lazyOverlay(
@@ -156,6 +168,7 @@
 
   /** Overlay chunks fetched one per idle slot, launch graph untouched. */
   const overlayWarmers: Array<() => Promise<unknown>> = [
+    overviewOverlay.chunk,
     switcherOverlay.chunk,
     paletteOverlay.chunk,
     contextMenuOverlay.chunk,
@@ -200,6 +213,18 @@
     appearance.init();
   } catch (err) {
     console.error("[mygitui] appearance init failed:", err);
+  }
+
+  // Zero-tab landing (or persisted Overview over open tabs): kick the
+  // Overview chunk during init so it loads before #app-splash dismisses and
+  // never flashes blank. Popouts and restoring sessions skip this; tabs-open
+  // sessions warm Overview on idle via overlayWarmers instead.
+  const needsOverviewAtBoot =
+    popout === null &&
+    !tabStore.restoring &&
+    (tabStore.tabs.length === 0 || overviewStore.enabled);
+  if (needsOverviewAtBoot) {
+    void overviewOverlay.chunk().catch(() => {});
   }
 
   /** Clone-dialog visibility (Overview's "Clone repository…" button). */
@@ -468,21 +493,43 @@
 
   onMount(() => {
     const cleanups: Array<() => void> = [];
+    let destroyed = false;
+    cleanups.push(() => {
+      destroyed = true;
+    });
 
-    // Mark this webview session booted before hiding the splash: any later
-    // reload skips the full-screen overlay (index.html reads this flag).
-    try {
-      sessionStorage.setItem("mygitui.booted", "1");
-    } catch {
-      // Best-effort; the splash still fades out below.
+    // Fade out the index.html splash (#app-splash) once the app shell — plus
+    // any cold-cache appearance CSS or zero-tab Overview chunk — has rendered.
+    // Runs for the main window and popouts alike.
+    const dismissSplash = () => {
+      if (destroyed) return;
+      // Mark this webview session booted before hiding the splash: any later
+      // reload skips the full-screen overlay (index.html reads this flag).
+      try {
+        sessionStorage.setItem("mygitui.booted", "1");
+      } catch {
+        // Best-effort; the splash still fades out below.
+      }
+      const splash = document.getElementById("app-splash");
+      if (splash) {
+        splash.classList.add("app-splash--done");
+        setTimeout(() => splash.remove(), 250);
+      }
+    };
+
+    const bootGates: Promise<unknown>[] = [];
+    if (!appearance.ready) {
+      bootGates.push(appearance.whenReady());
     }
-
-    // Fade out the index.html splash (#app-splash) now that the app shell
-    // has mounted; runs for the main window and popouts alike.
-    const splash = document.getElementById("app-splash");
-    if (splash) {
-      splash.classList.add("app-splash--done");
-      setTimeout(() => splash.remove(), 250);
+    if (needsOverviewAtBoot && !overviewOverlay.landed) {
+      bootGates.push(overviewOverlay.chunk());
+    }
+    if (bootGates.length === 0) {
+      dismissSplash();
+    } else {
+      void Promise.allSettled(bootGates)
+        .then(() => tick())
+        .then(dismissSplash);
     }
 
     void initTheme().catch((err) =>
@@ -657,6 +704,7 @@
 
     cleanups.push(
       onUiEvent("open-appearance", () => {
+        appearance.preloadComposer();
         appearanceOpen = true;
       }),
     );
@@ -849,12 +897,15 @@
     {:else if showOverview}
       <!-- The Overview: the zero-tabs landing, and the header-toggle overlay
            over open tabs (it replaced the old recents home — the remote
-           devices section rides along as the children snippet). -->
+           devices section rides along as the children snippet). Unmounts when
+           hidden so OverviewView tears down warmed sessions and Esc listeners. -->
       <main class="overview-host flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        <OverviewView
-          onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }}
-          onClone={() => (cloneOpen = true)}
-        >
+        {#if overviewOverlay.module}
+          {@const OverviewView = overviewOverlay.module.default}
+          <OverviewView
+            onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }}
+            onClone={() => (cloneOpen = true)}
+          >
           <!-- Remote devices (SSH): list + detail (browser + settings). -->
           <section
             class="devices w-full min-w-0"
@@ -1159,7 +1210,17 @@
               </ul>
             {/if}
           </section>
-        </OverviewView>
+          </OverviewView>
+        {:else}
+          {#await overviewOverlay.chunk() catch}
+            <p
+              class="repo-load-error m-auto text-destructive"
+              role="alert"
+            >
+              The overview could not be loaded. Reopen or restart the app to try again.
+            </p>
+          {/await}
+        {/if}
       </main>
     {/if}
   {/if}

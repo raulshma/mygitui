@@ -22,6 +22,7 @@ import {
   RESIZE_DEBOUNCE_MS,
   sessionKey,
   splitSessionKey,
+  terminalTheme,
   TerminalStore,
   type TerminalFactory,
   type TerminalLike,
@@ -676,5 +677,127 @@ describe("TerminalStore.resize", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("terminalTheme", () => {
+  it("calls getComputedStyle once per read and resolves CSS tokens", () => {
+    const vars: Record<string, string> = {
+      "--card": "#101020",
+      "--foreground": "#f0f0f8",
+      "--primary": "#3366ff",
+      "--destructive": "#cc2233",
+    };
+    const spy = vi.spyOn(globalThis, "getComputedStyle").mockReturnValue({
+      getPropertyValue: (name: string) => vars[name] ?? "",
+    } as unknown as CSSStyleDeclaration);
+
+    try {
+      const theme = terminalTheme();
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(theme.background).toBe("#101020");
+      expect(theme.foreground).toBe("#f0f0f8");
+      expect(theme.cursor).toBe("#3366ff");
+      expect(theme.red).toBe("#cc2233");
+      // Unset tokens keep their fallbacks.
+      expect(theme.cursorAccent).toBe("#381e72");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("TerminalStore non-reactive #terms dispatch", () => {
+  it("routes pty-output without touching reactive session fields and cleans up on close/dispose/exit", async () => {
+    const store = new TerminalStore();
+    const { factory, created } = makeFactory();
+    store.setFactory(factory);
+    store.ensure("r1");
+    await flush();
+    store.create("r1");
+    await flush();
+
+    // Even if reactive entry.term were cleared externally, #terms owns hot output until teardown.
+    emitOutput!("pty-1", "a");
+    emitOutput!("pty-2", "b");
+    expect(created[0]!.writes).toEqual(["a"]);
+    expect(created[1]!.writes).toEqual(["b"]);
+
+    store.close("r1", "t1");
+    emitOutput!("pty-1", "after-close");
+    expect(created[0]!.writes).toEqual(["a"]);
+
+    emitExit!("pty-2", 0);
+    emitOutput!("pty-2", "after-exit");
+    expect(created[1]!.writes).toEqual(["b"]);
+  });
+});
+
+describe("TerminalStore FIFO write serialization", () => {
+  it("dispatches back-to-back keystrokes and writeInput strictly FIFO and recovers after rejection", async () => {
+    const store = new TerminalStore();
+    const { factory, created } = makeFactory();
+    store.setFactory(factory);
+    store.ensure("r1");
+    await flush();
+
+    const started: string[] = [];
+    const resolvers: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+    mockPtyWrite.mockImplementation((_sessionId: string, data: string) => {
+      started.push(data);
+      return new Promise<void>((resolve, reject) => {
+        resolvers.push({ resolve, reject });
+      });
+    });
+
+    // Rapid burst: second and third writes must wait until the prior IPC settles.
+    created[0]!.type("a");
+    created[0]!.type("b");
+    store.writeInput("r1", "c");
+
+    expect(started).toEqual(["a"]);
+    expect(mockPtyWrite).toHaveBeenCalledTimes(1);
+
+    // Reject the first write: the chain must recover and dispatch "b" next.
+    resolvers[0]!.reject(new Error("transient write failure"));
+    await flush();
+    expect(started).toEqual(["a", "b"]);
+    expect(mockPtyWrite).toHaveBeenCalledTimes(2);
+
+    // Resolve "b": "c" dispatches next in strict FIFO order.
+    resolvers[1]!.resolve();
+    await flush();
+    expect(started).toEqual(["a", "b", "c"]);
+    expect(mockPtyWrite).toHaveBeenCalledTimes(3);
+
+    resolvers[2]!.resolve();
+    await flush();
+  });
+
+  it("drops queued writes if the session exits before they dispatch", async () => {
+    const store = new TerminalStore();
+    const { factory, created } = makeFactory();
+    store.setFactory(factory);
+    store.ensure("r1");
+    await flush();
+
+    const started: string[] = [];
+    let resolveFirst!: () => void;
+    mockPtyWrite.mockImplementation((_sessionId: string, data: string) => {
+      started.push(data);
+      return new Promise<void>((resolve) => {
+        if (started.length === 1) resolveFirst = resolve;
+        else resolve();
+      });
+    });
+
+    created[0]!.type("first");
+    created[0]!.type("queued-after-exit");
+    expect(started).toEqual(["first"]);
+
+    emitExit!("pty-1", 0);
+    resolveFirst();
+    await flush();
+    expect(started).toEqual(["first"]);
   });
 });

@@ -50,13 +50,13 @@ fn head_commit_object(repo: &Repository) -> EngineResult<Option<git2::Object<'_>
     }
 }
 
-/// Path of a hook, honoring `core.hooksPath` (husky, pre-commit, repos that
-/// keep hooks in the worktree). Without it, hooks live in the common git dir
-/// (linked worktrees share hooks with their main repo, hence `commondir`).
-/// A relative `core.hooksPath` resolves against the worktree root — git
-/// chdirs there before invoking hooks, so e.g. `hooksPath = hooks` means
-/// `<workdir>/hooks/<kind>`.
-fn hook_file(repo: &Repository, kind: &str) -> std::path::PathBuf {
+/// Directory containing git hooks, honoring `core.hooksPath` (husky,
+/// pre-commit, repos that keep hooks in the worktree). Without it, hooks live
+/// in the common git dir (linked worktrees share hooks with their main repo,
+/// hence `commondir`). A relative `core.hooksPath` resolves against the
+/// worktree root — git chdirs there before invoking hooks, so e.g.
+/// `hooksPath = hooks` means `<workdir>/hooks/<kind>`.
+fn hooks_dir(repo: &Repository) -> std::path::PathBuf {
     let configured = repo
         .config()
         .ok()
@@ -67,14 +67,13 @@ fn hook_file(repo: &Repository, kind: &str) -> std::path::PathBuf {
             None => repo.path().to_path_buf(),
         };
         let root = Path::new(&raw);
-        let root = if root.is_absolute() {
+        return if root.is_absolute() {
             root.to_path_buf()
         } else {
             base.join(root)
         };
-        return root.join(kind);
     }
-    repo.commondir().join("hooks").join(kind)
+    repo.commondir().join("hooks")
 }
 
 /// (present, executable) for one hook path.
@@ -103,9 +102,10 @@ fn hook_state(path: &Path) -> (bool, bool) {
 
 /// Any commit-gating hook present and runnable? (See COMMIT_GATING_HOOKS.)
 fn commit_hooks_active(repo: &Repository) -> bool {
+    let dir = hooks_dir(repo);
     COMMIT_GATING_HOOKS
         .iter()
-        .any(|kind| hook_active(repo, kind))
+        .any(|kind| matches!(hook_state(&dir.join(kind)), (true, true)))
 }
 
 /// The `git commit -s` message: one `Signed-off-by: Name <email>` trailer
@@ -130,69 +130,120 @@ fn signed_off_message(message: &str, committer: &Signature<'_>) -> String {
 /// Is `kind` present and runnable? `pre-push` gating lives in the push lane
 /// (netops), which cannot execute hooks through libgit2.
 pub(crate) fn hook_active(repo: &Repository, kind: &str) -> bool {
-    matches!(hook_state(&hook_file(repo, kind)), (true, true))
+    matches!(hook_state(&hooks_dir(repo).join(kind)), (true, true))
 }
 
-/// Whole-file stage/unstage.
+/// True when `eol::convert_to_workdir` might transform bytes (either a root
+/// `.gitattributes` file exists or `core.autocrlf` is enabled). When false,
+/// `convert_to_workdir` always returns `Cow::Borrowed`, so batch workdir
+/// writers can skip per-file config/attribute reads.
+pub(crate) fn eol_workdir_conversion_possible(repo: &Repository, workdir: &Path) -> bool {
+    if workdir.join(".gitattributes").exists() {
+        return true;
+    }
+    let Ok(config) = repo.config() else {
+        return false;
+    };
+    matches!(
+        config
+            .get_string("core.autocrlf")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("true" | "1" | "yes" | "on")
+    )
+}
+
+/// Batched whole-file stage/unstage: mutates `.git/index` once for all paths
+/// instead of rewriting it per file.
 ///
 /// * stage: untracked/modified -> `index.add_path`; deleted from the workdir
-///   -> `index.remove_path`.
-/// * unstage: `git reset <path>` via `reset_default` against the HEAD tree;
-///   on an unborn HEAD the entry is removed from the index instead.
-fn stage_file(repo: &Repository, path: &str, unstage: bool) -> EngineResult<()> {
+///   -> `index.remove_path`; single `index.write()` at the end.
+/// * unstage: `git reset <paths>` via one `reset_default` against the HEAD
+///   tree; on an unborn HEAD entries are removed from the index instead.
+fn stage_files(repo: &Repository, paths: &[&str], unstage: bool) -> EngineResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     if unstage {
-        match head_commit_object(repo)? {
-            Some(target) => repo.reset_default(Some(&target), [path])?,
-            None => repo.reset_default(None, [path])?,
-        }
+        let target = head_commit_object(repo)?;
+        repo.reset_default(target.as_ref(), paths.iter().copied())?;
         return Ok(());
     }
 
     let workdir = repo
         .workdir()
         .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
-    let exists_in_workdir = std::fs::symlink_metadata(workdir.join(path)).is_ok();
     let mut index = repo.index()?;
-    if exists_in_workdir {
-        index.add_path(Path::new(path))?;
-    } else {
-        index.remove_path(Path::new(path))?;
+    for path in paths {
+        let exists_in_workdir = std::fs::symlink_metadata(workdir.join(path)).is_ok();
+        if exists_in_workdir {
+            index.add_path(Path::new(path))?;
+        } else {
+            index.remove_path(Path::new(path))?;
+        }
     }
     index.write()?;
     Ok(())
 }
 
-/// Whole-file discard: back to HEAD when tracked there, gone when not.
-fn discard_file(repo: &Repository, path: &str) -> EngineResult<()> {
-    // IPC-supplied path: validated before any work so a traversal or absolute
-    // target can neither replace the join base below nor touch anything
-    // outside the workdir.
+/// Batched whole-file discard: back to HEAD when tracked there, gone when not.
+/// Resolves HEAD/tree and EOL state once and performs a single `reset_default`.
+fn discard_files(repo: &Repository, paths: &[&str]) -> EngineResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    // IPC-supplied paths: validate every path before mutating index or workdir
+    // so a traversal or absolute target cannot escape or leave partial work.
     let workdir = repo
         .workdir()
         .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
-    let file = super::paths::validate_workdir_path(workdir, path)?;
-    let head = head_commit_object(repo)?;
-    let in_head = head
-        .as_ref()
-        .map(|obj| {
-            obj.peel_to_commit()
-                .and_then(|c| c.tree())
-                .and_then(|t| t.get_path(Path::new(path)))
-                .is_ok()
-        })
-        .unwrap_or(false);
-    if in_head {
-        // Index := HEAD for the path, then restore the workdir bytes.
-        let commit = head.expect("checked").peel_to_commit()?;
-        repo.reset_default(Some(commit.as_object()), [path])?;
-        let entry = commit.tree()?.get_path(Path::new(path))?;
-        let blob = repo.find_blob(entry.id())?;
-        write_workdir_bytes(repo, path, blob.content())?;
-    } else {
-        // Not in HEAD (untracked or newly added): index entry out, file gone.
-        repo.reset_default(None, [path])?;
-        if std::fs::symlink_metadata(&file).is_ok() {
-            remove_workdir_file(&file)?;
+    let mut validated: Vec<(&str, std::path::PathBuf)> = Vec::with_capacity(paths.len());
+    for &path in paths {
+        let file = super::paths::validate_workdir_path(workdir, path)?;
+        validated.push((path, file));
+    }
+
+    let head_commit = match head_commit_object(repo)? {
+        Some(obj) => Some(obj.peel_to_commit()?),
+        None => None,
+    };
+    let head_tree = match &head_commit {
+        Some(commit) => Some(commit.tree()?),
+        None => None,
+    };
+
+    let mut in_head: Vec<(&str, std::path::PathBuf, git2::Oid)> = Vec::new();
+    let mut not_in_head: Vec<(&str, std::path::PathBuf)> = Vec::new();
+    for (path, file) in validated {
+        if let Some(entry) = head_tree
+            .as_ref()
+            .and_then(|t| t.get_path(Path::new(path)).ok())
+        {
+            in_head.push((path, file, entry.id()));
+        } else {
+            not_in_head.push((path, file));
+        }
+    }
+
+    // One index update for all discarded paths: HEAD-tracked entries return to
+    // HEAD, newly-staged entries leave the index, untracked paths are no-ops.
+    repo.reset_default(
+        head_commit.as_ref().map(|c| c.as_object()),
+        paths.iter().copied(),
+    )?;
+
+    if !in_head.is_empty() {
+        let eol_active = eol_workdir_conversion_possible(repo, workdir);
+        for (path, file, blob_oid) in &in_head {
+            let blob = repo.find_blob(*blob_oid)?;
+            write_validated_workdir_bytes(repo, path, file, blob.content(), eol_active)?;
+        }
+    }
+    for (_path, file) in &not_in_head {
+        if std::fs::symlink_metadata(file).is_ok() {
+            remove_workdir_file(file)?;
         }
     }
     Ok(())
@@ -224,26 +275,30 @@ fn make_writable_if_readonly(_path: &Path) {
     }
 }
 
-fn write_workdir_bytes(repo: &Repository, path: &str, content: &[u8]) -> EngineResult<()> {
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
-    // IPC-supplied path: reject absolute forms and `..` before the join —
-    // an absolute path would replace the base and escape the workdir.
-    let file = super::paths::validate_workdir_path(workdir, path)?;
+fn write_validated_workdir_bytes(
+    repo: &Repository,
+    path: &str,
+    file: &Path,
+    content: &[u8],
+    eol_active: bool,
+) -> EngineResult<()> {
     // Blob bytes are LF; the workdir gets the checkout-style conversion the
     // same way `git checkout -- <path>` smudges (autocrlf/eol attributes).
-    let content = super::eol::convert_to_workdir(repo, path, content);
+    let content = if eol_active {
+        super::eol::convert_to_workdir(repo, path, content)
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    make_writable_if_readonly(&file);
-    match std::fs::write(&file, &content) {
+    make_writable_if_readonly(file);
+    match std::fs::write(file, &content) {
         Ok(()) => Ok(()),
         // A read-only file blocks O_WRONLY even for its owner on Unix.
         // Git recreates the file instead of widening its mode; do the same.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            std::fs::remove_file(&file)?;
+            std::fs::remove_file(file)?;
             std::fs::write(file, &content)?;
             Ok(())
         }
@@ -253,13 +308,15 @@ fn write_workdir_bytes(repo: &Repository, path: &str, content: &[u8]) -> EngineR
 
 impl Libgit2Engine {
     pub(crate) fn stage_impl(&self, repo: &Repository, req: &StageRequest) -> EngineResult<()> {
-        // Hunk/line selections are grouped per path and applied as one
+        // Batch all whole-file targets into one index rewrite; hunk/line
+        // selections are grouped per path and applied afterwards as one
         // `git apply --cached` per path so hunk indices stay valid.
+        let mut file_paths: Vec<&str> = Vec::new();
         let mut selections: std::collections::BTreeMap<String, Vec<Selection>> =
             std::collections::BTreeMap::new();
         for target in &req.targets {
             match target {
-                StageTarget::File(path) => stage_file(repo, path, req.unstage)?,
+                StageTarget::File(path) => file_paths.push(path.as_str()),
                 StageTarget::Hunk { path, hunk } => selections
                     .entry(path.clone())
                     .or_default()
@@ -270,6 +327,7 @@ impl Libgit2Engine {
                     .push(Selection::Lines(*hunk, ranges.clone())),
             }
         }
+        stage_files(repo, &file_paths, req.unstage)?;
         for (path, sels) in &selections {
             diffcore::apply_selection(repo, path, sels, req.unstage)?;
         }
@@ -291,13 +349,15 @@ impl Libgit2Engine {
         repo: &Repository,
         targets: &[StageTarget],
     ) -> EngineResult<()> {
-        // Hunk/line selections are grouped per path and applied as one
+        // Batch all whole-file discards into one index reset; hunk/line
+        // selections are grouped per path and applied afterwards as one
         // reverse patch per path so hunk indices stay valid.
+        let mut file_paths: Vec<&str> = Vec::new();
         let mut selections: std::collections::BTreeMap<String, Vec<Selection>> =
             std::collections::BTreeMap::new();
         for target in targets {
             match target {
-                StageTarget::File(path) => discard_file(repo, path)?,
+                StageTarget::File(path) => file_paths.push(path.as_str()),
                 StageTarget::Hunk { path, hunk } => selections
                     .entry(path.clone())
                     .or_default()
@@ -308,6 +368,7 @@ impl Libgit2Engine {
                     .push(Selection::Lines(*hunk, ranges.clone())),
             }
         }
+        discard_files(repo, &file_paths)?;
         for (path, sels) in &selections {
             diffcore::discard_selection(repo, path, sels)?;
         }
@@ -519,10 +580,11 @@ impl Libgit2Engine {
     }
 
     pub(crate) fn hooks_impl(&self, repo: &Repository) -> EngineResult<Vec<HookInfo>> {
+        let dir = hooks_dir(repo);
         Ok(KNOWN_HOOKS
             .iter()
             .map(|kind| {
-                let (present, executable) = hook_state(&hook_file(repo, kind));
+                let (present, executable) = hook_state(&dir.join(kind));
                 HookInfo {
                     kind: (*kind).to_string(),
                     present,
@@ -594,5 +656,215 @@ mod signoff_tests {
             out,
             "subject\n\nSigned-off-by: Someone Else <else@example.com>\n\nSigned-off-by: Ada Lovelace <ada@example.com>"
         );
+    }
+}
+
+#[cfg(test)]
+mod batch_and_hook_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_repo(tag: &str) -> (PathBuf, Repository) {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-mutations-unit-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let repo = Repository::init(&dir).expect("init repo");
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@example.com").unwrap();
+        (dir, repo)
+    }
+
+    fn commit_files(repo: &Repository, files: &[(&str, &str)], msg: &str) {
+        let mut idx = repo.index().unwrap();
+        for (path, body) in files {
+            let full = repo.workdir().unwrap().join(path);
+            if let Some(p) = full.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(&full, body).unwrap();
+            idx.add_path(Path::new(path)).unwrap();
+        }
+        idx.write().unwrap();
+        let tree_oid = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = repo.signature().unwrap();
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
+            .unwrap();
+    }
+
+    #[test]
+    fn batched_stage_and_unstage_handles_mixed_files_and_hunks() {
+        let (dir, repo) = temp_repo("batch-stage");
+        commit_files(
+            &repo,
+            &[
+                ("a.txt", "a1\n"),
+                ("b.txt", "b1\n"),
+                ("hunk.txt", "line1\nline2\nline3\n"),
+            ],
+            "init",
+        );
+
+        // Modify a.txt, delete b.txt, create c.txt, edit hunk.txt.
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        std::fs::write(dir.join("c.txt"), "c1\n").unwrap();
+        std::fs::write(dir.join("hunk.txt"), "line1\nchanged\nline3\n").unwrap();
+
+        let engine = Libgit2Engine::new();
+        engine
+            .stage_impl(
+                &repo,
+                &StageRequest {
+                    targets: vec![
+                        StageTarget::File("a.txt".into()),
+                        StageTarget::File("b.txt".into()),
+                        StageTarget::File("c.txt".into()),
+                        StageTarget::Hunk {
+                            path: "hunk.txt".into(),
+                            hunk: 0,
+                        },
+                    ],
+                    unstage: false,
+                },
+            )
+            .unwrap();
+
+        {
+            let idx = repo.index().unwrap();
+            assert!(idx.get_path(Path::new("a.txt"), 0).is_some());
+            assert!(idx.get_path(Path::new("b.txt"), 0).is_none());
+            assert!(idx.get_path(Path::new("c.txt"), 0).is_some());
+            let hunk_blob = repo
+                .find_blob(idx.get_path(Path::new("hunk.txt"), 0).unwrap().id)
+                .unwrap();
+            assert_eq!(hunk_blob.content(), b"line1\nchanged\nline3\n");
+        }
+
+        // Batched unstage returns all three whole files to HEAD state in index.
+        engine
+            .stage_impl(
+                &repo,
+                &StageRequest {
+                    targets: vec![
+                        StageTarget::File("a.txt".into()),
+                        StageTarget::File("b.txt".into()),
+                        StageTarget::File("c.txt".into()),
+                    ],
+                    unstage: true,
+                },
+            )
+            .unwrap();
+
+        {
+            let idx = repo.index().unwrap();
+            assert!(idx.get_path(Path::new("b.txt"), 0).is_some());
+            assert!(idx.get_path(Path::new("c.txt"), 0).is_none());
+            let a_blob = repo
+                .find_blob(idx.get_path(Path::new("a.txt"), 0).unwrap().id)
+                .unwrap();
+            assert_eq!(a_blob.content(), b"a1\n");
+        }
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_discard_handles_tracked_staged_new_untracked_and_autocrlf() {
+        let (dir, repo) = temp_repo("batch-discard");
+        commit_files(&repo, &[("a.txt", "a1\na2\n"), ("b.txt", "b1\n")], "init");
+
+        // Modify a.txt + b.txt (stage b.txt), stage a brand new file, and create an untracked file.
+        std::fs::write(dir.join("a.txt"), "dirty a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "dirty b\n").unwrap();
+        std::fs::write(dir.join("staged_new.txt"), "new\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "u\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("b.txt")).unwrap();
+            idx.add_path(Path::new("staged_new.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        // Invalid path in the batch must abort BEFORE modifying valid targets.
+        let engine = Libgit2Engine::new();
+        let err = engine.discard_impl(
+            &repo,
+            &[
+                StageTarget::File("a.txt".into()),
+                StageTarget::File("../escape.txt".into()),
+            ],
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "dirty a\n"
+        );
+
+        // Enable core.autocrlf = true to verify preloaded EOL check preserves CRLF smudging.
+        repo.config()
+            .unwrap()
+            .set_str("core.autocrlf", "true")
+            .unwrap();
+
+        engine
+            .discard_impl(
+                &repo,
+                &[
+                    StageTarget::File("a.txt".into()),
+                    StageTarget::File("b.txt".into()),
+                    StageTarget::File("staged_new.txt".into()),
+                    StageTarget::File("untracked.txt".into()),
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"a1\r\na2\r\n");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b1\r\n");
+        assert!(!dir.join("staged_new.txt").exists());
+        assert!(!dir.join("untracked.txt").exists());
+        let idx = repo.index().unwrap();
+        assert!(idx.get_path(Path::new("staged_new.txt"), 0).is_none());
+
+        drop(idx);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hooks_impl_and_commit_hooks_active_honor_custom_hooks_path() {
+        let (dir, repo) = temp_repo("hooks-dir");
+        let custom = dir.join("my-hooks");
+        std::fs::create_dir_all(&custom).unwrap();
+        let pre_commit = custom.join("pre-commit");
+        std::fs::write(&pre_commit, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        repo.config()
+            .unwrap()
+            .set_str("core.hooksPath", "my-hooks")
+            .unwrap();
+
+        let engine = Libgit2Engine::new();
+        let hooks = engine.hooks_impl(&repo).unwrap();
+        let pc = hooks.iter().find(|h| h.kind == "pre-commit").unwrap();
+        assert!(pc.present && pc.executable);
+        let post = hooks.iter().find(|h| h.kind == "post-commit").unwrap();
+        assert!(!post.present && !post.executable);
+        assert!(commit_hooks_active(&repo));
+        assert!(!hook_active(&repo, "pre-push"));
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

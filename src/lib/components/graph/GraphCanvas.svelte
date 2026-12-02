@@ -110,6 +110,7 @@
   const cache = new RowCache();
 
   let canvasEl: HTMLCanvasElement | undefined = $state();
+  const canvasCtx = $derived(canvasEl ? canvasEl.getContext("2d") : null);
   let viewport = $state({ w: 0, h: 0 });
   let dpr = $state(1);
   let scrollTop = $state(0);
@@ -271,9 +272,8 @@
 
   $effect(() => {
     const canvas = canvasEl;
-    if (!canvas || viewport.w <= 0 || viewport.h <= 0) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    const ctx = canvasCtx;
+    if (!canvas || !ctx || viewport.w <= 0 || viewport.h <= 0) return;
     const size = pixelSize(viewport.w, viewport.h, dpr);
     if (canvas.width !== size.w) canvas.width = size.w;
     if (canvas.height !== size.h) canvas.height = size.h;
@@ -340,7 +340,11 @@
     scrollFrame = onFrame(() => {
       scrollFrame = null;
       scrollTop = el.scrollTop;
-      syncViewport(); // scrollbar appearing/disappearing changes clientWidth
+      // ResizeObserver + window resize already track viewport & DPR; only
+      // fall back here when ResizeObserver is absent or the box hasn't measured.
+      if (typeof ResizeObserver === "undefined" || viewport.w === 0 || viewport.h === 0) {
+        syncViewport();
+      }
       if (lastPointer) applyHover(lastPointer);
     });
   }
@@ -352,7 +356,7 @@
   let lastPointer: { x: number; y: number } | null = null;
   let lastMoveAt = 0;
   let trailingTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingMove: { x: number; y: number } | null = null;
+  let pendingClient: { clientX: number; clientY: number } | null = null;
 
   function applyHover(local: { x: number; y: number }): void {
     if (!cache.length) {
@@ -376,33 +380,43 @@
     }
   }
 
-  function onPointerMove(event: PointerEvent): void {
+  function resolveAndApplyHover(clientX: number, clientY: number): void {
     const canvas = canvasEl;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const local = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const local = { x: clientX - rect.left, y: clientY - rect.top };
     lastPointer = local;
+    applyHover(local);
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (!canvasEl) return;
     const now = performance.now();
     if (now - lastMoveAt >= 30) {
       lastMoveAt = now;
-      pendingMove = null;
-      applyHover(local);
+      pendingClient = null;
+      resolveAndApplyHover(event.clientX, event.clientY);
     } else if (trailingTimer === undefined) {
-      pendingMove = local;
+      pendingClient = { clientX: event.clientX, clientY: event.clientY };
       trailingTimer = setTimeout(() => {
         trailingTimer = undefined;
         lastMoveAt = performance.now();
-        if (pendingMove) applyHover(pendingMove);
-        pendingMove = null;
+        const pending = pendingClient;
+        pendingClient = null;
+        if (pending) resolveAndApplyHover(pending.clientX, pending.clientY);
       }, 32);
     } else {
-      pendingMove = local;
+      pendingClient = { clientX: event.clientX, clientY: event.clientY };
     }
   }
 
   function onPointerLeave(): void {
     lastPointer = null;
-    pendingMove = null;
+    pendingClient = null;
+    if (trailingTimer !== undefined) {
+      clearTimeout(trailingTimer);
+      trailingTimer = undefined;
+    }
     hover = null;
   }
 

@@ -8,8 +8,9 @@
 //! `engine::git_command`) keeps the poll from ever writing the device's
 //! index.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tauri::Emitter;
@@ -82,22 +83,29 @@ fn poll_event(last: Option<&(String, String)>, current: &(String, String)) -> Po
             paths: Vec::new(),
         };
     }
-    let before: std::collections::HashMap<String, String> =
-        status_entries(&last.1).into_iter().collect();
+    let before: HashMap<String, String> = status_entries(&last.1).into_iter().collect();
     let after_entries = status_entries(&current.1);
-    let after: std::collections::HashMap<String, String> = after_entries.iter().cloned().collect();
+    let after: HashMap<String, String> = after_entries.iter().cloned().collect();
     let mut paths: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for (path, line) in &after_entries {
-        if before.get(path) != Some(line) && !paths.contains(path) {
+        if before.get(path) != Some(line) && seen.insert(path.clone()) {
             paths.push(path.clone());
+            if paths.len() >= MAX_POLL_PATHS {
+                break;
+            }
         }
     }
-    for (path, line) in &before {
-        if after.get(path) != Some(line) && !paths.contains(path) {
-            paths.push(path.clone());
+    if paths.len() < MAX_POLL_PATHS {
+        for (path, line) in &before {
+            if after.get(path) != Some(line) && seen.insert(path.clone()) {
+                paths.push(path.clone());
+                if paths.len() >= MAX_POLL_PATHS {
+                    break;
+                }
+            }
         }
     }
-    paths.truncate(MAX_POLL_PATHS);
     PollEvent {
         head_moved,
         full: false,
@@ -183,8 +191,22 @@ fn unquote_path(path: &str) -> String {
     out
 }
 
+/// Wait for `interval` or until `stop` is signaled. Returns `true` if stop was
+/// requested (including if already signaled), `false` if the interval elapsed.
+fn wait_or_stop(stop: &(Mutex<bool>, Condvar), interval: Duration) -> bool {
+    let (lock, cvar) = stop;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, interval, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
 pub struct RepoPoller {
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -198,25 +220,15 @@ impl RepoPoller {
         interval: Duration,
         app: tauri::AppHandle,
     ) -> Result<Self, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_signal = stop.clone();
         let thread = std::thread::Builder::new()
             .name(format!("remote-poll-{}", repo_id.0))
             .spawn(move || {
                 let mut last: Option<(String, String)> = None;
                 let mut consecutive_failures: u32 = 0;
                 loop {
-                    // Sleep in slices so a close is honored within ~200ms.
-                    let mut slept = Duration::ZERO;
-                    while slept < interval {
-                        if stop_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let slice = (interval - slept).min(Duration::from_millis(200));
-                        std::thread::sleep(slice);
-                        slept += slice;
-                    }
-                    if stop_flag.load(Ordering::SeqCst) {
+                    if wait_or_stop(&stop_signal, interval) {
                         return;
                     }
                     if POLL_PAUSED.load(Ordering::SeqCst) {
@@ -285,7 +297,12 @@ impl RepoPoller {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        cvar.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -434,5 +451,44 @@ mod tests {
         let event = poll_event(Some(&last), &current);
         assert!(!event.full);
         assert_eq!(event.paths.len(), MAX_POLL_PATHS);
+    }
+
+    #[test]
+    fn removed_paths_are_deduplicated_and_capped() {
+        let entries: Vec<String> = (0..MAX_POLL_PATHS + 20)
+            .map(|i| format!("? gone{i}.txt"))
+            .collect();
+        let line_refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let last = snapshot("abc", &line_refs);
+        let current = snapshot("abc", &[]);
+        let event = poll_event(Some(&last), &current);
+        assert_eq!(event.paths.len(), MAX_POLL_PATHS);
+    }
+
+    #[test]
+    fn wait_or_stop_wakes_immediately_on_signal() {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = stop.clone();
+        let start = std::time::Instant::now();
+        let handle =
+            std::thread::spawn(move || wait_or_stop(&worker_stop, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut stopped = stop.0.lock().unwrap();
+            *stopped = true;
+        }
+        stop.1.notify_all();
+        assert!(handle.join().unwrap());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "condvar wakeup took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_or_stop_returns_false_on_timeout() {
+        let stop = (Mutex::new(false), Condvar::new());
+        assert!(!wait_or_stop(&stop, Duration::from_millis(15)));
     }
 }

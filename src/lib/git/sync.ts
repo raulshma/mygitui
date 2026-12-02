@@ -12,7 +12,7 @@
  * not failures. Backend/network errors still reject and belong to the caller.
  */
 
-import { fetchRepo, pullRepo, pushRepo, remotes } from "$lib/ipc/client";
+import { fetchRepo, pullRepo, pushRepo } from "$lib/ipc/client";
 import type {
   FetchOptions,
   NetStats,
@@ -21,6 +21,7 @@ import type {
   RemoteInfo,
   RepoId,
 } from "$lib/ipc/types";
+import { remotesFor } from "$lib/stores/refs.svelte";
 
 /** The three sync verbs the quick actions expose. */
 export type SyncVerb = "fetch" | "pull" | "push";
@@ -90,7 +91,7 @@ export function pushOptions(remote: string, branch: string): PushOptions {
 
 /** Resolves the repo's primary remote name, or `null` when none is set. */
 export async function primaryRemote(repoId: RepoId): Promise<string | null> {
-  return primaryRemoteName(await remotes(repoId));
+  return primaryRemoteName(await remotesFor(repoId));
 }
 
 /**

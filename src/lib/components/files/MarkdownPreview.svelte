@@ -19,6 +19,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import {
+    getCachedFenceHighlight,
     highlightFence,
     offsetForLine,
     renderMarkdown,
@@ -123,9 +124,21 @@
     const { html, fences } = renderMarkdown(getDoc());
     if (gen !== generation) return;
     if (host) host.innerHTML = html;
+    const pending: MdFence[] = [];
+    for (const fence of fences) {
+      const cached = getCachedFenceHighlight(fence.lang, fence.code);
+      if (cached !== undefined) {
+        if (cached !== null) {
+          const el = host?.querySelector(`code[data-fence-id="${fence.id}"]`) ?? null;
+          if (el !== null) el.innerHTML = cached;
+        }
+      } else {
+        pending.push(fence);
+      }
+    }
     ready = true;
     measureAnchors();
-    fenceQueue = fences;
+    fenceQueue = pending;
     pumpFences(gen);
   }
 

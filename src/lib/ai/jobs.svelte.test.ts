@@ -4,7 +4,7 @@
  * semantics, the capped persisted history ring, and aggregate usage.
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgenticRunController } from "./agenticRun.svelte";
 import {
   AiJobStore,
@@ -13,10 +13,38 @@ import {
   JOB_HISTORY_KEY,
   JOB_PROMPT_PREVIEW_CAP,
   JOB_STREAM_CAP,
+  JOB_STREAM_FLUSH_MS,
   JOB_TEXT_CAP,
   parseJobHistory,
 } from "./jobs.svelte";
 import type { AiJobRecord } from "./jobs.svelte";
+
+/**
+ * The streamed-delta flush runs on rAF (with a timer backstop). Tests
+ * capture the frame callbacks and fire them by hand — deterministic, no
+ * real-timer waits.
+ */
+let rafQueue: Array<() => void> = [];
+
+/** Runs every captured frame callback (one flush tick). */
+function flushDeltas(): void {
+  const queued = rafQueue;
+  rafQueue = [];
+  for (const run of queued) run();
+}
+
+beforeEach(() => {
+  rafQueue = [];
+  vi.stubGlobal(
+    "requestAnimationFrame",
+    (cb: () => void) => (rafQueue.push(cb), rafQueue.length),
+  );
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function memStorage(initial: Record<string, string> = {}) {
   const data = { ...initial };
@@ -87,6 +115,9 @@ describe("AiJobStore lifecycle", () => {
     ticket.serving("opencode", "m-1");
     ticket.delta("he");
     ticket.delta("llo");
+    // Streamed chunks buffer until the frame flush (see flushDeltas).
+    expect(store.active[ticket.id]?.streamedText).toBeNull();
+    flushDeltas();
     ticket.usage({ totalTokens: 12 });
     expect(store.active[ticket.id]).toMatchObject({
       backend: "opencode",
@@ -129,11 +160,94 @@ describe("AiJobStore lifecycle", () => {
     // A fresh small delta after an oversized one still lands (the store keeps
     // the last-good buffer rather than wedging).
     ticket.delta("ok");
+    flushDeltas();
     expect(store.active[ticket.id]?.streamedText).toBe("ok");
   });
 
-  it("cancelled keeps the partial stream and moves to history", () => {
+  it("delta keeps earlier valid chunks in a frame when a later chunk crosses JOB_STREAM_CAP", () => {
     const { store } = makeStore();
+    const ticket = store.begin({ repoId: "r1", feature: "chat" });
+    const base = "x".repeat(JOB_STREAM_CAP - 10);
+    ticket.delta(base);
+    flushDeltas();
+    expect(store.active[ticket.id]?.streamedText?.length).toBe(JOB_STREAM_CAP - 10);
+
+    // Within one frame: the first chunk fits (+6), the second crosses the cap (+10).
+    // The earlier valid chunk must land instead of dropping the entire frame.
+    ticket.delta("abcdef");
+    ticket.delta("0123456789");
+    flushDeltas();
+    expect(store.active[ticket.id]?.streamedText?.length).toBe(JOB_STREAM_CAP - 4);
+    expect(store.active[ticket.id]?.streamedText?.endsWith("abcdef")).toBe(true);
+
+    // Once near/at cap, an overflowing chunk schedules no new frame flush.
+    const framesBefore = rafQueue.length;
+    ticket.delta("overflow");
+    expect(rafQueue.length).toBe(framesBefore);
+  });
+
+  it("late delta after done() does not buffer or schedule timers/rAF", () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const { store } = makeStore();
+      const ticket = store.begin({ repoId: "r1", feature: "chat" });
+      ticket.done({ backend: "opencode", model: null, elapsedMs: 1, usage: null, text: "done" });
+
+      const framesBefore = rafQueue.length;
+      const timersBefore = setTimeoutSpy.mock.calls.length;
+      ticket.delta("late chunk");
+
+      expect(rafQueue.length).toBe(framesBefore);
+      expect(setTimeoutSpy.mock.calls.length).toBe(timersBefore);
+      expect(store.active[ticket.id]).toBeUndefined();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("delta flushes on the timer backstop when no frame fires", () => {
+    vi.useFakeTimers();
+    try {
+      const { store } = makeStore();
+      const ticket = store.begin({ repoId: "r1", feature: "chat" });
+      ticket.delta("back");
+      ticket.delta("stop");
+      // No frame runs; the rAF callback stays queued past the backstop.
+      expect(store.active[ticket.id]?.streamedText).toBeNull();
+      vi.advanceTimersByTime(JOB_STREAM_FLUSH_MS);
+      expect(store.active[ticket.id]?.streamedText).toBe("backstop");
+      // The pending frame was cancelled with the flush.
+      const before = rafQueue.length;
+      flushDeltas();
+      expect(store.active[ticket.id]?.streamedText).toBe("backstop");
+      expect(rafQueue.length).toBeLessThanOrEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("without requestAnimationFrame deltas apply synchronously (tests / SSR)", () => {
+    vi.stubGlobal("requestAnimationFrame", undefined);
+    const { store } = makeStore();
+    const ticket = store.begin({ repoId: "r1", feature: "chat" });
+    ticket.delta("im");
+    ticket.delta("mediate");
+    expect(store.active[ticket.id]?.streamedText).toBe("immediate");
+  });
+
+  it("a pending buffer cannot land after the job finished", () => {
+    const { store } = makeStore();
+    const ticket = store.begin({ repoId: "r1", feature: "chat" });
+    ticket.delta("kept");
+    ticket.done({ backend: "opencode", model: null, elapsedMs: 1, usage: null, text: "final" });
+    expect(store.active[ticket.id]).toBeUndefined();
+    expect(store.history[0]?.text).toBe("final");
+    // A stale frame callback firing after finish must stay a no-op.
+    flushDeltas();
+    expect(store.history[0]?.text).toBe("final");
+  });
+
+  it("cancelled keeps the partial stream and moves to history", () => {    const { store } = makeStore();
     const ticket = store.begin({ repoId: "r1", feature: "chat" });
     ticket.serving("openrouter", "or-1");
     ticket.delta("partial ");

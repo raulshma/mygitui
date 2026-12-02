@@ -59,6 +59,8 @@
 
   const STALE_MS = 60_000;
   const VISIBLE = 12;
+  /** Matches kept per keystroke (top-K heap inside the model). */
+  const SEARCH_LIMIT = 200;
 
   let query = $state("");
   let loading = $state(true);
@@ -69,14 +71,30 @@
   /** Element focused before the finder opened (restored on close). */
   let restoreTo: HTMLElement | null = null;
 
-  let index = $state<PathIndex | null>(null);
+  // `$state.raw` avoids deeply proxying the 50k-entry PathIndex arrays (it is
+  // always replaced immutably on fetch / cache hit).
+  let index = $state.raw<PathIndex | null>(null);
 
-  const hits = $derived.by(() => (index ? searchPaths(index, query, 200) : []));
+  const hits = $derived.by(() => (index ? searchPaths(index, query, SEARCH_LIMIT) : []));
   /** Keep the selection anchored to a real hit. */
   const safeSelected = $derived(
     hits.length === 0 ? -1 : Math.min(selectedIndex, hits.length - 1),
   );
   const visible = $derived(hits.slice(0, VISIBLE));
+  /**
+   * Precomputed icon + highlighted path tokens for the visible slice so
+   * moving `selectedIndex` with arrow keys or hover doesn't re-tokenize or
+   * re-resolve file icons for every row.
+   */
+  const visibleRows = $derived.by(() => {
+    const theme = fileIconPreferences.theme;
+    return visible.map((hit) => ({
+      path: hit.path,
+      icon: fileIconForPath(hit.path, theme),
+      iconColor: fileIconColorForPath(hit.path, theme),
+      tokens: pathTokens(hit.path, query),
+    }));
+  });
 
   $effect(() => {
     // Autofocus + Escape scoping; remember the invoker so focus returns
@@ -218,7 +236,7 @@
         role="listbox"
         aria-label="Matching files"
       >
-        {#each visible as hit, i (hit.path)}
+        {#each visibleRows as row, i (row.path)}
           <!-- svelte-ignore a11y_click_events_have_key_events -- the
                input owns all keyboard navigation (combobox pattern) -->
           <li
@@ -228,20 +246,20 @@
             class:sel={i === safeSelected}
             role="option"
             aria-selected={i === safeSelected}
-            onclick={() => pick(hit.path)}
+            onclick={() => pick(row.path)}
             onpointerenter={() => (selectedIndex = i)}
           >
             <span
               class="ficon inline-flex flex-none"
-              style={`color:${fileIconColorForPath(hit.path, fileIconPreferences.theme)}`}
+              style={`color:${row.iconColor}`}
             >
               <Icon
-                icon={fileIconForPath(hit.path, fileIconPreferences.theme)}
+                icon={row.icon}
                 size={14}
               />
             </span>
             <span class="path min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs">
-              {#each pathTokens(hit.path, query) as token, ti (ti)}{#if token.separator}<span class="sep text-muted-foreground">{token.text}</span>{:else if token.marked}<mark class="bg-transparent font-semibold text-primary-ink">{token.text}</mark>{:else}{token.text}{/if}{/each}
+              {#each row.tokens as token, ti (ti)}{#if token.separator}<span class="sep text-muted-foreground">{token.text}</span>{:else if token.marked}<mark class="bg-transparent font-semibold text-primary-ink">{token.text}</mark>{:else}{token.text}{/if}{/each}
             </span>
           </li>
         {/each}

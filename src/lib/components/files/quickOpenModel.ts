@@ -16,6 +16,8 @@ export interface PathIndex {
   paths: string[];
   /** Same length, lowercased — the scoring input. */
   lower: string[];
+  /** Same length: char index of each path's first basename character. */
+  basenameStart: Int32Array;
 }
 
 /** Build the lowercase scoring index over the backend walk result. */
@@ -27,27 +29,48 @@ export function buildIndex(entries: FileIndexEntry[]): PathIndex {
     paths.push(entry.path);
     lower.push(entry.path.toLowerCase());
   }
-  return { paths, lower };
+  // Basename offsets are per-path constants — precompute once instead of a
+  // lastIndexOf scan per candidate per keystroke.
+  const basenameStart = new Int32Array(lower.length);
+  for (let i = 0; i < lower.length; i++) {
+    basenameStart[i] = lower[i]!.lastIndexOf("/") + 1;
+  }
+  return { paths, lower, basenameStart };
 }
 
 /** Score module state: kept tiny and allocation-free per candidate. */
-const BOUNDARY_CHARS = "/._- ";
+
+/** True when `code` is a path-boundary char (`/`, `.`, `_`, `-`, space). */
+function isBoundaryCode(code: number): boolean {
+  return (
+    code === 47 /* / */ ||
+    code === 46 /* . */ ||
+    code === 95 /* _ */ ||
+    code === 45 /* - */ ||
+    code === 32 /* space */
+  );
+}
 
 /**
  * Subsequence score of `query` (LOWERCASED) within `lowerPath`, or null
  * when the query isn't a subsequence. Higher = better; bonuses:
  * consecutive streaks, path-boundary matches (after `/._- `), basename
- * matches, and shorter paths win ties.
+ * matches, and shorter paths win ties. `basenameStart` may be passed
+ * precomputed (see {@link PathIndex.basenameStart}).
  */
-export function fuzzyScore(query: string, lowerPath: string): number | null {
+export function fuzzyScore(
+  query: string,
+  lowerPath: string,
+  basenameStart: number = lowerPath.lastIndexOf("/") + 1,
+): number | null {
   if (query === "") return 0;
+  if (lowerPath.length < query.length) return null; // no subsequence fits
   let qi = 0;
   let score = 0;
   let streak = 0;
   let boundary = true; // path start is a boundary
-  const basenameStart = lowerPath.lastIndexOf("/") + 1;
   for (let pi = 0; pi < lowerPath.length && qi < query.length; pi++) {
-    if (lowerPath[pi] === query[qi]) {
+    if (lowerPath.charCodeAt(pi) === query.charCodeAt(qi)) {
       streak++;
       score += 6 * streak;
       if (boundary) score += 10;
@@ -57,7 +80,7 @@ export function fuzzyScore(query: string, lowerPath: string): number | null {
       boundary = false;
     } else {
       streak = 0;
-      if (BOUNDARY_CHARS.includes(lowerPath[pi]!)) boundary = true;
+      if (isBoundaryCode(lowerPath.charCodeAt(pi))) boundary = true;
     }
   }
   if (qi < query.length) return null;
@@ -72,14 +95,76 @@ export interface QuickOpenHit {
   score: number;
 }
 
+// -- bounded top-K selection ----------------------------------------------------
+//
+// Every candidate still gets scored (matching requires it), but instead of
+// materializing all hits and fully sorting them, a fixed-size min-heap keeps
+// the best `limit` under the SAME total order as the old sort (score desc,
+// then shorter path, then lexicographic) and drops the rest.
+
+/** Heap scratch (root = weakest kept hit); reused across calls (synchronous). */
+const heapPaths: (string | undefined)[] = [];
+const heapScores: number[] = [];
+let heapLen = 0;
+
+/** True when hit `a` ranks strictly below `b` (the old sort's total order). */
+function ranksBelow(
+  aPath: string,
+  aScore: number,
+  bPath: string,
+  bScore: number,
+): boolean {
+  if (aScore !== bScore) return aScore < bScore;
+  if (aPath.length !== bPath.length) return aPath.length > bPath.length;
+  return aPath > bPath;
+}
+
+function heapSwap(i: number, j: number): void {
+  const p = heapPaths[i]!;
+  const s = heapScores[i]!;
+  heapPaths[i] = heapPaths[j]!;
+  heapScores[i] = heapScores[j]!;
+  heapPaths[j] = p;
+  heapScores[j] = s;
+}
+
+function heapSiftUp(i: number): void {
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (!ranksBelow(heapPaths[i]!, heapScores[i]!, heapPaths[parent]!, heapScores[parent]!)) {
+      break;
+    }
+    heapSwap(i, parent);
+    i = parent;
+  }
+}
+
+function heapSiftDown(i: number): void {
+  for (;;) {
+    const left = 2 * i + 1;
+    const right = left + 1;
+    let worst = i;
+    if (left < heapLen && ranksBelow(heapPaths[left]!, heapScores[left]!, heapPaths[worst]!, heapScores[worst]!)) {
+      worst = left;
+    }
+    if (right < heapLen && ranksBelow(heapPaths[right]!, heapScores[right]!, heapPaths[worst]!, heapScores[worst]!)) {
+      worst = right;
+    }
+    if (worst === i) return;
+    heapSwap(i, worst);
+    i = worst;
+  }
+}
+
 /**
  * Search the index: every candidate scored, best-first, capped at
- * `limit`. Empty query returns the natural (backend) order.
+ * `limit` via a bounded top-K heap (same order as a full sort). Empty
+ * query returns the natural (backend) order.
  */
 export function searchPaths(
   index: PathIndex,
   query: string,
-  limit = 100,
+  limit = 200,
 ): QuickOpenHit[] {
   const needle = query.toLowerCase();
   if (needle === "") {
@@ -89,15 +174,42 @@ export function searchPaths(
     }
     return hits;
   }
-  const scored: QuickOpenHit[] = [];
-  for (let i = 0; i < index.paths.length; i++) {
-    const score = fuzzyScore(needle, index.lower[i]!);
-    if (score !== null) scored.push({ path: index.paths[i]!, score });
+  if (limit <= 0) return [];
+  heapLen = 0;
+  const { paths, lower, basenameStart } = index;
+  for (let i = 0; i < lower.length; i++) {
+    const score = fuzzyScore(needle, lower[i]!, basenameStart[i]!);
+    if (score === null) continue;
+    const path = paths[i]!;
+    if (heapLen < limit) {
+      // Heap not full yet: admit and sift up.
+      heapPaths[heapLen] = path;
+      heapScores[heapLen] = score;
+      heapLen++;
+      heapSiftUp(heapLen - 1);
+    } else if (ranksBelow(heapPaths[0]!, heapScores[0]!, path, score)) {
+      // The current weakest kept hit loses to this one: replace the root.
+      heapPaths[0] = path;
+      heapScores[0] = score;
+      heapSiftDown(0);
+    }
   }
-  scored.sort(
-    (a, b) => b.score - a.score || a.path.length - b.path.length || (a.path < b.path ? -1 : 1),
-  );
-  return scored.length > limit ? scored.slice(0, limit) : scored;
+  // Pop weakest-first into a reversed slot: the result lands best-first in
+  // the exact full-sort order.
+  const hits: QuickOpenHit[] = new Array(heapLen);
+  for (let i = heapLen - 1; i >= 0; i--) {
+    hits[i] = { path: heapPaths[0]!, score: heapScores[0]! };
+    heapLen--;
+    if (heapLen > 0) {
+      heapPaths[0] = heapPaths[heapLen]!;
+      heapScores[0] = heapScores[heapLen]!;
+      heapSiftDown(0);
+    }
+  }
+  // Release path references so closed-repo strings don't linger in scratch.
+  heapPaths.length = 0;
+  heapScores.length = 0;
+  return hits;
 }
 
 /** Highlight ranges (match character indexes in the ORIGINAL path) for a
@@ -128,27 +240,54 @@ export interface PathToken {
 }
 
 /**
- * Path → render tokens with per-character match marks (the UI maps these
- * to `<mark>` spans; separators are flagged for dimming). Visible rows
- * only — a dozen paths × path length per keystroke.
+ * Path → render tokens with coalesced match / unmatched runs (the UI maps
+ * marked runs to `<mark>` spans; separators are flagged for dimming). Visible
+ * rows only — a dozen paths per keystroke. Coalescing contiguous unmarked (and
+ * marked) characters keeps each plain segment as a single DOM node instead of
+ * one node per character.
  */
 export function pathTokens(path: string, query: string): PathToken[] {
-  const ranges = matchRanges(query, path);
-  const marked = new Set(ranges.map(([start]) => start));
+  const ranges = query === "" ? [] : matchRanges(query, path);
   const tokens: PathToken[] = [];
-  let offset = 0;
-  const segments = path.split("/");
-  for (let si = 0; si < segments.length; si++) {
-    if (si > 0) {
+  let ri = 0;
+  let runStart = -1;
+  let runMarked = false;
+
+  for (let i = 0; i < path.length; i++) {
+    while (ri < ranges.length && ranges[ri]![0] < i) ri++;
+    if (path.charCodeAt(i) === 47 /* / */) {
+      if (runStart >= 0) {
+        tokens.push({
+          text: path.slice(runStart, i),
+          marked: runMarked,
+          separator: false,
+        });
+        runStart = -1;
+      }
       tokens.push({ text: "/", marked: false, separator: true });
-      offset++;
+      continue;
     }
-    const segment = segments[si]!;
-    for (const ch of segment) {
-      tokens.push({ text: ch, marked: marked.has(offset), separator: false });
-      offset++;
+    const isMarked = ri < ranges.length && ranges[ri]![0] === i;
+    if (isMarked) ri++;
+    if (runStart >= 0 && runMarked !== isMarked) {
+      tokens.push({
+        text: path.slice(runStart, i),
+        marked: runMarked,
+        separator: false,
+      });
+      runStart = i;
+      runMarked = isMarked;
+    } else if (runStart < 0) {
+      runStart = i;
+      runMarked = isMarked;
     }
-    offset++; // separator consumed above for the NEXT segment
+  }
+  if (runStart >= 0) {
+    tokens.push({
+      text: path.slice(runStart),
+      marked: runMarked,
+      separator: false,
+    });
   }
   return tokens;
 }

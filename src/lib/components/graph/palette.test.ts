@@ -45,6 +45,18 @@ describe("withAlpha / mixHex", () => {
     expect(withAlpha("var(--primary)", 0.5)).toBe("var(--primary)");
   });
 
+  it("withAlpha returns consistent results across repeated and varied calls", () => {
+    expect(withAlpha("#65558f", 0.08)).toBe("rgba(101, 85, 143, 0.08)");
+    expect(withAlpha("#65558f", 0.08)).toBe("rgba(101, 85, 143, 0.08)");
+    expect(withAlpha("#65558f", 0.14)).toBe("rgba(101, 85, 143, 0.14)");
+    // Exercise cache eviction beyond the 256-entry cap.
+    for (let i = 0; i < 300; i += 1) {
+      const hex = `#${i.toString(16).padStart(6, "0")}`;
+      expect(withAlpha(hex, 0.25)).toMatch(/^rgba\(\d+, \d+, \d+, 0\.25\)$/);
+    }
+    expect(withAlpha("#65558f", 0.08)).toBe("rgba(101, 85, 143, 0.08)");
+  });
+
   it("mixHex interpolates and clamps t", () => {
     expect(mixHex("#000000", "#ffffff", 0)).toBe("#000000");
     expect(mixHex("#000000", "#ffffff", 1)).toBe("#ffffff");

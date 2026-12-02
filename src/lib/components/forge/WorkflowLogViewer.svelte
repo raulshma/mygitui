@@ -12,7 +12,7 @@
    * `text`/`loading`/`error`. `text` may stay stale while a refresh is in
    * flight; the toolbar shows "Refreshing…" without clearing the view.
    */
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { toast } from "$lib/toast";
   import { describeError } from "$lib/errors";
   import { exportText, pickSaveFile } from "$lib/ipc/client";
@@ -24,8 +24,7 @@
     stepStateClass,
   } from "./forgeModel";
   import {
-    countLogMatches,
-    filterParsedLog,
+    filterAndCountParsedLog,
     firstErrorLine,
     formatLogTime,
     highlightText,
@@ -102,7 +101,13 @@
   // DOM small while exercising the same windowing logic.
   const pageSize = $derived(Math.max(1, Math.floor(windowSize)));
 
+  const SEARCH_DEBOUNCE_THRESHOLD = 2_000;
+  const SEARCH_DEBOUNCE_MS = 120;
+
   let query = $state("");
+  /** Search query actually applied to filtering/highlighting (debounced on large logs). */
+  let appliedQuery = $state("");
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let wrap = $state(false);
   let follow = $state(true);
   let collapsed = $state<Record<string, boolean>>({});
@@ -113,9 +118,42 @@
   let scrollEl = $state<HTMLDivElement | undefined>();
   let highlightedStepKey = $state<string | null>(null);
 
+  function clearSearchDebounce(): void {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  }
+
+  onDestroy(clearSearchDebounce);
+
   const parsed = $derived(text !== null ? parseWorkflowLog(text, jobs) : null);
-  const filtered = $derived(parsed ? filterParsedLog(parsed, query) : null);
-  const matches = $derived(parsed ? countLogMatches(parsed, query) : 0);
+
+  // Small logs (<= 2,000 lines) and clearing the query stay synchronous;
+  // larger logs debounce typing (~120 ms) so each keystroke doesn't re-scan
+  // tens of thousands of lines.
+  $effect.pre(() => {
+    const next = query;
+    const lineCount = parsed?.lineCount ?? 0;
+    clearSearchDebounce();
+    if (next === appliedQuery) return;
+    if (lineCount <= SEARCH_DEBOUNCE_THRESHOLD || next.trim() === "") {
+      appliedQuery = next;
+      return;
+    }
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      appliedQuery = next;
+    }, SEARCH_DEBOUNCE_MS);
+    return clearSearchDebounce;
+  });
+
+  const trimmedQuery = $derived(appliedQuery.trim());
+  const searchResult = $derived(
+    parsed ? filterAndCountParsedLog(parsed, appliedQuery) : null,
+  );
+  const filtered = $derived(searchResult?.filtered ?? null);
+  const matches = $derived(searchResult?.matches ?? 0);
   const total = $derived(filtered?.lineCount ?? 0);
   const firstError = $derived(filtered ? firstErrorLine(filtered) : null);
   const hasTimes = $derived.by(() => {
@@ -182,6 +220,18 @@
   /** True when a block of `count` lines overlaps the rendered window. */
   function overlaps(offset: number, count: number): boolean {
     return count > 0 && offset + count > renderFrom && offset < renderEnd;
+  }
+
+  /** Slices one segment's lines to the visible render window before `{#each}`. */
+  function visibleSegmentSlice(
+    segmentEntry: RenderSegment,
+  ): { start: number; lines: LogLine[] } {
+    const all = segmentEntry.segment.lines;
+    const start = Math.max(0, renderFrom - segmentEntry.offset);
+    const end = Math.min(all.length, renderEnd - segmentEntry.offset);
+    if (start >= end) return { start, lines: [] };
+    if (start === 0 && end === all.length) return { start: 0, lines: all };
+    return { start, lines: all.slice(start, end) };
   }
 
   function lineLabel(count: number): string {
@@ -401,8 +451,8 @@
   // `$effect.pre` applies this before the filtered DOM renders.
   let previousQuery = "";
   $effect.pre(() => {
-    if (query === previousQuery) return;
-    previousQuery = query;
+    if (appliedQuery === previousQuery) return;
+    previousQuery = appliedQuery;
     limit = pageSize;
     windowStart = 0;
     follow = false;
@@ -435,16 +485,14 @@
   // live run keeps tailing unless the user already scrolled away.
   let errorScrollKey = "";
   $effect(() => {
-    const value = filtered;
-    if (!value) return;
-    const first = firstErrorLine(value);
+    const first = firstError;
     if (!first) {
       errorScrollKey = "";
       return;
     }
     // While a run is live and tailing, stay on the newest output. Once it
     // completes, fall back to the first failure so it is not buried.
-    const key = `${live ? "live" : "done"}\u0000${text?.length ?? 0}\u0000${query}`;
+    const key = `${live ? "live" : "done"}\u0000${text?.length ?? 0}\u0000${appliedQuery}`;
     if (key === errorScrollKey) return;
     errorScrollKey = key;
     if (live && follow) return;
@@ -482,10 +530,10 @@
         : ""} {line.level === "command" || line.level === "debug"
         ? "text-muted-foreground opacity-85"
         : ""}"
-      >{#each highlightText(line.text, query) as part, index (index)}{#if part.match}<mark
+      >{#if trimmedQuery === ""}{line.text}{:else}{#each highlightText(line.text, trimmedQuery) as part, index (index)}{#if part.match}<mark
             class="rounded-[2px] bg-accent text-accent-foreground"
             >{part.text}</mark
-          >{:else}{part.text}{/if}{/each}</span
+          >{:else}{part.text}{/if}{/each}{/if}</span
     >
   </div>
 {/snippet}
@@ -524,7 +572,7 @@
       {/if}
     </div>
     <span class="log-count flex-none whitespace-nowrap text-ui-micro text-muted-foreground @max-[44rem]:order-2" aria-live="polite">
-      {#if query.trim()}
+      {#if trimmedQuery}
         {matches} hit{matches === 1 ? "" : "s"} · {lineLabel(total)}
       {:else}
         {lineLabel(total)}
@@ -670,9 +718,9 @@
       {/if}
     </div>
   {:else if filtered && filtered.jobs.length === 0}
-    {#if query.trim()}
+    {#if trimmedQuery}
       <div class="log-state flex min-h-0 flex-1 flex-col items-center justify-center gap-ui-45 p-6 text-center text-ui-meta text-muted-foreground">
-        <p class="m-0">No log lines match “{query.trim()}”.</p>
+        <p class="m-0">No log lines match “{trimmedQuery}”.</p>
         <Button class={tb} variant="outline" type="button" onclick={clearSearch}>Clear search</Button>
       </div>
     {:else}
@@ -681,7 +729,7 @@
       </div>
     {/if}
   {:else}
-    {#if live && total === 0 && query.trim() === ""}
+    {#if live && total === 0 && trimmedQuery === ""}
       <div class="live-note flex-none flex flex-wrap items-center gap-ui-45 border-b border-border bg-muted/35 px-2.5 py-ui-4 text-xs leading-[1.4] text-foreground" role="status">
         <span class="live-dot size-[0.42rem] animate-pulse rounded-full bg-primary" aria-hidden="true"></span>
         <span class="live-note-text min-w-0 flex-[1_1_16rem]">
@@ -861,30 +909,28 @@
                                 </span>
                               </button>
                               {#if !collapsed[segmentEntry.segment.key]}
+                                {@const slice = visibleSegmentSlice(segmentEntry)}
                                 <div class="group-body ml-[2.4rem] border-l-2 border-border">
-                                  {#each segmentEntry.segment.lines as line, index (index)}
-                                    {@const offset = segmentEntry.offset + index}
-                                    {#if offset >= renderFrom && offset < renderEnd}
-                                      {@render logLine(
-                                        line,
-                                        offset - stepEntry.offset + 1,
-                                        line === firstError,
-                                      )}
-                                    {/if}
+                                  {#each slice.lines as line, index (slice.start + index)}
+                                    {@const offset = segmentEntry.offset + slice.start + index}
+                                    {@render logLine(
+                                      line,
+                                      offset - stepEntry.offset + 1,
+                                      line === firstError,
+                                    )}
                                   {/each}
                                 </div>
                               {/if}
                             </div>
                           {:else}
-                            {#each segmentEntry.segment.lines as line, index (index)}
-                              {@const offset = segmentEntry.offset + index}
-                              {#if offset >= renderFrom && offset < renderEnd}
-                                {@render logLine(
-                                  line,
-                                  offset - stepEntry.offset + 1,
-                                  line === firstError,
-                                )}
-                              {/if}
+                            {@const slice = visibleSegmentSlice(segmentEntry)}
+                            {#each slice.lines as line, index (slice.start + index)}
+                              {@const offset = segmentEntry.offset + slice.start + index}
+                              {@render logLine(
+                                line,
+                                offset - stepEntry.offset + 1,
+                                line === firstError,
+                              )}
                             {/each}
                           {/if}
                         {/if}

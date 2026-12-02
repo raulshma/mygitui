@@ -212,9 +212,10 @@ fn submodule_status(
         parts.push("new commits");
     }
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .exclude_submodules(true);
+    // Without `recurse_untracked_dirs(true)`, libgit2 still reports
+    // `Status::WT_NEW` for any untracked directory containing >= 1 non-ignored
+    // file, avoiding walking huge trees like `node_modules/` just for a bool.
+    opts.include_untracked(true).exclude_submodules(true);
     match sub_repo.statuses(Some(&mut opts)) {
         Ok(statuses) => {
             let mut modified = false;
@@ -287,4 +288,50 @@ fn update_all_recursive(repo: &Repository, init: bool, depth: u32) -> EngineResu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submodule_status_detects_nested_untracked_dir_without_recursing() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-sub-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("t", "t@example.test").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\n").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(std::path::Path::new(".gitignore")).unwrap();
+        idx.write().unwrap();
+        let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+        let head = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        // Ignored dir only -> clean.
+        std::fs::create_dir_all(dir.join("ignored_dir/deep")).unwrap();
+        std::fs::write(dir.join("ignored_dir/deep/skip.txt"), "x").unwrap();
+        assert_eq!(submodule_status(&repo, Some(head), Some(head)), "");
+
+        // Untracked dir containing a nested non-ignored file -> "untracked content".
+        std::fs::create_dir_all(dir.join("untracked_dir/deep")).unwrap();
+        std::fs::write(dir.join("untracked_dir/deep/file.txt"), "x").unwrap();
+        assert_eq!(
+            submodule_status(&repo, Some(head), Some(head)),
+            "untracked content"
+        );
+
+        drop(tree);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

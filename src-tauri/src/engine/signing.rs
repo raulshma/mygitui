@@ -1,25 +1,110 @@
-//! M12 lane B: commit signature verification via the git CLI.
+//! M12 lane B: commit signature detection (in-process via libgit2) and
+//! verification via the git CLI.
 //!
-//! The commit object is inspected through `git cat-file commit` (sanitized
-//! CLI) to detect a `gpgsig` / `gpgsig-sha256` header, and signed commits are
-//! verified with `git verify-commit --raw` — the same gpg/ssh-agent plumbing
-//! the terminal uses, honoring `gpg.ssh.allowedSignersFile` for SSH
-//! signatures. The contract lives in [`super::git_engine::GitEngineM12`].
+//! Signature presence and kind (`gpgsig` / `gpgsig-sha256`) are extracted
+//! directly from the ODB via `Repository::extract_signature` with zero
+//! process spawns. Signed commits are verified with `git verify-commit --raw`
+//! — the same gpg/ssh-agent plumbing the terminal uses, honoring
+//! `gpg.ssh.allowedSignersFile` for SSH signatures. The contract lives in
+//! [`super::git_engine::GitEngineM12`].
 //!
 //! WIRING NOTE (M2-lane convention): the crate's single
 //! `impl GitEngineM12 for Libgit2Engine` lives in trash.rs (Rust coherence);
 //! its `commit_signature` forwards to [`Libgit2Engine::commit_signature_impl`]
 //! here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
 
-use git2::Repository;
+use git2::{ErrorCode, Oid, Repository};
 
 use super::git_engine::{EngineError, EngineResult};
 use super::libgit2::Libgit2Engine;
 use super::types::{CommitSignature, SignatureKind};
+
+/// Commit metadata extracted under `repo.lock()` so `git verify-commit --raw`
+/// can execute off-lock on a blocking thread.
+pub(crate) struct CommitSignaturePrep {
+    pub(crate) sha_hex: String,
+    pub(crate) kind: Option<SignatureKind>,
+    pub(crate) workdir: PathBuf,
+}
+
+/// Resolve `sha` to a commit and inspect its signature header in-process via
+/// `Repository::extract_signature` (zero subprocesses).
+pub(crate) fn prepare_commit_signature(
+    repo: &Repository,
+    sha: &str,
+) -> EngineResult<CommitSignaturePrep> {
+    // Resolve first so callers get the engine's usual Invalid-ref error
+    // (and we verify against the full 40-char sha, not user input).
+    let commit = repo
+        .revparse_single(sha)
+        .map_err(|e| EngineError::Invalid(format!("cannot resolve `{sha}`: {e}")))?
+        .peel_to_commit()
+        .map_err(|e| EngineError::Invalid(format!("`{sha}` is not a commit: {e}")))?;
+    let oid = commit.id();
+    let kind = extract_signature_kind(repo, oid)?;
+    let workdir = workdir(repo)
+        .unwrap_or_else(|_| Path::new("."))
+        .to_path_buf();
+    Ok(CommitSignaturePrep {
+        sha_hex: oid.to_string(),
+        kind,
+        workdir,
+    })
+}
+
+/// Finish verification of a prepared commit without touching `Repository`.
+/// Unsigned commits return immediately; signed commits run
+/// `git verify-commit --raw <sha_hex>`.
+pub(crate) fn verify_prepared_signature(prep: &CommitSignaturePrep) -> CommitSignature {
+    let Some(kind) = prep.kind else {
+        return CommitSignature {
+            signed: false,
+            kind: None,
+            valid: None,
+            detail: "unsigned".into(),
+        };
+    };
+
+    // Signed: `verify-commit --raw` speaks for gpg and ssh alike.
+    let (ok, output) = run_git_captured(
+        &prep.workdir,
+        &[
+            "verify-commit".to_string(),
+            "--raw".to_string(),
+            prep.sha_hex.clone(),
+        ],
+    );
+    if ok {
+        return CommitSignature {
+            signed: true,
+            kind: Some(kind),
+            valid: Some(true),
+            detail: output.trim().to_string(),
+        };
+    }
+    // Nonzero exit: either a genuinely bad signature or "we lack the
+    // material to check" (no public key / no allowed_signers entry). The
+    // latter must NOT read as tampering — the user may just need to
+    // import a key — so it maps to valid: None.
+    if let Some(reason) = not_verifiable_reason(&output) {
+        return CommitSignature {
+            signed: true,
+            kind: Some(kind),
+            valid: None,
+            detail: reason,
+        };
+    }
+    CommitSignature {
+        signed: true,
+        kind: Some(kind),
+        valid: Some(false),
+        detail: output.trim().to_string(),
+    }
+}
 
 impl Libgit2Engine {
     /// Verification status of one commit's signature. Three outcomes for a
@@ -32,86 +117,33 @@ impl Libgit2Engine {
         repo: &Repository,
         sha: &str,
     ) -> EngineResult<CommitSignature> {
-        // Resolve first so callers get the engine's usual Invalid-ref error
-        // (and we verify against the full 40-char sha, not user input).
-        let commit = repo
-            .revparse_single(sha)
-            .map_err(|e| EngineError::Invalid(format!("cannot resolve `{sha}`: {e}")))?
-            .peel_to_commit()
-            .map_err(|e| EngineError::Invalid(format!("`{sha}` is not a commit: {e}")))?;
-        let sha_hex = commit.id().to_string();
-
-        let raw = run_git(repo, &["cat-file".into(), "commit".into(), sha_hex.clone()])?;
-        let Some(kind) = detect_signature_kind(&raw) else {
-            return Ok(CommitSignature {
-                signed: false,
-                kind: None,
-                valid: None,
-                detail: "unsigned".into(),
-            });
-        };
-
-        // Signed: `verify-commit --raw` speaks for gpg and ssh alike.
-        let (ok, output) = run_git_captured(
-            repo,
-            &[
-                "verify-commit".to_string(),
-                "--raw".to_string(),
-                sha_hex.clone(),
-            ],
-        );
-        if ok {
-            return Ok(CommitSignature {
-                signed: true,
-                kind: Some(kind),
-                valid: Some(true),
-                detail: output.trim().to_string(),
-            });
-        }
-        // Nonzero exit: either a genuinely bad signature or "we lack the
-        // material to check" (no public key / no allowed_signers entry). The
-        // latter must NOT read as tampering — the user may just need to
-        // import a key — so it maps to valid: None.
-        if let Some(reason) = not_verifiable_reason(&output) {
-            return Ok(CommitSignature {
-                signed: true,
-                kind: Some(kind),
-                valid: None,
-                detail: reason,
-            });
-        }
-        Ok(CommitSignature {
-            signed: true,
-            kind: Some(kind),
-            valid: Some(false),
-            detail: output.trim().to_string(),
-        })
+        let prep = prepare_commit_signature(repo, sha)?;
+        Ok(verify_prepared_signature(&prep))
     }
 }
 
-/// Detect the signature kind from a raw commit object: the `gpgsig` header's
-/// first fold line carries the armor marker. `gpgsig-sha256` (dual-signed
-/// commits) is OpenPGP-only — SSH has no sha256 variant.
-fn detect_signature_kind(raw_commit: &str) -> Option<SignatureKind> {
-    for line in raw_commit.lines() {
-        if line.is_empty() {
-            break; // end of headers
-        }
-        if line.starts_with(' ') {
-            continue; // folded continuation of the previous header
-        }
-        if let Some(first) = line.strip_prefix("gpgsig ") {
-            return Some(if first.contains("SSH SIGNATURE") {
-                SignatureKind::Ssh
-            } else {
-                SignatureKind::Gpg
-            });
-        }
-        if line.starts_with("gpgsig-sha256 ") {
-            return Some(SignatureKind::Gpg);
+/// Classify an extracted signature buffer (raw ODB bytes, safe with non-UTF-8
+/// commit headers): SSH signatures carry the `SSH SIGNATURE` armor banner;
+/// everything else (`PGP SIGNATURE` / `gpgsig-sha256`) is OpenPGP.
+fn classify_signature_bytes(sig: &[u8]) -> SignatureKind {
+    const SSH_MARKER: &[u8] = b"SSH SIGNATURE";
+    if sig.windows(SSH_MARKER.len()).any(|w| w == SSH_MARKER) {
+        SignatureKind::Ssh
+    } else {
+        SignatureKind::Gpg
+    }
+}
+
+/// Inspect `gpgsig` and `gpgsig-sha256` directly from libgit2's ODB.
+fn extract_signature_kind(repo: &Repository, oid: Oid) -> EngineResult<Option<SignatureKind>> {
+    for field in [None, Some("gpgsig-sha256")] {
+        match repo.extract_signature(&oid, field) {
+            Ok((sig, _signed_data)) => return Ok(Some(classify_signature_bytes(sig.as_ref()))),
+            Err(err) if err.code() == ErrorCode::NotFound => continue,
+            Err(err) => return Err(err.into()),
         }
     }
-    None
+    Ok(None)
 }
 
 /// Substrings in a failed `verify-commit` output that mean "cannot check",
@@ -148,24 +180,11 @@ fn workdir(repo: &Repository) -> EngineResult<&Path> {
         .ok_or_else(|| EngineError::Invalid("repository has no readable path".into()))
 }
 
-/// `git <args>` with the sanitized environment (same spawn pattern as the
-/// tag signer in mergetool.rs). Success returns trimmed stdout.
-fn run_git(repo: &Repository, args: &[String]) -> EngineResult<String> {
-    let (ok, output) = run_git_captured(repo, args);
-    if !ok {
-        return Err(EngineError::Invalid(format!(
-            "git {} failed: {output}",
-            args.first().map(String::as_str).unwrap_or_default()
-        )));
-    }
-    Ok(output)
-}
-
 /// Spawn variant that keeps both streams and the exit status: signature
 /// verification FAILS on purpose all the time (that is its data).
-fn run_git_captured(repo: &Repository, args: &[String]) -> (bool, String) {
+fn run_git_captured(cwd: &Path, args: &[String]) -> (bool, String) {
     let mut cmd = crate::process::command("git");
-    cmd.current_dir(workdir(repo).unwrap_or_else(|_| Path::new(".")));
+    cmd.current_dir(cwd);
     cmd.args(args);
     crate::cli::apply_sanitized_env(&mut cmd);
     match cmd.output() {
@@ -265,28 +284,22 @@ mod tests {
             .to_string()
     }
 
-    // ---- pure header classification --------------------------------------
+    // ---- pure signature classification -----------------------------------
 
     #[test]
-    fn detect_signature_kind_reads_armor_markers() {
-        let gpg = "tree 1111\nauthor x <x@y> 0 +0000\ncommitter x <x@y> 0 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n iQEcBAABCgAG\n =abcd\n -----END PGP SIGNATURE-----\n\nmessage\n";
-        assert!(matches!(
-            detect_signature_kind(gpg),
-            Some(SignatureKind::Gpg)
-        ));
-        // Dual-signed: the sha256 arm is OpenPGP as well.
-        let dual = gpg.replace("gpgsig -----BEGIN", "gpgsig-sha256 -----BEGIN");
-        assert!(matches!(
-            detect_signature_kind(&dual),
-            Some(SignatureKind::Gpg)
-        ));
-        let ssh = "tree 1111\ncommitter x <x@y> 0 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n b25zaG90\n -----END SSH SIGNATURE-----\n\nmessage\n";
-        assert!(matches!(
-            detect_signature_kind(ssh),
-            Some(SignatureKind::Ssh)
-        ));
-        let unsigned = "tree 1111\ncommitter x <x@y> 0 +0000\n\nmessage\n";
-        assert_eq!(detect_signature_kind(unsigned), None);
+    fn classify_signature_bytes_reads_armor_markers() {
+        let gpg =
+            b"-----BEGIN PGP SIGNATURE-----\niQEcBAABCgAG\n=abcd\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(classify_signature_bytes(gpg), SignatureKind::Gpg);
+
+        let ssh = b"-----BEGIN SSH SIGNATURE-----\nb25zaG90\n-----END SSH SIGNATURE-----\n";
+        assert_eq!(classify_signature_bytes(ssh), SignatureKind::Ssh);
+
+        // Non-UTF-8 raw ODB bytes still classify safely without panicking.
+        let raw_ssh = b"\xff\xfe-----BEGIN SSH SIGNATURE-----\n\x80";
+        assert_eq!(classify_signature_bytes(raw_ssh), SignatureKind::Ssh);
+        let raw_gpg = b"\xff\xfe-----BEGIN PGP SIGNATURE-----\n\x80";
+        assert_eq!(classify_signature_bytes(raw_gpg), SignatureKind::Gpg);
     }
 
     #[test]
@@ -452,5 +465,51 @@ mod tests {
         // the detail always carries the tool output for the tooltip.
         assert_ne!(sig.valid, Some(true), "detail: {}", sig.detail);
         assert!(!sig.detail.is_empty(), "failure detail is preserved");
+    }
+
+    #[test]
+    fn extract_signature_in_process_classifies_gpg_gpgsig_sha256_ssh_and_unsigned() {
+        let (repo, _dir) = init_repo("in-process-extract");
+        let empty_tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let odb = repo.odb().unwrap();
+
+        let write_raw_commit = |header: &str| -> String {
+            let body = format!(
+                "tree {empty_tree}\n\
+                 author Test <t@test.local> 1700000000 +0000\n\
+                 committer Test <t@test.local> 1700000000 +0000\n\
+                 {header}\n\
+                 msg\n"
+            );
+            odb.write(git2::ObjectType::Commit, body.as_bytes())
+                .unwrap()
+                .to_string()
+        };
+
+        let unsigned_sha = write_raw_commit("");
+        let prep = prepare_commit_signature(&repo, &unsigned_sha).unwrap();
+        assert_eq!(prep.sha_hex, unsigned_sha);
+        assert_eq!(prep.kind, None);
+        let sig = verify_prepared_signature(&prep);
+        assert!(!sig.signed);
+        assert_eq!(sig.detail, "unsigned");
+
+        let gpg_sha = write_raw_commit(
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n iQEcBAABCgAG\n -----END PGP SIGNATURE-----\n",
+        );
+        let prep = prepare_commit_signature(&repo, &gpg_sha).unwrap();
+        assert_eq!(prep.kind, Some(SignatureKind::Gpg));
+
+        let gpg_sha256 = write_raw_commit(
+            "gpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n iQEcBAABCgAG\n -----END PGP SIGNATURE-----\n",
+        );
+        let prep = prepare_commit_signature(&repo, &gpg_sha256).unwrap();
+        assert_eq!(prep.kind, Some(SignatureKind::Gpg));
+
+        let ssh_sha = write_raw_commit(
+            "gpgsig -----BEGIN SSH SIGNATURE-----\n b25zaG90\n -----END SSH SIGNATURE-----\n",
+        );
+        let prep = prepare_commit_signature(&repo, &ssh_sha).unwrap();
+        assert_eq!(prep.kind, Some(SignatureKind::Ssh));
     }
 }

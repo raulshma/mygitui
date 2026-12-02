@@ -190,18 +190,20 @@ export function reduceActivity(
 
   const events: IssueActivityEvent[] = [];
   if (prior.newIssues && !baselineIssues) {
+    const priorSeenIssues = new Set(prior.seenIssueIds);
     for (const issue of actualIssues) {
       if (!crosses(prior.issueCursor, issue.created_at)) continue;
-      if (prior.seenIssueIds.includes(issueNodeKey(issue.id))) continue;
+      if (priorSeenIssues.has(issueNodeKey(issue.id))) continue;
       if (isSelfAuthored(issue.author.id, issueAuthorLogin(issue), prior.identity)) continue;
       const event = eventFromIssue(issue, detectedAt);
       if (event !== null) events.push(event);
     }
   }
   if (prior.newComments && !baselineComments) {
+    const priorSeenComments = new Set(prior.seenCommentIds);
     for (const comment of comments) {
       if (!crosses(prior.commentCursor, comment.created_at)) continue;
-      if (prior.seenCommentIds.includes(commentNodeKey(comment.id))) continue;
+      if (priorSeenComments.has(commentNodeKey(comment.id))) continue;
       if (isSelfAuthored(comment.author.id, commentAuthorLogin(comment), prior.identity)) continue;
       const event = eventFromComment(comment, byNumber.get(comment.issue_number), detectedAt);
       if (event !== null) events.push(event);

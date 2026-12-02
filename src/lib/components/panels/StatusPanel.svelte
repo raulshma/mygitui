@@ -106,7 +106,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     kindLetter,
     splitPath,
     submoduleBranchLabel,
-    submoduleChangeCounts,
     submoduleDisplay,
     submoduleNeedsAttention,
     type DiffScope,
@@ -230,15 +229,35 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   let focusKey: string | null = $state(null);
   /** Index (in visibleRows) of the selection anchor for Shift ranges. */
   let anchorIndex = 0;
-  /** Row elements by key (roving-tabindex focus targets). */
-  const rowEls = $state<Record<string, HTMLElement | undefined>>({});
+  /** Row elements by key (roving-tabindex focus targets — plain non-reactive Map). */
+  const rowEls = new Map<string, HTMLElement>();
+  function trackRowEl(node: HTMLElement, key: string) {
+    let currentKey = key;
+    rowEls.set(currentKey, node);
+    return {
+      update(nextKey: string) {
+        if (nextKey !== currentKey) {
+          if (rowEls.get(currentKey) === node) rowEls.delete(currentKey);
+          currentKey = nextKey;
+          rowEls.set(currentKey, node);
+        }
+      },
+      destroy() {
+        if (rowEls.get(currentKey) === node) rowEls.delete(currentKey);
+      },
+    };
+  }
   const STATUS_ROW_HEIGHT = 24;
   const STATUS_SECTION_HEIGHT = 26;
+  const STATUS_ACCORDION_HEIGHT = 28;
   const STATUS_ROW_OVERSCAN = 12;
   const STATUS_VIRTUALIZE_THRESHOLD = 150;
   let treeElement: HTMLDivElement | undefined = $state();
-  let treeScrollTop = $state(0);
-  let treeViewportHeight = $state(640);
+  let treeScrollTop = 0;
+  let treeViewportHeight = 640;
+  let windowBounds = $state.raw<Map<string, { first: number; last: number }>>(
+    new Map(),
+  );
   /** Staging mutation in flight (disables the controls momentarily). */
   let mutating = $state(false);
 
@@ -368,9 +387,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     for (const info of moduleList) {
       if (!info.initialized) continue;
       const sub = submodulesMap[info.path];
-      if (!sub?.repoId) continue;
-      const counts = submoduleChangeCounts(sub.status);
-      if (counts.total === 0) continue;
+      if (!sub?.repoId || !sub.index || sub.index.total === 0) continue;
       dirtySubmodules.push({
         id: info.path,
         label: splitPath(info.path).base,
@@ -464,6 +481,30 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     return s.detached ? "detached" : "HEAD";
   }
 
+  function subIndexCounts(sub: SubmoduleData | undefined): {
+    staged: number;
+    changes: number;
+    total: number;
+  } {
+    if (!sub?.index) return { staged: 0, changes: 0, total: 0 };
+    return {
+      staged: sub.index.bySection.staged.length,
+      changes: sub.index.bySection.changes.length,
+      total: sub.index.total,
+    };
+  }
+
+  /** Filtered sections per submodule path — computed once per (submodulesMap, filterText). */
+  const subSectionsByPath = $derived.by(() => {
+    const map = new Map<string, StatusSectionView[]>();
+    for (const [subPath, sub] of Object.entries(submodulesMap)) {
+      if (sub.index) {
+        map.set(subPath, filterSections(sub.index, filterText));
+      }
+    }
+    return map;
+  });
+
   /** Rows actually on screen (collapsed sections excluded) for key nav. */
   const visibleRows = $derived.by<StatusRow[]>(() => {
     const rows: StatusRow[] = [];
@@ -484,9 +525,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     }
     for (const info of moduleList) {
       if (!submoduleCollapsed[info.path]) {
-        const sub = submodulesMap[info.path];
-        if (sub && sub.index) {
-          const subFiltered = filterSections(sub.index, filterText);
+        const subFiltered = subSectionsByPath.get(info.path);
+        if (subFiltered) {
           for (const s of subFiltered) {
             if (!isSubSectionCollapsed(info.path, s.id)) {
               rows.push(...s.rows);
@@ -498,55 +538,166 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     return rows;
   });
 
-  /** Keep the full status model, but mount only the viewport for large lists. */
-  const sectionWindows = $derived.by(() => {
-    let sectionTop = 0;
-    return sections.map((section) => {
-      const isCollapsed = collapsed[section.id];
-      const rowsTop = sectionTop + STATUS_SECTION_HEIGHT;
-      let first = 0;
-      let last = isCollapsed ? 0 : section.rows.length;
+  function computeSectionBounds(
+    rowCount: number,
+    rowsTop: number,
+    scrollTop: number,
+    viewportHeight: number,
+    isCollapsed: boolean,
+  ): { first: number; last: number } {
+    if (isCollapsed) return { first: 0, last: 0 };
+    if (rowCount <= STATUS_VIRTUALIZE_THRESHOLD) {
+      return { first: 0, last: rowCount };
+    }
+    const rowsBottom = rowsTop + rowCount * STATUS_ROW_HEIGHT;
+    const viewportBottom = scrollTop + viewportHeight;
+    if (rowsBottom <= scrollTop + STATUS_SECTION_HEIGHT) {
+      return { first: rowCount, last: rowCount };
+    }
+    if (rowsTop >= viewportBottom) {
+      return { first: 0, last: 0 };
+    }
+    const range = visibleRange(
+      scrollTop - rowsTop,
+      viewportHeight,
+      rowCount,
+      STATUS_ROW_HEIGHT,
+      STATUS_ROW_OVERSCAN,
+    );
+    const first = Math.min(rowCount, range.first);
+    const last = Math.max(first, Math.min(rowCount, range.last));
+    return { first, last };
+  }
 
-      if (!isCollapsed && section.rows.length > STATUS_VIRTUALIZE_THRESHOLD) {
-        const rowsBottom = rowsTop + section.rows.length * STATUS_ROW_HEIGHT;
-        const viewportBottom = treeScrollTop + treeViewportHeight;
-        if (rowsBottom <= treeScrollTop + STATUS_SECTION_HEIGHT) {
-          first = section.rows.length;
-          last = section.rows.length;
-        } else if (rowsTop >= viewportBottom) {
-          first = 0;
-          last = 0;
-        } else {
-          const range = visibleRange(
-            treeScrollTop - rowsTop,
-            treeViewportHeight,
-            section.rows.length,
-            STATUS_ROW_HEIGHT,
-            STATUS_ROW_OVERSCAN,
-          );
-          first = Math.min(section.rows.length, range.first);
-          last = Math.max(first, Math.min(section.rows.length, range.last));
+  function walkTreeSections<R = void>(
+    visit: (
+      boundsKey: string,
+      rows: StatusRow[],
+      rowsTop: number,
+      isCollapsed: boolean,
+    ) => R | undefined,
+  ): R | undefined {
+    let offset = 0;
+    if (!hasSubmodules) {
+      for (const section of sections) {
+        const isCollapsed = collapsed[section.id];
+        const rowsTop = offset + STATUS_SECTION_HEIGHT;
+        const hit = visit(section.id, section.rows, rowsTop, isCollapsed);
+        if (hit !== undefined) return hit;
+        offset =
+          rowsTop +
+          (isCollapsed
+            ? 0
+            : (section.rows.length + section.modules.length) * STATUS_ROW_HEIGHT);
+      }
+      return undefined;
+    }
+    offset += STATUS_ACCORDION_HEIGHT;
+    if (!mainRepoCollapsed) {
+      for (const section of sections) {
+        const isCollapsed = collapsed[section.id];
+        const rowsTop = offset + STATUS_SECTION_HEIGHT;
+        const hit = visit(section.id, section.rows, rowsTop, isCollapsed);
+        if (hit !== undefined) return hit;
+        offset =
+          rowsTop +
+          (isCollapsed ? 0 : section.rows.length * STATUS_ROW_HEIGHT);
+      }
+    }
+    for (const info of moduleList) {
+      offset += STATUS_ACCORDION_HEIGHT;
+      if (submoduleCollapsed[info.path]) continue;
+      const subSections = subSectionsByPath.get(info.path);
+      if (!subSections) continue;
+      for (const subSection of subSections) {
+        const isCollapsed = isSubSectionCollapsed(info.path, subSection.id);
+        const rowsTop = offset + STATUS_SECTION_HEIGHT;
+        const hit = visit(
+          `sub:${info.path}:${subSection.id}`,
+          subSection.rows,
+          rowsTop,
+          isCollapsed,
+        );
+        if (hit !== undefined) return hit;
+        offset =
+          rowsTop +
+          (isCollapsed ? 0 : subSection.rows.length * STATUS_ROW_HEIGHT);
+      }
+    }
+    return undefined;
+  }
+
+  function syncTreeWindows(): void {
+    const next = new Map<string, { first: number; last: number }>();
+    walkTreeSections((boundsKey, rows, rowsTop, isCollapsed) => {
+      next.set(
+        boundsKey,
+        computeSectionBounds(
+          rows.length,
+          rowsTop,
+          treeScrollTop,
+          treeViewportHeight,
+          isCollapsed,
+        ),
+      );
+    });
+
+    let changed = next.size !== windowBounds.size;
+    if (!changed) {
+      for (const [k, b] of next) {
+        const prev = windowBounds.get(k);
+        if (!prev || prev.first !== b.first || prev.last !== b.last) {
+          changed = true;
+          break;
         }
       }
+    }
+    if (changed) {
+      windowBounds = next;
+    }
+  }
 
-      sectionTop = rowsTop +
-        (isCollapsed
-          ? 0
-          : (section.rows.length + section.modules.length) * STATUS_ROW_HEIGHT);
-
-      return {
-        section,
-        first,
-        last,
-        rows:
-          first === 0 && last === section.rows.length
-            ? section.rows
-            : section.rows.slice(first, last),
-      };
-    });
+  $effect.pre(() => {
+    void sections;
+    void collapsed;
+    void hasSubmodules;
+    void mainRepoCollapsed;
+    void moduleList;
+    void submoduleCollapsed;
+    void subSectionsByPath;
+    void subSectionCollapsed;
+    untrack(() => syncTreeWindows());
   });
-  const renderedRows = $derived(
-    hasSubmodules ? visibleRows : sectionWindows.flatMap((window) => window.rows),
+
+  function sliceSectionWindow<T extends { rows: StatusRow[] }>(
+    section: T,
+    boundsKey: string,
+    isCollapsed: boolean,
+  ): { section: T; first: number; last: number; rows: StatusRow[] } {
+    if (isCollapsed) {
+      return { section, first: 0, last: 0, rows: [] };
+    }
+    const bounds = windowBounds.get(boundsKey);
+    const first = bounds ? Math.min(section.rows.length, bounds.first) : 0;
+    const last = bounds
+      ? Math.max(first, Math.min(section.rows.length, bounds.last))
+      : section.rows.length;
+    return {
+      section,
+      first,
+      last,
+      rows:
+        first === 0 && last === section.rows.length
+          ? section.rows
+          : section.rows.slice(first, last),
+    };
+  }
+
+  /** Keep the full status model, but mount only the viewport for large lists. */
+  const sectionWindows = $derived(
+    sections.map((section) =>
+      sliceSectionWindow(section, section.id, collapsed[section.id]),
+    ),
   );
   /** The single tab-reachable row (falls back to the first visible row when
    *  the focused one is filtered out or collapsed away). */
@@ -778,9 +929,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     void reloadModules();
   }
 
+  const selectedSet = $derived(new Set(selected));
+
   /** Whether the row (by key) is in the multi-selection. */
   function isSelected(key: string): boolean {
-    return selected.includes(key);
+    return selectedSet.has(key);
   }
 
   /** All live status rows across the main repository and all submodules. */
@@ -860,7 +1013,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
   function focusRow(key: string): void {
     focusKey = key;
-    const mounted = rowEls[key];
+    const mounted = rowEls.get(key);
     if (mounted?.isConnected) {
       mounted.focus({ preventScroll: true });
       const element = treeElement;
@@ -879,19 +1032,14 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     const element = treeElement;
     if (!element) return;
 
-    let offset = 0;
-    let rowTop: number | null = null;
-    for (const section of sections) {
-      offset += STATUS_SECTION_HEIGHT;
-      if (collapsed[section.id]) continue;
-      const index = section.rows.findIndex((row) => row.key === key);
-      if (index !== -1) {
-        rowTop = offset + index * STATUS_ROW_HEIGHT;
-        break;
-      }
-      offset += (section.rows.length + section.modules.length) * STATUS_ROW_HEIGHT;
-    }
-    if (rowTop === null) return;
+    const rowTop = walkTreeSections<number>(
+      (_boundsKey, rows, rowsTop, isCollapsed) => {
+        if (isCollapsed) return undefined;
+        const idx = rows.findIndex((row) => row.key === key);
+        return idx !== -1 ? rowsTop + idx * STATUS_ROW_HEIGHT : undefined;
+      },
+    );
+    if (rowTop === undefined) return;
 
     const stickyTop = element.scrollTop + STATUS_SECTION_HEIGHT;
     const viewportBottom = element.scrollTop + element.clientHeight;
@@ -902,23 +1050,41 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     }
     treeScrollTop = element.scrollTop;
     treeViewportHeight = Math.max(1, element.clientHeight);
-    requestAnimationFrame(() => rowEls[key]?.focus({ preventScroll: true }));
+    syncTreeWindows();
+    requestAnimationFrame(() => rowEls.get(key)?.focus({ preventScroll: true }));
   }
 
   function trackTreeViewport(node: HTMLDivElement) {
     treeElement = node;
-    const update = () => {
+    let rafId = 0;
+    const syncFromNode = () => {
       treeScrollTop = node.scrollTop;
       treeViewportHeight = Math.max(1, node.clientHeight);
+      syncTreeWindows();
     };
-    const observer = new ResizeObserver(update);
+    const onResize = () => {
+      treeViewportHeight = Math.max(1, node.clientHeight);
+      syncTreeWindows();
+    };
+    const onScroll = () => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncFromNode();
+      });
+    };
+    const observer = new ResizeObserver(onResize);
     observer.observe(node);
-    node.addEventListener("scroll", update, { passive: true });
-    update();
+    node.addEventListener("scroll", onScroll, { passive: true });
+    syncFromNode();
     return {
       destroy() {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
         observer.disconnect();
-        node.removeEventListener("scroll", update);
+        node.removeEventListener("scroll", onScroll);
         if (treeElement === node) treeElement = undefined;
       },
     };
@@ -1609,7 +1775,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     syncRowSelection(row);
     const entries = rowMenuEntries(row);
     if (entries.length === 0) return;
-    const el = rowEls[row.key];
+    const el = rowEls.get(row.key);
     const rect = el?.getBoundingClientRect();
     contextMenu.show(
       rect ? rect.right : window.innerWidth / 2,
@@ -1669,13 +1835,20 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    * diff) never discard — one filter shared by the row, menu, `d`-key and
    * section-header paths.
    */
-  function discardableRows(rows: StatusRow[]): StatusRow[] {
-    return rows.filter(
-      (row) =>
-        row.section !== "staged" &&
-        row.kind !== "conflicted" &&
-        (row.submodulePath ? true : !moduleByPath.has(row.entry.path)),
+  function isDiscardableRow(row: StatusRow): boolean {
+    return (
+      row.section !== "staged" &&
+      row.kind !== "conflicted" &&
+      (row.submodulePath ? true : !moduleByPath.has(row.entry.path))
     );
+  }
+
+  function discardableRows(rows: StatusRow[]): StatusRow[] {
+    return rows.filter(isDiscardableRow);
+  }
+
+  function hasDiscardableRows(rows: StatusRow[]): boolean {
+    return rows.some(isDiscardableRow);
   }
 
   /**
@@ -2302,7 +2475,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             tabindex={row.key === tabIndexKey ? 0 : -1}
             data-row-key={row.key}
             data-kind={row.kind}
-            bind:this={rowEls[row.key]}
+            use:trackRowEl={row.key}
             draggable="true"
             ondragstart={(event) => onRowDragStart(event, row)}
             ondragend={onRowDragEnd}
@@ -2444,42 +2617,59 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
               {/if}
               {#if row.kind === "untracked" && !info && targetRepoId && !mutating}
                 <span class="ignore-wrap relative shrink-0 inline-flex">
-                  <DropdownMenu.Root
-                    open={ignoreFor === row.key}
-                    onOpenChange={(open) => {
-                      if (open) {
-                        ignoreFor = row.key;
-                        ignoreChoices = choicesFor(row.entry.path);
-                      } else if (ignoreFor === row.key) {
-                        ignoreFor = null;
-                      }
-                    }}
-                  >
-                    <DropdownMenu.Trigger
+                  {#if ignoreFor === row.key}
+                    <DropdownMenu.Root
+                      open={true}
+                      onOpenChange={(open) => {
+                        if (!open && ignoreFor === row.key) {
+                          ignoreFor = null;
+                        }
+                      }}
+                    >
+                      <DropdownMenu.Trigger
+                        class="relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-1 aria-expanded:bg-accent aria-expanded:text-accent-foreground size-6 disabled:cursor-not-allowed disabled:text-muted-foreground/50 disabled:hover:bg-transparent"
+                        title="Add to .gitignore"
+                        aria-label={`Ignore ${row.entry.path}`}
+                        disabled={mutating}
+                        tabindex={-1}
+                        onclick={(event) => event.stopPropagation()}
+                      >
+                        <Icon icon={iconIgnore} size={16} />
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Content
+                        class="min-w-48 max-w-[calc(100vw-1rem)] rounded-md p-0.5"
+                        align="end"
+                        aria-label="Ignore pattern choices"
+                      >
+                        {#each ignoreChoices as choice (choice.pattern)}
+                          <DropdownMenu.Item
+                            class="whitespace-nowrap rounded-sm px-2 py-1 text-xs"
+                            onSelect={() => void onIgnore(choice, row)}
+                          >
+                            {choice.label}: <code class="font-mono text-ui-micro text-muted-foreground">{choice.pattern}</code>
+                          </DropdownMenu.Item>
+                        {/each}
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Root>
+                  {:else}
+                    <button
+                      type="button"
                       class="relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-1 aria-expanded:bg-accent aria-expanded:text-accent-foreground size-6 disabled:cursor-not-allowed disabled:text-muted-foreground/50 disabled:hover:bg-transparent"
                       title="Add to .gitignore"
                       aria-label={`Ignore ${row.entry.path}`}
+                      aria-haspopup="menu"
+                      aria-expanded={false}
                       disabled={mutating}
                       tabindex={-1}
-                      onclick={(event) => event.stopPropagation()}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        ignoreFor = row.key;
+                        ignoreChoices = choicesFor(row.entry.path);
+                      }}
                     >
                       <Icon icon={iconIgnore} size={16} />
-                    </DropdownMenu.Trigger>
-                    <DropdownMenu.Content
-                      class="min-w-48 max-w-[calc(100vw-1rem)] rounded-md p-0.5"
-                      align="end"
-                      aria-label="Ignore pattern choices"
-                    >
-                      {#each ignoreChoices as choice (choice.pattern)}
-                        <DropdownMenu.Item
-                          class="whitespace-nowrap rounded-sm px-2 py-1 text-xs"
-                          onSelect={() => void onIgnore(choice, row)}
-                        >
-                          {choice.label}: <code class="font-mono text-ui-micro text-muted-foreground">{choice.pattern}</code>
-                        </DropdownMenu.Item>
-                      {/each}
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Root>
+                    </button>
+                  {/if}
                 </span>
               {/if}
               {#if targetRepoId}
@@ -2633,7 +2823,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                             </Button>
                           {/snippet}
                         </Hint>
-                        {#if section.id === "changes" && discardableRows(section.rows).length > 0}
+                        {#if section.id === "changes" && hasDiscardableRows(section.rows)}
                           <Hint label={`Discard all changes in ${section.label}`}>
                             {#snippet child({ props })}
                               <Button
@@ -2654,9 +2844,24 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                     {/if}
                   </div>
                   {#if !collapsed[section.id]}
-                    {#each section.rows as row (row.key)}
+                    {@const mainWindow = sliceSectionWindow(section, section.id, collapsed[section.id])}
+                    {#if mainWindow.first > 0}
+                      <div
+                        class="row-spacer"
+                        aria-hidden="true"
+                        style:height={`${mainWindow.first * STATUS_ROW_HEIGHT}px`}
+                      ></div>
+                    {/if}
+                    {#each mainWindow.rows as row (row.key)}
                       {@render renderRow(row, repoId, root)}
                     {/each}
+                    {#if mainWindow.last < section.rows.length}
+                      <div
+                        class="row-spacer"
+                        aria-hidden="true"
+                        style:height={`${(section.rows.length - mainWindow.last) * STATUS_ROW_HEIGHT}px`}
+                      ></div>
+                    {/if}
                   {/if}
                 </div>
               {/each}
@@ -2669,7 +2874,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           {@const sub = submodulesMap[info.path]}
           {@const isCollapsed = submoduleCollapsed[info.path] ?? false}
           {@const display = submoduleDisplay(info)}
-          {@const counts = submoduleChangeCounts(sub?.status ?? null)}
+          {@const counts = subIndexCounts(sub)}
           <div class="repo-accordion submodule-accordion border-b border-border">
             <div class="repo-accordion-header group/acc flex items-center w-full min-h-7 px-1 py-0.5 box-border bg-card border-y border-border select-none gap-1">
               <button
@@ -2832,7 +3037,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                   {/snippet}
                 </Hint>
               {:else if sub?.status}
-                {@const subFilteredSections = sub.index ? filterSections(sub.index, filterText) : []}
+                {@const subFilteredSections = subSectionsByPath.get(info.path) ?? []}
                 {#if counts.total === 0}
                   <div class="sub-clean-hint px-3 py-2 text-ui-meta text-muted-foreground italic">No changes in submodule</div>
                 {:else if subFilteredSections.length === 0 && filterText}
@@ -2881,7 +3086,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                             >
                               <Icon icon={subSection.id === "staged" ? iconUnstage : iconStage} size={16} />
                             </Button>
-                            {#if subSection.id === "changes" && discardableRows(subSection.rows).length > 0}
+                            {#if subSection.id === "changes" && hasDiscardableRows(subSection.rows)}
                               <Button
                                 class="relative text-destructive after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive [&_svg:not([class*='size-'])]:size-4"
                                 variant="ghost"
@@ -2899,9 +3104,24 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                         {/if}
                       </div>
                       {#if !subSecCollapsed}
-                        {#each subSection.rows as row (row.key)}
+                        {@const subWindow = sliceSectionWindow(subSection, `sub:${info.path}:${subSection.id}`, subSecCollapsed)}
+                        {#if subWindow.first > 0}
+                          <div
+                            class="row-spacer"
+                            aria-hidden="true"
+                            style:height={`${subWindow.first * STATUS_ROW_HEIGHT}px`}
+                          ></div>
+                        {/if}
+                        {#each subWindow.rows as row (row.key)}
                           {@render renderRow(row, sub.repoId, sub.root, info.path)}
                         {/each}
+                        {#if subWindow.last < subSection.rows.length}
+                          <div
+                            class="row-spacer"
+                            aria-hidden="true"
+                            style:height={`${(subSection.rows.length - subWindow.last) * STATUS_ROW_HEIGHT}px`}
+                          ></div>
+                        {/if}
                       {/if}
                     </div>
                   {/each}
@@ -2972,7 +3192,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       </Button>
                     {/snippet}
                   </Hint>
-                  {#if section.id === "changes" && discardableRows(section.rows).length > 0}
+                  {#if section.id === "changes" && hasDiscardableRows(section.rows)}
                     <Hint label={`Discard all changes in ${section.label}`}>
                       {#snippet child({ props })}
                         <Button

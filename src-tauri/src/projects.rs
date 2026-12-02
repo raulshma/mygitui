@@ -16,7 +16,8 @@
 //! First-class ecosystems: Node/JS/TS, Rust, Python, .NET, Android/Gradle.
 //! Cheap extras: Go, Ruby, PHP/Composer, and Makefile targets.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -128,6 +129,79 @@ impl ProjectFs for LocalProjectFs {
     }
 }
 
+/// Per-detection memoization wrapper over any [`ProjectFs`] (local or remote).
+/// Avoids duplicate `read_dir`, manifest `read_file`, and `find_up` lockfile
+/// probes across detectors and monorepo workspace members.
+struct CachedProjectFs<'a> {
+    inner: &'a dyn ProjectFs,
+    dirs: RefCell<HashMap<PathBuf, Vec<(PathBuf, bool)>>>,
+    files: RefCell<HashMap<PathBuf, Option<String>>>,
+    is_file_cache: RefCell<HashMap<PathBuf, bool>>,
+    is_dir_cache: RefCell<HashMap<PathBuf, bool>>,
+}
+
+impl<'a> CachedProjectFs<'a> {
+    fn new(inner: &'a dyn ProjectFs) -> Self {
+        Self {
+            inner,
+            dirs: RefCell::new(HashMap::new()),
+            files: RefCell::new(HashMap::new()),
+            is_file_cache: RefCell::new(HashMap::new()),
+            is_dir_cache: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl ProjectFs for CachedProjectFs<'_> {
+    fn read_dir(&self, dir: &Path) -> Vec<(PathBuf, bool)> {
+        if let Some(cached) = self.dirs.borrow().get(dir) {
+            return cached.clone();
+        }
+        let entries = self.inner.read_dir(dir);
+        self.dirs
+            .borrow_mut()
+            .insert(dir.to_path_buf(), entries.clone());
+        entries
+    }
+
+    fn read_file(&self, path: &Path) -> Option<String> {
+        if let Some(cached) = self.files.borrow().get(path) {
+            return cached.clone();
+        }
+        let content = self.inner.read_file(path);
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), content.clone());
+        content
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        if let Some(&cached) = self.is_file_cache.borrow().get(path) {
+            return cached;
+        }
+        let res = self.inner.is_file(path);
+        self.is_file_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), res);
+        res
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        if let Some(&cached) = self.is_dir_cache.borrow().get(path) {
+            return cached;
+        }
+        let res = self.inner.is_dir(path);
+        self.is_dir_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), res);
+        res
+    }
+
+    fn windows(&self) -> bool {
+        self.inner.windows()
+    }
+}
+
 /// Detect projects/scripts under `root` (root + immediate children).
 pub fn detect_sync(root: &Path) -> Vec<ProjectInfo> {
     detect_with(&LocalProjectFs, root)
@@ -135,6 +209,8 @@ pub fn detect_sync(root: &Path) -> Vec<ProjectInfo> {
 
 /// Detection entry point shared by local repos and remote snapshots.
 pub(crate) fn detect_with(fs: &dyn ProjectFs, root: &Path) -> Vec<ProjectInfo> {
+    let cached = CachedProjectFs::new(fs);
+    let fs: &dyn ProjectFs = &cached;
     let dirs = candidate_dirs(fs, root);
     let mut out = Vec::new();
 
@@ -1347,24 +1423,37 @@ fn find_manifests_bounded(
             break;
         }
         visited += 1;
-        out.extend(manifest_files(fs, &dir, extensions));
-        if depth >= max_depth {
+        // Single `read_dir` pass classifies both matching manifest files and
+        // child directories to descend.
+        let mut matched = Vec::new();
+        let mut children = Vec::new();
+        let can_descend = depth < max_depth;
+        for (path, is_dir) in fs.read_dir(&dir) {
+            if is_dir {
+                if can_descend {
+                    let Some(name) = path.file_name() else {
+                        continue;
+                    };
+                    let name = name.to_string_lossy();
+                    if !SKIP_DIRS.contains(&name.as_ref()) {
+                        children.push(path);
+                    }
+                }
+            } else if let Some(ext) = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+            {
+                if extensions.contains(&ext.as_str()) {
+                    matched.push(path);
+                }
+            }
+        }
+        matched.sort();
+        out.extend(matched);
+        if !can_descend {
             continue;
         }
-        let mut children: Vec<PathBuf> = fs
-            .read_dir(&dir)
-            .into_iter()
-            .filter_map(|(path, is_dir)| {
-                if !is_dir {
-                    return None;
-                }
-                let name = path.file_name()?.to_string_lossy().to_string();
-                if SKIP_DIRS.contains(&name.as_str()) {
-                    return None;
-                }
-                Some(path)
-            })
-            .collect();
         children.sort();
         // LIFO: push reversed so the smallest path is visited first.
         for child in children.into_iter().rev() {

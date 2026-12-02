@@ -153,6 +153,75 @@ describe("status transitions", () => {
 
     expect(h.opencode.check).toHaveBeenCalledTimes(1);
   });
+
+  it("noteTransportEvent refreshes lastCheck in place immediately", async () => {
+    const h = makeHarness();
+    await h.supervisor.check("opencode");
+    h.now.value += 100;
+    h.supervisor.noteTransportEvent("opencode");
+    // No emission needed for the read to see the fresh timestamp.
+    expect(h.supervisor.status("opencode").lastCheck).toBe(1_000_100);
+    // Freshness holds: ensureReady trusts it without re-probing.
+    await h.supervisor.ensureReady();
+    expect(h.opencode.check).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("noteTransportEvent listener throttle", () => {
+  it("throttles ok emissions to one per 5s window", async () => {
+    const h = makeHarness();
+    await h.supervisor.check("opencode");
+    const emissions: number[] = [];
+    const unsub = h.supervisor.subscribe((statuses) => {
+      emissions.push(statuses.opencode.lastCheck ?? -1);
+    });
+
+    // The first note inside a window passes (leading edge).
+    h.now.value += 100;
+    h.supervisor.noteTransportEvent("opencode");
+    expect(emissions).toEqual([1_000_000, 1_000_100]);
+
+    // 49 more frames within 5s: timestamps move, listeners stay quiet.
+    for (let i = 0; i < 49; i += 1) {
+      h.now.value += 100;
+      h.supervisor.noteTransportEvent("opencode");
+    }
+    expect(h.supervisor.status("opencode").lastCheck).toBe(1_005_000);
+    expect(emissions).toEqual([1_000_000, 1_000_100]);
+
+    // After the 5s window: exactly one emission.
+    h.now.value += 101;
+    h.supervisor.noteTransportEvent("opencode");
+    expect(emissions).toEqual([1_000_000, 1_000_100, 1_005_101]);
+    unsub();
+  });
+
+  it("a down backend still probes (and emits) immediately, unthrottled", async () => {
+    const h = makeHarness();
+    await h.supervisor.check("opencode");
+    const emissions: string[] = [];
+    const unsub = h.supervisor.subscribe((statuses) => {
+      emissions.push(statuses.opencode.status);
+    });
+
+    h.now.value += 100;
+    h.supervisor.noteTransportEvent("opencode");
+    expect(emissions).toEqual(["ok", "ok"]);
+
+    // The backend reads down: the note must probe NOW, inside the throttle
+    // window — status changes never wait.
+    h.supervisor.statuses.opencode.status = "down";
+    h.opencode.probe = { status: "down" };
+    h.now.value += 100;
+    await h.supervisor.noteTransportEvent("opencode");
+    // Drain the probe's microtask chain before judging the emissions.
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(emissions).toEqual(["ok", "ok", "checking", "down"]);
+    expect(h.opencode.check).toHaveBeenCalledTimes(2);
+    unsub();
+  });
 });
 
 describe("backoff retry loop (probe-only)", () => {

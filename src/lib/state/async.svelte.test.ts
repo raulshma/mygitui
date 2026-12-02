@@ -4,6 +4,7 @@
  * drops, and reset invalidation.
  */
 import { describe, expect, it } from "vitest";
+import { flushSync } from "svelte";
 import { AsyncMap } from "./async.svelte";
 
 describe("AsyncMap", () => {
@@ -179,5 +180,105 @@ describe("AsyncMap", () => {
     expect(map.get("r1:2:a")).toEqual({ state: "ready", data: 3 });
     release(9);
     expect(await inFlight).toBeNull();
+  });
+
+  it("resetPrefix invalidates a silent in-flight run on a previously idle key", async () => {
+    const map = new AsyncMap<number>();
+    let release!: (v: number) => void;
+    const inFlight = map.run(
+      "r1:1:silent",
+      () => new Promise<number>((r) => (release = r)),
+      { silent: true },
+    );
+    // Silent run on an idle key has no #entries slot yet, only #inflight/#seqs.
+    expect(map.get("r1:1:silent")).toEqual({ state: "idle" });
+
+    map.resetPrefix("r1:1:");
+    release(42);
+    expect(await inFlight).toBeNull();
+    expect(map.get("r1:1:silent")).toEqual({ state: "idle" });
+  });
+
+  it("resetPrefix drops the TTL clock: ensure re-fetches a re-added subtree", async () => {
+    const map = new AsyncMap<number>();
+    let calls = 0;
+    const fetch = (): Promise<number> => {
+      calls += 1;
+      return Promise.resolve(1);
+    };
+    await map.ensure("r1:a", fetch, 60_000);
+    map.resetPrefix("r1:");
+    // The dropped subtree must not resolve from the stale readyAt clock.
+    await map.ensure("r1:a", fetch, 60_000);
+    expect(calls).toBe(2);
+  });
+
+  it("an equals match skips the write and keeps the entry identity", async () => {
+    const map = new AsyncMap<{ n: number }>();
+    const first = { n: 1 };
+    await map.run("k", () => Promise.resolve(first));
+    let reads = 0;
+    const dispose = $effect.root(() => {
+      $effect(() => {
+        map.get("k");
+        reads += 1;
+      });
+    });
+    flushSync();
+    try {
+      expect(reads).toBe(1);
+      // Unchanged SILENT refresh: zero reactive writes, the landed object
+      // is returned (not the fresh lookalike).
+      const untouched = await map.run("k", () => Promise.resolve({ n: 1 }), {
+        silent: true,
+        equals: (a, b) => a.n === b.n,
+      });
+      expect(untouched).toBe(first);
+      const landed = map.get("k");
+      expect(landed.state === "ready" ? landed.data : null).toBe(first);
+      flushSync();
+      expect(reads).toBe(1);
+      // A changed value still writes through.
+      const changed = await map.run("k", () => Promise.resolve({ n: 2 }), {
+        silent: true,
+        equals: (a, b) => a.n === b.n,
+      });
+      expect(changed).toEqual({ n: 2 });
+      flushSync();
+      expect(reads).toBe(2);
+      // Unchanged VISIBLE refresh: the loading flip resolves with the
+      // previous object, so identity survives the refresh too.
+      const before = map.get("k");
+      const visible = await map.run("k", () => Promise.resolve({ n: 2 }), {
+        equals: (a, b) => a.n === b.n,
+      });
+      flushSync();
+      expect(map.get("k").state).toBe("ready");
+      expect(visible).toBe(before.state === "ready" ? before.data : null);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("an in-flight run keeps the seq counter alive across a reset", async () => {
+    // Regression: pruning the counter while a run is still in flight would
+    // let the stale run's seq collide with a fresh run's re-minted seq.
+    const map = new AsyncMap<number>();
+    let releaseStale!: (v: number) => void;
+    const stale = map.run(
+      "k",
+      () => new Promise<number>((r) => (releaseStale = r)),
+    );
+    map.reset("k");
+    let releaseFresh!: (v: number) => void;
+    const fresh = map.run(
+      "k",
+      () => new Promise<number>((r) => (releaseFresh = r)),
+    );
+    releaseStale(7); // the stale run settles LAST-but-one
+    expect(await stale).toBeNull();
+    releaseFresh(8);
+    expect(await fresh).toBe(8);
+    expect(map.get("k")).toEqual({ state: "ready", data: 8 });
   });
 });

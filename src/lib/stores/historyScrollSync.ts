@@ -26,6 +26,8 @@
  * reactive.
  */
 
+import { untrack } from "svelte";
+
 /** A half-open render window `[start, end)` of commit rows. */
 export interface ScrollWindow {
   start: number;
@@ -176,7 +178,10 @@ export function createHistoryScrollSync(
     },
 
     onCanvasVisible(first: number, last: number): void {
-      deps.setCanvasWindow({ first, last });
+      const cur = untrack(deps.canvasWindow);
+      if (!cur || cur.first !== first || cur.last !== last) {
+        deps.setCanvasWindow({ first, last });
+      }
       // The user scrolled the canvas directly — follow it exactly. Our
       // resulting scroll event pushes the same value back (no-op).
       const graphTop = deps.graph.getScrollTop();

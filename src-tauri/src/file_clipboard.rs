@@ -363,13 +363,15 @@ pub async fn clipboard_write_files(
     paths: Vec<String>,
     app: tauri::AppHandle,
 ) -> Result<bool, String> {
-    let existing = filter_existing(paths);
-    if existing.is_empty() {
-        return Ok(false);
-    }
-    tauri::async_runtime::spawn_blocking(move || write_os_files_impl(&app, existing))
-        .await
-        .map_err(|e| format!("clipboard write task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing = filter_existing(paths);
+        if existing.is_empty() {
+            return Ok(false);
+        }
+        write_os_files_impl(&app, existing)
+    })
+    .await
+    .map_err(|e| format!("clipboard write task failed: {e}"))?
 }
 
 #[cfg(test)]

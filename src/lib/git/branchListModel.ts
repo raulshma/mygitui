@@ -15,6 +15,12 @@ import type { BranchInfo, RemoteBranchInfo } from "$lib/ipc/types";
 /** Rows rendered before a section's "Show all N" expander button. */
 export const BRANCH_PAGE_SIZE = 200;
 
+/**
+ * Page size for the tags section (the same large-list guard as the branch
+ * sections: release-heavy repos carry thousands of tags).
+ */
+export const TAG_PAGE_SIZE = BRANCH_PAGE_SIZE;
+
 /** Case-insensitive substring match on one candidate name. */
 export function branchMatchesFilter(name: string, filter: string): boolean {
   const q = filter.trim().toLowerCase();
@@ -109,20 +115,56 @@ export function pageRows<T>(
   return { visible: rows.slice(0, limit), hidden: total - limit, total };
 }
 
+/** Pre-indexed local branches for O(1) tracking lookups across remote rows. */
+export interface LocalBranchIndex {
+  readonly localByName: ReadonlyMap<string, BranchInfo>;
+  readonly localByUpstream: ReadonlyMap<string, BranchInfo>;
+}
+
+/**
+ * Indexes local branches by name and upstream for O(1) lookups in
+ * {@link trackingLocalBranch}. Preserves first-match precedence when multiple
+ * entries share a name or upstream (matching `Array.prototype.find`).
+ */
+export function indexLocalBranches(
+  localList: readonly BranchInfo[],
+): LocalBranchIndex {
+  const localByName = new Map<string, BranchInfo>();
+  const localByUpstream = new Map<string, BranchInfo>();
+  for (const branch of localList) {
+    if (!localByName.has(branch.name)) {
+      localByName.set(branch.name, branch);
+    }
+    if (branch.upstream && !localByUpstream.has(branch.upstream)) {
+      localByUpstream.set(branch.upstream, branch);
+    }
+  }
+  return { localByName, localByUpstream };
+}
+
 /**
  * The local branch tracking `rb`: the backend's `tracked_by` pointer first,
  * falling back to an upstream match (keeps working when either list is
- * staler than the other). `null` = no local branch checks this out.
+ * staler than the other). Accepts a pre-built {@link LocalBranchIndex} for
+ * O(1) lookups or a raw list for one-off callers. `null` = no local branch
+ * checks this out.
  */
 export function trackingLocalBranch(
-  localList: readonly BranchInfo[],
+  locals: readonly BranchInfo[] | LocalBranchIndex,
   rb: RemoteBranchInfo,
 ): BranchInfo | null {
+  if ("localByName" in locals) {
+    if (rb.tracked_by) {
+      const byName = locals.localByName.get(rb.tracked_by);
+      if (byName) return byName;
+    }
+    return locals.localByUpstream.get(`${rb.remote}/${rb.name}`) ?? null;
+  }
   if (rb.tracked_by) {
-    const byName = localList.find((b) => b.name === rb.tracked_by);
+    const byName = locals.find((b) => b.name === rb.tracked_by);
     if (byName) return byName;
   }
   return (
-    localList.find((b) => b.upstream === `${rb.remote}/${rb.name}`) ?? null
+    locals.find((b) => b.upstream === `${rb.remote}/${rb.name}`) ?? null
   );
 }

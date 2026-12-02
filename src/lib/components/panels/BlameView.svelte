@@ -123,6 +123,7 @@
     path: null,
     refs: [],
     follow: false,
+    limit: 1,
   };
 
   /** The revision currently being blamed (stack top, else the prop). */
@@ -145,13 +146,24 @@
     if (cached) return cached;
     try {
       const parents = await new Promise<string[]>((resolve, reject) => {
+        let settled = false;
         void streamLog(
           repoId,
-          { ...PARENT_LOG_FILTER, refs: [sha] },
+          { ...PARENT_LOG_FILTER, refs: [sha], limit: 1 },
           (page) => {
+            if (settled) return;
+            settled = true;
             resolve(page.commits.find((c) => c.sha === sha)?.parents ?? []);
           },
-        ).catch(reject);
+          "blame-parent",
+        )
+          .then(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error("log stream ended without delivering a page"));
+            }
+          })
+          .catch(reject);
       });
       parentsCache.set(sha, parents);
       return parents;
@@ -264,13 +276,24 @@
     if (summaryCache.has(sha)) return summaryCache.get(sha) ?? null;
     try {
       const summary = await new Promise<string | null>((resolve, reject) => {
+        let settled = false;
         void streamLog(
           repoId,
-          { ...PARENT_LOG_FILTER, refs: [sha] },
+          { ...PARENT_LOG_FILTER, refs: [sha], limit: 1 },
           (page) => {
+            if (settled) return;
+            settled = true;
             resolve(page.commits.find((c) => c.sha === sha)?.summary ?? null);
           },
-        ).catch(reject);
+          "blame-summary",
+        )
+          .then(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error("log stream ended without delivering a page"));
+            }
+          })
+          .catch(reject);
       });
       summaryCache.set(sha, summary);
       return summary;

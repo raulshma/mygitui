@@ -63,6 +63,36 @@ export interface Tab {
   openError: string | null;
 }
 
+/**
+ * Concrete reactive tab record created by {@link TabStore}.
+ *
+ * `status` uses `$state.raw` so a multi-thousand-entry `RepoStatus` payload
+ * is never wrapped in deep `$state` proxies (writers always swap in a fresh
+ * reference from `repo_status`). Keeping {@link Tab} as an interface lets
+ * tests pass plain-object tab fixtures unchanged.
+ */
+class TabEntry implements Tab {
+  id: RepoId;
+  name: string;
+  root: string;
+  status: RepoStatus | null = $state.raw(null);
+  statusError: string | null = $state(null);
+  generation: number = $state(0);
+  deviceId: string | null;
+  openError: string | null = $state(null);
+
+  constructor(init: Tab) {
+    this.id = init.id;
+    this.name = init.name;
+    this.root = init.root;
+    this.status = init.status;
+    this.statusError = init.statusError;
+    this.generation = init.generation;
+    this.deviceId = init.deviceId;
+    this.openError = init.openError;
+  }
+}
+
 // -- ssh:// remote paths -----------------------------------------------------
 //
 // A repository on a device opens as a normal tab; everywhere a local tab is
@@ -133,6 +163,11 @@ export interface OpenTabOptions {
    * passes the stored index so resolve order can't reshuffle the strip.
    */
   index?: number;
+  /**
+   * Persist recents + session after opening (default `true`). Session restore
+   * passes `false` and persists once when the batch settles.
+   */
+  persist?: boolean;
 }
 
 /** Returns `localStorage` when available, else `null` (never throws). */
@@ -195,7 +230,7 @@ export class TabStore {
    */
   readonly #statusRefresh = new Map<
     RepoId,
-    { again: boolean; paths: string[] | null; promise: Promise<void> }
+    { again: boolean; paths: Set<string> | null; promise: Promise<void> }
   >();
 
   constructor(
@@ -265,8 +300,9 @@ export class TabStore {
       this.#sessionStorage?.getItem(SESSION_STORAGE_KEY) ?? null,
     );
     if (session.roots.length === 0) {
-      await this.#openFavoritesOnLaunch();
+      await this.#openFavoritesOnLaunch(false);
       this.restoring = false;
+      if (this.tabs.length > 0) this.#persistSession();
       return;
     }
     this.restoring = true;
@@ -274,13 +310,9 @@ export class TabStore {
     try {
       await Promise.all(
         session.roots.map((root, index) =>
-          this.openTab(root, { activate: false, index })
+          this.openTab(root, { activate: false, index, persist: false })
             .then((tab) => {
               positions.set(tab.id, Math.min(index, positions.get(tab.id) ?? index));
-              this.tabs.sort((a, b) =>
-                (positions.get(a.id) ?? session.roots.length) -
-                (positions.get(b.id) ?? session.roots.length),
-              );
               if (root === session.activeRoot && this.activeId === null) {
                 this.activeId = tab.id;
               }
@@ -291,12 +323,19 @@ export class TabStore {
         ),
       );
     } finally {
+      if (positions.size > 0) {
+        this.tabs.sort(
+          (a, b) =>
+            (positions.get(a.id) ?? session.roots.length) -
+            (positions.get(b.id) ?? session.roots.length),
+        );
+      }
       // The stored active root may not have come back (deleted/moved): fall
       // back to the first restored tab instead of landing on the home view.
       if (this.active === null && this.tabs.length > 0) {
         this.activeId = this.tabs[0]!.id;
       }
-      await this.#openFavoritesOnLaunch();
+      await this.#openFavoritesOnLaunch(false);
       this.restoring = false;
       this.restoreRoot = null;
       this.#persistSession();
@@ -310,14 +349,14 @@ export class TabStore {
    * changing focus. No-op unless the setting is on; open failures (folder
    * vanished) are swallowed like session roots are.
    */
-  async #openFavoritesOnLaunch(): Promise<void> {
+  async #openFavoritesOnLaunch(persist = true): Promise<void> {
     if (!appSettings.openFavoritesOnLaunch) return;
     const openRoots = new Set(this.tabs.map((tab) => tab.root.toLowerCase()));
     const pending = favoriteRepos
       .launchList(FAVORITES_LAUNCH_CAP)
       .filter((root) => !openRoots.has(root.toLowerCase()));
     for (const root of pending) {
-      await this.openTab(root, { activate: false }).catch(() => {
+      await this.openTab(root, { activate: false, persist }).catch(() => {
         // Folder deleted/moved — skip silently, like session roots.
       });
     }
@@ -342,14 +381,17 @@ export class TabStore {
     const remote = parseSshUri(path);
     if (remote) return this.openRemoteTab(remote.deviceId, remote.path, options);
     const activate = options.activate ?? true;
+    const persist = options.persist ?? true;
     const byPath = this.tabs.find((tab) => tab.root === path);
     if (byPath) {
       if (activate) {
         this.activeId = byPath.id;
         this.#leaveOverview();
       }
-      this.#recents.add(path);
-      this.#persistSession();
+      if (persist) {
+        this.#recents.add(path);
+        this.#persistSession();
+      }
       return byPath;
     }
 
@@ -361,12 +403,14 @@ export class TabStore {
         this.activeId = byRoot.id;
         this.#leaveOverview();
       }
-      this.#recents.add(path);
-      this.#persistSession();
+      if (persist) {
+        this.#recents.add(path);
+        this.#persistSession();
+      }
       return byRoot;
     }
 
-    const tab: Tab = {
+    const tab: Tab = new TabEntry({
       id: info.repo_id,
       name: info.name,
       root: info.root,
@@ -375,15 +419,17 @@ export class TabStore {
       generation: 0,
       deviceId: null,
       openError: null,
-    };
+    });
     const at = Math.min(options.index ?? this.tabs.length, this.tabs.length);
     this.tabs.splice(at, 0, tab);
     if (activate) {
       this.activeId = tab.id;
       this.#leaveOverview();
     }
-    this.#recents.add(path);
-    this.#persistSession();
+    if (persist) {
+      this.#recents.add(path);
+      this.#persistSession();
+    }
 
     // Populate the status stub in the background; failures are non-fatal
     // (logged inside, and `refreshStatus` never throws).
@@ -409,6 +455,7 @@ export class TabStore {
     options: OpenTabOptions = {},
   ): Promise<Tab> {
     const activate = options.activate ?? true;
+    const persist = options.persist ?? true;
     const uri = sshUri(deviceId, path);
     const byUri = this.tabs.find((tab) => tab.root === uri);
     if (byUri && byUri.openError === null) {
@@ -416,14 +463,16 @@ export class TabStore {
         this.activeId = byUri.id;
         this.#leaveOverview();
       }
-      this.#recents.add(uri);
-      this.#persistSession();
+      if (persist) {
+        this.#recents.add(uri);
+        this.#persistSession();
+      }
       return byUri;
     }
 
     try {
       const info = await remoteRepoOpen(deviceId, path);
-      const tab: Tab = {
+      const tab: Tab = new TabEntry({
         id: info.repo_id,
         name: info.name,
         root: uri,
@@ -432,7 +481,7 @@ export class TabStore {
         generation: 0,
         deviceId,
         openError: null,
-      };
+      });
       // Re-find after the await: a concurrent open of the same URI (e.g. a
       // double-clicked Retry) may have replaced or opened the tab while
       // this call was in flight. The stale pre-await reference would make
@@ -445,8 +494,10 @@ export class TabStore {
           this.activeId = existing.id;
           this.#leaveOverview();
         }
-        this.#recents.add(uri);
-        this.#persistSession();
+        if (persist) {
+          this.#recents.add(uri);
+          this.#persistSession();
+        }
         return existing;
       }
       if (existing) {
@@ -460,13 +511,15 @@ export class TabStore {
         this.activeId = tab.id;
         this.#leaveOverview();
       }
-      this.#recents.add(uri);
-      this.#persistSession();
+      if (persist) {
+        this.#recents.add(uri);
+        this.#persistSession();
+      }
       void this.refreshStatus(tab.id);
       return tab;
     } catch (err) {
       const message = describeError(err);
-      const tab: Tab = {
+      const tab: Tab = new TabEntry({
         id: uri,
         name: remoteRepoName(path),
         root: uri,
@@ -475,7 +528,7 @@ export class TabStore {
         generation: 0,
         deviceId,
         openError: message,
-      };
+      });
       // Same re-find as the success path: a concurrent call may have
       // replaced the offline tab while this one was in flight — and if
       // that call succeeded, its open tab must not be clobbered by this
@@ -486,8 +539,10 @@ export class TabStore {
           this.activeId = existing.id;
           this.#leaveOverview();
         }
-        this.#recents.add(uri);
-        this.#persistSession();
+        if (persist) {
+          this.#recents.add(uri);
+          this.#persistSession();
+        }
         return existing;
       }
       if (existing) {
@@ -500,8 +555,10 @@ export class TabStore {
         this.activeId = tab.id;
         this.#leaveOverview();
       }
-      this.#recents.add(uri);
-      this.#persistSession();
+      if (persist) {
+        this.#recents.add(uri);
+        this.#persistSession();
+      }
       return tab;
     }
   }
@@ -544,6 +601,7 @@ export class TabStore {
     if (this.tabs.every((tab) => tab.id !== id)) return;
     // Root lookup before any splice, for the root-keyed evictions below.
     const closing = this.tabs.find((tab) => tab.id === id)!;
+    hiddenPending.delete(id);
     runRepoEvictors(id);
     // Ordering-sensitive (the M5 pty_kill contract) — kept special-cased,
     // ahead of the registry fan-out's store teardowns.
@@ -654,20 +712,23 @@ export class TabStore {
    * pre-request fetch is still stale).
    */
   async refreshStatus(id: RepoId, paths?: string[]): Promise<void> {
-    const pending = paths !== undefined && paths.length > 0 ? [...new Set(paths)] : null;
+    const pending =
+      paths !== undefined && paths.length > 0 ? new Set(paths) : null;
     const running = this.#statusRefresh.get(id);
     if (running) {
-      running.again = true;
-      if (pending === null) {
+      if (!running.again) {
+        running.again = true;
+        running.paths = pending;
+      } else if (pending === null) {
         running.paths = null; // a full rescan subsumes any pending batch
       } else if (running.paths !== null) {
-        running.paths = [...new Set([...running.paths, ...pending])];
+        for (const p of pending) running.paths.add(p);
       }
       return running.promise;
     }
     const state: {
       again: boolean;
-      paths: string[] | null;
+      paths: Set<string> | null;
       promise: Promise<void>;
     } = { again: false, paths: pending, promise: Promise.resolve() };
     this.#statusRefresh.set(id, state);
@@ -682,7 +743,9 @@ export class TabStore {
         state.paths = null;
         try {
           tab.status =
-            batch === null ? await repoStatus(id) : await repoStatus(id, batch);
+            batch === null
+              ? await repoStatus(id)
+              : await repoStatus(id, [...batch]);
           tab.statusError = null;
         } catch (err) {
           console.warn(`[tabs] repo_status failed for ${id}:`, err);
@@ -780,20 +843,23 @@ let unregisterVisibility: (() => void) | null = null;
 
 /**
  * Status refreshes skipped while the window was hidden, keyed by repo.
- * Value: the unioned path batch, or `null` for a full rescan (any
+ * Value: the unioned path set, or `null` for a full rescan (any
  * head_moved/full batch seen while hidden upgrades the pending refresh).
  */
-const hiddenPending = new Map<RepoId, string[] | null>();
+const hiddenPending = new Map<RepoId, Set<string> | null>();
 
 /** Queues a watcher batch for the "returned to visibility" refresh. */
 function recordHiddenPending(id: RepoId, paths: string[] | null): void {
   const queued = hiddenPending.get(id);
   if (queued === undefined) {
-    hiddenPending.set(id, paths);
-  } else if (queued === null || paths === null) {
+    hiddenPending.set(
+      id,
+      paths !== null && paths.length > 0 ? new Set(paths) : null,
+    );
+  } else if (queued === null || paths === null || paths.length === 0) {
     hiddenPending.set(id, null); // a full rescan subsumes path batches
   } else {
-    hiddenPending.set(id, [...new Set([...queued, ...paths])]);
+    for (const p of paths) queued.add(p);
   }
 }
 
@@ -840,7 +906,7 @@ export function startTabEvents(): void {
       const pending = [...hiddenPending.entries()];
       hiddenPending.clear();
       for (const [id, paths] of pending) {
-        void tabStore.refreshStatus(id, paths ?? undefined);
+        void tabStore.refreshStatus(id, paths ? [...paths] : undefined);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);

@@ -515,3 +515,66 @@ describe("BranchPanel stale-response guard", () => {
     expect(screen.queryByText("stale-b")).toBeNull();
   });
 });
+
+describe("BranchPanel cleanup bounded concurrency", () => {
+  it("checks merged branches with bounded concurrency, preserves order, and skips errors", async () => {
+    const locals = [
+      branch({ name: "main", is_head: true }),
+      ...Array.from({ length: 12 }, (_, i) =>
+        branch({ name: `feat-${String(i).padStart(2, "0")}` }),
+      ),
+    ];
+    mocks.branches.mockResolvedValue(locals);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers = new Map<string, (v: boolean | Error) => void>();
+    mocks.branchIsMerged.mockImplementation((_repoId: string, name: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<boolean>((resolve, reject) => {
+        resolvers.set(name, (result) => {
+          inFlight -= 1;
+          if (result instanceof Error) reject(result);
+          else resolve(result);
+        });
+      });
+    });
+
+    renderPanel();
+    await screen.findByText("Local (13)");
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Clean merged branches" }),
+    );
+
+    // Bounded worker pool starts 6 concurrent checks immediately (not 1, not all 12).
+    await waitFor(() => expect(resolvers.size).toBe(6));
+    expect(maxInFlight).toBe(6);
+
+    // Resolve out of order (including an error on feat-02 and false on feat-01).
+    resolvers.get("feat-05")!(true);
+    resolvers.get("feat-02")!(new Error("unborn"));
+    resolvers.get("feat-01")!(false);
+    resolvers.get("feat-00")!(true);
+    resolvers.get("feat-04")!(false);
+    resolvers.get("feat-03")!(true);
+
+    // Next 6 workers pick up feat-06..feat-11; resolve them too.
+    await waitFor(() => expect(resolvers.size).toBe(12));
+    expect(maxInFlight).toBeLessThanOrEqual(6);
+    for (let i = 6; i < 12; i++) {
+      const name = `feat-${String(i).padStart(2, "0")}`;
+      resolvers.get(name)!(i === 10);
+    }
+
+    const heading = await screen.findByText("Delete merged branches");
+    expect(heading).not.toBeNull();
+    const listEl = document.querySelector(".cleanup-list")!;
+    const labels = [...listEl.querySelectorAll("li span")].map((s) =>
+      s.textContent?.trim(),
+    );
+    // Original list order preserved despite out-of-order settle.
+    expect(labels).toEqual(["feat-00", "feat-03", "feat-05", "feat-10"]);
+  });
+});

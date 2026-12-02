@@ -1,3 +1,65 @@
+<script module lang="ts">
+  type RenderMarkdownFn = typeof import("$lib/components/files/markdownModel")["renderMarkdown"];
+
+  /** Bounded LRU cache of sanitized markdown HTML keyed by source text. */
+  export const AI_MARKDOWN_CACHE_MAX = 128;
+  const htmlCache = new Map<string, string>();
+
+  let resolvedRender: RenderMarkdownFn | null = null;
+  let renderPromise: Promise<RenderMarkdownFn> | null = null;
+
+  function loadRenderMarkdown(): Promise<RenderMarkdownFn> {
+    if (resolvedRender !== null) return Promise.resolve(resolvedRender);
+    if (renderPromise !== null) return renderPromise;
+    renderPromise = import("$lib/components/files/markdownModel")
+      .then((m) => {
+        resolvedRender = m.renderMarkdown;
+        return m.renderMarkdown;
+      })
+      .catch((err) => {
+        renderPromise = null;
+        throw err;
+      });
+    return renderPromise;
+  }
+
+  function getCachedHtml(source: string): string | undefined {
+    const hit = htmlCache.get(source);
+    if (hit === undefined) return undefined;
+    // Refresh recency: Map iterates in insertion order, oldest first.
+    htmlCache.delete(source);
+    htmlCache.set(source, hit);
+    return hit;
+  }
+
+  function setCachedHtml(source: string, rendered: string): void {
+    if (htmlCache.has(source)) {
+      htmlCache.delete(source);
+    } else if (htmlCache.size >= AI_MARKDOWN_CACHE_MAX) {
+      const oldest = htmlCache.keys().next().value;
+      if (oldest !== undefined) htmlCache.delete(oldest);
+    }
+    htmlCache.set(source, rendered);
+  }
+
+  function renderCached(source: string, render: RenderMarkdownFn): string {
+    const hit = getCachedHtml(source);
+    if (hit !== undefined) return hit;
+    const rendered = render(source).html;
+    setCachedHtml(source, rendered);
+    return rendered;
+  }
+
+  /** Test helper: clears the HTML LRU cache (and optionally module state). */
+  export function __resetAiMarkdownCacheForTests(resetModule = false): void {
+    htmlCache.clear();
+    if (resetModule) {
+      resolvedRender = null;
+      renderPromise = null;
+    }
+  }
+</script>
+
 <script lang="ts">
   /**
    * AiMarkdown (M13) — renders AI text safely.
@@ -7,9 +69,10 @@
    * burn CPU on the one thing the user is watching. When the text
    * settles, it renders through the app's sanitized pipeline
    * (`markdownModel.renderMarkdown` — markdown-it + DOMPurify, lazily
-   * imported so the AI components stay out of the markdown chunk's
-   * dependency graph until first use). External links open through the
-   * opener plugin — the webview itself never navigates.
+   * imported once per session and cached in a 128-entry HTML LRU so
+   * remounts / tab switches paint synchronously without flash or re-parse).
+   * External links open through the opener plugin — the webview itself
+   * never navigates.
    *
    * This component contains NO AI logic — the assistant panel, the
    * explain panel, the review modal and the new M13 features all share
@@ -28,19 +91,37 @@
     class?: string;
   } = $props();
 
-  let html = $state<string | null>(null);
+  let asyncHtml = $state<{ source: string; html: string } | null>(null);
 
-  // Markdown render once settled; plain text while streaming (see doc).
+  // Synchronous hit path avoids plain-text flash when cached or once the
+  // markdown chunk has resolved; falls back to async state on cold first load.
+  const html = $derived.by(() => {
+    if (streaming) return null;
+    const hit = getCachedHtml(text);
+    if (hit !== undefined) return hit;
+    if (resolvedRender !== null) return renderCached(text, resolvedRender);
+    return asyncHtml !== null && asyncHtml.source === text ? asyncHtml.html : null;
+  });
+
+  // Load the markdown module lazily on first settled render; plain text while
+  // streaming (see doc).
   $effect(() => {
     if (streaming) {
-      html = null;
+      asyncHtml = null;
       return;
     }
     const source = text;
+    if (getCachedHtml(source) !== undefined || resolvedRender !== null) {
+      return;
+    }
     let cancelled = false;
-    void import("$lib/components/files/markdownModel").then((m) => {
-      if (!cancelled) html = m.renderMarkdown(source).html;
-    });
+    void loadRenderMarkdown()
+      .then((render) => {
+        if (cancelled) return;
+        const rendered = renderCached(source, render);
+        asyncHtml = { source, html: rendered };
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };

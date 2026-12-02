@@ -12,6 +12,7 @@
  * Lives in a `.svelte.ts` module because `$state` only compiles there.
  */
 import { describeError } from "$lib/errors";
+import { SvelteMap } from "svelte/reactivity";
 
 /** One fetch's lifecycle: `idle → loading → ready | error`, restartable. */
 export type AsyncData<T> =
@@ -24,11 +25,27 @@ export type AsyncData<T> =
   /** The latest fetch failed; `previous` keeps ready data visible. */
   | { state: "error"; message: string; previous: T | null };
 
+/**
+ * True when a fresh result carries no new information (e.g. a re-poll whose
+ * content hashes are unchanged). Passed to {@link AsyncMap.run} so an
+ * unchanged result skips the reactive write entirely.
+ */
+export type AsyncEquals<T> = (previous: T, next: T) => boolean;
+
 /** Per-key container of {@link AsyncData} entries with stale-drop semantics. */
 export class AsyncMap<T> {
-  #entries = $state<Record<string, AsyncData<T>>>({});
+  /**
+   * Per-key entries in a SvelteMap: a write touches one key's signal only
+   * (a whole-record spread re-ran every reader of every key), and values
+   * are stored RAW — large IPC payloads are not deep-proxied into reactive
+   * traps that render loops would pay for on every read. Every caller
+   * treats `entry.data` as immutable (replaces, never mutates in place).
+   */
+  #entries = new SvelteMap<string, AsyncData<T>>();
   /** Latest-start sequence per key; only the newest run may write. */
   #seqs = new Map<string, number>();
+  /** Runs in flight per key (lets evicted keys' sequences be pruned). */
+  #inflight = new Map<string, number>();
   /** When each key last landed a ready result (`ensure`'s TTL clock). */
   #readyAt = new Map<string, number>();
   /** Read-through requests shared by concurrent `ensure` callers. */
@@ -36,7 +53,7 @@ export class AsyncMap<T> {
 
   /** The entry for `key`, or idle when never fetched. */
   get(key: string): AsyncData<T> {
-    return this.#entries[key] ?? { state: "idle" };
+    return this.#entries.get(key) ?? { state: "idle" };
   }
 
   /**
@@ -50,27 +67,55 @@ export class AsyncMap<T> {
    * `silent` skips the `loading` flip (background refreshes must not
    * flash the toolbar); the result still lands through the same guard.
    * `onError` observes the failure without replacing the union's error
-   * state (for `console.warn`-style logging).
+   * state (for `console.warn`-style logging). `equals` short-circuits an
+   * unchanged result: when the landed entry is `ready` and
+   * `equals(entry.data, data)` holds, the entry object (and its readers)
+   * is left untouched and only the TTL clock refreshes — zero reactive
+   * writes for an unchanged re-poll.
    */
   async run(
     key: string,
     fn: () => Promise<T>,
-    opts?: { silent?: boolean; onError?: (err: unknown) => void },
+    opts?: {
+      silent?: boolean;
+      onError?: (err: unknown) => void;
+      equals?: AsyncEquals<T>;
+    },
   ): Promise<T | null> {
     const seq = (this.#seqs.get(key) ?? 0) + 1;
     this.#seqs.set(key, seq);
+    this.#inflight.set(key, (this.#inflight.get(key) ?? 0) + 1);
     if (!opts?.silent) {
       const entry = this.get(key);
       const previous = entry.state === "ready" ? entry.data : null;
-      this.#entries = {
-        ...this.#entries,
-        [key]: { state: "loading", previous },
-      };
+      this.#entries.set(key, { state: "loading", previous });
     }
     try {
       const data = await fn();
       if (seq !== this.#seqs.get(key)) return null;
-      this.#entries = { ...this.#entries, [key]: { state: "ready", data } };
+      const entry = this.get(key);
+      if (opts?.equals !== undefined) {
+        if (entry.state === "ready" && opts.equals(entry.data, data)) {
+          // Unchanged silent refresh: keep the landed entry (readers key
+          // off its object identity), refresh only the TTL clock — zero
+          // reactive writes.
+          this.#readyAt.set(key, Date.now());
+          return entry.data;
+        }
+        if (
+          entry.state === "loading" &&
+          entry.previous !== null &&
+          opts.equals(entry.previous, data)
+        ) {
+          // Unchanged visible refresh: the loading flip already wrote, but
+          // the result lands the PREVIOUS object so downstream readers keep
+          // their identity (one resolving write instead of two + restore).
+          this.#entries.set(key, { state: "ready", data: entry.previous });
+          this.#readyAt.set(key, Date.now());
+          return entry.previous;
+        }
+      }
+      this.#entries.set(key, { state: "ready", data });
       this.#readyAt.set(key, Date.now());
       return data;
     } catch (err) {
@@ -85,17 +130,20 @@ export class AsyncMap<T> {
           : entry.state === "loading" || entry.state === "error"
             ? entry.previous
             : null;
-      this.#entries = {
-        ...this.#entries,
-        [key]: { state: "error", message: describeError(err), previous },
-      };
+      this.#entries.set(key, {
+        state: "error",
+        message: describeError(err),
+        previous,
+      });
       return null;
+    } finally {
+      this.#settle(key);
     }
   }
 
   /** Writes a ready entry directly (store-internal cache patches). */
   set(key: string, data: T): void {
-    this.#entries = { ...this.#entries, [key]: { state: "ready", data } };
+    this.#entries.set(key, { state: "ready", data });
   }
 
   /**
@@ -136,9 +184,11 @@ export class AsyncMap<T> {
     this.#seqs.set(key, (this.#seqs.get(key) ?? 0) + 1);
     this.#readyAt.delete(key);
     this.#ensuring.delete(key);
-    const entries = { ...this.#entries };
-    delete entries[key];
-    this.#entries = entries;
+    this.#entries.delete(key);
+    // The TTL clock and the sequence entry are per-key metadata: drop them
+    // with the entry (a re-added key must not resolve `ensure` from a cache
+    // that was dropped, and an evicted key must not leak its counter).
+    if (!this.#inflight.has(key)) this.#seqs.delete(key);
   }
 
   /**
@@ -146,16 +196,39 @@ export class AsyncMap<T> {
    * e.g. one run's log views), invalidating their in-flight runs too.
    */
   resetPrefix(prefix: string): void {
-    const entries = { ...this.#entries };
-    let changed = false;
-    for (const key of Object.keys(entries)) {
-      if (key.startsWith(prefix)) {
-        this.#seqs.set(key, (this.#seqs.get(key) ?? 0) + 1);
-        this.#ensuring.delete(key);
-        delete entries[key];
-        changed = true;
-      }
+    const keys = new Set<string>();
+    for (const key of this.#entries.keys()) {
+      if (key.startsWith(prefix)) keys.add(key);
     }
-    if (changed) this.#entries = entries;
+    for (const key of this.#inflight.keys()) {
+      if (key.startsWith(prefix)) keys.add(key);
+    }
+    for (const key of this.#ensuring.keys()) {
+      if (key.startsWith(prefix)) keys.add(key);
+    }
+    for (const key of keys) {
+      this.#seqs.set(key, (this.#seqs.get(key) ?? 0) + 1);
+      this.#ensuring.delete(key);
+      this.#readyAt.delete(key);
+      this.#entries.delete(key);
+      if (!this.#inflight.has(key)) this.#seqs.delete(key);
+    }
+  }
+
+  /**
+   * One run of `key` settled. With no runs left in flight, nothing can
+   * still compare against the key's sequence — and if the key was evicted
+   * meanwhile, nothing will mint from it either — so the counter goes with
+   * it (an in-flight run keeps it alive: deleting early would let a stale
+   * run's seq collide with a fresh run's re-minted seq).
+   */
+  #settle(key: string): void {
+    const runs = (this.#inflight.get(key) ?? 1) - 1;
+    if (runs > 0) {
+      this.#inflight.set(key, runs);
+      return;
+    }
+    this.#inflight.delete(key);
+    if (!this.#entries.has(key)) this.#seqs.delete(key);
   }
 }

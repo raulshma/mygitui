@@ -61,6 +61,7 @@
   } from "$lib/git/sync";
   import {
     groupRemoteBranches,
+    indexLocalBranches,
     localSectionRows,
     pageRows,
     remoteSectionRows,
@@ -157,6 +158,10 @@
   const ops = $derived(branchOpsController(repoId, onMutated));
 
   const headBranch = $derived(list.find((b) => b.is_head) ?? null);
+  /** Pre-indexed local branches for O(1) remote-tracking lookups. */
+  const localIndex = $derived(indexLocalBranches(list));
+  /** Hoisted target suggestions for TagsSection (stable across unrelated renders). */
+  const branchNames = $derived(list.map((b) => b.name));
   /** Local rows: filtered, current branch pinned on top. */
   const localRows = $derived(localSectionRows(list, filter));
   /** Remote rows: filtered on `remote/name`, backend order kept. */
@@ -383,21 +388,39 @@
   // -- M9: merged-branch cleanup wizard --------------------------------------
 
   async function onCleanupStart(): Promise<void> {
-    // One IPC per candidate branch — seconds on big repos — so the toolbar
-    // button disables for the whole scan, not just the delete run.
+    // One IPC per candidate branch — bounded concurrency keeps scans fast on
+    // big repos without saturating the backend; the toolbar button disables
+    // for the whole scan, not just the delete run.
     if (cleanupBusy) return;
     cleanupBusy = true;
     try {
+      const id = repoId;
       const into = headBranch?.name ?? "HEAD";
-      const candidates: { name: string; checked: boolean }[] = [];
-      for (const branch of list) {
-        if (branch.is_head) continue;
-        try {
-          if (await branchIsMerged(repoId, branch.name, into)) {
-            candidates.push({ name: branch.name, checked: true });
+      const toCheck = list.filter((b) => !b.is_head);
+      const merged = new Array<boolean>(toCheck.length).fill(false);
+      const CONCURRENCY = 6;
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < toCheck.length) {
+          if (id !== repoId) return;
+          const idx = cursor++;
+          const branch = toCheck[idx]!;
+          try {
+            if (await branchIsMerged(id, branch.name, into)) {
+              merged[idx] = true;
+            }
+          } catch {
+            // Unresolvable branch (unborn etc.) — skip it.
           }
-        } catch {
-          // Unresolvable branch (unborn etc.) — skip it.
+        }
+      };
+      const workerCount = Math.min(CONCURRENCY, toCheck.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (id !== repoId) return;
+      const candidates: { name: string; checked: boolean }[] = [];
+      for (let i = 0; i < toCheck.length; i++) {
+        if (merged[i]) {
+          candidates.push({ name: toCheck[i]!.name, checked: true });
         }
       }
       if (candidates.length === 0) {
@@ -511,7 +534,7 @@
 
   /** Right-click / ⋮ menu for a remote row (checkout first, delete last). */
   function remoteBranchMenu(event: MouseEvent, rb: RemoteBranchInfo): void {
-    const tracker = trackingLocalBranch(list, rb);
+    const tracker = trackingLocalBranch(localIndex, rb);
     const entries: MenuEntry[] = [
       // Tracked remotes switch to their local branch (a fresh checkout
       // would refuse: the branch already exists); untracked ones check out.
@@ -884,7 +907,7 @@
                 {@const groupPage = pageRows(group.branches, showAllRemote[group.remote] ?? false)}
                 <ul class="list m-0 list-none p-0" role="list" aria-label={`${group.remote} remote branches`}>
                   {#each groupPage.visible as rb (rb.remote + "/" + rb.name)}
-                    {@const tracker = trackingLocalBranch(list, rb)}
+                    {@const tracker = trackingLocalBranch(localIndex, rb)}
                     <li
                       class="row flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 pl-1 pr-2 hover:bg-muted/60"
                       oncontextmenu={(e) => remoteBranchMenu(e, rb)}
@@ -988,7 +1011,7 @@
     </div>
   {/if}
 
-  <TagsSection {repoId} targets={list.map((b) => b.name)} onMutated={afterMutation} />
+  <TagsSection {repoId} targets={branchNames} onMutated={afterMutation} />
 
   {#if merging}
     <MergeDialog

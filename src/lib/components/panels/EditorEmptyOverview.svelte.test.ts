@@ -22,8 +22,12 @@ vi.mock("$lib/stores/refs.svelte", () => ({
 
 vi.mock("$lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("$lib/ipc/client")>()),
-  streamLog: (repoId: string, filter: any, onPage: (p: LogPage) => void) =>
-    mockStreamLog(repoId, filter, onPage),
+  streamLog: (
+    repoId: string,
+    filter: any,
+    onPage: (p: LogPage) => void,
+    consumerId?: string,
+  ) => mockStreamLog(repoId, filter, onPage, consumerId),
 }));
 
 vi.mock("$lib/stores/forge.svelte", () => ({
@@ -285,6 +289,65 @@ describe("EditorEmptyOverview", () => {
     expect(screen.getByText("feat: add amazing feature")).toBeTruthy();
     expect(screen.getByText("Alice Developer")).toBeTruthy();
     expect(screen.getByText("1111222")).toBeTruthy();
+    expect(mockStreamLog).toHaveBeenCalledWith(
+      "repo-1",
+      expect.objectContaining({
+        refs: [commit.sha],
+        limit: 1,
+      }),
+      expect.any(Function),
+      "editor-overview-head",
+    );
+  });
+
+  it("latches the first matched HEAD commit so subsequent stream pages cannot overwrite it", async () => {
+    const headCommit: CommitInfo = {
+      sha: "1111222233334444555566667777888899990000",
+      parents: ["aaaa222233334444555566667777888899990000"],
+      author: { name: "Alice Developer", email: "alice@example.com", time: 1700000000, offset_minutes: 0 },
+      committer: { name: "Alice Developer", email: "alice@example.com", time: 1700000000, offset_minutes: 0 },
+      summary: "feat: head commit",
+      refs: [],
+    };
+    const olderCommit: CommitInfo = {
+      sha: "aaaa222233334444555566667777888899990000",
+      parents: [],
+      author: { name: "Bob Ancestor", email: "bob@example.com", time: 1690000000, offset_minutes: 0 },
+      committer: { name: "Bob Ancestor", email: "bob@example.com", time: 1690000000, offset_minutes: 0 },
+      summary: "chore: older ancestor commit",
+      refs: [],
+    };
+
+    mockStreamLog.mockImplementation(async (_repoId: string, _filter: unknown, onPage: (page: LogPage) => void) => {
+      onPage({
+        commits: [headCommit],
+        rows: [],
+        next_cursor: "page-2",
+        generation: 1,
+      });
+      // A second page with older commits must be ignored once HEAD is latched.
+      onPage({
+        commits: [olderCommit],
+        rows: [],
+        next_cursor: null,
+        generation: 1,
+      });
+    });
+
+    render(EditorEmptyOverview, {
+      props: {
+        repoId: "repo-1",
+        status: makeStatus({ head: headCommit.sha }),
+      },
+    });
+
+    await tick();
+    await tick();
+
+    expect(screen.getByText("feat: head commit")).toBeTruthy();
+    expect(screen.getByText("Alice Developer")).toBeTruthy();
+    expect(screen.queryByText("chore: older ancestor commit")).toBeNull();
+    expect(screen.queryByText("Bob Ancestor")).toBeNull();
   });
 
   it("renders GitHub degraded state guidance", () => {

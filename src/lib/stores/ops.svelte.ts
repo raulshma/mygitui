@@ -13,7 +13,9 @@
  * `op_cancel` and flags the op so the strip can spin it; a done event whose
  * error means cancellation toasts as info, not error. Raw hook/CLI output
  * arrives on `op-log` and is kept per repo in `logs` (rendered by
- * `OpLogStrip`) so it survives the op finishing.
+ * `OpLogStrip`) so it survives the op finishing — the event path coalesces
+ * lines per repo (~60 ms) into one session write, flushing on the
+ * terminal/clear paths.
  *
  * `AuthStore` holds the pending `auth-request` for the modal dialog. The FE
  * flow is: backend pauses a network op and emits `auth-request` → dialog
@@ -148,6 +150,16 @@ export function invertStageEntry(
 /** Keep the hook log bounded even when a chatty hook floods the pipe. */
 const MAX_LOG_LINES = 500;
 
+/**
+ * Op-log coalescing window (ms): `op-log` events arrive one line at a time
+ * (a 5,000-line hook output = 5,000 events), and applying each line
+ * synchronously re-allocates the session array and re-renders the strip
+ * per line. The event path buffers per repo and lands one write per
+ * window instead; terminal/clear paths flush synchronously so nothing is
+ * lost (see {@link OpStore.applyLogBatch}).
+ */
+const OP_LOG_FLUSH_MS = 60;
+
 /** Mirrors the backend's prompt timeout (`remote/prompts.rs`: 120 s) — a
  * request older than this can no longer be answered, so its dialog goes. */
 export const AUTH_PROMPT_TIMEOUT_MS = 120_000;
@@ -221,16 +233,23 @@ export class OpStore {
   /** Active ops per repo (repos with no ops have no entry). */
   ops: Record<RepoId, ActiveOp[]> = $state({});
 
-  /** Latest op output per repo (hook/CLI lines), kept after completion. */
-  logs: Record<RepoId, OpLogSession> = $state({});
+  /**
+   * Latest op output per repo (hook/CLI lines), kept after completion.
+   * `$state.raw`: every writer replaces the record/session wholesale
+   * (`applyLog` slices into a fresh array; `#finishLog`/`#recordHistory`
+   * build new objects), and a 500-line session would otherwise be
+   * deep-proxied and re-walked per rendered line.
+   */
+  logs: Record<RepoId, OpLogSession> = $state.raw({});
 
   /**
    * Completed ops per repo, newest first, capped at
    * {@link MAX_HISTORY_PER_REPO} (repos with no history have no entry).
    * The status bar's recent-ops popover renders it; `closeTab` clears a
-   * repo's entry with the other per-repo caches.
+   * repo's entry with the other per-repo caches. `$state.raw`: writers
+   * always replace the array (`[entry, ...old]`, never an in-place push).
    */
-  history: Record<RepoId, OpHistoryEntry[]> = $state({});
+  history: Record<RepoId, OpHistoryEntry[]> = $state.raw({});
 
   /**
    * First-seen timestamp (epoch ms) per in-flight op id. The backend has
@@ -240,6 +259,14 @@ export class OpStore {
    * reader is the done path that immediately deletes its entry.
    */
   #firstSeenAt = new Map<string, number>();
+
+  /**
+   * Buffered `op-log` lines per repo, flushed on a
+   * {@link OP_LOG_FLUSH_MS} timer (see {@link applyLogBatch}).
+   */
+  #logBuffers = new Map<RepoId, OpLog[]>();
+  /** One pending flush timer per dirty repo (cleared on flush/stop). */
+  #logTimers = new Map<RepoId, ReturnType<typeof setTimeout>>();
 
   /**
    * Reversible-action stacks per repo, oldest first (pop from the end) and
@@ -267,15 +294,19 @@ export class OpStore {
     if (this.#unregister.length > 0) return;
     this.#unregister = [
       onOpProgress((event) => this.applyProgress(event)),
-      onOpLog((event) => this.applyLog(event)),
+      onOpLog((event) => this.applyLogBatch(event)),
     ];
   }
 
   /**
    * Applies one progress event: upserts the op, drops it when done (error
    * toasts first). Public so tests / future code can inject progress.
+   * Flushes the repo's buffered log lines first — the done path marks the
+   * session finished and the stale-clear deletes it, and both must see
+   * (and not lose) every line that already arrived.
    */
   applyProgress(p: OpProgress): void {
+    this.#flushLogBuffer(p.repo_id);
     if (p.done) {
       this.#finishLog(p);
       this.#recordHistory(p);
@@ -329,6 +360,8 @@ export class OpStore {
   /**
    * Appends one raw output line from a hook/CLI op. A line from a different
    * op starts a fresh session (the strip always shows the newest output).
+   * Synchronous single-line path — the `op-log` event subscription goes
+   * through {@link applyLogBatch} instead.
    */
   applyLog(l: OpLog): void {
     const current = this.logs[l.repo_id];
@@ -348,13 +381,88 @@ export class OpStore {
     this.logs = { ...this.logs, [l.repo_id]: next };
   }
 
+  /**
+   * The `op-log` event entry point: buffers per repo and flushes every
+   * {@link OP_LOG_FLUSH_MS} — a flooding hook lands one `logs` write per
+   * window instead of one per line. {@link applyProgress} (done /
+   * stale-clear), {@link clearLogs} and {@link stop} flush or drop the
+   * buffer synchronously, so nothing is lost across a terminal event.
+   */
+  applyLogBatch(l: OpLog): void {
+    const buffered = this.#logBuffers.get(l.repo_id);
+    if (buffered !== undefined) {
+      buffered.push(l);
+    } else {
+      this.#logBuffers.set(l.repo_id, [l]);
+      this.#logTimers.set(
+        l.repo_id,
+        setTimeout(() => this.#flushLogBuffer(l.repo_id), OP_LOG_FLUSH_MS),
+      );
+    }
+  }
+
+  /** Applies buffered lines for `repoId` now (tests / flush-on-demand). */
+  flushLogBuffer(repoId: RepoId): void {
+    this.#flushLogBuffer(repoId);
+  }
+
+  /** Applies one repo's buffered batch as a single `logs` write. */
+  #flushLogBuffer(repoId: RepoId): void {
+    const buffered = this.#logBuffers.get(repoId);
+    if (buffered === undefined) return;
+    this.#dropLogBuffer(repoId);
+    // Merge into ONE write: consecutive same-op lines join the session with
+    // a single concat + tail slice; an op change inside the batch starts the
+    // fresh session exactly like a solo line would.
+    let session = this.logs[repoId] ?? null;
+    let start = 0;
+    while (start < buffered.length) {
+      const first = buffered[start]!;
+      if (session === null || session.op_id !== first.op_id) {
+        session = {
+          op_id: first.op_id,
+          kind: first.kind,
+          lines: [],
+          done: false,
+          error: null,
+        };
+      }
+      let end = start + 1;
+      while (end < buffered.length && buffered[end]!.op_id === first.op_id) end += 1;
+      const lines = [
+        ...session.lines,
+        ...buffered.slice(start, end).map((line) => line.line),
+      ].slice(-MAX_LOG_LINES);
+      session = { ...session, lines };
+      start = end;
+    }
+    if (session !== null) {
+      this.logs = { ...this.logs, [repoId]: session };
+    }
+  }
+
+  /** Drops one repo's buffer + timer WITHOUT applying (stop path). */
+  #dropLogBuffer(repoId: RepoId): void {
+    this.#logBuffers.delete(repoId);
+    const timer = this.#logTimers.get(repoId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#logTimers.delete(repoId);
+    }
+  }
+
   /** Latest log session for a repo, or `null` when nothing logged yet. */
   logsFor(repoId: RepoId): OpLogSession | null {
     return this.logs[repoId] ?? null;
   }
 
-  /** Dismiss the repo's log session (the next hook line starts a new one). */
+  /**
+   * Dismiss the repo's log session (the next hook line starts a new one).
+   * Drops any pending buffered lines without applying them so a timer flush
+   * cannot resurrect the session or churn `this.logs` unnecessarily.
+   */
   clearLogs(repoId: RepoId): void {
+    this.#dropLogBuffer(repoId);
     if (this.logs[repoId] === undefined) return;
     const logs = { ...this.logs };
     delete logs[repoId];
@@ -554,6 +662,7 @@ export class OpStore {
   stop(): void {
     for (const unregister of this.#unregister) unregister();
     this.#unregister = [];
+    for (const repoId of [...this.#logBuffers.keys()]) this.#dropLogBuffer(repoId);
     this.ops = {};
     this.logs = {};
     this.history = {};

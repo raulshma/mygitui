@@ -26,7 +26,15 @@ import {
   repoStatus,
   repoSummary,
 } from "$lib/ipc/client";
-import type { PrInfo, RepoId, RepoStatus, RepoSummary } from "$lib/ipc/types";
+import type {
+  PrInfo,
+  RepoChangedEvent,
+  RepoId,
+  RepoStatus,
+  RepoSummary,
+} from "$lib/ipc/types";
+import { onRepoChange } from "$lib/events/repoEvents";
+import { runRepoEvictors } from "$lib/state/repoEvictors";
 import { forgeStore } from "$lib/stores/forge.svelte";
 import {
   githubSnapshotParts,
@@ -52,6 +60,9 @@ import {
 
 /** Max in-flight `repo_summary` scans (spec: 4). */
 export const SCAN_CONCURRENCY = 4;
+
+/** Max in-flight background warms spawned by refresh/scan. */
+export const WARM_CONCURRENCY = 3;
 
 // ---------------------------------------------------------------------------
 // Warming manager (own class, injected IPC for tests)
@@ -121,10 +132,11 @@ export class OverviewWarmer {
         if (epoch !== this.#epoch) {
           // closeExcept ran while the open was in flight: close the session
           // again instead of leaking a watcher past the Overview's exit.
+          forgeStore.registerRepoDevice(info.repo_id, null);
+          runRepoEvictors(info.repo_id);
           void this.#ipc.close(info.repo_id).catch((err: unknown) => {
             console.warn(`[overview] closing late warm ${info.repo_id} failed:`, err);
           });
-          forgeStore.registerRepoDevice(info.repo_id, null);
           return null;
         }
         this.#warmed.set(root, info.repo_id);
@@ -159,6 +171,7 @@ export class OverviewWarmer {
         .filter(([root]) => !keep.has(root.toLowerCase()))
         .map(([, repoId]) => {
           forgeStore.registerRepoDevice(repoId, null);
+          runRepoEvictors(repoId);
           return this.#ipc.close(repoId).catch((err: unknown) => {
             console.warn(`[overview] closing warmed ${repoId} failed:`, err);
           });
@@ -281,7 +294,8 @@ export class OverviewData {
 
   readonly #summarize: (root: string) => Promise<RepoSummary>;
   readonly #status: (repoId: RepoId, paths?: string[]) => Promise<RepoStatus>;
-  readonly #onChange: typeof onRepoChanged;
+  /** Injectable test seam; null uses the shared `onRepoChange` fan-out. */
+  readonly #onChange: typeof onRepoChanged | null;
   readonly #warmer: OverviewWarmer;
   readonly #now: () => number;
   /** Unlisten for the warmed repos' repo-changed events (while active). */
@@ -292,11 +306,21 @@ export class OverviewData {
   /** Bumped whenever a scan pass is superseded (deactivate): callbacks of a
    *  stale generation drop their results instead of writing hidden rows. */
   #scanGen = 0;
+  /** Bounded background warm queue (prevents unbounded warm storms on refresh). */
+  #warmQueue: string[] = [];
+  /** Root → scanGen that enqueued/is warming it (guards stale-gen cleanup). */
+  #warmQueued = new Map<string, number>();
+  #warmInFlight = 0;
+  /** Per-root coalesced status refreshes for warmed rows. */
+  #warmRefresh = new Map<
+    string,
+    { again: boolean; paths: Set<string> | null; promise: Promise<void> }
+  >();
 
   constructor(options: OverviewDataOptions = {}) {
     this.#summarize = options.summarize ?? repoSummary;
     this.#status = options.status ?? repoStatus;
-    this.#onChange = options.onChange ?? onRepoChanged;
+    this.#onChange = options.onChange ?? null;
     this.#warmer = options.warmer ?? new OverviewWarmer();
     this.#now = options.now ?? (() => Date.now());
   }
@@ -316,9 +340,10 @@ export class OverviewData {
    * the Overview is open.
    */
   sync(): void {
+    const tabsByRoot = new Map(tabStore.tabs.map((tab) => [tab.root, tab]));
     const library = buildLibrary(
       recentRepos.list(),
-      tabStore.tabs.map((tab) => tab.root),
+      [...tabsByRoot.keys()],
       favoriteRepos.favorites,
     );
     const previous = new Map(this.rows.map((row) => [row.root, row]));
@@ -331,7 +356,7 @@ export class OverviewData {
       row.open = entry.open;
       row.lastOpened = entry.lastOpened;
 
-      const tab = tabStore.tabs.find((t) => t.root === entry.root);
+      const tab = tabsByRoot.get(entry.root);
       row.isRemoteDevice = Boolean(tab?.deviceId || entry.root.startsWith("ssh://"));
 
       if (old) {
@@ -392,21 +417,31 @@ export class OverviewData {
     this.#active = true;
     this.sync();
     if (this.#unlisten !== null) return;
-    const unlisten = await this.#onChange((change) => {
+    const handleChange = (change: RepoChangedEvent): void => {
       const row = this.rows.find(
         (candidate) =>
           candidate.repoId === change.repo_id && !candidate.open,
       );
       if (!row) return;
-      void this.refreshWarmedRow(row.root);
-    });
-    if (!this.#active) {
-      // deactivate() ran while the subscription was being created: undo it
-      // instead of leaking a listener (and a scan) past the exit.
-      unlisten();
-      return;
+      const paths =
+        change.full || change.head_moved || change.paths.length === 0
+          ? undefined
+          : change.paths;
+      void this.refreshWarmedRow(row.root, paths);
+    };
+    if (this.#onChange) {
+      const unlisten = await this.#onChange(handleChange);
+      if (!this.#active) {
+        // deactivate() ran while the subscription was being created: undo it
+        // instead of leaking a listener (and a scan) past the exit.
+        unlisten();
+        return;
+      }
+      this.#unlisten = unlisten;
+    } else {
+      // Production path shares the single repo-changed fan-out subscription.
+      this.#unlisten = onRepoChange({ handle: handleChange });
     }
-    this.#unlisten = unlisten;
     await this.refresh();
   }
 
@@ -419,6 +454,8 @@ export class OverviewData {
     this.#active = false;
     this.#scanGen += 1;
     this.scanning = false;
+    this.#warmQueue.length = 0;
+    this.#warmQueued.clear();
     this.#unlisten?.();
     this.#unlisten = null;
     const keep = tabStore.tabs.map((tab) => tab.root);
@@ -427,9 +464,10 @@ export class OverviewData {
 
   /** Applies the open tabs' live status to their rows (no IPC). */
   #applyTabData(): void {
+    const tabsByRoot = new Map(tabStore.tabs.map((tab) => [tab.root, tab]));
     for (const row of this.rows) {
       if (!row.open) continue;
-      const tab = tabStore.tabs.find((t) => t.root === row.root);
+      const tab = tabsByRoot.get(row.root);
       if (!tab) continue;
       row.repoId = tab.id;
       row.isRemoteDevice = Boolean(tab.deviceId || tab.root.startsWith("ssh://"));
@@ -479,20 +517,55 @@ export class OverviewData {
   }
 
   /** One warmed repo's status refresh (repo-changed event / warm landing). */
-  async refreshWarmedRow(root: string): Promise<void> {
-    const row = this.rowFor(root);
-    const repoId = row?.repoId ?? this.#warmer.idFor(root);
-    if (!row || repoId === null) return;
-    try {
-      const status = await this.#status(repoId);
-      const next = applyLiveStatus(row, status, this.#now());
-      next.lastCommit = row.lastCommit;
-      Object.assign(row, next);
-      row.prs = prsForRepo(repoId);
-      row.failingChecks = failingChecksFor(repoId);
-    } catch (err) {
-      console.warn(`[overview] status refresh failed for ${root}:`, err);
+  async refreshWarmedRow(root: string, paths?: string[]): Promise<void> {
+    const pending =
+      paths !== undefined && paths.length > 0 ? new Set(paths) : null;
+    const running = this.#warmRefresh.get(root);
+    if (running) {
+      if (!running.again) {
+        running.again = true;
+        running.paths = pending;
+      } else if (pending === null) {
+        running.paths = null;
+      } else if (running.paths !== null) {
+        for (const p of pending) running.paths.add(p);
+      }
+      return running.promise;
     }
+    const state: {
+      again: boolean;
+      paths: Set<string> | null;
+      promise: Promise<void>;
+    } = { again: false, paths: pending, promise: Promise.resolve() };
+    this.#warmRefresh.set(root, state);
+    state.promise = (async () => {
+      do {
+        state.again = false;
+        const batch = state.paths;
+        state.paths = null;
+        const row = this.rowFor(root);
+        const repoId = row?.repoId ?? this.#warmer.idFor(root);
+        if (!row || repoId === null) return;
+        try {
+          const status =
+            batch === null
+              ? await this.#status(repoId)
+              : await this.#status(repoId, [...batch]);
+          const next = applyLiveStatus(row, status, this.#now());
+          next.lastCommit = row.lastCommit;
+          Object.assign(row, next);
+          row.prs = prsForRepo(repoId);
+          row.failingChecks = failingChecksFor(repoId);
+        } catch (err) {
+          console.warn(`[overview] status refresh failed for ${root}:`, err);
+        }
+      } while (state.again);
+    })().finally(() => {
+      if (this.#warmRefresh.get(root) === state) {
+        this.#warmRefresh.delete(root);
+      }
+    });
+    return state.promise;
   }
 
   /**
@@ -530,7 +603,7 @@ export class OverviewData {
    * status. Resolves the warmed repo id, or null when the open failed.
    */
   async warmRow(root: string): Promise<RepoId | null> {
-    this.sync();
+    if (this.rowFor(root) === null) this.sync();
     const repoId = await this.#warmer.warm(root);
     if (repoId === null) return null;
     const row = this.rowFor(root);
@@ -543,6 +616,42 @@ export class OverviewData {
     return repoId;
   }
 
+  /**
+   * Schedules a background warm capped at {@link WARM_CONCURRENCY} workers so
+   * opening the Overview with many GitHub/remote repos never spawns an
+   * unbounded burst of watchers and `gh` subprocesses.
+   */
+  #enqueueBackgroundWarm(root: string, gen: number): void {
+    if (gen !== this.#scanGen) return;
+    if (this.#warmer.isWarmed(root) || this.#warmQueued.get(root) === gen) return;
+    this.#warmQueued.set(root, gen);
+    this.#warmQueue.push(root);
+    this.#drainWarmQueue(gen);
+  }
+
+  #drainWarmQueue(gen: number): void {
+    while (
+      this.#warmInFlight < WARM_CONCURRENCY &&
+      this.#warmQueue.length > 0 &&
+      gen === this.#scanGen
+    ) {
+      const root = this.#warmQueue.shift()!;
+      this.#warmInFlight += 1;
+      void (async () => {
+        try {
+          if (gen !== this.#scanGen || this.#warmer.isWarmed(root)) return;
+          await this.warmRow(root);
+        } finally {
+          this.#warmInFlight -= 1;
+          if (this.#warmQueued.get(root) === gen) {
+            this.#warmQueued.delete(root);
+          }
+          this.#drainWarmQueue(this.#scanGen);
+        }
+      })();
+    }
+  }
+
   /** PRs + head checks for a warmed/open repo (silent, cached lanes). */
   async refreshForgeRow(root: string, repoId: RepoId): Promise<void> {
     try {
@@ -550,22 +659,20 @@ export class OverviewData {
       if (!isGithubAnyFeatureEnabled()) return;
       // Snapshot + PR list only when the machine's gh is authed; the strip
       // shows the banner once when it is not (the rows stay em-dash).
-      const status = forgeStore.statusFor(repoId);
-      if (status === null) await forgeStore.refreshStatus(repoId);
-      const gh = forgeStore.statusFor(repoId);
+      const gh = await forgeStore.ensureStatus(repoId);
       if (gh === null || !gh.available || !gh.authed) return;
       const jobs: Promise<unknown>[] = [];
       if (hasGithubSnapshotParts(githubSnapshotParts())) {
         jobs.push(forgeStore.refreshSnapshot(repoId, { silent: true }).catch(() => null));
       }
       if (isGithubFeatureEnabled("pullRequests")) {
-        jobs.push(forgeStore.refreshPrs(repoId).catch(() => []));
+        jobs.push(forgeStore.ensurePrs(repoId).catch(() => []));
       }
       await Promise.all(jobs);
       const row = this.rowFor(root);
       if (row) {
         if (!row.remoteUrl) {
-          const ctx = await forgeStore.refreshContext(repoId).catch(() => null);
+          const ctx = await forgeStore.ensureContext(repoId).catch(() => null);
           if (ctx?.remote_url) {
             row.remoteUrl = ctx.remote_url;
             row.hasRemote = true;
@@ -589,6 +696,9 @@ export class OverviewData {
     if (this.scanning) return;
     this.sync();
     this.#applyTabData();
+    const gen = ++this.#scanGen;
+    this.#warmQueue.length = 0;
+    this.#warmQueued.clear();
 
     for (const row of this.rows) {
       if (row.open && row.repoId) {
@@ -609,7 +719,7 @@ export class OverviewData {
       }
       if (row.isRemoteDevice || row.root.startsWith("ssh://")) {
         row.refreshing = true;
-        void this.warmRow(row.root);
+        this.#enqueueBackgroundWarm(row.root, gen);
         continue;
       }
       pending.push(row.root);
@@ -619,7 +729,6 @@ export class OverviewData {
       return;
     }
     this.scanning = true;
-    const gen = ++this.#scanGen;
     for (const root of pending) {
       const row = this.rowFor(root);
       if (row) row.refreshing = true;
@@ -635,7 +744,7 @@ export class OverviewData {
           row.prs = prsForRepo(row.repoId);
           row.failingChecks = failingChecksFor(row.repoId);
           if (row.hasRemote && (row.remoteUrl?.toLowerCase().includes("github") || row.isRemoteDevice)) {
-            void this.warmRow(root);
+            this.#enqueueBackgroundWarm(root, gen);
           }
         },
         onError: (root) => {
@@ -694,6 +803,8 @@ export class OverviewData {
     this.rows = [];
     this.scanning = false;
     this.lastRefreshAt = null;
+    this.#warmQueue.length = 0;
+    this.#warmQueued.clear();
   }
 }
 

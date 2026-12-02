@@ -6,6 +6,7 @@
   import { toast } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
   import { describeError } from "$lib/errors";
+  import { formatDateTime } from "$lib/git/format";
   import AiMarkdown from "$lib/components/ai/AiMarkdown.svelte";
   import AuthorAvatar from "$lib/components/panels/AuthorAvatar.svelte";
   import DialogShell from "$lib/components/safety/DialogShell.svelte";
@@ -206,10 +207,8 @@
   }
 
   function dateLabel(value: string): string {
-    const date = new Date(value);
-    return Number.isFinite(date.getTime())
-      ? date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-      : value;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? formatDateTime(ms / 1000) : value;
   }
 </script>
 

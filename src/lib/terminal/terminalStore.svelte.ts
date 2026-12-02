@@ -152,6 +152,11 @@ export interface TerminalHandle {
   fit(): { cols: number; rows: number } | null;
   /** Re-applies a theme (scheme changes). */
   setTheme(theme: TerminalTheme): void;
+  /**
+   * Attaches the GPU renderer (WebGL) after `term.open(host)` or re-parenting,
+   * returning a cleanup disposer (or `null` when using the DOM fallback).
+   */
+  attachRenderer?: () => (() => void) | null;
 }
 
 /** Creates one terminal UI instance; injectable for tests. */
@@ -174,6 +179,7 @@ export interface TerminalSession {
   term: TerminalLike | null;
   fit: (() => { cols: number; rows: number } | null) | null;
   setTheme: ((theme: TerminalTheme) => void) | null;
+  attachRenderer?: (() => (() => void) | null) | null;
   /** Failure detail for status `"failed"`. */
   error: string | null;
 }
@@ -192,6 +198,7 @@ function unavailableSession(
     term: null,
     fit: null,
     setTheme: null,
+    attachRenderer: null,
     error,
   };
 }
@@ -216,9 +223,13 @@ export class TerminalStore {
   #unregisterEvents: (() => void) | null = null;
   /** pty session id → composite session key (non-reactive dispatch index). */
   readonly #bySession = new Map<string, string>();
+  /** composite session key → raw TerminalLike (non-reactive hot path for pty-output). */
+  readonly #terms = new Map<string, TerminalLike>();
   /** session key → freshness token; async `pty_create` continuations check it. */
   readonly #tokens = new Map<string, object>();
   readonly #resizeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Per-session FIFO write chain (prevents rapid keystrokes/snippets racing across IPC). */
+  readonly #writeChains = new Map<string, Promise<void>>();
 
   /** Registers the terminal UI factory (the panel does this once). */
   setFactory(factory: TerminalFactory | null): void {
@@ -397,7 +408,27 @@ export class TerminalStore {
   }
 
   #writeShell(sessionId: string, data: string, remote: boolean): Promise<void> {
-    return remote ? rshellWrite(sessionId, data) : ptyWrite(sessionId, data);
+    const send = (): Promise<void> => {
+      if (!this.#bySession.has(sessionId)) return Promise.resolve();
+      try {
+        return remote ? rshellWrite(sessionId, data) : ptyWrite(sessionId, data);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const prev = this.#writeChains.get(sessionId);
+    const run = prev === undefined ? send() : prev.then(send, send);
+    const settled = run.then(
+      () => {},
+      () => {},
+    );
+    this.#writeChains.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.#writeChains.get(sessionId) === settled) {
+        this.#writeChains.delete(sessionId);
+      }
+    });
+    return run;
   }
 
   #resizeShell(
@@ -431,6 +462,7 @@ export class TerminalStore {
 
   #create(repoId: string, terminalId: string, remote = false): TerminalSession | null {
     const key = sessionKey(repoId, terminalId);
+    this.#terms.delete(key);
     if (!isTauri()) {
       this.sessions[key] = unavailableSession(repoId, terminalId, null);
       return this.sessions[key];
@@ -455,11 +487,13 @@ export class TerminalStore {
         term: null,
         fit: null,
         setTheme: null,
+        attachRenderer: null,
         error: message,
       };
       return this.sessions[key];
     }
 
+    this.#terms.set(key, handle.term);
     this.sessions[key] = {
       repoId,
       terminalId,
@@ -469,6 +503,7 @@ export class TerminalStore {
       term: handle.term,
       fit: handle.fit,
       setTheme: handle.setTheme,
+      attachRenderer: handle.attachRenderer ?? null,
       error: null,
     };
     const entry = this.sessions[key];
@@ -478,7 +513,7 @@ export class TerminalStore {
     // Keystrokes: drop silently until the pty id arrives (first ms only).
     // The closure is scoped to THIS terminal's session key — a keystroke
     // can never land in another tab's shell.
-    entry.term?.onData((data) => {
+    handle.term.onData((data) => {
       const current = this.sessions[key];
       if (!current?.sessionId) return;
       void this.#writeShell(current.sessionId, data, current.remote).catch(() => {});
@@ -503,13 +538,16 @@ export class TerminalStore {
       .catch((err) => {
         if (this.#tokens.get(key) !== token) return;
         this.#tokens.delete(key);
+        const rawTerm = this.#terms.get(key);
+        this.#terms.delete(key);
         const message = describeError(err);
         const current = this.sessions[key];
         if (current) {
-          current.term?.dispose();
+          (rawTerm ?? current.term)?.dispose();
           current.term = null;
           current.fit = null;
           current.setTheme = null;
+          current.attachRenderer = null;
           current.status = "failed";
           current.error = message;
         }
@@ -525,13 +563,16 @@ export class TerminalStore {
   ): void {
     this.#tokens.delete(key);
     this.#cancelResize(key);
+    const rawTerm = this.#terms.get(key);
+    this.#terms.delete(key);
     const entry = this.sessions[key];
     if (!entry) return;
     if (entry.sessionId) {
       this.#bySession.delete(entry.sessionId);
+      this.#writeChains.delete(entry.sessionId);
       void this.#killShell(entry.sessionId, entry.remote).catch(() => {});
     }
-    entry.term?.dispose();
+    (rawTerm ?? entry.term)?.dispose();
     if (opts.remove) {
       delete this.sessions[key];
       return;
@@ -540,6 +581,7 @@ export class TerminalStore {
     entry.term = null;
     entry.fit = null;
     entry.setTheme = null;
+    entry.attachRenderer = null;
     if (opts.markExited) entry.status = "exited";
   }
 
@@ -567,23 +609,29 @@ export class TerminalStore {
   #applyOutput(sessionId: string, data: string): void {
     const key = this.#bySession.get(sessionId);
     if (key === undefined) return;
-    this.sessions[key]?.term?.write(data);
+    // Direct non-reactive Map lookup avoids Svelte $state proxy traversal on
+    // every pty-output chunk.
+    this.#terms.get(key)?.write(data);
   }
 
   #applyExit(sessionId: string, code: number): void {
     const key = this.#bySession.get(sessionId);
     if (key === undefined) return;
     this.#bySession.delete(sessionId);
+    this.#writeChains.delete(sessionId);
     this.#tokens.delete(key);
     this.#cancelResize(key);
+    const rawTerm = this.#terms.get(key);
+    this.#terms.delete(key);
     const entry = this.sessions[key];
     if (entry) {
       entry.sessionId = null;
       entry.status = "exited";
-      entry.term?.dispose();
+      (rawTerm ?? entry.term)?.dispose();
       entry.term = null;
       entry.fit = null;
       entry.setTheme = null;
+      entry.attachRenderer = null;
     }
     toast(`Terminal exited (code ${code})`);
   }
@@ -609,13 +657,15 @@ interface Rgb {
   b: number;
 }
 
-/** Reads an M3 token from `<html>`; `fallback` when unset / no document. */
-function cssVar(name: string, fallback: string): string {
+/** Reads an M3 token from a precomputed style declaration; `fallback` when unset. */
+function readCssVar(
+  style: CSSStyleDeclaration | null,
+  name: string,
+  fallback: string,
+): string {
+  if (!style) return fallback;
   try {
-    if (typeof document === "undefined") return fallback;
-    const value = getComputedStyle(document.documentElement)
-      .getPropertyValue(name)
-      .trim();
+    const value = style.getPropertyValue(name).trim();
     return value !== "" ? value : fallback;
   } catch {
     return fallback;
@@ -717,21 +767,30 @@ const ANSI16: readonly (readonly [string, string, string])[] = [
 
 /** Builds an xterm theme from the current M3 scheme (dark/light aware). */
 export function terminalTheme(): TerminalTheme {
-  const background = cssVar("--card", "#141218");
-  const foreground = cssVar("--foreground", "#e6e0e9");
-  const primary = cssVar("--primary", "#d0bcff");
+  let style: CSSStyleDeclaration | null = null;
+  try {
+    if (typeof document !== "undefined") {
+      // One computed-style snapshot for all 20 token reads.
+      style = getComputedStyle(document.documentElement);
+    }
+  } catch {
+    style = null;
+  }
+  const background = readCssVar(style, "--card", "#141218");
+  const foreground = readCssVar(style, "--foreground", "#e6e0e9");
+  const primary = readCssVar(style, "--primary", "#d0bcff");
   const theme: TerminalTheme = {
     background,
     foreground,
     cursor: primary,
-    cursorAccent: cssVar("--primary-foreground", "#381e72"),
+    cursorAccent: readCssVar(style, "--primary-foreground", "#381e72"),
     // Precomputed color-mix(in srgb, primary N%, surface) so xterm never
     // has to parse modern CSS color syntax.
     selectionBackground: mixColors(background, primary, 0.35),
     selectionInactiveBackground: mixColors(background, primary, 0.15),
   };
   for (const [key, token, fallback] of ANSI16) {
-    theme[key] = cssVar(token, fallback);
+    theme[key] = readCssVar(style, token, fallback);
   }
   return theme;
 }

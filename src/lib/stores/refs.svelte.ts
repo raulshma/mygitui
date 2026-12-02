@@ -34,9 +34,10 @@
  * `vi.mock` in tests).
  */
 
-import { branches, remotes } from "$lib/ipc/client";
+import * as client from "$lib/ipc/client";
 import type { BranchInfo, RemoteInfo, RepoId } from "$lib/ipc/types";
 import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 
 /**
  * How long a landed branch/remote list is served without a rescan. 15 s
@@ -75,6 +76,13 @@ export class RefsCache {
    */
   startEvents(): void {
     if (this.#unregister !== null) return;
+    // Partial `$lib/ipc/client` mocks in unit tests may omit `onRepoChanged`;
+    // Vitest's mock proxy throws on missing-export reads, so probe safely.
+    try {
+      if (typeof client.onRepoChanged !== "function") return;
+    } catch {
+      return;
+    }
     this.#unregister = onRepoChange({
       // Index-only churn cannot move refs; drop the slots only when the
       // commit-graph-relevant parts of the repo changed.
@@ -91,13 +99,13 @@ export class RefsCache {
    */
   async branchesFor(repoId: RepoId): Promise<BranchInfo[]> {
     this.startEvents();
-    return this.#slotted(this.#branches, repoId, () => branches(repoId));
+    return this.#slotted(this.#branches, repoId, () => client.branches(repoId));
   }
 
   /** Cached `remotes` for the repo ({@link branchesFor} semantics). */
   async remotesFor(repoId: RepoId): Promise<RemoteInfo[]> {
     this.startEvents();
-    return this.#slotted(this.#remotes, repoId, () => remotes(repoId));
+    return this.#slotted(this.#remotes, repoId, () => client.remotes(repoId));
   }
 
   /**
@@ -149,6 +157,14 @@ export class RefsCache {
 
 /** The application-wide refs cache. */
 export const refsCache = new RefsCache();
+
+registerRepoEvictor((repoId) => refsCache.invalidate(repoId));
+
+// Hook for `src/test-setup.ts` to isolate tests sharing fixed repoIds without
+// eagerly importing `$lib/ipc/client` ahead of per-file `vi.mock` hoisting.
+const REFS_CACHE_RESET_HOOK = Symbol.for("mygitui.resetRefsCache");
+(globalThis as Record<symbol, (() => void) | undefined>)[REFS_CACHE_RESET_HOOK] =
+  () => refsCache.stop();
 
 // Standalone function API over the singleton (what components import). --
 

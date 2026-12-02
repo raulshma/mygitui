@@ -207,7 +207,12 @@ export type ChatAgenticRunner = (
 
 /** Git data providers chat needs (subset of `$lib/ipc/client`). */
 export interface ChatGitClient {
-  repoDiff(repoId: string, oldSide: DiffSide, newSide: DiffSide): Promise<FileDiff[]>;
+  repoDiff(
+    repoId: string,
+    oldSide: DiffSide,
+    newSide: DiffSide,
+    paths?: string[],
+  ): Promise<FileDiff[]>;
   streamLog(
     repoId: string,
     filter: LogFilter,
@@ -678,7 +683,8 @@ export class ChatStore {
       void this.#deleteSession?.(sessionId).catch(() => {});
     }
     delete this.threads[root];
-    this.#persist();
+    this.#persistMessages();
+    if (sessionId !== null) this.#persistSessions();
   }
 
   // -- internals ---------------------------------------------------------------
@@ -688,7 +694,7 @@ export class ChatStore {
     const thread = this.threads[root];
     if (thread === undefined || thread.opencodeSessionId === sessionID) return;
     this.threads[root] = { ...thread, opencodeSessionId: sessionID };
-    this.#persist();
+    this.#persistSessions();
   }
 
   /** The thread's session binding for the agentic runner (`null` = fresh). */
@@ -710,76 +716,96 @@ export class ChatStore {
     // Cap the thread count too (oldest-inserted roots drop first), so
     // opening many repositories cannot grow storage without bound.
     const roots = Object.keys(this.threads);
+    let evictedSession = false;
     for (const stale of roots.slice(0, Math.max(0, roots.length - CHAT_THREAD_CAP))) {
+      if (this.threads[stale]?.opencodeSessionId != null) evictedSession = true;
       delete this.threads[stale];
     }
-    this.#persist();
+    this.#persistMessages();
+    if (evictedSession) this.#persistSessions();
   }
 
-  #persist(): void {
+  #persistMessages(): void {
     // The messages payload stays in the OLD format exactly (bare arrays —
-    // old builds' read-modify-write round-trips it untouched); bindings
-    // ride the sibling envelope.
+    // old builds' read-modify-write round-trips it untouched).
     const messages: Record<string, ChatMessage[]> = {};
-    const sessions: Record<string, string> = {};
     for (const [root, thread] of Object.entries(this.threads)) {
       messages[root] = thread.messages;
-      if (thread.opencodeSessionId !== null) sessions[root] = thread.opencodeSessionId;
     }
     writeEnvelope(this.#storage, CHAT_STORAGE_KEY, messages);
+  }
+
+  #persistSessions(): void {
+    const sessions: Record<string, string> = {};
+    for (const [root, thread] of Object.entries(this.threads)) {
+      if (thread.opencodeSessionId !== null) sessions[root] = thread.opencodeSessionId;
+    }
     writeEnvelope(this.#storage, CHAT_SESSIONS_KEY, sessions);
   }
 
   /**
-   * Reads the enabled context chips. Best-effort by design: each block is
-   * independent and a read failure downgrades that block to a note rather
-   * than failing the whole turn — the assistant still answers from the
+   * Reads the enabled context chips in parallel. Best-effort by design: each
+   * block is independent and a read failure downgrades that block to a note
+   * rather than failing the whole turn — the assistant still answers from the
    * transcript and the other chips.
    */
   async #gatherContext(
     repoId: string,
     selection: ChatContextSelection,
   ): Promise<string> {
-    const blocks: string[] = [];
     const git = this.#git ?? (await defaultGitClient());
 
-    if (selection.staged) {
-      try {
-        const files = await git.repoDiff(repoId, "head", "index");
-        const text = budgetedDiffText(files, { maxChars: CHAT_STAGED_CHARS, perFileCap: 6_000 });
-        blocks.push(`### Staged changes\n\n\`\`\`diff\n${text}\n\`\`\``);
-      } catch {
-        blocks.push("### Staged changes\n\n(not available right now)");
-      }
-    }
+    const stagedTask: Promise<string | null> = selection.staged
+      ? git
+          .repoDiff(repoId, "head", "index")
+          .then((files) => {
+            const text = budgetedDiffText(files, {
+              maxChars: CHAT_STAGED_CHARS,
+              perFileCap: 6_000,
+            });
+            return `### Staged changes\n\n\`\`\`diff\n${text}\n\`\`\``;
+          })
+          .catch(() => "### Staged changes\n\n(not available right now)")
+      : Promise.resolve(null);
 
-    if (selection.commits) {
-      try {
-        const commits = (await gatherCommits(git, repoId)).slice(0, CHAT_COMMIT_COUNT);
-        const lines =
-          commits.length > 0
-            ? commits.map((c) => `- \`${c.sha.slice(0, 8)}\` ${c.summary}`).join("\n")
-            : "(no commits)";
-        blocks.push(`### Recent commits (newest first)\n\n${lines}`);
-      } catch {
-        blocks.push("### Recent commits\n\n(not available right now)");
-      }
-    }
+    const commitsTask: Promise<string | null> = selection.commits
+      ? gatherCommits(git, repoId)
+          .then((all) => {
+            const commits = all.slice(0, CHAT_COMMIT_COUNT);
+            const lines =
+              commits.length > 0
+                ? commits.map((c) => `- \`${c.sha.slice(0, 8)}\` ${c.summary}`).join("\n")
+                : "(no commits)";
+            return `### Recent commits (newest first)\n\n${lines}`;
+          })
+          .catch(() => "### Recent commits\n\n(not available right now)")
+      : Promise.resolve(null);
 
-    if (selection.path) {
-      try {
-        const files = await git.repoDiff(repoId, "head", "worktree");
-        const file = files.find((f) => f.path === selection.path || f.old_path === selection.path);
-        if (file === undefined) {
-          blocks.push(`### Current file: \`${selection.path}\`\n\n(no working-copy changes)`);
-        } else {
-          const text = capSafe(formatFileDiff(file), CHAT_FILE_CHARS);
-          blocks.push(`### Current file: \`${selection.path}\` (working-copy diff)\n\n\`\`\`diff\n${text}\n\`\`\``);
-        }
-      } catch {
-        blocks.push(`### Current file: \`${selection.path}\`\n\n(not available right now)`);
-      }
-    }
+    const path = selection.path ?? null;
+    const pathTask: Promise<string | null> = path
+      ? git
+          .repoDiff(repoId, "head", "worktree", [path])
+          .then((files) => {
+            const file = files.find((f) => f.path === path || f.old_path === path);
+            if (file === undefined) {
+              return `### Current file: \`${path}\`\n\n(no working-copy changes)`;
+            }
+            const text = capSafe(formatFileDiff(file), CHAT_FILE_CHARS);
+            return `### Current file: \`${path}\` (working-copy diff)\n\n\`\`\`diff\n${text}\n\`\`\``;
+          })
+          .catch(() => `### Current file: \`${path}\`\n\n(not available right now)`)
+      : Promise.resolve(null);
+
+    const [stagedBlock, commitsBlock, pathBlock] = await Promise.all([
+      stagedTask,
+      commitsTask,
+      pathTask,
+    ]);
+
+    const blocks: string[] = [];
+    if (stagedBlock !== null) blocks.push(stagedBlock);
+    if (commitsBlock !== null) blocks.push(commitsBlock);
+    if (pathBlock !== null) blocks.push(pathBlock);
 
     const pasted = selection.pasted?.trim();
     if (pasted) {
@@ -847,7 +873,8 @@ function isAbort(err: unknown): boolean {
 async function defaultGitClient(): Promise<ChatGitClient> {
   const client = await import("$lib/ipc/client");
   return {
-    repoDiff: (repoId, oldSide, newSide) => client.repoDiff(repoId, oldSide, newSide),
+    repoDiff: (repoId, oldSide, newSide, paths) =>
+      client.repoDiff(repoId, oldSide, newSide, paths),
     streamLog: (repoId, filter, onPage) => client.streamLog(repoId, filter, onPage),
   };
 }

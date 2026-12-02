@@ -207,6 +207,20 @@ const actionOutputChannel = new EventChannel<ActionOutputEvent>(
   "action-output",
   (forward) => client.onActionOutput(forward),
 );
+const actionOutputBatchChannel = new EventChannel<ActionOutputEvent[]>(
+  "action-output-batch",
+  (forward) => {
+    try {
+      const subscribeBatch = client.onActionOutputBatch;
+      if (typeof subscribeBatch === "function") {
+        return subscribeBatch(forward);
+      }
+    } catch {
+      // Partial test mocks of `$lib/ipc/client` may only define `onActionOutput`.
+    }
+    return Promise.resolve(() => {});
+  },
+);
 const cloneProgressChannel = new EventChannel<CloneProgressEvent>(
   "clone-progress",
   (forward) => client.onCloneProgress(forward),
@@ -283,6 +297,13 @@ export function onActionOutput(
   return actionOutputChannel.register({ handle });
 }
 
+/** Subscribes to `action-output-batch`; returns the synchronous unsubscribe. */
+export function onActionOutputBatch(
+  handle: (events: ActionOutputEvent[]) => void,
+): () => void {
+  return actionOutputBatchChannel.register({ handle });
+}
+
 /** Subscribes to `clone-progress`; returns the synchronous unsubscribe. */
 export function onCloneProgress(
   handle: (event: CloneProgressEvent) => void,
@@ -357,6 +378,7 @@ export function resetRepoEvents(): void {
   opLogChannel.reset();
   authRequestChannel.reset();
   actionOutputChannel.reset();
+  actionOutputBatchChannel.reset();
   cloneProgressChannel.reset();
   ptyOutputChannel.reset();
   ptyExitChannel.reset();

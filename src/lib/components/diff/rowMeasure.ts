@@ -9,20 +9,44 @@
  * same notification batch.
  */
 
-type MeasureReport = () => void;
+type MeasureReport = (maxHeight: number) => void;
 
-const reports = new WeakMap<Element, MeasureReport>();
+interface RowRegistration {
+  txtEls: HTMLElement[];
+  heights: Map<Element, number>;
+  report: MeasureReport;
+}
+
+const registrations = new WeakMap<Element, RowRegistration>();
 let observer: ResizeObserver | null = null;
+
+function entryHeight(entry: ResizeObserverEntry): number {
+  return entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+}
 
 function sharedObserver(): ResizeObserver {
   observer ??= new ResizeObserver((entries) => {
-    const called = new Set<MeasureReport>();
+    const dirty = new Set<RowRegistration>();
     for (const entry of entries) {
-      const report = reports.get(entry.target);
-      if (report && !called.has(report)) {
-        called.add(report);
-        report();
+      const reg = registrations.get(entry.target);
+      if (!reg) continue;
+      if (reg.heights.has(entry.target)) {
+        reg.heights.set(entry.target, entryHeight(entry));
       }
+      dirty.add(reg);
+    }
+    for (const reg of dirty) {
+      let max = 0;
+      for (const h of reg.heights.values()) {
+        if (h > max) max = h;
+      }
+      if (max === 0) {
+        for (const el of reg.txtEls) {
+          const h = el.offsetHeight;
+          if (h > max) max = h;
+        }
+      }
+      if (max > 0) reg.report(max);
     }
   });
   return observer;
@@ -39,15 +63,21 @@ export function observeRowMeasure(
   // jsdom / non-DOM hosts: height correction is a browser-only refinement.
   if (typeof ResizeObserver === "undefined") return () => {};
   const ro = sharedObserver();
-  const targets = [node, ...node.querySelectorAll<HTMLElement>(".txt")];
+  const txtEls = Array.from(node.querySelectorAll<HTMLElement>(".txt"));
+  const heights = new Map<Element, number>();
+  for (const el of txtEls) heights.set(el, 0);
+  const reg: RowRegistration = { txtEls, heights, report };
+  const targets = [node, ...txtEls];
   for (const target of targets) {
-    reports.set(target, report);
+    registrations.set(target, reg);
     ro.observe(target);
   }
   return () => {
     for (const target of targets) {
-      ro.unobserve(target);
-      reports.delete(target);
+      if (registrations.get(target) === reg) {
+        ro.unobserve(target);
+        registrations.delete(target);
+      }
     }
   };
 }

@@ -21,6 +21,8 @@
  * visible).
  */
 
+import type { HighlighterCore, LanguageRegistration } from "shiki/core";
+
 let version = 0;
 
 /** Bumped whenever new tokens land (subscribers re-render). */
@@ -46,8 +48,43 @@ let schemeGeneration = 0;
 
 export type TokenSpan = { text: string; color: string | null };
 
+/**
+ * Explicit dynamic loaders for the 25 supported languages. Keeping this map
+ * closed lets Vite bundle only these grammars instead of shiki's full ~300
+ * grammar registry.
+ */
+const LANG_LOADERS = {
+  typescript: () => import("shiki/langs/typescript.mjs"),
+  tsx: () => import("shiki/langs/tsx.mjs"),
+  javascript: () => import("shiki/langs/javascript.mjs"),
+  jsx: () => import("shiki/langs/jsx.mjs"),
+  rust: () => import("shiki/langs/rust.mjs"),
+  python: () => import("shiki/langs/python.mjs"),
+  go: () => import("shiki/langs/go.mjs"),
+  java: () => import("shiki/langs/java.mjs"),
+  kotlin: () => import("shiki/langs/kotlin.mjs"),
+  c: () => import("shiki/langs/c.mjs"),
+  cpp: () => import("shiki/langs/cpp.mjs"),
+  csharp: () => import("shiki/langs/csharp.mjs"),
+  ruby: () => import("shiki/langs/ruby.mjs"),
+  php: () => import("shiki/langs/php.mjs"),
+  swift: () => import("shiki/langs/swift.mjs"),
+  markdown: () => import("shiki/langs/markdown.mjs"),
+  json: () => import("shiki/langs/json.mjs"),
+  yaml: () => import("shiki/langs/yaml.mjs"),
+  toml: () => import("shiki/langs/toml.mjs"),
+  html: () => import("shiki/langs/html.mjs"),
+  css: () => import("shiki/langs/css.mjs"),
+  scss: () => import("shiki/langs/scss.mjs"),
+  shellscript: () => import("shiki/langs/shellscript.mjs"),
+  sql: () => import("shiki/langs/sql.mjs"),
+  xml: () => import("shiki/langs/xml.mjs"),
+} satisfies Record<string, () => Promise<{ default: LanguageRegistration[] }>>;
+
+type SupportedLang = keyof typeof LANG_LOADERS;
+
 /** Extension → Shiki language id (small, high-signal map). */
-const LANG_BY_EXT: Record<string, string> = {
+const LANG_BY_EXT: Record<string, SupportedLang> = {
   ts: "typescript",
   tsx: "tsx",
   js: "javascript",
@@ -86,38 +123,68 @@ const LANG_BY_EXT: Record<string, string> = {
 const MAX_LINE_CHARS = 800;
 /** Distinct cache entries cap (LRU-ish by insertion; oldest dropped). */
 const CACHE_CAP = 20_000;
+/** Bounded memo cap for path → language lookups (rows share paths heavily). */
+const LANG_CACHE_CAP = 4_096;
 /** Parse this many lines between yields to keep the main thread responsive. */
 const YIELD_EVERY = 200;
 /** Coalesce token-landed notifications (avoids a full owner re-scan per file). */
 const NOTIFY_DELAY_MS = 50;
 
-export function languageFor(path: string): string | null {
-  const base = path.split(/[\\/]/).pop() ?? path;
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0) return null;
-  const ext = base.slice(dot + 1).toLowerCase();
-  return LANG_BY_EXT[ext] ?? null;
+/** Removes the oldest `count` entries in insertion order without array allocs. */
+export function evictOldest<K>(map: Map<K, unknown>, count: number): void {
+  let remaining = count;
+  for (const key of map.keys()) {
+    if (remaining <= 0) break;
+    map.delete(key);
+    remaining--;
+  }
+}
+
+const langCache = new Map<string, SupportedLang | null>();
+
+export function languageFor(path: string): SupportedLang | null {
+  const cached = langCache.get(path);
+  if (cached !== undefined) return cached;
+
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const baseStart = slash + 1;
+  const dot = path.lastIndexOf(".");
+  let lang: SupportedLang | null = null;
+  if (dot > baseStart) {
+    const ext = path.slice(dot + 1).toLowerCase();
+    lang = Object.hasOwn(LANG_BY_EXT, ext) ? LANG_BY_EXT[ext]! : null;
+  }
+
+  if (langCache.size >= LANG_CACHE_CAP) {
+    evictOldest(langCache, Math.floor(LANG_CACHE_CAP / 10));
+  }
+  langCache.set(path, lang);
+  return lang;
 }
 
 // -- highlighter lifecycle ----------------------------------------------------
 
-type ShikiHighlighter = Awaited<
-  ReturnType<(typeof import("shiki"))["createHighlighter"]>
->;
-
-let highlighterPromise: Promise<ShikiHighlighter | null> | null = null;
-const loadedLangs = new Set<string>();
+let highlighterPromise: Promise<HighlighterCore | null> | null = null;
+const loadedLangs = new Set<SupportedLang>();
+const loadingLangs = new Map<SupportedLang, Promise<boolean>>();
 /** Languages whose grammar failed to load (permanent plain-text degrade). */
-const failedLangs = new Set<string>();
+const failedLangs = new Set<SupportedLang>();
 
-async function getHighlighter(lang: string): Promise<ShikiHighlighter | null> {
+async function getHighlighter(lang: SupportedLang): Promise<HighlighterCore | null> {
   if (failedLangs.has(lang)) return null;
   highlighterPromise ??= (async () => {
     try {
-      const shiki = await import("shiki");
-      return await shiki.createHighlighter({
-        themes: ["github-light", "github-dark"],
+      const [{ createHighlighterCore }, { createOnigurumaEngine }] = await Promise.all([
+        import("shiki/core"),
+        import("shiki/engine/oniguruma"),
+      ]);
+      return await createHighlighterCore({
+        themes: [
+          import("shiki/themes/github-light.mjs"),
+          import("shiki/themes/github-dark.mjs"),
+        ],
         langs: [],
+        engine: createOnigurumaEngine(import("shiki/wasm")),
       });
     } catch {
       return null; // permanent plain-text degrade
@@ -126,13 +193,23 @@ async function getHighlighter(lang: string): Promise<ShikiHighlighter | null> {
   const highlighter = await highlighterPromise;
   if (highlighter === null) return null;
   if (!loadedLangs.has(lang)) {
-    try {
-      await highlighter.loadLanguage(lang as Parameters<typeof highlighter.loadLanguage>[0]);
-      loadedLangs.add(lang);
-    } catch {
-      failedLangs.add(lang); // this language never highlights; don't retry
-      return null;
+    let pending = loadingLangs.get(lang);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          await highlighter.loadLanguage(LANG_LOADERS[lang]());
+          loadedLangs.add(lang);
+          return true;
+        } catch {
+          failedLangs.add(lang); // this language never highlights; don't retry
+          return false;
+        } finally {
+          loadingLangs.delete(lang);
+        }
+      })();
+      loadingLangs.set(lang, pending);
     }
+    if (!(await pending)) return null;
   }
   return highlighter;
 }
@@ -184,19 +261,17 @@ export function requestTokens(path: string, texts: string[]): void {
         try {
           // codeToTokens over one line: newline-free input yields one token line.
           const result = highlighter.codeToTokens(text, {
-            lang: lang as Parameters<typeof highlighter.codeToTokens>[1] extends infer O ? O extends { lang: infer L } ? L : never : never,
+            lang,
             theme,
-          } as never);
+          });
           const line = result.tokens[0] ?? [];
           const spans: TokenSpan[] = line.map((token) => ({
             text: token.content,
             color: token.color ?? null,
           }));
           if (cache.size >= CACHE_CAP) {
-            // Drop the oldest ~10% (insertion order); keep it simple.
-            for (const oldKey of Array.from(cache.keys()).slice(0, CACHE_CAP / 10)) {
-              cache.delete(oldKey);
-            }
+            // Drop the oldest ~10% (insertion order) without allocating a full key array.
+            evictOldest(cache, Math.floor(CACHE_CAP / 10));
           }
           cache.set(key, spans);
           landed = true;

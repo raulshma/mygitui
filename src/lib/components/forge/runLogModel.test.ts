@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import {
   countLogMatches,
+  filterAndCountParsedLog,
   filterParsedLog,
   firstErrorLine,
   formatLogTime,
@@ -347,8 +348,33 @@ describe("formatLogTime", () => {
   it("extracts HH:MM:SS and leaves unknown input empty", () => {
     expect(formatLogTime("2026-10-20T02:03:04.1234567Z")).toBe("02:03:04");
     expect(formatLogTime("2026-10-20T02:03:04Z")).toBe("02:03:04");
+    expect(formatLogTime("prefixTnot-a-timeT12:34:56Z")).toBe("12:34:56");
+    expect(formatLogTime("The quick brown fox")).toBe("");
+    expect(formatLogTime("2026-10-20T02:03")).toBe("");
     expect(formatLogTime("")).toBe("");
     expect(formatLogTime("not a time")).toBe("");
+  });
+});
+
+describe("filterAndCountParsedLog", () => {
+  it("matches filterParsedLog + countLogMatches in a single pass across line, step, job, and group matches", () => {
+    const parsed = parseWorkflowLog(
+      [
+        line("build", "Build", TS, "abc ABC abc"),
+        line("build", "Build", TS, "##[error]abc failed"),
+        line("build", "Unit tests", TS, "##[group]alpha group"),
+        line("build", "Unit tests", TS, "inside alpha line"),
+        line("build", "Unit tests", TS, "other line"),
+        line("build", "Unit tests", TS, "##[endgroup]"),
+        line("lint", "Lint", TS, "##[warning]warn here"),
+      ].join("\n"),
+    );
+
+    for (const q of ["", "   ", "abc", "unit tests", "alpha", "lint", "missing"]) {
+      const combined = filterAndCountParsedLog(parsed, q);
+      expect(combined.filtered).toEqual(filterParsedLog(parsed, q));
+      expect(combined.matches).toBe(countLogMatches(parsed, q));
+    }
   });
 });
 
@@ -708,5 +734,30 @@ describe("dynamic step detection", () => {
   it("falls back to an Output step for unstructured input", () => {
     const parsed = parseWorkflowLog("plain text");
     expect(parsed.jobs[0]!.steps[0]!.name).toBe("Output");
+  });
+
+  it("preserves first-match precedence with pre-indexed known step names", () => {
+    const knownJobs = [
+      {
+        name: "build",
+        steps: [
+          { name: "Run   Tests", number: 1, status: "completed", conclusion: "success" },
+          { name: "run tests", number: 2, status: "completed", conclusion: "success" },
+          { name: "Upload", number: 3, status: "completed", conclusion: "success" },
+        ],
+      },
+    ];
+    const parsed = parseWorkflowLog(
+      [
+        line("build", "run tests", TS, "first"),
+        line("build", "Upload", TS, "artifact"),
+        line("build", "  RUN  TESTS  ", TS, "second"),
+      ].join("\n"),
+      knownJobs,
+    );
+    const [firstTests, dupTests, upload] = parsed.jobs[0]!.steps;
+    expect(firstTests!.segments[0]!.lines.map((l) => l.text)).toEqual(["first", "second"]);
+    expect(dupTests!.lineCount).toBe(0);
+    expect(upload!.segments[0]!.lines.map((l) => l.text)).toEqual(["artifact"]);
   });
 });

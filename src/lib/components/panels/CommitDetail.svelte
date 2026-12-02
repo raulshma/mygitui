@@ -39,6 +39,7 @@
   import type { CompareResult } from "$lib/components/panels/compare";
   import { openPanelPopout } from "$lib/layout/popout";
   import SplitPane from "$lib/components/layout/SplitPane.svelte";
+  import VirtualList from "$lib/components/layout/VirtualList.svelte";
   import OverflowMenu from "$lib/components/layout/OverflowMenu.svelte";
   import SignatureBadge from "$lib/components/commit/SignatureBadge.svelte";
   import { bookmarks as bookmarkStore } from "$lib/components/graph/bookmarks.svelte";
@@ -130,7 +131,7 @@
 
   // -- diff for the shown commit (streamed, token-guarded) --------------------
 
-  let detailFiles = $state<FileDiff[] | null>(null);
+  let detailFiles = $state.raw<FileDiff[] | null>(null);
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
   let diffToken = 0;
@@ -139,8 +140,10 @@
   let blameTarget = $state<{ path: string; from: string } | null>(null);
   /** The rendered diff viewer (file rows/chips reveal a file's header). */
   let diffViewer = $state<ReturnType<typeof DiffViewer> | null>(null);
-  // Merge commits can touch thousands of files; the file list renders a
-  // page + "Show all" until the user asks for the rest.
+  /** Fixed row height (px) for the virtualized wide changed-files column. */
+  const FILE_ROW_HEIGHT = 26;
+  // Narrow chip strip cannot share VirtualList's vertical geometry — keep a
+  // page + "+N more" guard there so merge commits stay light on narrow views.
   const FILELIST_PAGE = 200;
   let fileShowAll = $state(false);
   const listedFiles = $derived(
@@ -167,30 +170,67 @@
     detailError = null;
     // Streamed like every other large diff (RepoView/PopoutDiff): pages of
     // ~50 files accumulate, so huge merge commits render incrementally
-    // instead of waiting on one multi-megabyte response. The popout passes
-    // its own consumer id so the two windows' streams never supersede
-    // each other backend-side.
+    // instead of waiting on one multi-megabyte response. Page 1 flushes
+    // immediately for instant first paint; subsequent pages buffer and flush
+    // at most once per animation frame so bursts don't rebuild the diff view
+    // per IPC message. Replacing the array via shallow copy keeps earlier
+    // FileDiff object references intact (`files[0]` identity is DiffViewer's
+    // append fingerprint, preserving scroll position). The popout passes its
+    // own consumer id so the two windows' streams never supersede each other.
+    let pending: FileDiff[] = [];
+    let flushRaf = 0;
+    const cancelDiffFlush = () => {
+      if (flushRaf !== 0) {
+        cancelAnimationFrame(flushRaf);
+        flushRaf = 0;
+      }
+    };
+    const flush = () => {
+      flushRaf = 0;
+      if (token !== diffToken || pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      detailFiles = [...(detailFiles ?? []), ...batch];
+    };
     streamDiff(
       repoId,
       { commit: current.parents[0] as string },
       { commit: current.sha },
       (page) => {
         if (token !== diffToken) return;
-        detailFiles = [...(detailFiles ?? []), ...page];
+        if (page.length === 0) return;
+        if (detailFiles === null || detailFiles.length === 0) {
+          // First non-empty page paints synchronously for instant first paint.
+          detailFiles = [...page];
+          return;
+        }
+        pending.push(...page);
+        if (flushRaf === 0) {
+          flushRaf = requestAnimationFrame(flush);
+        }
       },
       undefined,
       diffConsumerId,
     )
       .then(() => {
         if (token !== diffToken) return;
+        cancelDiffFlush();
+        flush();
         detailLoading = false;
       })
       .catch((err: unknown) => {
         if (token !== diffToken) return;
+        cancelDiffFlush();
+        pending = [];
         detailLoading = false;
         detailFiles = [];
         detailError = describeError(err);
       });
+    return () => {
+      diffToken++;
+      cancelDiffFlush();
+      pending = [];
+    };
   });
 
   /**
@@ -1013,15 +1053,23 @@
           label="Resize changed files and diff"
         >
           {#snippet a()}
-            <ul class="filelist m-0 h-full min-h-0 min-w-0 list-none overflow-y-auto py-0.5 text-ui-meta" aria-label="Changed files">
-              {#each listedFiles as file (file.path)}
+            <VirtualList
+              items={detailFiles!}
+              rowHeight={FILE_ROW_HEIGHT}
+              overscan={12}
+              scrollerClass="filelist m-0 h-full min-h-0 min-w-0 overflow-y-auto py-0.5 text-ui-meta"
+              ariaRole="list"
+              ariaLabel="Changed files"
+            >
+              {#snippet row(file)}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <!-- The row itself is keyboard-actuable: roving focus for
                      plan §7.3's `b`/`h` shortcuts (click reveals the file
                      in the diff below). -->
                 <li
-                  class="frow group flex cursor-pointer items-center gap-2 px-3 py-0.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+                  class="frow group flex h-full w-full cursor-pointer list-none items-center gap-2 px-3 py-0.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+                  role="listitem"
                   tabindex="0"
                   onclick={() => revealFile(file.path)}
                   oncontextmenu={(e) => fileMenu(e, file.path)}
@@ -1079,19 +1127,8 @@
                     </Hint>
                   </span>
                 </li>
-              {/each}
-              {#if listedFiles !== detailFiles}
-                <li class="px-3 py-0.5">
-                  <button
-                    type="button"
-                    class="text-muted-foreground underline-offset-2 hover:underline"
-                    onclick={() => (fileShowAll = true)}
-                  >
-                    Show all {detailFiles!.length} changed files
-                  </button>
-                </li>
-              {/if}
-            </ul>
+              {/snippet}
+            </VirtualList>
           {/snippet}
           {#snippet b()}
             <div class="ddiff min-h-0 min-w-0 flex-1 overflow-auto">

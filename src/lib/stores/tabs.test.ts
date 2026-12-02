@@ -1307,4 +1307,116 @@ describe("closeTab terminal teardown", () => {
     expect(mockCloseRepo).toHaveBeenCalledWith("repo-1");
     expect(store.tabs).toHaveLength(0);
   });
+
+  it("closing a tab drops any pending hidden-window refresh for that repo", async () => {
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    await openTab("C:/repos/alpha");
+    await vi.waitFor(() => expect(mockRepoStatus).toHaveBeenCalled());
+    await flushAsync();
+    mockRepoStatus.mockClear();
+
+    const handlers: Array<(event: RepoChangedEvent) => void> = [];
+    mockOnRepoChanged.mockImplementation((cb) => {
+      handlers.push(cb);
+      return Promise.resolve(() => {});
+    });
+    startTabEvents();
+
+    setHidden(true);
+    try {
+      handlers[0]?.({
+        repo_id: "repo-1",
+        paths: ["src/a.ts"],
+        head_moved: false,
+        full: false,
+      });
+      await closeTab("repo-1");
+
+      setHidden(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flushAsync();
+      expect(mockRepoStatus).not.toHaveBeenCalled();
+    } finally {
+      delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+});
+
+describe("Tab.status raw reactivity & batched restoreSession", () => {
+  it("stores Tab.status as raw reference without deep-proxying entries", async () => {
+    const store = freshStore();
+    const rawStatus = status("main", 1, 0);
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(rawStatus);
+
+    await store.openTab("C:/repos/alpha");
+    await vi.waitFor(() => expect(store.tabs[0]?.status).not.toBeNull());
+
+    expect(store.tabs[0]?.status).toBe(rawStatus);
+    expect(store.tabs[0]?.status?.entries).toBe(rawStatus.entries);
+  });
+
+  it("restoreSession persists session storage once in finally and skips per-tab writes", async () => {
+    const sessionWrites: string[] = [];
+    const recentsWrites: string[] = [];
+    const sessionData = new Map<string, string>([
+      [
+        "mygitui.session",
+        JSON.stringify({ roots: [ALPHA.root, BETA.root], activeRoot: BETA.root }),
+      ],
+    ]);
+    const sessionStorage = {
+      getItem: (k: string) => sessionData.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        sessionWrites.push(k);
+        sessionData.set(k, v);
+      },
+    };
+    const recentsStorage: StorageLike = {
+      getItem: () => null,
+      setItem: (k: string) => {
+        recentsWrites.push(k);
+      },
+    };
+    const store = new TabStore(new RecentRepoStore(recentsStorage), sessionStorage);
+    mockOpenRepo.mockImplementation(async (path: string) =>
+      path === ALPHA.root ? ALPHA : BETA,
+    );
+
+    await store.restoreSession();
+
+    expect(store.tabs.map((t) => t.root)).toEqual([ALPHA.root, BETA.root]);
+    expect(store.activeId).toBe("repo-2");
+    expect(sessionWrites).toHaveLength(1);
+    expect(recentsWrites).toHaveLength(0);
+  });
+
+  it("unions coalesced incremental path batches without upgrading to full rescan", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    await store.openTab("C:/repos/alpha");
+    await vi.waitFor(() => expect(store.tabs[0]?.status).toEqual(STATUS_1));
+
+    let release!: (value: typeof STATUS_1) => void;
+    const first = new Promise<typeof STATUS_1>((resolve) => {
+      release = resolve;
+    });
+    mockRepoStatus.mockReset();
+    mockRepoStatus.mockReturnValueOnce(first).mockResolvedValue(STATUS_2);
+
+    const a = store.refreshStatus("repo-1", ["a.ts"]);
+    const b = store.refreshStatus("repo-1", ["b.ts"]);
+    const c = store.refreshStatus("repo-1", ["b.ts", "c.ts"]);
+
+    expect(mockRepoStatus).toHaveBeenCalledTimes(1);
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["a.ts"]);
+
+    release(STATUS_1);
+    await Promise.all([a, b, c]);
+
+    expect(mockRepoStatus).toHaveBeenCalledTimes(2);
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["b.ts", "c.ts"]);
+  });
 });

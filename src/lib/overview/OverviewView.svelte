@@ -290,7 +290,7 @@
     // forgeStore cache the workspace chips use). Skipped while GitHub is
     // turned off — the banner would be a lie and the probe spawns gh.
     if (isGithubAnyFeatureEnabled() && forgeStore.statusFor() === null) {
-      void forgeStore.refreshStatus();
+      void forgeStore.ensureStatus();
     }
 
     return () => {

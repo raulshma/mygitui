@@ -28,7 +28,7 @@
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -171,57 +171,70 @@ fn rel_string(full: &Path, root: &Path) -> String {
 
 /// Case-insensitive natural (digit-aware) string compare: `file2` sorts
 /// before `file10`, mirroring what users expect from a file tree.
-pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.char_indices().peekable();
-    let mut bi = b.char_indices().peekable();
+pub(crate) fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some((_, ca)), Some((_, cb))) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    // Whole numeric run on each side, compared as numbers
-                    // (leading zeros: fewer digits after trimming wins ties).
-                    let a_num = take_digits(&mut ai);
-                    let b_num = take_digits(&mut bi);
-                    let a_trim = a_num.trim_start_matches('0');
-                    let b_trim = b_num.trim_start_matches('0');
-                    let ord = a_trim
-                        .len()
-                        .cmp(&b_trim.len())
-                        .then_with(|| a_trim.cmp(b_trim));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let ord = ca
-                        .to_lowercase()
-                        .cmp(cb.to_lowercase())
-                        // Stable tiebreak for names differing only in case.
-                        .then_with(|| ca.cmp(&cb));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                    ai.next();
-                    bi.next();
-                }
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.is_empty() || bb.is_empty() {
+            return ab.len().cmp(&bb.len());
+        }
+        let ba = ab[0];
+        let bb0 = bb[0];
+        if ba.is_ascii_digit() && bb0.is_ascii_digit() {
+            // Whole numeric run on each side, compared as numbers
+            // (leading zeros: fewer digits after trimming wins ties).
+            let a_num = take_digits(&mut a);
+            let b_num = take_digits(&mut b);
+            let a_trim = a_num.trim_start_matches('0');
+            let b_trim = b_num.trim_start_matches('0');
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim));
+            if ord != Ordering::Equal {
+                return ord;
             }
+        } else if ba.is_ascii() && bb0.is_ascii() {
+            // ASCII fast path: `char::to_lowercase()` for every ASCII byte
+            // produces the exact single char `to_ascii_lowercase()`, so skip
+            // UTF-8 decoding and the `ToLowercase` iterator.
+            let ord = ba
+                .to_ascii_lowercase()
+                .cmp(&bb0.to_ascii_lowercase())
+                // Stable tiebreak for names differing only in case.
+                .then_with(|| ba.cmp(&bb0));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = &a[1..];
+            b = &b[1..];
+        } else {
+            let ca = a.chars().next().expect("non-empty");
+            let cb = b.chars().next().expect("non-empty");
+            let ord = ca
+                .to_lowercase()
+                .cmp(cb.to_lowercase())
+                // Stable tiebreak for names differing only in case.
+                .then_with(|| ca.cmp(&cb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = &a[ca.len_utf8()..];
+            b = &b[cb.len_utf8()..];
         }
     }
 }
 
-/// Consume the peeked digit run, returning it as a string.
-fn take_digits(iter: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> String {
-    let mut out = String::new();
-    while let Some((_, c)) = iter.peek().copied() {
-        if !c.is_ascii_digit() {
-            break;
-        }
-        out.push(c);
-        iter.next();
+/// Consume a leading ASCII digit run from `*s`, returning a zero-copy subslice.
+fn take_digits<'a>(s: &mut &'a str) -> &'a str {
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
     }
-    out
+    let (digits, rest) = s.split_at(end);
+    *s = rest;
+    digits
 }
 
 /// Dirs (incl. submodule checkouts) first, then natural order by name.
@@ -235,14 +248,30 @@ pub(crate) fn compare_entries(a: &DirEntryInfo, b: &DirEntryInfo) -> Ordering {
 
 // -- Reads -----------------------------------------------------------------------
 
+fn is_image_extension(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().to_string_lossy().as_ref()))
+        .unwrap_or(false)
+}
+
+/// Classify file content from bytes already in memory: image by extension,
+/// binary by a NUL byte in the first [`BINARY_SNIFF_LEN`] bytes, text otherwise.
+pub(crate) fn classify_bytes(path: &Path, content: &[u8]) -> FileContentKind {
+    if is_image_extension(path) {
+        return FileContentKind::Image;
+    }
+    let sniff_len = content.len().min(BINARY_SNIFF_LEN);
+    if content[..sniff_len].contains(&0) {
+        FileContentKind::Binary
+    } else {
+        FileContentKind::Text
+    }
+}
+
 /// Classify file content: image by extension, binary by a NUL byte in the
 /// first [`BINARY_SNIFF_LEN`] bytes, text otherwise.
 fn classify(path: &Path) -> FileContentKind {
-    let image = path
-        .extension()
-        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().to_string_lossy().as_ref()))
-        .unwrap_or(false);
-    if image {
+    if is_image_extension(path) {
         return FileContentKind::Image;
     }
     if let Ok(mut file) = std::fs::File::open(path) {
@@ -267,14 +296,20 @@ fn classify(path: &Path) -> FileContentKind {
     FileContentKind::Text
 }
 
+fn mtime_ms_from_meta(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
 /// mtime as epoch milliseconds (`0` when the clock says "before epoch" or
 /// the stat fails — callers treat 0 as "unknown/never written").
 pub(crate) fn mtime_ms_of(path: &Path) -> u128 {
     std::fs::metadata(path)
-        .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
+        .map(|m| mtime_ms_from_meta(&m))
         .unwrap_or(0)
 }
 
@@ -290,7 +325,7 @@ pub(crate) fn stat_file_impl(root: &Path, path: &str) -> Result<FileMeta, String
         size: meta.len(),
         kind: classify(&full),
         readonly: meta.permissions().readonly(),
-        mtime_ms: mtime_ms_of(&full),
+        mtime_ms: mtime_ms_from_meta(&meta),
     })
 }
 
@@ -380,23 +415,33 @@ pub(crate) fn list_dir_impl(
     })
 }
 
-/// Gitlink (mode 160000) index paths — submodule checkout directories.
-fn collect_gitlinks(repo: &git2::Repository) -> Vec<String> {
-    let Ok(index) = repo.index() else {
-        return Vec::new();
-    };
-    index
-        .iter()
-        .filter(|entry| entry.mode == 0o160000)
-        .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
-        .collect()
-}
-
 /// Synchronous body of [`repo_file_index`]: gitignore-respecting parallel
 /// walk capped at [`MAX_INDEX_ENTRIES`]. Sizes are not collected (a stat
 /// per file would dominate); quick-open only needs paths.
 pub(crate) fn file_index_impl(root: &Path) -> Result<FileIndex, String> {
     file_index_impl_with_cap(root, MAX_INDEX_ENTRIES)
+}
+
+/// Per-worker entry accumulator that merges once into the shared `Vec` when
+/// its walk thread finishes (closure drop), avoiding a shared mutex lock per
+/// discovered file.
+struct WorkerIndexCollector {
+    local: Vec<FileIndexEntry>,
+    shared: Arc<Mutex<Vec<FileIndexEntry>>>,
+}
+
+impl Drop for WorkerIndexCollector {
+    fn drop(&mut self) {
+        if self.local.is_empty() {
+            return;
+        }
+        let mut guard = self.shared.lock();
+        if guard.is_empty() {
+            *guard = std::mem::take(&mut self.local);
+        } else {
+            guard.append(&mut self.local);
+        }
+    }
 }
 
 /// Cap-injectable body (tests pass a small cap to exercise truncation).
@@ -409,17 +454,24 @@ pub(crate) fn file_index_impl_with_cap(root: &Path, cap: usize) -> Result<FileIn
     builder.filter_entry(|entry| entry.file_name() != ".git");
 
     let entries: Arc<Mutex<Vec<FileIndexEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let truncated = Arc::new(AtomicBool::new(false));
     let walker = builder.build_parallel();
     {
         let entries = entries.clone();
+        let count = count.clone();
         let stop = stop.clone();
         let truncated = truncated.clone();
-        // One visitor per walk thread; the shared cap accounting makes
-        // whichever thread hits the cap flip `stop` for everyone.
+        // One visitor per walk thread: claim slots with an AtomicUsize and
+        // push into a thread-local Vec, merging once on worker exit so
+        // WalkParallel never contends on a mutex per file.
         walker.run(move || {
-            let entries = entries.clone();
+            let mut collector = WorkerIndexCollector {
+                local: Vec::new(),
+                shared: entries.clone(),
+            };
+            let count = count.clone();
             let stop = stop.clone();
             let truncated = truncated.clone();
             Box::new(move |entry| match entry {
@@ -442,13 +494,14 @@ pub(crate) fn file_index_impl_with_cap(root: &Path, cap: usize) -> Result<FileIn
                     if path.is_empty() {
                         return ignore::WalkState::Continue;
                     }
-                    let mut guard = entries.lock();
-                    if guard.len() >= cap {
+                    // Claim a slot atomically: guarantees entries.len() <= cap
+                    // and exact `truncated` detection across all workers.
+                    if count.fetch_add(1, AtomicOrdering::Relaxed) >= cap {
                         truncated.store(true, AtomicOrdering::Relaxed);
                         stop.store(true, AtomicOrdering::Relaxed);
                         return ignore::WalkState::Quit;
                     }
-                    guard.push(FileIndexEntry {
+                    collector.local.push(FileIndexEntry {
                         path,
                         is_dir: file_type.is_dir(),
                         size: None,
@@ -486,13 +539,10 @@ pub(crate) fn write_file_impl(
         return Err(format!("refusing to write inside `.git`: `{path}`"));
     }
     let full = validate_rel_path(root, path)?;
-    let current = mtime_ms_of(&full);
-    let exists = full.is_file();
     if let Some(expected) = expected_mtime {
-        let conflict = if exists {
-            current != expected
-        } else {
-            expected != 0
+        let conflict = match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => mtime_ms_from_meta(&meta) != expected,
+            _ => expected != 0,
         };
         if conflict {
             return Err(format!(
@@ -518,7 +568,7 @@ pub(crate) fn write_file_impl(
     Ok(FileMeta {
         path: path.to_string(),
         size: content.len() as u64,
-        kind: classify(&full),
+        kind: classify_bytes(&full, content),
         readonly: false,
         mtime_ms: mtime_ms_of(&full),
     })
@@ -565,10 +615,21 @@ pub(crate) fn rename_entry_impl(root: &Path, path: &str, new_path: &str) -> Resu
     std::fs::rename(&from, &to).map_err(|e| format!("renaming `{path}`: {e}"))
 }
 
-/// Synchronous body of [`repo_delete_entry`] (after the checkpoint guard).
-/// Refuses `.git` internals and submodule checkouts (a dir with its own
-/// `.git` — open it as a repo instead).
-pub(crate) fn delete_entry_impl(root: &Path, path: &str) -> Result<(), String> {
+/// Validated target for [`delete_entry_impl`] / [`repo_delete_entry`].
+struct ValidatedDelete {
+    full: PathBuf,
+    is_dir: bool,
+}
+
+/// Run every safety guard for entry deletion (`.git` refusal, path traversal,
+/// existence, ignored-untracked guard, submodule checkout check) BEFORE any
+/// checkpoint or filesystem mutation happens. When `repo` is already open,
+/// reuses it instead of calling `Repository::discover`.
+fn validate_delete_entry(
+    root: &Path,
+    path: &str,
+    repo: Option<&git2::Repository>,
+) -> Result<ValidatedDelete, String> {
     if contains_git_component(path) {
         return Err(format!("refusing to delete inside `.git`: `{path}`"));
     }
@@ -578,31 +639,69 @@ pub(crate) fn delete_entry_impl(root: &Path, path: &str) -> Result<(), String> {
     // not part of the git snapshot), so deleting one is irreversible. Git
     // itself never cleans ignored paths without an explicit `-x`: refuse
     // and point at the reversible alternatives instead.
-    guard_ignored_untracked(root, path, &full, meta.is_dir())?;
-    if meta.is_dir() {
-        if full.join(".git").exists() {
-            return Err(format!(
-                "`{path}` is a submodule checkout; open it as a repo instead of deleting"
-            ));
-        }
-        std::fs::remove_dir_all(&full).map_err(|e| format!("deleting `{path}`: {e}"))
-    } else {
-        std::fs::remove_file(&full).map_err(|e| format!("deleting `{path}`: {e}"))
+    if let Some(repo) = repo {
+        guard_ignored_untracked_with_repo(repo, path, &full, meta.is_dir())?;
+    } else if let Ok(discovered) = git2::Repository::discover(root) {
+        guard_ignored_untracked_with_repo(&discovered, path, &full, meta.is_dir())?;
     }
+    if meta.is_dir() && full.join(".git").exists() {
+        return Err(format!(
+            "`{path}` is a submodule checkout; open it as a repo instead of deleting"
+        ));
+    }
+    Ok(ValidatedDelete {
+        full,
+        is_dir: meta.is_dir(),
+    })
+}
+
+fn execute_validated_delete(target: &ValidatedDelete, path: &str) -> Result<(), String> {
+    if target.is_dir {
+        std::fs::remove_dir_all(&target.full).map_err(|e| format!("deleting `{path}`: {e}"))
+    } else {
+        std::fs::remove_file(&target.full).map_err(|e| format!("deleting `{path}`: {e}"))
+    }
+}
+
+/// Synchronous body of [`repo_delete_entry`] (standalone variant without
+/// checkpointing, used by unit tests). Refuses `.git` internals and submodule
+/// checkouts (a dir with its own `.git` — open it as a repo instead).
+#[cfg(test)]
+pub(crate) fn delete_entry_impl(root: &Path, path: &str) -> Result<(), String> {
+    let target = validate_delete_entry(root, path, None)?;
+    execute_validated_delete(&target, path)
+}
+
+/// Validate, snapshot a checkpoint using the already-locked `repo`, and then
+/// delete the entry on disk so a refused delete never leaves an orphan
+/// checkpoint behind.
+fn delete_entry_with_checkpoint(
+    root: &Path,
+    path: &str,
+    repo: &Mutex<git2::Repository>,
+    engine: &dyn crate::engine::git_engine::GitEngineM3,
+) -> Result<crate::engine::types::CheckpointInfo, String> {
+    let (target, checkpoint) = {
+        let guard = repo.lock();
+        let target = validate_delete_entry(root, path, Some(&guard))?;
+        let checkpoint = engine
+            .checkpoint_create(&guard, &format!("delete {path}"))
+            .map_err(|e| e.to_string())?;
+        (target, checkpoint)
+    };
+    execute_validated_delete(&target, path)?;
+    Ok(checkpoint)
 }
 
 /// Reject deletion of an entry that exists only because it is gitignored:
 /// no checkpoint can restore it. A tracked file (or a directory containing
 /// tracked entries) stays deletable — the checkpoint covers those bytes.
-fn guard_ignored_untracked(
-    root: &Path,
+fn guard_ignored_untracked_with_repo(
+    repo: &git2::Repository,
     path: &str,
     full: &Path,
     is_dir: bool,
 ) -> Result<(), String> {
-    let Ok(repo) = git2::Repository::discover(root) else {
-        return Ok(());
-    };
     let Some(workdir) = repo.workdir() else {
         return Ok(());
     };
@@ -706,12 +805,10 @@ pub async fn repo_list_dir(
         return finish(rx).await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
+    let _ = handle.repo()?;
+    let handle_for_op = handle.clone();
     let (_op_id, rx) = handle.ops().enqueue_read_lane("list_dir", move |_ctx| {
-        let submodules = {
-            let guard = repo.lock();
-            collect_gitlinks(&guard)
-        };
+        let submodules = handle_for_op.gitlinks();
         list_dir_impl(&root, &path, include_ignored, &submodules, MAX_LIST_ENTRIES)
     });
     rx.await
@@ -853,16 +950,10 @@ pub async fn repo_delete_entry(
     let engine = handle.m3();
     let repo = handle.repo()?;
     finish(enqueue_fs_mutation(&handle, "delete_entry", move || {
-        // Guard first: a failed delete must leave the repo untouched, and
-        // the checkpoint must capture the pre-delete state.
-        let checkpoint = {
-            let guard = repo.lock();
-            engine
-                .checkpoint_create(&guard, &format!("delete {path}"))
-                .map_err(|e| e.to_string())?
-        };
-        delete_entry_impl(&root, &path)?;
-        Ok(checkpoint)
+        // Guard first: a failed delete must leave the repo untouched (no
+        // orphan checkpoint), and the checkpoint must capture the pre-delete
+        // state.
+        delete_entry_with_checkpoint(&root, &path, &repo, engine.as_ref())
     }))
     .await
 }
@@ -893,4 +984,174 @@ pub async fn repo_file_index(
 async fn finish<T>(rx: tokio::sync::oneshot::Receiver<Result<T, String>>) -> Result<T, String> {
     rx.await
         .map_err(|_| "op queue closed before completion".to_string())?
+}
+
+#[cfg(test)]
+mod r14_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-workspace-r14-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn natural_cmp_ascii_fast_path_matches_unicode_lowercase_and_digits() {
+        // Exhaustively verify ASCII fast path matches `char::to_lowercase()`
+        // with case tiebreak for all 128 x 128 ASCII single-char pairs.
+        for a in 0u8..128 {
+            let ca = char::from(a);
+            let sa = ca.to_string();
+            for b in 0u8..128 {
+                let cb = char::from(b);
+                let sb = cb.to_string();
+                let expected = if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                    let at = sa.trim_start_matches('0');
+                    let bt = sb.trim_start_matches('0');
+                    at.len().cmp(&bt.len()).then_with(|| at.cmp(bt))
+                } else {
+                    ca.to_lowercase()
+                        .cmp(cb.to_lowercase())
+                        .then_with(|| ca.cmp(&cb))
+                };
+                assert_eq!(
+                    natural_cmp(&sa, &sb),
+                    expected,
+                    "mismatch for {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        // Digit runs + leading zeros + non-ASCII fallback.
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("file002", "file2"), Ordering::Equal);
+        assert_eq!(natural_cmp("file0", "file00"), Ordering::Equal);
+        assert_eq!(natural_cmp("Äpfel", "äpfel"), Ordering::Less);
+        assert_eq!(natural_cmp("über2", "über10"), Ordering::Less);
+    }
+
+    #[test]
+    fn file_index_atomic_cap_preserves_exact_count_and_truncated_flag() {
+        let dir = temp_dir("atomic-cap");
+        for i in 0..40 {
+            let sub = dir.join(format!("d{}", i % 4));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("f{i}.txt")), "x").unwrap();
+        }
+
+        // Total entries = 4 dirs + 40 files = 44.
+        let full = file_index_impl_with_cap(&dir, 100).unwrap();
+        assert_eq!(full.entries.len(), 44);
+        assert!(!full.truncated);
+
+        // Exact cap: not truncated.
+        let exact = file_index_impl_with_cap(&dir, 44).unwrap();
+        assert_eq!(exact.entries.len(), 44);
+        assert!(!exact.truncated);
+
+        // Smaller cap: strictly <= cap (specifically == cap) and truncated.
+        let capped = file_index_impl_with_cap(&dir, 15).unwrap();
+        assert_eq!(capped.entries.len(), 15);
+        assert!(capped.truncated);
+
+        // Cap of 0 on non-empty dir: 0 entries, truncated.
+        let zero = file_index_impl_with_cap(&dir, 0).unwrap();
+        assert!(zero.entries.is_empty());
+        assert!(zero.truncated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_bytes_matches_disk_classification_and_write_meta() {
+        assert_eq!(
+            classify_bytes(Path::new("photo.PNG"), b"\x00\x01"),
+            FileContentKind::Image
+        );
+        assert_eq!(
+            classify_bytes(Path::new("data.bin"), b"abc\x00def"),
+            FileContentKind::Binary
+        );
+        // NUL byte strictly beyond BINARY_SNIFF_LEN is classified as text.
+        let mut late_nul = vec![b'a'; BINARY_SNIFF_LEN + 1];
+        late_nul[BINARY_SNIFF_LEN] = 0;
+        assert_eq!(
+            classify_bytes(Path::new("big.txt"), &late_nul),
+            FileContentKind::Text
+        );
+
+        let dir = temp_dir("classify-write");
+        let written = write_file_impl(&dir, "bin.dat", b"hi\x00there", Some(0)).unwrap();
+        assert_eq!(written.kind, FileContentKind::Binary);
+        assert_eq!(written.size, 8);
+        let statted = stat_file_impl(&dir, "bin.dat").unwrap();
+        assert_eq!(statted.kind, FileContentKind::Binary);
+        assert_eq!(statted.mtime_ms, written.mtime_ms);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_entry_with_checkpoint_validates_before_creating_checkpoint() {
+        use crate::engine::git_engine::GitEngineM3;
+
+        let dir = temp_dir("delete-ckpt");
+        let repo = git2::Repository::init(&dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@example.com").unwrap();
+        drop(cfg);
+
+        // Initial commit with .gitignore + tracked file.
+        std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(dir.join("tracked.txt"), "hello\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new(".gitignore")).unwrap();
+            idx.add_path(Path::new("tracked.txt")).unwrap();
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            let sig = repo.signature().unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        std::fs::write(dir.join("ignored.log"), "secret\n").unwrap();
+        std::fs::create_dir_all(dir.join("submod/.git")).unwrap();
+
+        let repo_mutex = Mutex::new(repo);
+        let engine = crate::engine::libgit2::Libgit2Engine::new();
+
+        // Every refused delete must NOT create a checkpoint.
+        for bad in [
+            ".git/HEAD",
+            "../outside",
+            "missing.txt",
+            "ignored.log",
+            "submod",
+        ] {
+            let err = delete_entry_with_checkpoint(&dir, bad, &repo_mutex, &engine);
+            assert!(err.is_err(), "{bad} should be refused");
+            let checkpoints = engine.checkpoints(&repo_mutex.lock()).unwrap();
+            assert!(
+                checkpoints.is_empty(),
+                "refused delete of `{bad}` must not create a checkpoint"
+            );
+        }
+
+        // Valid delete creates a checkpoint and removes the file.
+        let ckpt = delete_entry_with_checkpoint(&dir, "tracked.txt", &repo_mutex, &engine)
+            .expect("tracked file delete succeeds");
+        assert!(!dir.join("tracked.txt").exists());
+        let checkpoints = engine.checkpoints(&repo_mutex.lock()).unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].id, ckpt.id);
+
+        drop(repo_mutex);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

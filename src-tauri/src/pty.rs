@@ -74,6 +74,18 @@ pub const COALESCE_WINDOW: Duration = Duration::from_millis(16);
 /// split across consecutive events (queued bytes are never dropped).
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 
+/// Upper bound on queued raw read chunks between the reader thread and the
+/// coalescer thread (`64 * 8 KiB = 512 KiB`). Provides natural kernel
+/// backpressure on runaway output (`yes`, `cat`) without risking deadlock on
+/// ConPTY cursor-probe replies (which are written before `tx.send`).
+const OUTPUT_CHANNEL_CAP: usize = 64;
+
+/// Upper bound on queued frontend input chunks per session between `pty_write`
+/// and the dedicated writer thread. Bounded so a stalled shell cannot grow
+/// memory without limit; large enough that rapid typing/paste bursts never
+/// fill it.
+const WRITE_QUEUE_CAP: usize = 1024;
+
 /// Size of one raw read from the pty master.
 const READ_CHUNK: usize = 8 * 1024;
 
@@ -85,8 +97,10 @@ const READ_CHUNK: usize = 8 * 1024;
 /// attached or wired its `onData` handler — and a missing answer leaves the
 /// panel dead. The probe is also stripped from the forwarded stream so the
 /// FE cannot double-answer (a stray report would pollute the shell's input).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) const CURSOR_PROBE: &[u8] = b"\x1b[6n";
 /// The answer: cursor at home row/col (the fresh console's actual position).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const CURSOR_PROBE_REPLY: &[u8] = b"\x1b[1;1R";
 
 /// Terminal defaults (contracts.md: rows/cols default 24/80).
@@ -160,10 +174,11 @@ impl PtySink for TauriPtySink {
 /// exit-waiter thread; everything the registry needs after the spawn is
 /// here.
 pub(crate) struct Session {
-    /// Master-side writer (frontend input). Shared with the reader thread,
-    /// which answers conhost's cursor probe through it; all writers are
-    /// lock-serialized (frontend `pty_write` vs probe replies).
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Non-blocking bounded FIFO queue feeding the session's dedicated writer
+    /// thread ([`spawn_write_pipeline`]). `pty_write` enqueues synchronously in
+    /// IPC arrival order via `try_send` so rapid keystrokes never race across
+    /// Tokio workers or block the GUI thread on a stalled shell.
+    write_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     /// Independent kill handle (`clone_killer`), so `pty_kill` works while
     /// the waiter thread holds the child in `wait`.
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -178,11 +193,16 @@ pub(crate) struct Session {
 
 impl Session {
     fn write(&self, data: &str) -> Result<(), String> {
-        let mut writer = self.writer.lock();
-        writer
-            .write_all(data.as_bytes())
-            .and_then(|_| writer.flush())
-            .map_err(|e| format!("pty write failed: {e}"))
+        self.write_tx
+            .try_send(data.as_bytes().to_vec())
+            .map_err(|err| match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    "pty write queue full".to_string()
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    "pty write failed: session closed".to_string()
+                }
+            })
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
@@ -228,25 +248,11 @@ struct RegistryInner {
 }
 
 impl PtyRegistry {
-    fn next_session_id(&self) -> String {
-        format!(
-            "pty-{:x}",
-            self.inner.counter.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-
     /// How many sessions are live right now (the cap is [`MAX_SESSIONS`]).
     // Production reads go through `reserve_slot` now; tests assert on this.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn live_count(&self) -> usize {
         self.inner.sessions.lock().len()
-    }
-
-    fn insert(&self, session_id: &str, session: Arc<Session>) {
-        self.inner
-            .sessions
-            .lock()
-            .insert(session_id.to_owned(), session);
     }
 
     /// Live session lookup (also the tests' registry probe).
@@ -293,6 +299,14 @@ impl Clone for PtyRegistry {
 }
 
 impl RegistryInner {
+    fn next_session_id(&self) -> String {
+        format!("pty-{:x}", self.counter.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn insert(&self, session_id: &str, session: Arc<Session>) {
+        self.sessions.lock().insert(session_id.to_owned(), session);
+    }
+
     fn remove(&self, session_id: &str) -> Option<Arc<Session>> {
         self.sessions.lock().remove(session_id)
     }
@@ -357,8 +371,17 @@ pub(crate) struct SessionSpec {
 /// module docs). Returns immediately after the spawn; output flows through
 /// the sink. Fails without side effects if the repo cap is hit, the pty
 /// cannot be opened or the command cannot be spawned.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn_session(
     registry: &PtyRegistry,
+    spec: SessionSpec,
+    sink: Arc<dyn PtySink>,
+) -> Result<String, String> {
+    spawn_session_inner(&registry.inner, spec, sink)
+}
+
+fn spawn_session_inner(
+    inner: &Arc<RegistryInner>,
     spec: SessionSpec,
     sink: Arc<dyn PtySink>,
 ) -> Result<String, String> {
@@ -366,7 +389,7 @@ pub(crate) fn spawn_session(
     // released by RAII if openpty/spawn below fails, and committed once
     // the session is in the map (any early `?` from here to `commit`
     // leaves no accounting behind).
-    let reservation = registry.inner.reserve_slot()?;
+    let reservation = inner.reserve_slot()?;
     let rows = spec.rows.max(1);
     let cols = spec.cols.max(1);
 
@@ -396,25 +419,49 @@ pub(crate) fn spawn_session(
         .map_err(|e| format!("failed to clone pty reader: {e}"))?;
     let killer = child.clone_killer();
 
-    let session_id = registry.next_session_id();
+    let session_id = inner.next_session_id();
     // The reader thread gets its own writer Arc: it answers conhost's
-    // cursor probe through it (see CURSOR_PROBE).
+    // cursor probe through it (see CURSOR_PROBE), lock-serialized with the
+    // dedicated writer thread spawned below.
     let pipeline_writer = writer.clone();
+    let write_tx = spawn_write_pipeline(&session_id, writer);
     let session = Arc::new(Session {
-        writer,
+        write_tx,
         killer: Mutex::new(killer),
         master: Mutex::new(pair.master),
         root: spec.cwd.clone(),
     });
-    registry.insert(&session_id, session.clone());
+    inner.insert(&session_id, session.clone());
     reservation.commit();
 
     spawn_output_pipeline(&session_id, reader, pipeline_writer, sink.clone());
     // The waiter must not own a PtyRegistry clone: dropping that clone would
     // run the registry-wide kill_all and terminate unrelated terminals.
-    spawn_exit_waiter(registry.inner.clone(), &session_id, child, sink);
+    spawn_exit_waiter(inner.clone(), &session_id, child, sink);
 
     Ok(session_id)
+}
+
+/// Dedicated per-session writer thread draining the bounded FIFO input channel.
+/// Exits cleanly once `Session` drops its sender or the underlying pty writer
+/// errors (broken pipe / closed master).
+fn spawn_write_pipeline(
+    session_id: &str,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WRITE_QUEUE_CAP);
+    std::thread::Builder::new()
+        .name(format!("pty-write-{session_id}"))
+        .spawn(move || {
+            while let Some(bytes) = rx.blocking_recv() {
+                let mut guard = writer.lock();
+                if guard.write_all(&bytes).and_then(|_| guard.flush()).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn pty writer thread");
+    tx
 }
 
 /// Pure decision at the heart of the output coalescer: a burst flushes as
@@ -432,26 +479,44 @@ pub(crate) fn coalesce_ready(buffer_len: usize, burst_age: Duration) -> bool {
 /// `carry` across reads) and returns the bytes to forward plus how many
 /// probes were found — the caller writes one [`CURSOR_PROBE_REPLY`] per
 /// probe through the pty writer. Unit-tested without a live pty.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn strip_cursor_probes(data: &[u8], carry: &mut Vec<u8>) -> (Vec<u8>, usize) {
-    let mut bytes = std::mem::take(carry);
-    bytes.extend_from_slice(data);
+    // Fast path: nothing carried from the previous read and no ESC byte in
+    // this chunk — return a single copy without scanning byte-by-byte.
+    if carry.is_empty() && !data.contains(&CURSOR_PROBE[0]) {
+        return (data.to_vec(), 0);
+    }
+
+    let bytes: std::borrow::Cow<'_, [u8]> = if carry.is_empty() {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        let mut combined = std::mem::take(carry);
+        combined.extend_from_slice(data);
+        std::borrow::Cow::Owned(combined)
+    };
+
     let mut out = Vec::with_capacity(bytes.len());
     let mut answers = 0usize;
     let mut i = 0usize;
-    'scan: while i < bytes.len() {
-        let mut j = 0usize;
-        while j < CURSOR_PROBE.len() {
-            if i + j >= bytes.len() {
+    while i < bytes.len() {
+        let Some(rel_esc) = bytes[i..].iter().position(|&b| b == CURSOR_PROBE[0]) else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        };
+        if rel_esc > 0 {
+            out.extend_from_slice(&bytes[i..i + rel_esc]);
+            i += rel_esc;
+        }
+        let remaining = &bytes[i..];
+        if remaining.len() < CURSOR_PROBE.len() {
+            if CURSOR_PROBE.starts_with(remaining) {
                 // Data ends mid-probe: hold the tail for the next read.
-                carry.extend_from_slice(&bytes[i..]);
-                break 'scan;
-            }
-            if bytes[i + j] != CURSOR_PROBE[j] {
+                carry.extend_from_slice(remaining);
                 break;
             }
-            j += 1;
-        }
-        if j == CURSOR_PROBE.len() {
+            out.push(bytes[i]);
+            i += 1;
+        } else if remaining.starts_with(CURSOR_PROBE) {
             answers += 1;
             i += CURSOR_PROBE.len();
         } else {
@@ -463,40 +528,49 @@ pub(crate) fn strip_cursor_probes(data: &[u8], carry: &mut Vec<u8>) -> (Vec<u8>,
 }
 
 /// Reader thread (pty → channel) plus coalescer thread (channel → sink,
-/// 16 ms windows). Both exit on their own at EOF / channel close. The
-/// reader also answers conhost's cursor probe on the writer (output stalls
+/// 16 ms windows). Both exit on their own at EOF / channel close. On Windows,
+/// the reader also answers conhost's cursor probe on the writer (output stalls
 /// until it is answered) and strips the probe from the forwarded stream.
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn spawn_output_pipeline(
     session_id: &str,
     reader: Box<dyn Read + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     sink: Arc<dyn PtySink>,
 ) {
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(OUTPUT_CHANNEL_CAP);
 
     std::thread::Builder::new()
         .name(format!("pty-read-{session_id}"))
         .spawn(move || {
             let mut reader = reader;
             let mut buf = [0u8; READ_CHUNK];
+            #[cfg(windows)]
             let mut carry: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF: the child (or pty) is gone
                     Ok(n) => {
-                        let (forward, probes) = strip_cursor_probes(&buf[..n], &mut carry);
-                        for _ in 0..probes {
-                            // The probe must be answered or conhost never
-                            // sends child output; errors mean the pty is
-                            // already gone.
-                            let mut writer = writer.lock();
-                            let _ = writer
-                                .write_all(CURSOR_PROBE_REPLY)
-                                .and_then(|_| writer.flush());
-                        }
-                        if forward.is_empty() {
-                            continue; // nothing left to forward this read
-                        }
+                        #[cfg(windows)]
+                        let forward = {
+                            let (forward, probes) = strip_cursor_probes(&buf[..n], &mut carry);
+                            for _ in 0..probes {
+                                // The probe must be answered or conhost never
+                                // sends child output; errors mean the pty is
+                                // already gone.
+                                let mut writer = writer.lock();
+                                let _ = writer
+                                    .write_all(CURSOR_PROBE_REPLY)
+                                    .and_then(|_| writer.flush());
+                            }
+                            if forward.is_empty() {
+                                continue; // nothing left to forward this read
+                            }
+                            forward
+                        };
+                        #[cfg(not(windows))]
+                        let forward = buf[..n].to_vec();
+
                         if tx.send(forward).is_err() {
                             break; // coalescer gone: nothing to feed
                         }
@@ -517,15 +591,23 @@ fn spawn_output_pipeline(
                 let mut acc = first;
                 let burst_start = Instant::now();
                 while !coalesce_ready(acc.len(), burst_start.elapsed()) {
-                    match rx.recv_timeout(COALESCE_WINDOW) {
+                    let remaining = COALESCE_WINDOW.saturating_sub(burst_start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
                         Ok(more) => acc.extend_from_slice(&more),
                         Err(mpsc::RecvTimeoutError::Timeout) => break,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                let data = match String::from_utf8(acc) {
+                    Ok(valid) => valid,
+                    Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                };
                 let event = PtyOutput {
                     session_id: id.clone(),
-                    data: String::from_utf8_lossy(&acc).into_owned(),
+                    data,
                 };
                 sink.emit_output(&event);
                 // An over-cap burst continues with the next event: bytes
@@ -622,23 +704,29 @@ pub async fn pty_create(
     let handle = repos
         .get(&repo_id)
         .ok_or_else(|| format!("repo not open: {}", repo_id.0))?;
-    spawn_session(
-        &registry,
-        SessionSpec {
-            cwd: handle.root.clone(),
-            rows: rows.unwrap_or(DEFAULT_ROWS),
-            cols: cols.unwrap_or(DEFAULT_COLS),
-            command: None,
-        },
-        Arc::new(TauriPtySink::new(app)),
-    )
+    // Clone `Arc<RegistryInner>`, NOT `PtyRegistry`: dropping a cloned
+    // `PtyRegistry` would call `kill_all` on every live terminal.
+    let inner = registry.inner.clone();
+    let spec = SessionSpec {
+        cwd: handle.root.clone(),
+        rows: rows.unwrap_or(DEFAULT_ROWS),
+        cols: cols.unwrap_or(DEFAULT_COLS),
+        command: None,
+    };
+    let sink: Arc<dyn PtySink> = Arc::new(TauriPtySink::new(app));
+    tauri::async_runtime::spawn_blocking(move || spawn_session_inner(&inner, spec, sink))
+        .await
+        .map_err(|e| format!("pty create task failed: {e}"))?
 }
 
-/// Send frontend input (keystrokes, paste) to the session's shell. Async:
-/// a large paste into a shell that is not reading must never block the
-/// main thread on a full pty buffer — keystrokes arrive here constantly.
+/// Send frontend input (keystrokes, paste) to the session's shell. Sync so
+/// Tauri dispatches calls strictly in IPC arrival order without spawning
+/// racing async tasks, while only performing a non-blocking `try_send` into
+/// the session's bounded FIFO queue (the dedicated writer thread performs the
+/// blocking `write_all` + `flush`, so a large paste into a stalled shell never
+/// blocks the GUI thread).
 #[tauri::command(rename_all = "snake_case")]
-pub async fn pty_write(
+pub fn pty_write(
     session_id: String,
     data: String,
     registry: tauri::State<'_, PtyRegistry>,
@@ -659,8 +747,8 @@ pub(crate) fn write_to_session(
     session.write(data)
 }
 
-/// Resize the session's terminal (frontend panel size changed). Async for
-/// the same main-thread reason as [`pty_write`].
+/// Resize the session's terminal (frontend panel size changed). Offloaded via
+/// `spawn_blocking` so blocking `ioctl`/ConPTY calls never stall Tokio workers.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn pty_resize(
     session_id: String,
@@ -668,10 +756,16 @@ pub async fn pty_resize(
     cols: u16,
     registry: tauri::State<'_, PtyRegistry>,
 ) -> Result<(), String> {
-    resize_session(&registry, &session_id, rows, cols)
+    let session = registry
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown pty session: {session_id}"))?;
+    tauri::async_runtime::spawn_blocking(move || session.resize(rows, cols))
+        .await
+        .map_err(|e| format!("pty resize task failed: {e}"))?
 }
 
 /// Command body of [`pty_resize`] (see [`write_to_session`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resize_session(
     registry: &PtyRegistry,
     session_id: &str,
@@ -768,5 +862,91 @@ mod reservation_tests {
         assert_eq!(inner.reserved.load(Ordering::Relaxed), 1);
         reservation.commit();
         assert_eq!(inner.reserved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn strip_cursor_probes_fast_path_and_spans() {
+        let mut carry = Vec::new();
+        let (out, count) = strip_cursor_probes(b"plain ascii output\r\n", &mut carry);
+        assert_eq!(out, b"plain ascii output\r\n");
+        assert_eq!(count, 0);
+        assert!(carry.is_empty());
+
+        // Embedded probe + non-probe ESC sequence + split probe at end.
+        let (out, count) = strip_cursor_probes(b"ab\x1b[6ncd\x1b[31mef\x1b[6", &mut carry);
+        assert_eq!(out, b"abcd\x1b[31mef");
+        assert_eq!(count, 1);
+        assert_eq!(carry, b"\x1b[6");
+
+        let (out, count) = strip_cursor_probes(b"n!tail", &mut carry);
+        assert_eq!(out, b"!tail");
+        assert_eq!(count, 1);
+        assert!(carry.is_empty());
+
+        // Partial probe that turns out not to be a probe must be preserved.
+        let (out, count) = strip_cursor_probes(b"x\x1b[", &mut carry);
+        assert_eq!(out, b"x");
+        assert_eq!(count, 0);
+        assert_eq!(carry, b"\x1b[");
+
+        let (out, count) = strip_cursor_probes(b"0my", &mut carry);
+        assert_eq!(out, b"\x1b[0my");
+        assert_eq!(count, 0);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn write_pipeline_preserves_strict_fifo_order_without_blocking_caller() {
+        use std::sync::atomic::AtomicBool;
+
+        struct GatedWriter {
+            gate: Arc<AtomicBool>,
+            out: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Write for GatedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                while !self.gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.out.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(GatedWriter {
+                gate: Arc::clone(&gate),
+                out: Arc::clone(&out),
+            })));
+
+        let tx = spawn_write_pipeline("fifo-test", writer);
+
+        // Enqueue 50 chunks while the writer thread is stalled on the gate:
+        // every try_send returns immediately without blocking.
+        let mut expected = String::new();
+        for i in 0..50 {
+            let token = format!("{i:02}|");
+            expected.push_str(&token);
+            tx.try_send(token.into_bytes())
+                .expect("enqueue under queue cap");
+        }
+
+        // Release the writer and wait for all bytes to drain in strict FIFO order.
+        gate.store(true, Ordering::Release);
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while out.lock().len() < expected.len() {
+            assert!(Instant::now() < deadline, "writer thread never drained");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(String::from_utf8(out.lock().clone()).unwrap(), expected);
     }
 }

@@ -11,9 +11,11 @@ import {
   BRANCH_PAGE_SIZE,
   branchMatchesFilter,
   groupRemoteBranches,
+  indexLocalBranches,
   localSectionRows,
   pageRows,
   remoteSectionRows,
+  TAG_PAGE_SIZE,
   trackingLocalBranch,
 } from "./branchListModel";
 
@@ -163,6 +165,10 @@ describe("pageRows", () => {
   it("honors a custom limit", () => {
     expect(pageRows(big, false, 10).visible).toHaveLength(10);
   });
+
+  it("shares the 200-row page size for tags", () => {
+    expect(TAG_PAGE_SIZE).toBe(BRANCH_PAGE_SIZE);
+  });
 });
 
 describe("trackingLocalBranch", () => {
@@ -187,5 +193,37 @@ describe("trackingLocalBranch", () => {
       trackingLocalBranch([branch({ name: "dev" })], remoteBranch({ name: "main" })),
     ).toBeNull();
     expect(trackingLocalBranch([], remoteBranch({ name: "main" }))).toBeNull();
+  });
+
+  it("supports O(1) lookup via indexLocalBranches with identical first-match precedence", () => {
+    const firstUpstream = branch({ name: "a", upstream: "origin/shared" });
+    const secondUpstream = branch({ name: "b", upstream: "origin/shared" });
+    const dupNameFirst = branch({ name: "dup", sha: "1111111" });
+    const dupNameSecond = branch({ name: "dup", sha: "2222222" });
+    const list = [firstUpstream, secondUpstream, dupNameFirst, dupNameSecond];
+    const index = indexLocalBranches(list);
+
+    // Multiple local branches sharing an upstream: first match wins.
+    const rbShared = remoteBranch({ name: "shared" });
+    expect(trackingLocalBranch(index, rbShared)).toBe(firstUpstream);
+    expect(trackingLocalBranch(index, rbShared)).toBe(
+      trackingLocalBranch(list, rbShared),
+    );
+
+    // Duplicate local name: first match wins.
+    const rbDup = remoteBranch({ name: "other", tracked_by: "dup" });
+    expect(trackingLocalBranch(index, rbDup)).toBe(dupNameFirst);
+    expect(trackingLocalBranch(index, rbDup)).toBe(
+      trackingLocalBranch(list, rbDup),
+    );
+
+    // Stale tracked_by falls back to upstream lookup.
+    const rbStale = remoteBranch({ name: "shared", tracked_by: "deleted-local" });
+    expect(trackingLocalBranch(index, rbStale)).toBe(firstUpstream);
+
+    // No match returns null.
+    expect(
+      trackingLocalBranch(index, remoteBranch({ name: "untracked" })),
+    ).toBeNull();
   });
 });

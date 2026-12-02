@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  FENCE_CACHE_MAX,
+  __resetFenceHighlightCacheForTests,
+  getCachedFenceHighlight,
   highlightFence,
   isMarkdownPath,
   lineForOffset,
@@ -99,6 +102,28 @@ describe("highlightFence", () => {
   it("keeps raw text when no tokens match (plain word)", async () => {
     const out = await highlightFence("md", "plain\n");
     expect(out).toContain("plain");
+  });
+
+  it("caches highlighted fences in a bounded 256-entry LRU keyed by normalized lang + code", async () => {
+    __resetFenceHighlightCacheForTests();
+    const first = await highlightFence("TS", "const k0 = 0;\n");
+    expect(first).not.toBeNull();
+    // Case-normalized hit via synchronous peek + async entry point.
+    expect(getCachedFenceHighlight("ts", "const k0 = 0;\n")).toBe(first);
+    expect(await highlightFence("ts", "const k0 = 0;\n")).toBe(first);
+
+    // Insert FENCE_CACHE_MAX - 1 more distinct fences to reach exact cap.
+    for (let i = 1; i < FENCE_CACHE_MAX; i++) {
+      await highlightFence("ts", `const k${i} = ${i};\n`);
+    }
+    expect(getCachedFenceHighlight("ts", "const k0 = 0;\n")).toBe(first);
+    // Touching k0 above refreshed its recency, so k1 is now the oldest entry.
+    await highlightFence("ts", `const k${FENCE_CACHE_MAX} = ${FENCE_CACHE_MAX};\n`);
+    expect(getCachedFenceHighlight("ts", "const k0 = 0;\n")).toBe(first);
+    expect(getCachedFenceHighlight("ts", "const k1 = 1;\n")).toBeUndefined();
+    expect(
+      getCachedFenceHighlight("ts", `const k${FENCE_CACHE_MAX} = ${FENCE_CACHE_MAX};\n`),
+    ).not.toBeUndefined();
   });
 });
 

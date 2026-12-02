@@ -293,3 +293,47 @@ fn hunk_stage_of_tracked_crlf_file_stores_lf_blob() {
 
     assert_eq!(temp.index_blob("a.txt"), b"a\nb\nextra\n".to_vec());
 }
+
+// ===== perf: R19.5 (borrowing eol helpers) =====
+
+use std::borrow::Cow;
+
+/// No conversion configured: both directions hand back the input bytes by
+/// borrow (no copy); under a converting config the output is owned with
+/// exactly the converted bytes.
+#[test]
+fn convert_helpers_borrow_when_no_conversion_applies() {
+    let temp = TempRepo::new("cow-borrowed", "false");
+    temp.write_bytes("a.txt", b"a\nb\r\n");
+    let raw = temp.workdir_bytes("a.txt");
+    assert!(matches!(
+        super::eol::convert_to_workdir(&temp, "a.txt", &raw),
+        Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+        super::eol::convert_to_index(&temp, "a.txt", &raw),
+        Cow::Borrowed(_)
+    ));
+
+    // autocrlf=true: conversion applies, so the output is owned.
+    let converting = TempRepo::new("cow-owned", "true");
+    let converted = super::eol::convert_to_index(&converting, "a.txt", b"a\r\nb\r\n");
+    assert!(matches!(converted, Cow::Owned(_)));
+    assert_eq!(converted.as_ref(), b"a\nb\n".as_ref());
+    let smudged = super::eol::convert_to_workdir(&converting, "a.txt", b"a\nb\n");
+    assert!(matches!(smudged, Cow::Owned(_)));
+    assert_eq!(smudged.as_ref(), b"a\r\nb\r\n".as_ref());
+}
+
+/// LF-styled lines pass through `smudge_line` by borrow; CRLF restyling
+/// produces owned bytes.
+#[test]
+fn smudge_line_borrows_lf_lines_and_owns_crlf_output() {
+    assert!(matches!(
+        super::eol::smudge_line(b"x\n", false),
+        Cow::Borrowed(_)
+    ));
+    let smudged = super::eol::smudge_line(b"x\n", true);
+    assert!(matches!(smudged, Cow::Owned(_)));
+    assert_eq!(smudged.as_ref(), b"x\r\n".as_ref());
+}

@@ -6,6 +6,8 @@
  * semantic var set (light + dark); colored THEMES carry override sets only —
  * the composer merges them over a base color.
  */
+import { BASE_COLOR_NAMES, type BaseColorName, type ThemeName } from "./values.js";
+
 export type ThemeVars = Record<string, string>;
 
 export type Theme = {
@@ -1586,3 +1588,36 @@ export const THEMES: Theme[] = [
 		}
 	}
 ];
+
+/** All themes (base colors + colored override sets), keyed like upstream. */
+export const ALL_THEMES = THEMES;
+
+export const THEMES_BY_NAME: Record<string, (typeof ALL_THEMES)[number]> = Object.fromEntries(
+	ALL_THEMES.map((theme) => [theme.name, theme]),
+);
+
+/** Themes selectable for a base color: every colored theme + the base itself. */
+export function getThemesForBaseColor(baseColor: BaseColorName) {
+	return ALL_THEMES.filter(
+		(theme) => theme.name === baseColor || !BASE_COLOR_NAMES.has(theme.name),
+	);
+}
+
+export function getBaseColor(name: BaseColorName) {
+	return BASE_THEMES.find((base) => base.name === name);
+}
+
+export function getTheme(name: ThemeName) {
+	return THEMES_BY_NAME[name];
+}
+
+/**
+ * Swatch color for pickers, matching the /create pickers: base colors
+ * preview `muted-foreground`, colored themes preview `primary`.
+ */
+export function getThemeSwatch(name: ThemeName, scheme: "light" | "dark"): string {
+	const theme = getTheme(name);
+	if (!theme) return "transparent";
+	const key = BASE_COLOR_NAMES.has(name) ? "muted-foreground" : "primary";
+	return theme.cssVars[scheme][key] ?? "transparent";
+}

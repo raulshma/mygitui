@@ -27,12 +27,14 @@ import {
 	randomAppearance,
 	type AppearanceConfig,
 } from "./preset/codec.js";
-import { buildFontVars, buildThemeVars } from "./preset/composer.js";
 import { getFont, type FontHeadingName } from "./preset/values.js";
 import { appSettings } from "$lib/state/appSettings.svelte";
 
 /** localStorage key holding the serialized {@link AppearanceConfig}. */
 export const APPEARANCE_STORAGE_KEY = "mygitui.appearance";
+
+/** localStorage key holding the precomposed CSS string keyed by preset code. */
+export const APPEARANCE_CSS_CACHE_KEY = "mygitui.appearance.css";
 
 /** Window event dispatched on every applied change (detail = config). */
 export const APPEARANCE_EVENT = "mygitui:appearance";
@@ -44,6 +46,7 @@ const STYLE_ELEMENT_ID = "mygitui-appearance";
 const FONT_ELEMENT_ID = "mygitui-appearance-fonts";
 
 const FALLBACK_SANS = "'Inter Variable', sans-serif";
+const CSS_CACHE_VERSION = 1;
 
 /**
  * Preset code of the defaults. The default config's tokens and fonts are
@@ -51,6 +54,31 @@ const FALLBACK_SANS = "'Inter Variable', sans-serif";
  * injects no runtime CSS at all.
  */
 const DEFAULT_CODE = encodeAppearance(DEFAULT_APPEARANCE);
+
+// ---------------------------------------------------------------------------
+// Lazy theme composer: loaded only for non-default configs with a cold cache
+// ---------------------------------------------------------------------------
+
+type ComposerModule = typeof import("./preset/composer.js");
+let composerModule: ComposerModule | null = null;
+let composerPromise: Promise<ComposerModule> | null = null;
+
+function loadComposer(): Promise<ComposerModule> {
+	if (composerModule) return Promise.resolve(composerModule);
+	if (!composerPromise) {
+		composerPromise = import("./preset/composer.js").then(
+			(mod) => {
+				composerModule = mod;
+				return mod;
+			},
+			(err) => {
+				composerPromise = null; // allow retry on transient failure
+				throw err;
+			},
+		);
+	}
+	return composerPromise;
+}
 
 // ---------------------------------------------------------------------------
 // Font loading: dynamic per-font chunks (see module docstring)
@@ -111,6 +139,10 @@ class AppearanceStore {
 	/** Fonts whose chunks are in the document (Inter is static). */
 	#readyFonts = new Set<string>(["inter"]);
 	#initialized = false;
+	/** Monotonic sequence guarding out-of-order async composer applications. */
+	#applySeq = 0;
+	/** Active async composer apply promise (null when applied synchronously). */
+	#pendingApply: Promise<void> | null = null;
 
 	/** The current customizer config (normalized; safe to persist/share). */
 	get config(): AppearanceConfig {
@@ -120,6 +152,21 @@ class AppearanceStore {
 	/** The current preset code — paste-able on shadcn-svelte.com/create. */
 	get presetCode(): string {
 		return encodeAppearance(this.#config);
+	}
+
+	/** True when no async token-composer load is still pending. */
+	get ready(): boolean {
+		return this.#pendingApply === null;
+	}
+
+	/** Resolves once the latest applied appearance's CSS is in the DOM. */
+	whenReady(): Promise<void> {
+		return this.#pendingApply ?? Promise.resolve();
+	}
+
+	/** Warms the theme composer chunk (e.g. when AppearanceDialog opens). */
+	preloadComposer(): void {
+		void loadComposer().catch(() => {});
 	}
 
 	/**
@@ -279,6 +326,7 @@ class AppearanceStore {
 	#applyToDocument(): void {
 		if (typeof document === "undefined") return;
 		try {
+			const seq = ++this.#applySeq;
 			const root = document.documentElement;
 			const config = this.#config;
 
@@ -289,22 +337,57 @@ class AppearanceStore {
 			// for the default config it is the ONLY rule injected (the
 			// default tokens must not be duplicated), and it keeps the
 			// element alive whenever it differs from 100%.
-			const element = document.getElementById(STYLE_ELEMENT_ID) as HTMLStyleElement | null;
 			const scaleCss = buildScaleCss(appSettings.uiScalePercent);
-			const isDefaultTokens = encodeAppearance(config) === DEFAULT_CODE;
-			const css =
-				isDefaultTokens
-					? scaleCss
-					: [buildCss(config), scaleCss].filter((block) => block !== "").join("\n");
-			if (isDefaultTokens && scaleCss === "") {
-				element?.remove();
-			} else if (element) {
-				element.textContent = css;
+			const code = encodeAppearance(config);
+			const isDefaultTokens = code === DEFAULT_CODE;
+			if (isDefaultTokens) {
+				this.#pendingApply = null;
+				if (this.#initialized) clearCachedCss();
+				writeStyleElement(STYLE_ELEMENT_ID, scaleCss);
 			} else {
-				const created = document.createElement("style");
-				created.id = STYLE_ELEMENT_ID;
-				created.textContent = css;
-				document.head.appendChild(created);
+				let tokenCss: string | null = null;
+				if (composerModule !== null) {
+					tokenCss = formatThemeCss(composerModule.buildThemeVars(config));
+					if (this.#initialized) saveCachedCss(code, tokenCss);
+				} else {
+					tokenCss = loadCachedCss(code);
+				}
+
+				if (tokenCss !== null) {
+					this.#pendingApply = null;
+					writeStyleElement(
+						STYLE_ELEMENT_ID,
+						[tokenCss, scaleCss].filter((block) => block !== "").join("\n"),
+					);
+				} else {
+					// Cold cache and composer not yet loaded: keep any previous
+					// tokens (or apply scale-only if absent) until the dynamic
+					// composer chunk lands.
+					if (scaleCss !== "" && !document.getElementById(STYLE_ELEMENT_ID)) {
+						writeStyleElement(STYLE_ELEMENT_ID, scaleCss);
+					}
+					const pending = loadComposer()
+						.then((mod) => {
+							if (this.#applySeq !== seq) return;
+							const composed = formatThemeCss(mod.buildThemeVars(config));
+							if (this.#initialized) saveCachedCss(code, composed);
+							const currentScaleCss = buildScaleCss(appSettings.uiScalePercent);
+								writeStyleElement(
+									STYLE_ELEMENT_ID,
+									[composed, currentScaleCss].filter((block) => block !== "").join("\n"),
+								);
+								notify(config);
+							})
+						.catch(() => {
+							// A theming failure must never propagate to the caller.
+						})
+						.finally(() => {
+							if (this.#pendingApply === pending) {
+								this.#pendingApply = null;
+							}
+						});
+					this.#pendingApply = pending;
+				}
 			}
 
 			// Fonts: kick the chunk loads; the family vars swap in through
@@ -369,6 +452,48 @@ function saveConfig(config: AppearanceConfig): void {
 	}
 }
 
+function loadCachedCss(code: string): string | null {
+	try {
+		if (typeof localStorage === "undefined") return null;
+		const raw = localStorage.getItem(APPEARANCE_CSS_CACHE_KEY);
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as { v?: unknown; code?: unknown; css?: unknown } | null;
+		if (
+			typeof parsed !== "object" ||
+			parsed === null ||
+			parsed.v !== CSS_CACHE_VERSION ||
+			parsed.code !== code ||
+			typeof parsed.css !== "string"
+		) {
+			return null;
+		}
+		return parsed.css;
+	} catch {
+		return null;
+	}
+}
+
+function saveCachedCss(code: string, css: string): void {
+	try {
+		if (typeof localStorage === "undefined") return;
+		localStorage.setItem(
+			APPEARANCE_CSS_CACHE_KEY,
+			JSON.stringify({ v: CSS_CACHE_VERSION, code, css }),
+		);
+	} catch {
+		// Storage may be full or unavailable; the live DOM still has the CSS.
+	}
+}
+
+function clearCachedCss(): void {
+	try {
+		if (typeof localStorage === "undefined") return;
+		localStorage.removeItem(APPEARANCE_CSS_CACHE_KEY);
+	} catch {
+		// Best-effort hygiene.
+	}
+}
+
 function notify(config: AppearanceConfig): void {
 	try {
 		if (typeof window === "undefined") return;
@@ -381,6 +506,20 @@ function notify(config: AppearanceConfig): void {
 // ---------------------------------------------------------------------------
 // Application helpers
 // ---------------------------------------------------------------------------
+
+function writeStyleElement(id: string, css: string): void {
+	const element = document.getElementById(id) as HTMLStyleElement | null;
+	if (!css) {
+		element?.remove();
+	} else if (element) {
+		element.textContent = css;
+	} else {
+		const created = document.createElement("style");
+		created.id = id;
+		created.textContent = css;
+		document.head.appendChild(created);
+	}
+}
 
 /** Root class selecting the active style sheet (`.style-<name>`). */
 function setStyleClass(root: HTMLElement, style: string): void {
@@ -396,10 +535,17 @@ function fontNames(config: AppearanceConfig): string[] {
 	return names;
 }
 
-/** Builds the `:root` / `.dark` token override block for a config. */
-export function buildCss(config: AppearanceConfig): string {
-	const { light, dark } = buildThemeVars(config);
-	return `${schemeBlock(":root", light)}\n${schemeBlock(".dark", dark)}`;
+function formatThemeCss(composed: {
+	light: Record<string, string>;
+	dark: Record<string, string>;
+}): string {
+	return `${schemeBlock(":root", composed.light)}\n${schemeBlock(".dark", composed.dark)}`;
+}
+
+/** Builds the `:root` / `.dark` token override block for a config (lazy composer). */
+export async function buildCss(config: AppearanceConfig): Promise<string> {
+	const { buildThemeVars } = await loadComposer();
+	return formatThemeCss(buildThemeVars(config));
 }
 
 /**
@@ -421,8 +567,11 @@ export function buildScaleCss(percent: number): string {
  */
 export function buildFontCss(config: AppearanceConfig): string | null {
 	if (config.font === "inter" && config.fontHeading === "inherit") return null;
-	const fonts = buildFontVars(config);
-	return schemeBlock(":root", { "--font-sans": fonts.sans, "--font-heading": fonts.heading });
+	const body = getFont(config.font);
+	const heading = getFont(config.fontHeading);
+	const sans = body?.family ?? FALLBACK_SANS;
+	const headingFamily = heading?.family ?? sans;
+	return schemeBlock(":root", { "--font-sans": sans, "--font-heading": headingFamily });
 }
 
 function schemeBlock(selector: string, vars: Record<string, string>): string {

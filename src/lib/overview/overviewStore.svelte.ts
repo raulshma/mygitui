@@ -171,6 +171,14 @@ export class OverviewStore {
   }
 
   #set(patch: Partial<OverviewState>): void {
+    let changed = false;
+    for (const key of Object.keys(patch) as (keyof OverviewState)[]) {
+      if (this.#state[key] !== patch[key]) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
     this.#state = { ...this.#state, ...patch };
     writeEnvelope(this.#storage, OVERVIEW_STORAGE_KEY, this.#state);
   }

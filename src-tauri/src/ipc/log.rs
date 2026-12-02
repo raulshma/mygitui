@@ -23,8 +23,8 @@ use crate::graph::types::{self, GraphRow};
 use crate::repo::{RepoHandle, RepoManager, StreamHandle, StreamKind};
 
 use super::{
-    enqueue_mutation, enqueue_read, enqueue_remote_mutation, enqueue_remote_read, finish_op,
-    get_handle,
+    engine_err, enqueue_cli_mutation, enqueue_read, enqueue_remote_mutation, enqueue_remote_read,
+    finish_op, get_handle,
 };
 
 /// Commits per `repo_log_stream` / `repo_file_history` page.
@@ -444,21 +444,15 @@ pub async fn note_add(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "notes",
-        move |_ctx, _repo| {
-            crate::maintenance::note_add(
-                std::path::Path::new(&root),
-                &sha,
-                &text,
-                note_ref.as_deref(),
-            )
-            .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "notes", move |_ctx| {
+        crate::maintenance::note_add(
+            std::path::Path::new(&root),
+            &sha,
+            &text,
+            note_ref.as_deref(),
+        )
+        .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -482,16 +476,10 @@ pub async fn note_remove(
         .await;
     }
     let root = handle.root.clone();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "notes",
-        move |_ctx, _repo| {
-            crate::maintenance::note_remove(std::path::Path::new(&root), &sha, note_ref.as_deref())
-                .map_err(EngineError::cli)
-        },
-    ))
+    finish_op(enqueue_cli_mutation(&handle, "notes", move |_ctx| {
+        crate::maintenance::note_remove(std::path::Path::new(&root), &sha, note_ref.as_deref())
+            .map_err(EngineError::cli)
+    }))
     .await
 }
 
@@ -527,11 +515,20 @@ pub async fn commit_activity(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_read(&handle, &repo, "stats", move |_ctx, repo| {
-        engine.commit_activity(repo, max_days, author.as_deref())
-    }))
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Fresh read-only handle off the single read-lane worker so full-graph
+        // stats walks never head-of-line block status/diff reads or hold
+        // `handle.repo.lock()`.
+        let repo = git2::Repository::open(&git_dir)
+            .map_err(EngineError::from)
+            .map_err(engine_err)?;
+        engine
+            .commit_activity(&repo, max_days, author.as_deref())
+            .map_err(engine_err)
+    })
     .await
+    .map_err(|e| format!("commit_activity task failed: {e}"))?
 }
 
 /// Per-author rollups (identity = exact name+email pair) inside the
@@ -553,9 +550,15 @@ pub async fn contributor_stats(
         .await;
     }
     let engine = handle.m12();
-    let repo = handle.repo()?;
-    finish_op(enqueue_read(&handle, &repo, "stats", move |_ctx, repo| {
-        engine.contributor_stats(repo, max_days)
-    }))
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let repo = git2::Repository::open(&git_dir)
+            .map_err(EngineError::from)
+            .map_err(engine_err)?;
+        engine
+            .contributor_stats(&repo, max_days)
+            .map_err(engine_err)
+    })
     .await
+    .map_err(|e| format!("contributor_stats task failed: {e}"))?
 }

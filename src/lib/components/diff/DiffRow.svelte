@@ -19,6 +19,7 @@
     fileKindLetter,
     rowHeight,
     type DiffRow,
+    type FindMatch,
     type FindSpan,
     type LoadImageFn,
   } from "$lib/components/diff/rowModel";
@@ -64,6 +65,8 @@
     wordHighlights = true,
     /** Find-in-diff spans for THIS row (viewer resolves; undefined = none). */
     findSpans = undefined,
+    /** Active find match when it lands on THIS row (avoids rebuilding findSpansByRow on step). */
+    activeFindMatch = undefined,
     /** Row context menu (copy line / hunk patch / file patch / path). */
     onRowMenu = undefined,
     /** Hunk-header staging button label ("Unstage hunk" when unstaging). */
@@ -100,6 +103,7 @@
     syntaxRevision?: number;
     wordHighlights?: boolean;
     findSpans?: readonly FindSpan[] | undefined;
+    activeFindMatch?: FindMatch | undefined;
     onRowMenu?: ((event: MouseEvent, row: DiffRow) => void) | undefined;
     stageLabel?: string;
     selectedAt?:
@@ -152,23 +156,64 @@
     return hits.length > 0 ? hits : undefined;
   }
 
+  function isSpanActive(span: FindSpan): boolean {
+    if (span.active) return true;
+    return (
+      activeFindMatch !== undefined &&
+      activeFindMatch.side === span.side &&
+      activeFindMatch.start === span.start &&
+      activeFindMatch.end === span.end
+    );
+  }
+
+  /**
+   * Non-zero bitmask when wrap measurement is active. Pair rows encode which
+   * halves are mounted so toggling left/right re-attaches the ResizeObserver
+   * to the current `.txt` spans without allocating per render.
+   */
+  const measureMask = $derived(
+    wrap
+      ? row.kind === "pair"
+        ? (row.left !== null ? 1 : 0) | (row.right !== null ? 2 : 0)
+        : 1
+      : 0,
+  );
+
   /**
    * Wrap-height correction: the row root's height is forced inline (the
    * virtualizer's contract), so the natural height is the tallest `.txt`
-   * span. Reported upstream only in wrap mode (viewer gates the handler).
+   * span. Attached only while `wrap` is enabled so unwrapped diffs never
+   * register ResizeObservers.
    */
-  function measure(node: HTMLElement): { destroy: () => void } {
-    const report = (): void => {
-      // Re-checked per callback: the viewer passes undefined once wrap is
-      // off, but rows stay mounted and their observations keep firing.
+  function measure(
+    node: HTMLElement,
+    mask: number,
+  ): { update: (next: number) => void; destroy: () => void } {
+    let current = mask;
+    let stop: (() => void) | null = null;
+    const report = (max: number): void => {
       if (!onMeasure || rowIndex === undefined) return;
-      let max = 0;
-      for (const el of node.querySelectorAll<HTMLElement>(".txt")) {
-        max = Math.max(max, el.offsetHeight);
-      }
       if (max > 0) onMeasure(rowIndex, max);
     };
-    return { destroy: observeRowMeasure(node, report) };
+    const attach = (): void => {
+      if (stop) return;
+      stop = observeRowMeasure(node, report);
+    };
+    const detach = (): void => {
+      if (!stop) return;
+      stop();
+      stop = null;
+    };
+    if (current !== 0) attach();
+    return {
+      update(next: number) {
+        if (next === current) return;
+        current = next;
+        detach();
+        if (next !== 0) attach();
+      },
+      destroy: detach,
+    };
   }
 
   /**
@@ -196,7 +241,7 @@
 {#snippet text(line: DiffLine, spans?: readonly FindSpan[])}
   {@const tokens = syntax(line)}
   {#if spans !== undefined && spans.length > 0}
-    {#each spans as span, i}{#if i === 0 && span.start > 0}{line.text.slice(0, span.start)}{/if}{#if i > 0}{line.text.slice(spans[i - 1]?.end ?? 0, span.start)}{/if}<span class="hl rounded-[2px] {span.active ? "bg-[var(--diff-find-active-bg)]" : "bg-[var(--diff-find-bg)]"}">{line.text.slice(span.start, span.end)}</span>{#if i === spans.length - 1 && span.end < line.text.length}{line.text.slice(span.end)}{/if}{/each}
+    {#each spans as span, i}{#if i === 0 && span.start > 0}{line.text.slice(0, span.start)}{/if}{#if i > 0}{line.text.slice(spans[i - 1]?.end ?? 0, span.start)}{/if}<span class="hl rounded-[2px] {isSpanActive(span) ? "bg-[var(--diff-find-active-bg)]" : "bg-[var(--diff-find-bg)]"}">{line.text.slice(span.start, span.end)}</span>{#if i === spans.length - 1 && span.end < line.text.length}{line.text.slice(span.end)}{/if}{/each}
   {:else if tokens !== null}
     {#each tokens as token}{#if token.color}<span style:color={token.color}>{token.text}</span>{:else}{token.text}{/if}{/each}
   {:else if wordHighlights && line.highlights.length > 0}
@@ -332,6 +377,8 @@
   </div>
 
 {:else if row.kind === "context"}
+  {@const sel = selectedInRow(row.lineIndex)}
+  {@const ctxFind = findFor(null)}
   <!-- Context renders the line in BOTH halves (like GitHub/VS Code split):
        each side clips at the divider, so text never crosses into the other
        section. The empty sign spacer keeps text columns aligned with the
@@ -342,12 +389,12 @@
     class="row line context flex w-full box-border"
     data-row-index={rowIndex}
     style:height={`${heightPx ?? rowHeight(row)}px`}
-    use:measure
+    use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
     <div
-      class="half flex min-w-0 flex-[1_1_50%] {selCls(selectedInRow(row.lineIndex))}"
-      class:selected={selectedInRow(row.lineIndex)}
+      class="half flex min-w-0 flex-[1_1_50%] {selCls(sel)}"
+      class:selected={sel}
     >
       <button
         type="button"
@@ -362,11 +409,11 @@
         }}
       >{row.line.old_no ?? ""}</button>
       <span style={signStyle} class="sign shrink-0 select-none text-center font-mono text-[12px] leading-[20px] whitespace-pre [tab-size:8]" aria-hidden="true"></span>
-      <span style={txtStyle} class="txt min-w-0 flex-1 overflow-hidden font-mono text-[12px] leading-[20px] [tab-size:8] {wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}" class:wrap={wrap}>{@render text(row.line, findFor(null))}</span>
+      <span style={txtStyle} class="txt min-w-0 flex-1 overflow-hidden font-mono text-[12px] leading-[20px] [tab-size:8] {wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}" class:wrap={wrap}>{@render text(row.line, ctxFind)}</span>
     </div>
     <div
-      class="half right flex min-w-0 flex-[1_1_50%] border-l border-[var(--diff-divider)] {selCls(selectedInRow(row.lineIndex))}"
-      class:selected={selectedInRow(row.lineIndex)}
+      class="half right flex min-w-0 flex-[1_1_50%] border-l border-[var(--diff-divider)] {selCls(sel)}"
+      class:selected={sel}
     >
       <button
         type="button"
@@ -381,24 +428,26 @@
         }}
       >{row.line.new_no ?? ""}</button>
       <span style={signStyle} class="sign shrink-0 select-none text-center font-mono text-[12px] leading-[20px] whitespace-pre [tab-size:8]" aria-hidden="true"></span>
-      <span style={txtStyle} class="txt min-w-0 flex-1 overflow-hidden font-mono text-[12px] leading-[20px] [tab-size:8] {wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}" class:wrap={wrap}>{@render text(row.line, findFor(null))}</span>
+      <span style={txtStyle} class="txt min-w-0 flex-1 overflow-hidden font-mono text-[12px] leading-[20px] [tab-size:8] {wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}" class:wrap={wrap}>{@render text(row.line, ctxFind)}</span>
     </div>
   </div>
 
 {:else if row.kind === "pair"}
+  {@const leftSel = row.left !== null && selectedInRow(row.leftIndex)}
+  {@const rightSel = row.right !== null && selectedInRow(row.rightIndex)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="row line pair flex w-full box-border"
     data-row-index={rowIndex}
     style:height={`${heightPx ?? rowHeight(row)}px`}
-    use:measure
+    use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
     <div
       class="half flex min-w-0 flex-[1_1_50%] {row.left
-        ? `del ${washCls("del")} ${selCls(selectedInRow(row.leftIndex))}`
+        ? `del ${washCls("del")} ${selCls(leftSel)}`
         : "filler bg-[var(--diff-empty-bg)]"}"
-      class:selected={row.left !== null && selectedInRow(row.leftIndex)}
+      class:selected={leftSel}
     >
       {#if row.left}
         <button
@@ -419,9 +468,9 @@
     </div>
     <div
       class="half right flex min-w-0 flex-[1_1_50%] border-l border-[var(--diff-divider)] {row.right
-        ? `add ${washCls("add")} ${selCls(selectedInRow(row.rightIndex))}`
+        ? `add ${washCls("add")} ${selCls(rightSel)}`
         : "filler bg-[var(--diff-empty-bg)]"}"
-      class:selected={row.right !== null && selectedInRow(row.rightIndex)}
+      class:selected={rightSel}
     >
       {#if row.right}
         <button
@@ -446,13 +495,14 @@
   {@const isAdd = row.line.origin === "+"}
   {@const isDel = row.line.origin === "-"}
   {@const lineNo = row.side === "old" ? row.line.old_no : row.line.new_no}
+  {@const sel = selectedInRow(row.lineIndex)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(selectedInRow(row.lineIndex))}"
-    class:selected={selectedInRow(row.lineIndex)}
+    class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(sel)}"
+    class:selected={sel}
     data-row-index={rowIndex}
     style:height={`${heightPx ?? rowHeight(row)}px`}
-    use:measure
+    use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
     <button
@@ -474,13 +524,14 @@
 {:else if row.kind === "line"}
   {@const isAdd = row.line.origin === "+"}
   {@const isDel = row.line.origin === "-"}
+  {@const sel = selectedInRow(row.lineIndex)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(selectedInRow(row.lineIndex))}"
-    class:selected={selectedInRow(row.lineIndex)}
+    class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(sel)}"
+    class:selected={sel}
     data-row-index={rowIndex}
     style:height={`${heightPx ?? rowHeight(row)}px`}
-    use:measure
+    use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
     <button
