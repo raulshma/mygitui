@@ -69,7 +69,7 @@
     count?: number;
   }
 
-  let lines = $state<BlameLine[] | null>(null);
+  let lines = $state.raw<BlameLine[] | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let reqToken = 0;

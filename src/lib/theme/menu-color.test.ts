@@ -68,4 +68,21 @@ describe("menu color", () => {
     mountTarget("e");
     expect(document.querySelectorAll(TARGET_SELECTOR_FOR_TESTS)).toHaveLength(2);
   });
+
+  it("toggles observer dynamically when switching away from and back to default", async () => {
+    appearance.set({ menuColor: "default" });
+    stop = startMenuColor();
+
+    // Switch to inverted after start — late-mounted targets must sync.
+    appearance.set({ menuColor: "inverted-translucent" });
+    const late = mountTarget("f");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(late.classList.contains("dark")).toBe(true);
+    expect(late.classList.contains("cn-menu-translucent")).toBe(true);
+
+    // Switch back to default — existing target is cleaned immediately.
+    appearance.set({ menuColor: "default" });
+    expect(late.classList.contains("dark")).toBe(false);
+    expect(late.classList.contains("cn-menu-translucent")).toBe(false);
+  });
 });

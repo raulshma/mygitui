@@ -639,6 +639,29 @@ describe("OpenCodeProvider managed mode", () => {
     expect(fetchMock.calls[1]?.url).to.equal("http://127.0.0.1:52000/global/health");
   });
 
+  it("passive check and subscribeLiveness do not spawn a stopped managed server", async () => {
+    const fetchMock = healthFetch(200);
+    const serve = serveMock(
+      { running: false, url: null, error: null },
+      { running: true, url: "http://127.0.0.1:52000", error: null },
+    );
+    const provider = new OpenCodeProvider({
+      resolve: () => "managed",
+      managed: () => serve,
+      fetchImpl: fetchMock,
+    });
+    const result = await provider.check({ passive: true });
+    expect(result.status).to.equal("unknown");
+    expect(serve.status).toHaveBeenCalledTimes(1);
+    expect(serve.start).not.toHaveBeenCalled();
+
+    const downEvents: boolean[] = [];
+    const unsub = provider.subscribeLiveness((down) => downEvents.push(down));
+    await vi.waitFor(() => expect(downEvents).toEqual([true]));
+    unsub();
+    expect(serve.start).not.toHaveBeenCalled();
+  });
+
   it("maps a guarded managed server to unauthenticated", async () => {
     const serve = serveMock({ running: true, url: "http://127.0.0.1:51999", error: null });
     const provider = new OpenCodeProvider({

@@ -139,12 +139,12 @@
   aria-label={label}
   tabindex="-1"
   class={cn(
-    "fixed inset-y-0 z-40 flex w-80 flex-col overflow-hidden bg-card shadow-overlay outline-none transition-[transform,visibility] ease-out",
+    "fixed inset-y-0 z-40 flex w-80 flex-col overflow-hidden bg-card outline-none transition-[transform,visibility] ease-out",
     // Motion grammar (app.css): enter ≤150ms, exit ≤100ms.
     open ? "duration-[120ms]" : "duration-[100ms]",
     side === "left" ? "left-0 border-r border-border" : "right-0 border-l border-border",
     open
-      ? "visible translate-x-0"
+      ? "visible translate-x-0 shadow-overlay"
       : side === "left"
         ? "invisible -translate-x-full"
         : "invisible translate-x-full",

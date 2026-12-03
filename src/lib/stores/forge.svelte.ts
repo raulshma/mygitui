@@ -136,6 +136,8 @@ export class ForgeStore {
 
   /** CI checks per `"<repoId>:<number>"` (lazy, per opened PR). */
   #checks = new AsyncMap<CheckInfo[]>();
+  /** LRU order of `#checks` keys. */
+  #checksOrder = new Map<string, null>();
 
   // -- PR-detail depth (E2, plan §9.4; read-only, loaded on open) -----------
 
@@ -148,6 +150,8 @@ export class ForgeStore {
   #prFilesOrder = new Map<string, null>();
   /** Review threads (top-level + replies) of one PR per `"<repoId>:<number>"` (lazy). */
   #threads = new AsyncMap<ForgeReviewThread[]>();
+  /** LRU order of `#threads` keys. */
+  #threadsOrder = new Map<string, null>();
 
   // -- Notifications (Phase 6 batch A; refreshed on open / manual) ----------
 
@@ -166,6 +170,8 @@ export class ForgeStore {
 
   /** Run detail (jobs/steps) per `"<repoId>:<runId>"` (lazy). */
   #details = new AsyncMap<WorkflowRunDetail>();
+  /** LRU order of `#details` keys. */
+  #detailsOrder = new Map<string, null>();
 
   /** Log text per {@link runLogsKey}. */
   #logs = new AsyncMap<string>();
@@ -328,11 +334,18 @@ export class ForgeStore {
     this.#notifications.reset(repoId);
     this.#runs.reset(repoId);
     this.#workflows.reset(repoId);
-    for (const order of [this.#logsOrder, this.#prFilesOrder]) {
+    for (const order of [
+      this.#logsOrder,
+      this.#prFilesOrder,
+      this.#checksOrder,
+      this.#threadsOrder,
+      this.#detailsOrder,
+    ]) {
       for (const key of [...order.keys()]) {
         if (key.startsWith(`${repoId}:`)) order.delete(key);
       }
     }
+    this.#deviceByRepo.delete(repoId);
     this.prFilters = this.#omitKey(this.prFilters, repoId);
     this.runFilters = this.#omitKey(this.runFilters, repoId);
     // Action-busy maps are keyed `"<repoId>:<number|runId>"` subtrees too;
@@ -507,6 +520,7 @@ export class ForgeStore {
   /** Lazily refreshes one PR's checks (keyed per repo+number). */
   async refreshChecks(repoId: RepoId, number: number): Promise<CheckInfo[]> {
     const key = checksKey(repoId, number);
+    this.#touchCap(this.#checksOrder, this.#checks, ForgeStore.DETAIL_CACHE_CAP, key);
     const list = await this.#checks.run(key, () => prChecks(repoId, number), {
       onError: (err) => console.warn("[forge] pr checks failed:", err),
     });
@@ -682,6 +696,7 @@ export class ForgeStore {
     runId: number,
   ): Promise<WorkflowRunDetail | null> {
     const key = runKey(repoId, runId);
+    this.#touchCap(this.#detailsOrder, this.#details, ForgeStore.DETAIL_CACHE_CAP, key);
     const detail = await this.#details.run(
       key,
       () => workflowRunDetail(repoId, runId),
@@ -795,8 +810,10 @@ export class ForgeStore {
     repoId: RepoId,
     number: number,
   ): Promise<ForgeReviewThread[]> {
+    const key = checksKey(repoId, number);
+    this.#touchCap(this.#threadsOrder, this.#threads, ForgeStore.DETAIL_CACHE_CAP, key);
     const threads = await this.#threads.run(
-      checksKey(repoId, number),
+      key,
       () => forgePrReviewThreads(repoId, number),
       { onError: (err) => console.warn("[forge] review threads failed:", err) },
     );
@@ -850,9 +867,11 @@ export class ForgeStore {
    * from cache instead of respawning two `gh` subprocesses. */
   static readonly ACTIONS_ENSURE_TTL_MS = 5_000;
   /** Cached run-log views per store (LRU via {@link #touchCap}; whole CI logs are large). */
-  static readonly LOG_VIEW_CACHE_CAP = 16;
+  static readonly LOG_VIEW_CACHE_CAP = 6;
   /** Cached PR changed-file lists per store (LRU). */
-  static readonly PR_FILES_CACHE_CAP = 16;
+  static readonly PR_FILES_CACHE_CAP = 8;
+  /** Cached PR checks / review threads / run details per store (LRU). */
+  static readonly DETAIL_CACHE_CAP = 16;
   async ensureActions(repoId: RepoId): Promise<void> {
     await Promise.all([
       this.ensureRuns(repoId),

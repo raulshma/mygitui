@@ -167,11 +167,11 @@ export function drawerPaneClass(side: DrawerSide, open: boolean): string {
   // recomputed when `open` flips, so the duration always matches direction.
   const duration = open ? "duration-[120ms]" : "duration-[100ms]";
   const state = open
-    ? "visible translate-x-0"
+    ? "visible translate-x-0 shadow-overlay"
     : side === "left"
       ? "invisible -translate-x-full"
       : "invisible translate-x-full";
-  return `absolute inset-y-0 z-40 flex w-80 flex-col overflow-hidden bg-card shadow-overlay outline-none transition-[transform,visibility] ${duration} ease-out ${edge} ${state}`;
+  return `absolute inset-y-0 z-40 flex w-80 flex-col overflow-hidden bg-card outline-none transition-[transform,visibility] ${duration} ease-out ${edge} ${state}`;
 }
 
 /** Descriptive dialog name for a drawer panel (i18n: English-only). */

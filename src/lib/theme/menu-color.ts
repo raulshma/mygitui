@@ -56,45 +56,64 @@ export function startMenuColor(): () => void {
 			return () => {};
 		}
 
-		sync();
-		window.addEventListener(APPEARANCE_EVENT, sync);
+			sync();
 
-		// bits-ui portals mount menu content per open; watch for new targets.
-		let scheduled = false;
-		const schedule = () => {
-			if (scheduled) return;
-			scheduled = true;
-			// rAF may not exist in every environment (jsdom); setTimeout covers it.
-			const run = () => {
-				scheduled = false;
-				// The default menu needs no classes, and transitions to it are
-				// handled by the event listener's sync above. Every DOM mutation
-				// in the app lands here, so keep that common case free.
-				if (appearance.config.menuColor === "default") return;
-				sync();
+			// bits-ui portals mount menu content per open; watch for new targets
+			// ONLY when a non-default menuColor actually needs runtime classes.
+			// In the default mode (opaque popover, no inverted dark class), keeping
+			// a subtree MutationObserver attached to document.body forces Chromium
+			// to allocate MutationRecords on every virtual-list scroll and DOM update.
+			let scheduled = false;
+			let observing = false;
+			const schedule = () => {
+				if (scheduled) return;
+				scheduled = true;
+				// rAF may not exist in every environment (jsdom); setTimeout covers it.
+				const run = () => {
+					scheduled = false;
+					if (appearance.config.menuColor === "default") return;
+					sync();
+				};
+				if (typeof requestAnimationFrame === "function") {
+					requestAnimationFrame(run);
+				} else {
+					setTimeout(run, 16);
+				}
 			};
-			if (typeof requestAnimationFrame === "function") {
-				requestAnimationFrame(run);
-			} else {
-				setTimeout(run, 16);
-			}
-		};
-		const observer = new MutationObserver((records) => {
-			// Only mounts can need classes; unmounts leave nothing behind.
-			if (!records.some((record) => record.addedNodes.length > 0)) return;
-			schedule();
-		});
-		observer.observe(document.body, { childList: true, subtree: true });
+			const observer = new MutationObserver((records) => {
+				// Only mounts can need classes; unmounts leave nothing behind.
+				if (!records.some((record) => record.addedNodes.length > 0)) return;
+				schedule();
+			});
 
-		stopObserver = () => {
-			try {
-				observer.disconnect();
-				window.removeEventListener(APPEARANCE_EVENT, sync);
-			} catch {
-				// Ignore.
-			}
-			stopObserver = () => {};
-		};
+			const syncObservation = () => {
+				const needsObserver = appearance.config.menuColor !== "default";
+				if (needsObserver && !observing) {
+					observer.observe(document.body, { childList: true, subtree: true });
+					observing = true;
+				} else if (!needsObserver && observing) {
+					observer.disconnect();
+					observing = false;
+				}
+			};
+
+			const onAppearanceChange = () => {
+				sync();
+				syncObservation();
+			};
+			window.addEventListener(APPEARANCE_EVENT, onAppearanceChange);
+			syncObservation();
+
+			stopObserver = () => {
+				try {
+					observer.disconnect();
+					observing = false;
+					window.removeEventListener(APPEARANCE_EVENT, onAppearanceChange);
+				} catch {
+					// Ignore.
+				}
+				stopObserver = () => {};
+			};
 	} catch {
 		// Observation failures degrade to static menu styling.
 	}

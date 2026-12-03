@@ -32,17 +32,18 @@
     // for every restored tab, and the probe (PATH scan + `opencode
     // --version` spawn in attach mode) would compete with them. Idle-chained
     // so repos always win the first seconds.
-    if (!isTauri() || ai.supervisor.status("opencode").status !== "unknown") {
+    if (!isTauri() || !ai.isEnabled() || ai.supervisor.status("opencode").status !== "unknown") {
       return;
     }
     let handle = 0;
     const idle = window.requestIdleCallback as
       | ((cb: () => void, opts?: { timeout?: number }) => number)
       | undefined;
+    const probe = () => void ai.supervisor.check("opencode", { passive: true });
     if (idle) {
-      handle = idle(() => void ai.supervisor.check("opencode"), { timeout: 5000 });
+      handle = idle(probe, { timeout: 5000 });
     } else {
-      handle = window.setTimeout(() => void ai.supervisor.check("opencode"), 2500);
+      handle = window.setTimeout(probe, 2500);
     }
     return () => {
       window.cancelIdleCallback?.(handle);

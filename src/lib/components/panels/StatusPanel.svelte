@@ -659,13 +659,13 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
   $effect.pre(() => {
     void sections;
-    void collapsed;
+    Object.values(collapsed);
     void hasSubmodules;
     void mainRepoCollapsed;
     void moduleList;
-    void submoduleCollapsed;
+    Object.values(submoduleCollapsed);
     void subSectionsByPath;
-    void subSectionCollapsed;
+    Object.values(subSectionCollapsed);
     untrack(() => syncTreeWindows());
   });
 

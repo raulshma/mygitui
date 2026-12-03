@@ -85,26 +85,18 @@
 
   /**
    * Overlay lazy-mounting: the dialogs below mount on first need instead of
-   * at launch, keeping the launch-critical module graph small. Each holds
-   * its own module-chunk promise; once an overlay has opened, it stays
-   * mounted (bind:open just toggles), so close animations keep playing and
-   * reopen is instant. Chunks warm one per idle slot after mount, so even
-   * the first open skips the fetch wait.
+   * at launch, keeping the launch-critical module graph and live DOM small.
+   * Each holds its own module-chunk promise; once an overlay has opened, it
+   * stays mounted (bind:open just toggles), so close animations keep playing
+   * and reopen is instant. Local Tauri chunks load in ~1-2 ms on first open,
+   * so we intentionally avoid idle pre-warming (which previously parsed, JIT-
+   * compiled, and mounted all 12+ dialogs right after boot).
    */
-
-  /** Runs cb when the main thread is idle (setTimeout everywhere else). */
-  function onIdle(cb: () => void, timeout = 2000): void {
-    if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(() => cb(), { timeout });
-    } else {
-      setTimeout(cb, 1200);
-    }
-  }
 
   /**
    * One lazy overlay: its chunk is imported on first `chunk()` call (open
-   * signal or warm-up) and cached, and `landed` stays true from then on so
-   * a closed overlay stays mounted (close animations, instant reopen).
+   * signal) and cached, and `landed` stays true from then on so a closed
+   * overlay stays mounted (close animations, instant reopen).
    *
    * `landed` flips from the chunk's resolution callback, never from inside
    * `chunk()` itself: the template calls `chunk()` in its `{#await}`
@@ -165,30 +157,6 @@
   const aiResultOverlay = lazyOverlay(
     () => import("$lib/components/ai/AiResultDialog.svelte"),
   );
-
-  /** Overlay chunks fetched one per idle slot, launch graph untouched. */
-  const overlayWarmers: Array<() => Promise<unknown>> = [
-    overviewOverlay.chunk,
-    switcherOverlay.chunk,
-    paletteOverlay.chunk,
-    contextMenuOverlay.chunk,
-    cloneOverlay.chunk,
-    addDeviceOverlay.chunk,
-    hostKeyOverlay.chunk,
-    deviceAuthOverlay.chunk,
-    confirmOverlay.chunk,
-    appearanceOverlay.chunk,
-    settingsOverlay.chunk,
-    shortcutsOverlay.chunk,
-    aiResultOverlay.chunk,
-  ];
-  function warmNextOverlay(): void {
-    const next = overlayWarmers.shift();
-    if (!next) return;
-    void next()
-      .catch(() => {})
-      .then(() => onIdle(warmNextOverlay));
-  }
 
   /**
    * M4 F1 popout contract: a window opened with
@@ -616,9 +584,6 @@
         .catch((err) =>
           console.warn("[mygitui] post-restore device sync failed:", err),
         );
-      // Overlay dialogs mount lazily (see the lazy-mounting note); warm
-      // their chunks once the launch settles.
-      warmNextOverlay();
       // Self-update: schedule the gated auto-check (settings from
       // localStorage; polls only when autoCheck and the last check is
       // ~12h stale, 15s after launch). Popouts never check.

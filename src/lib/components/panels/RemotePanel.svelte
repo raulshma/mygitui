@@ -504,7 +504,7 @@
 
   /** Key (`<remote>/<name>`) of the row whose compare result is open. */
   let compareKey = $state<string | null>(null);
-  let compareFiles = $state<FileDiff[] | null>(null);
+  let compareFiles = $state.raw<FileDiff[] | null>(null);
   let compareLoading = $state(false);
   /** Guards the compare against stale responses (another row opened, or the
    *  repo switched, mid-flight — the same token pattern as FilesPanel's list

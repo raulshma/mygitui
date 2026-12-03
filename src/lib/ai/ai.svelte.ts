@@ -96,17 +96,22 @@ export function localServeCwd(root: string | null | undefined): string | undefin
 const MANAGED_SERVE_IDLE_MS = 5 * 60 * 1000;
 let managedServeIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
-function touchManagedServeIdleTimer(): void {
+function clearManagedServeIdleTimer(): void {
   if (managedServeIdleTimer !== null) {
     clearTimeout(managedServeIdleTimer);
+    managedServeIdleTimer = null;
   }
+}
+
+function touchManagedServeIdleTimer(): void {
+  clearManagedServeIdleTimer();
   managedServeIdleTimer = setTimeout(() => {
     managedServeIdleTimer = null;
     if (Object.keys(ai.jobs.active).length > 0) {
       touchManagedServeIdleTimer();
       return;
     }
-    void opencodeServeStop().catch(() => {});
+    void ai.stopManagedServe();
   }, MANAGED_SERVE_IDLE_MS);
 }
 
@@ -420,12 +425,14 @@ export class AiStore {
       this.#supervisor.subscribe((statuses) => {
         if (statuses.opencode.status === "ok") this.#ensureEvents();
       });
-      // M12: proactive startup probe (managed mode also spawns the server
-      // here), so the health chip reflects reality immediately instead of
-      // staying gray "not configured" until the first AI click.
-      void this.supervisor.checkAll().catch(() => {
-        // Probe failures are recorded on the supervisor; nothing to do.
-      });
+      // Passive startup probe: inspects attach-mode servers and any already-
+      // running managed server without spawning a ~85 MB Bun `opencode serve`
+      // child process before the user actually invokes an AI feature.
+      if (this.isEnabled()) {
+        void this.supervisor.checkAll({ passive: true }).catch(() => {
+          // Probe failures are recorded on the supervisor; nothing to do.
+        });
+      }
     }
   }
 
@@ -451,6 +458,20 @@ export class AiStore {
         this.#supervisor.noteTransportEvent("opencode");
       }
     });
+  }
+
+  /**
+   * Tears down the managed `opencode serve` child process, drops the SSE
+   * liveness stream, and resets supervisor status back to `unknown` so later
+   * supervisor emissions (e.g. OpenRouter retry ticks) cannot respawn it.
+   */
+  async stopManagedServe(): Promise<void> {
+    clearManagedServeIdleTimer();
+    const unsub = this.#unsubLiveness;
+    this.#unsubLiveness = null;
+    unsub?.();
+    this.#supervisor.reset("opencode");
+    await opencodeServeStop().catch(() => {});
   }
 
   // -- configuration ---------------------------------------------------------
@@ -495,6 +516,10 @@ export class AiStore {
   setOpencodeMode(mode: OpencodeMode): void {
     this.config.opencodeMode = mode;
     this.#persist();
+    if (mode !== "managed") {
+      clearManagedServeIdleTimer();
+      void opencodeServeStop().catch(() => {});
+    }
   }
 
   /**
@@ -507,9 +532,9 @@ export class AiStore {
     else this.config.opencodeEnabled = false;
     this.#persist();
     if (enabled) {
-      await this.supervisor.check("opencode").catch(() => {});
+      await this.supervisor.check("opencode", { passive: true }).catch(() => {});
     } else {
-      await opencodeServeStop().catch(() => {});
+      await this.stopManagedServe();
       await this.supervisor.check("opencode").catch(() => {});
     }
   }
@@ -544,7 +569,10 @@ export class AiStore {
     if (enabled) delete this.config.enabled;
     else this.config.enabled = false;
     this.#persist();
-    if (!enabled) this.jobs.cancelAll();
+    if (!enabled) {
+      this.jobs.cancelAll();
+      void this.stopManagedServe();
+    }
   }
 
   /**

@@ -772,11 +772,18 @@ export class OpenCodeProvider implements AiProvider {
    * {@link ManagedServeState} (narrowed to a live URL) instead of a second
    * ad-hoc `{url, password}` shape.
    */
-  async #managedConnection(managed: ManagedServe): Promise<ManagedServeState & { url: string }> {
+  async #managedConnection(
+    managed: ManagedServe,
+    startIfStopped = true,
+  ): Promise<(ManagedServeState & { url: string }) | null> {
     const live = await managed.status().catch(() => null);
     if (live?.running && live.url) {
       this.#managedPassword = live.password ?? null;
       return { ...live, url: live.url, password: this.#managedPassword };
+    }
+    if (!startIfStopped) {
+      this.#managedPassword = null;
+      return null;
     }
     const started = await managed.start(this.#options.directory?.()).catch(() => null);
     if (started?.running && started.url) {
@@ -822,7 +829,7 @@ export class OpenCodeProvider implements AiProvider {
    * `AiError` (`unavailable`/`unauthenticated`) with safe, actionable
    * copy otherwise.
    */
-  async #resolveServer(): Promise<ResolvedOpencodeServer> {
+  async #resolveServer(startIfStopped = true): Promise<ResolvedOpencodeServer> {
     const mode = this.#options.resolve?.() ?? "attach";
     if (mode === "disabled") {
       throw new AiError("unavailable", "opencode is disabled in AI settings", {
@@ -838,7 +845,13 @@ export class OpenCodeProvider implements AiProvider {
           { backend: "opencode" },
         );
       }
-      const { url, password: managedPassword } = await this.#managedConnection(managed);
+      const conn = await this.#managedConnection(managed, startIfStopped);
+      if (!conn) {
+        throw new AiError("unavailable", "managed opencode server is stopped", {
+          backend: "opencode",
+        });
+      }
+      const { url, password: managedPassword } = conn;
       // A managed 2.x server only accepts its generated password; a
       // managed 1.x server carries none, so the keyring value applies.
       const password = managedPassword ?? (await this.#keyringPassword());
@@ -899,9 +912,19 @@ export class OpenCodeProvider implements AiProvider {
    * (supervisor). `unauthenticated` means an opencode server answered but
    * rejected the request (basic auth).
    */
-  async check(): Promise<AiProbeResult> {
+  async check(options?: { passive?: boolean }): Promise<AiProbeResult> {
+    const mode = this.#options.resolve?.() ?? "attach";
+    if (options?.passive && mode === "managed") {
+      const managed = this.#managed();
+      if (!managed) return { status: "unknown" };
+      const live = await managed.status().catch(() => null);
+      if (!live?.running || !live.url) {
+        this.#managedPassword = null;
+        return { status: "unknown" };
+      }
+    }
     try {
-      await this.#resolveServer();
+      await this.#resolveServer(!options?.passive);
       return { status: "ok" };
     } catch (err) {
       if (err instanceof AiError && err.kind === "unauthenticated") {
@@ -923,8 +946,8 @@ export class OpenCodeProvider implements AiProvider {
    * re-derived from the current serve-registry/keyring state, never cached
    * across a restart.
    */
-  async connection(): Promise<ResolvedConnection> {
-    const resolved = await this.#resolveServer();
+  async connection(startIfStopped = true): Promise<ResolvedConnection> {
+    const resolved = await this.#resolveServer(startIfStopped);
     return {
       baseUrl: resolved.server.base,
       authHeader: resolved.password ? basicAuthHeader(resolved.password) : null,
@@ -938,9 +961,9 @@ export class OpenCodeProvider implements AiProvider {
    * rotated password is picked up), picks the stream path by server
    * generation (1.x `/event`, 2.x `/api/event`), and maps transport
    * signals onto `handler` — `false` per decoded event, `true` when the
-   * stream ends or the connection fails. Never reconnects itself: the
-   * store drops the subscription and re-subscribes on the supervisor's
-   * next ok transition.
+   * stream ends or the connection fails. Never reconnects itself and never
+   * spawns a stopped managed server: the store drops the subscription and
+   * re-subscribes on the supervisor's next ok transition.
    */
   subscribeLiveness(handler: (down: boolean) => void): Unsubscribe {
     let session: OpencodeEventSession | null = null;
@@ -948,7 +971,7 @@ export class OpenCodeProvider implements AiProvider {
     void (async () => {
       let conn: ResolvedConnection;
       try {
-        conn = await this.connection();
+        conn = await this.connection(false);
       } catch {
         // Nothing to subscribe to (down/unauthenticated): report down; the
         // store resubscribes after the next successful probe.

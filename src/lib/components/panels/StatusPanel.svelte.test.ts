@@ -259,4 +259,67 @@ describe("StatusPanel", () => {
     while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
     expect(document.activeElement).toBe(lastSubRow);
   });
+
+  it("re-renders virtualized staged rows immediately after scroll, collapse, and expand", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const entries = Array.from({ length: 200 }, (_, i) =>
+      makeEntry(`src/staged-${String(i).padStart(3, "0")}.ts`, {
+        index: "modified",
+        worktree: "unmodified",
+      }),
+    );
+
+    const { container } = render(StatusPanel, {
+      props: {
+        repoId: "repo-staged-collapse",
+        root: "/repo-staged-collapse",
+        repoName: "repo-staged-collapse",
+        status: makeStatus(entries),
+        selected: [],
+        onOpenDiff: vi.fn(),
+      },
+    });
+    await tick();
+
+    const tree = container.querySelector<HTMLElement>(".tree")!;
+    Object.defineProperty(tree, "clientHeight", {
+      configurable: true,
+      value: 240,
+    });
+    tree.scrollTop = 1000;
+    await fireEvent.scroll(tree);
+    while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+    await tick();
+
+    const stagedHeader = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"),
+    ).find((btn) => btn.textContent?.includes("Staged Changes"))!;
+    expect(stagedHeader).toBeTruthy();
+
+    // Collapse Staged Changes; browser clamps scrollTop back to 0 and fires scroll.
+    await fireEvent.click(stagedHeader);
+    await tick();
+    tree.scrollTop = 0;
+    await fireEvent.scroll(tree);
+    while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+    await tick();
+
+    expect(
+      container.querySelector('[data-row-key="staged:src/staged-000.ts"]'),
+    ).toBeNull();
+
+    // Expand Staged Changes — rows must render immediately without another scroll.
+    await fireEvent.click(stagedHeader);
+    await tick();
+
+    expect(
+      container.querySelector('[data-row-key="staged:src/staged-000.ts"]'),
+    ).toBeTruthy();
+  });
 });

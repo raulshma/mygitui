@@ -26,10 +26,10 @@
 		{sideOffset}
 		{preventScroll}
 		data-slot="select-content"
-		class={cn(
-			"cn-select-content cn-menu-target cn-menu-translucent relative z-50 max-h-(--bits-select-content-available-height) origin-(--bits-select-content-transform-origin) overflow-x-hidden overflow-y-auto",
-			className
-		)}
+			class={cn(
+				"cn-select-content cn-menu-target relative z-50 max-h-(--bits-select-content-available-height) origin-(--bits-select-content-transform-origin) overflow-x-hidden overflow-y-auto",
+				className
+			)}
 		{...restProps}
 	>
 		<SelectScrollUpButton />

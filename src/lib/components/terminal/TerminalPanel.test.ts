@@ -253,6 +253,29 @@ describe("TerminalPanel WebGL lifecycle", () => {
     expect(xtermState.webglInstances[1]!.disposed).toBe(true);
   });
 
+  it("releases WebGL when hidden (0x0) and re-attaches when visible again", async () => {
+    (globalThis as Record<string, unknown>).WebGL2RenderingContext = class {};
+
+    const view = render(TerminalPanel, { props: { repoId: "repo-1" } });
+    await tick();
+    expect(xtermState.webglInstances).toHaveLength(1);
+    expect(xtermState.webglInstances[0]!.disposed).toBe(false);
+
+    // TabGroup hides the panel (`display: none` -> 0x0): WebGL2 context is freed.
+    setHostSize(view.container, 0, 0);
+    resizeCallbacks[0]!();
+    expect(xtermState.webglInstances[0]!.disposed).toBe(true);
+
+    // Switching back restores non-zero size -> fresh WebGL addon attaches.
+    setHostSize(view.container, 640, 320);
+    resizeCallbacks[0]!();
+    expect(xtermState.webglInstances).toHaveLength(2);
+    expect(xtermState.webglInstances[1]!.disposed).toBe(false);
+
+    view.unmount();
+    expect(xtermState.webglInstances[1]!.disposed).toBe(true);
+  });
+
   it("falls back cleanly without errors when WebGL2 is unavailable or throws", async () => {
     // 1) jsdom default: WebGL2RenderingContext is undefined -> no WebGL constructed.
     delete (globalThis as Record<string, unknown>).WebGL2RenderingContext;

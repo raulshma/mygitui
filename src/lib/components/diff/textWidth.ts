@@ -8,6 +8,8 @@
  * the fallback estimates from visual column count, which is all tests need.
  */
 
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
+
 /** Must match the row text style in DiffRow.svelte (font + tab-size). */
 const MONO_FONT = '12px ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace';
 const TAB_SIZE = 8;
@@ -41,7 +43,15 @@ const cache = new Map<string, number>();
  * stable across re-wraps (and repeat across rows), so hit rates are ~100%
  * after the first pass. */
 const vcCache = new Map<string, number>();
-const VC_CACHE_MAX = 16384;
+const VC_CACHE_MAX = 4_096;
+
+/** Clears cached line-width measurements when a repo tab closes. */
+export function clearTextWidthCaches(): void {
+  cache.clear();
+  vcCache.clear();
+}
+
+registerRepoEvictor(() => clearTextWidthCaches());
 
 /** Cached advance of one monospace column ("0"), canvas-measured. The row
  * font never changes at runtime (and canvas px are DPR-independent), so one

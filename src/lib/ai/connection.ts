@@ -21,7 +21,7 @@
 
 import type { AiBackend, AiConfig, AiResult } from "./types";
 import { AiError } from "./types";
-import type { AiGenerateRequest, AiProbeResult, AiProvider, ProviderSet } from "./provider";
+import type { AiGenerateRequest, AiProbeOptions, AiProbeResult, AiProvider, ProviderSet } from "./provider";
 import { describeError } from "$lib/errors";
 
 /** A backend's observed connection state. */
@@ -105,7 +105,7 @@ export class ConnectionSupervisor {
 
   readonly #listeners = new Set<(statuses: BackendStatusMap) => void>();
   /** In-flight checks per backend (coalescing). */
-  readonly #checking = new Map<AiBackend, Promise<void>>();
+  readonly #checking = new Map<AiBackend, { promise: Promise<void>; passive: boolean }>();
   /** Consecutive failed probes per backend (backoff exponent). */
   readonly #attempts = new Map<AiBackend, number>();
   /** Armed backoff timers per backend. */
@@ -187,8 +187,8 @@ export class ConnectionSupervisor {
   // -- probing ----------------------------------------------------------------
 
   /** Probes one backend via its adapter's `check()` (or `available()`). */
-  async #probe(provider: AiProvider): Promise<AiProbeResult> {
-    if (provider.check) return provider.check();
+  async #probe(provider: AiProvider, options?: AiProbeOptions): Promise<AiProbeResult> {
+    if (provider.check) return provider.check(options);
     const ok = await provider.available();
     return ok ? { status: "ok" } : { status: "down", error: "backend unavailable" };
   }
@@ -199,17 +199,29 @@ export class ConnectionSupervisor {
    * is armed simply runs early (the timer is cleared, backoff re-arms from
    * the fresh result).
    */
-  async check(backend: AiBackend): Promise<void> {
+  async check(backend: AiBackend, options?: AiProbeOptions): Promise<void> {
+    const passive = options?.passive === true;
     const inFlight = this.#checking.get(backend);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      if (!inFlight.passive || passive) return inFlight.promise;
+      // An active check arrived while a passive probe is still in flight:
+      // wait for the passive probe to settle, then run the active probe if
+      // the backend still did not become `ok`.
+      await inFlight.promise;
+      if (this.statuses[backend].status === "ok") return;
+      const nextInFlight = this.#checking.get(backend);
+      if (nextInFlight && !nextInFlight.passive) return nextInFlight.promise;
+    }
 
     const run = (async () => {
       this.#disarmRetry(backend);
-      this.#setStatus(backend, { status: "checking", error: undefined });
+      if (!passive) {
+        this.#setStatus(backend, { status: "checking", error: undefined });
+      }
       const started = this.#now();
       let result: AiProbeResult;
       try {
-        result = await this.#probe(this.#providers[backend]);
+        result = await this.#probe(this.#providers[backend], options);
       } catch (err) {
         result = {
           status: "down",
@@ -225,6 +237,9 @@ export class ConnectionSupervisor {
           latencyMs: latency,
           error: undefined,
         });
+      } else if (result.status === "unknown") {
+        this.#attempts.delete(backend);
+        this.#setStatus(backend, initialStatus());
       } else {
         const attempts = (this.#attempts.get(backend) ?? 0) + 1;
         this.#attempts.set(backend, attempts);
@@ -241,21 +256,29 @@ export class ConnectionSupervisor {
       }
     })();
 
-    this.#checking.set(backend, run);
+    const slot = { promise: run, passive };
+    this.#checking.set(backend, slot);
     try {
       await run;
     } finally {
       // Only clear if this is still the run that owns the slot (a newer
       // coalesced call must not be forgotten by this one finishing).
-      if (this.#checking.get(backend) === run) this.#checking.delete(backend);
+      if (this.#checking.get(backend) === slot) this.#checking.delete(backend);
     }
   }
 
+  /** Resets a backend back to `unknown` (idle/stopped) and disarms retries. */
+  reset(backend: AiBackend): void {
+    this.#disarmRetry(backend);
+    this.#attempts.delete(backend);
+    this.#setStatus(backend, initialStatus());
+  }
+
   /** Probes both backends (settings "test connection", initial refresh). */
-  async checkAll(): Promise<void> {
+  async checkAll(options?: AiProbeOptions): Promise<void> {
     await Promise.allSettled([
-      this.check("opencode"),
-      this.check("openrouter"),
+      this.check("opencode", options),
+      this.check("openrouter", options),
     ]);
   }
 
