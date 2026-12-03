@@ -70,7 +70,7 @@ describe("actionLogSegments", () => {
     );
     expect(segs[0]).toMatchObject({
       text: "styled",
-      color: "var(--accent)",
+      color: "var(--background)",
       background: "var(--foreground)",
       dim: true,
       italic: true,

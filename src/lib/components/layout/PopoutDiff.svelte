@@ -108,7 +108,7 @@
       >
     {/if}
     <Button
-      class="refresh h-auto flex-none rounded-full px-2.5 py-px text-ui-meta hover:bg-accent hover:text-card-foreground focus-visible:bg-accent focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
+      class="refresh h-auto flex-none rounded-full px-2.5 py-px text-ui-meta hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
       variant="outline"
       size="sm"
       type="button"

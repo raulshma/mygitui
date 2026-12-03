@@ -1685,7 +1685,7 @@
               variant="ghost"
               size="icon-xs"
               type="button"
-              class="dir-toggle size-4 flex-none rounded-sm p-0 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:opacity-100 focus-visible:opacity-100 [&_svg:not([class*='size-'])]:size-3"
+              class="dir-toggle size-4 flex-none rounded-sm p-0 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-accent-foreground group-hover/row:opacity-100 focus-visible:opacity-100 [&_svg:not([class*='size-'])]:size-3"
               tabindex={-1}
               aria-label={node.expanded ? `Collapse ${node.name} tree` : `Expand ${node.name} tree`}
               onclick={(event) => {

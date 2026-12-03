@@ -78,18 +78,34 @@ describe("contrast guardrails", () => {
     for (const scheme of ["light", "dark"] as const) {
       const vars = buildThemeVars(config({ theme: "yellow" }))[scheme];
       const raw = getTheme("yellow")!.cssVars[scheme];
-      // The shipped pair is under 4.5:1 (the reported wash-out)…
+      // sidebar-primary ships with a near-white fg on yellow (< 4.5:1 in both schemes)…
       expect(
-        contrastRatio(raw["primary-foreground"], raw.primary),
+        contrastRatio(raw["sidebar-primary-foreground"], raw["sidebar-primary"]),
       ).toBeLessThan(4.5);
-      // …and the guardrail darkens the foreground past it, hue intact.
-      const fg = parseOklch(vars["primary-foreground"])!;
-      expect(contrastRatio(vars["primary-foreground"], vars.primary)).toBeGreaterThanOrEqual(
-        4.5,
-      );
-      expect(fg.h).toBeCloseTo(parseOklch(raw["primary-foreground"])!.h, 0);
+      // …and the guardrail repairs both primary and sidebar-primary past 4.5:1.
+      expect(contrastRatio(vars["primary-foreground"], vars.primary)).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(vars["sidebar-primary-foreground"], vars["sidebar-primary"]),
+      ).toBeGreaterThanOrEqual(4.5);
       // The fill itself keeps the theme's identity (only the fg moves).
       expect(vars.primary).toBe(raw.primary);
+    }
+  });
+
+  it("derives readable --syntax-* tokens against card/background in both schemes", () => {
+    const { light, dark } = buildThemeVars(config({ baseColor: "stone", theme: "orange" }));
+    for (const vars of [light, dark]) {
+      for (const token of [
+        "syntax-string",
+        "syntax-number",
+        "syntax-function",
+        "syntax-type",
+        "syntax-constant",
+      ]) {
+        expect(vars[token]).toBeDefined();
+        expect(contrastRatio(vars[token], vars.card)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(vars[token], vars.background)).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 

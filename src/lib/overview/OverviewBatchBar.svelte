@@ -219,7 +219,7 @@
       {#if selectedCount > 0}
         <button
           type="button"
-          class="cursor-pointer rounded px-1.5 py-0.5 text-ui-micro text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+          class="cursor-pointer rounded px-1.5 py-0.5 text-ui-micro text-muted-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
           disabled={running}
           onclick={onClearSelection}
         >
@@ -516,7 +516,7 @@
                 {#if item.output}
                   <button
                     type="button"
-                    class="flex-none cursor-pointer rounded border border-border/70 px-1.5 py-0.5 text-ui-micro text-muted-foreground hover:bg-accent hover:text-foreground"
+                    class="flex-none cursor-pointer rounded border border-border/70 px-1.5 py-0.5 text-ui-micro text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                     onclick={() => toggleOutput(item.root)}
                   >
                     {expandedOutputs[item.root] ? "Hide output" : "Output"}

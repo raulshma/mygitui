@@ -431,7 +431,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
             {/if}
           </div>
           <button
-            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
             type="button"
             aria-label="Close GitHub status"
             onclick={closeChip}
@@ -445,7 +445,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
         <div class="flex items-center justify-between gap-2">
           <p class="min-w-0 flex-1 text-ui-meta font-semibold">GitHub status</p>
           <button
-            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
             type="button"
             aria-label="Close GitHub status"
             onclick={closeChip}
@@ -533,7 +533,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
               #{pr.number} · {pr.title}
             </p>
             <button
-              class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+              class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
               type="button"
               aria-label="Close pull request details"
               onclick={closeChip}
@@ -589,7 +589,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
         <div class="flex items-center justify-between gap-2">
           <p class="min-w-0 flex-1 text-ui-meta font-semibold">Checks on local HEAD</p>
           <button
-            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+            class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
             type="button"
             aria-label="Close checks details"
             onclick={closeChip}
@@ -670,7 +670,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
               #{run.number} · {run.display_title || run.name}
             </p>
             <button
-              class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+              class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
               type="button"
               aria-label="Close run details"
               onclick={closeChip}

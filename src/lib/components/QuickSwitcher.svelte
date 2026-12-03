@@ -239,14 +239,16 @@
           {:else}
             {@const item = row.item}
             {@const i = row.index}
+            {@const isActive = i === activeIndex}
             {@const hits = labelHits(item)}
             <li
               id={`sw-opt-${i}`}
-              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0"
-              class:active={i === activeIndex}
-              class:bg-accent={i === activeIndex}
+              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0 {isActive
+                ? 'bg-accent text-accent-foreground'
+                : 'text-popover-foreground'}"
+              class:active={isActive}
               role="option"
-              aria-selected={i === activeIndex}
+              aria-selected={isActive}
               onclick={() => void activate(item)}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
@@ -259,16 +261,21 @@
               <span class="label min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
                 {#each item.label as ch, j (j)}<span
                     class:hl={hits.has(j)}
-                    class:text-primary-ink={hits.has(j)}
+                    class:text-primary-ink={hits.has(j) && !isActive}
+                    class:underline={hits.has(j) && isActive}
                     class:font-bold={hits.has(j)}
                   >{ch}</span>{/each}
               </span>
               <span
-                class="sub flex-1 min-w-0 text-muted-foreground font-mono text-ui-micro whitespace-nowrap overflow-hidden text-ellipsis"
+                class="sub flex-1 min-w-0 font-mono text-ui-micro whitespace-nowrap overflow-hidden text-ellipsis {isActive
+                  ? 'text-accent-foreground/80'
+                  : 'text-muted-foreground'}"
               >{item.sub}</span>
               {#if item.kind === "tab"}
                 <Badge
-                  class="badge shrink-0 uppercase tracking-[0.05em] text-primary-ink"
+                  class="badge shrink-0 uppercase tracking-[0.05em] {isActive
+                    ? 'border-accent-foreground/40 text-accent-foreground'
+                    : 'text-primary-ink'}"
                   variant="outline"
                   aria-label="Open tab"
                 >open</Badge>
@@ -278,7 +285,9 @@
                   <button
                     {...props}
                     type="button"
-                    class="shrink-0 flex cursor-pointer items-center justify-center rounded-full size-6 text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-pressed:text-primary-ink"
+                    class="shrink-0 flex cursor-pointer items-center justify-center rounded-full size-6 {isActive
+                      ? 'text-accent-foreground/80 hover:bg-accent-foreground/15 hover:text-accent-foreground aria-pressed:text-accent-foreground'
+                      : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-pressed:text-primary-ink'}"
                     aria-pressed={favoriteRepos.has(item.sub)}
                     aria-label={favoriteRepos.has(item.sub) ? `Remove ${item.label} from favorites` : `Add ${item.label} to favorites`}
                     onclick={(e) => star(e, item)}

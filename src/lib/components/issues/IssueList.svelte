@@ -381,13 +381,14 @@
       onkeydown={onKeydown}
     >
       {#each items as issue (issue.id)}
+        {@const isSelected = issue.number === selectedNumber}
         <div
           id={optionId(issue)}
-          class="group flex cursor-pointer items-start gap-2 border-b border-border/45 px-2.5 py-2 text-ui-meta hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-          class:bg-secondary={issue.number === selectedNumber}
-          class:text-secondary-foreground={issue.number === selectedNumber}
+          class="group flex cursor-pointer items-start gap-2 border-b border-border/45 px-2.5 py-2 text-ui-meta focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isSelected
+            ? 'bg-secondary text-secondary-foreground'
+            : 'text-foreground hover:bg-accent hover:text-accent-foreground'}"
           role="option"
-          aria-selected={issue.number === selectedNumber}
+          aria-selected={isSelected}
           tabindex={-1}
           onclick={() => onSelect(issue.number)}
           onkeydown={(event) => {
@@ -398,31 +399,42 @@
           }}
         >
           <span
-            class="mt-0.5 inline-flex size-3.5 flex-none items-center justify-center rounded-full border"
-            class:border-[var(--app-added)]={issue.state === "open"}
-            class:border-muted-foreground={issue.state === "closed"}
-            class:text-[var(--app-added)]={issue.state === "open"}
+            class="mt-0.5 inline-flex size-3.5 flex-none items-center justify-center rounded-full border {issue.state === 'open'
+              ? 'border-[var(--app-added)] text-[var(--app-added)]'
+              : isSelected
+                ? 'border-secondary-foreground/60 text-secondary-foreground/80'
+                : 'border-muted-foreground group-hover:border-accent-foreground/60'}"
             aria-label={issue.state}
           >
             {#if issue.state === "closed"}<span class="size-1.5 rounded-full bg-current"></span>{/if}
           </span>
           <span class="min-w-0 flex-1">
             <span class="flex min-w-0 items-baseline gap-1.5">
-              <span class="min-w-0 flex-1 truncate font-medium text-foreground">{issue.title}</span>
-              <span class="flex-none font-mono text-ui-micro text-muted-foreground">#{issue.number}</span>
+              <span class="min-w-0 flex-1 truncate font-medium text-current">{issue.title}</span>
+              <span
+                class="flex-none font-mono text-ui-micro {isSelected
+                  ? 'text-secondary-foreground/75'
+                  : 'text-muted-foreground group-hover:text-accent-foreground/75'}"
+              >#{issue.number}</span>
             </span>
             {#if issue.labels.length > 0}
               <span class="mt-1 flex flex-wrap gap-1">
                 {#each issue.labels as label (label.id)}
                   <span
-                    class="max-w-40 truncate rounded-full border border-border px-1.5 text-ui-micro text-muted-foreground"
+                    class="max-w-40 truncate rounded-full border border-border px-1.5 text-ui-micro {isSelected
+                      ? 'text-secondary-foreground/85'
+                      : 'text-muted-foreground group-hover:text-accent-foreground/85'}"
                     style:border-color={labelColor(label.color)}
                     title={label.description ?? label.name}
                   >{label.name}</span>
                 {/each}
               </span>
             {/if}
-            <span class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-ui-micro text-muted-foreground">
+            <span
+              class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-ui-micro {isSelected
+                ? 'text-secondary-foreground/75'
+                : 'text-muted-foreground group-hover:text-accent-foreground/75'}"
+            >
               <span>by {issue.author.login || "ghost"}</span>
               <span>{issue.comments_count} comment{issue.comments_count === 1 ? "" : "s"}</span>
               <span>updated {dateLabel(issue.updated_at)}</span>

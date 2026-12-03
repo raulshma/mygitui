@@ -379,7 +379,7 @@
          management rows (recents overlay, close) so nothing is lost. -->
     <DropdownMenu.Root>
       <DropdownMenu.Trigger
-        class="repo-menu ml-1 inline-flex h-7 min-w-0 max-w-[16rem] cursor-pointer items-center gap-1 rounded-lg px-2 text-sm font-medium text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-expanded:bg-secondary aria-expanded:text-secondary-foreground"
+        class="repo-menu ml-1 inline-flex h-7 min-w-0 max-w-[16rem] cursor-pointer items-center gap-1 rounded-lg px-2 text-sm font-medium text-muted-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-expanded:bg-secondary aria-expanded:text-secondary-foreground"
         aria-label={activeTab !== null
           ? `Open repositories — ${activeTab.name}`
           : "Open repositories"}
@@ -387,9 +387,9 @@
         {#if activeTab !== null}
           {#if activeTab.deviceId !== null}
             <span
-              class="remote-mark inline-flex flex-none items-center justify-center text-muted-foreground {remoteDevices.statusOf(activeTab.deviceId) === 'connected'
-                ? ''
-                : 'opacity-50'}"
+              class="remote-mark inline-flex flex-none items-center justify-center text-current {remoteDevices.statusOf(activeTab.deviceId) === 'connected'
+                ? 'opacity-80'
+                : 'opacity-45'}"
               aria-hidden="true"
             >
               <Icon icon={iconCloud} size={13} />
@@ -411,8 +411,9 @@
       </DropdownMenu.Trigger>
       <DropdownMenu.Content align="start" class="min-w-44 max-w-[calc(100vw-2rem)]">
         {#each tabStore.tabs as tab (tab.id)}
+          {@const isCurrentTab = tab.id === tabStore.activeId}
           <DropdownMenu.Item
-            class="repo-menu-item cursor-pointer {tab.id === tabStore.activeId
+            class="repo-menu-item cursor-pointer {isCurrentTab
               ? 'bg-accent text-accent-foreground'
               : ''}"
             onclick={() => setActive(tab.id)}
@@ -420,7 +421,7 @@
             <span class="flex min-w-0 items-center gap-1.5">
               {#if tab.deviceId !== null}
                 <span
-                  class="remote-mark inline-flex flex-none items-center justify-center text-muted-foreground {remoteDevices.statusOf(tab.deviceId) === 'connected'
+                  class="remote-mark inline-flex flex-none items-center justify-center {isCurrentTab ? 'text-current' : 'text-muted-foreground'} {remoteDevices.statusOf(tab.deviceId) === 'connected'
                     ? ''
                     : 'opacity-50'}"
                   aria-hidden="true"
@@ -431,7 +432,7 @@
               <span class="min-w-0 truncate">{tab.name}</span>
               {#if tabBadge(tab.status).changed > 0}
                 <span
-                  class="dirty-mark inline-block size-1.5 flex-none rounded-full bg-primary"
+                  class="dirty-mark inline-block size-1.5 flex-none rounded-full {isCurrentTab ? 'bg-accent-foreground' : 'bg-primary'}"
                   role="img"
                   aria-label={changedLabel(tabBadge(tab.status).changed)}
                 ></span>
@@ -475,10 +476,10 @@
            plain click target. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="tab relative flex min-w-0 max-w-64 items-stretch rounded-t-lg border-b-2 border-transparent transition-colors"
+        class="tab relative flex min-w-0 max-w-64 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
+          ? 'bg-accent text-accent-foreground border-b-primary'
+          : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}"
         class:active={isActive}
-        class:bg-accent={isActive}
-        class:border-b-primary={isActive}
         class:opacity-45={dragTabId === item.id}
         ondragover={(event) => onTabDragOver(event, item)}
         ondrop={(event) => onTabDrop(event, cell.index)}
@@ -497,8 +498,9 @@
         <Hint label={item.root} side="bottom">
           {#snippet child({ props })}
             <button
-              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-3.5 pr-1 text-sm font-medium text-muted-foreground outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-              class:text-accent-foreground={isActive}
+              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-3.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
+                ? 'text-accent-foreground'
+                : 'text-muted-foreground hover:text-foreground'}"
               type="button"
               {...props}
               {...cell.triggerProps}
@@ -520,7 +522,9 @@
                      device; dimmed while that device is not connected
                      (unknown ids report "disconnected"). -->
                 <span
-                  class="remote-mark inline-flex flex-none items-center justify-center text-muted-foreground {deviceConnected ? '' : 'opacity-50'}"
+                  class="remote-mark inline-flex flex-none items-center justify-center {isActive
+                    ? 'text-accent-foreground'
+                    : 'text-muted-foreground'} {deviceConnected ? (isActive ? 'opacity-85' : '') : 'opacity-50'}"
                   aria-hidden="true"
                 >
                   <Icon icon={iconCloud} size={13} />
@@ -531,7 +535,9 @@
                 <!-- Dirty mark: dot only (a count would resize the strip);
                      the number lives in the tooltip / accessible name. -->
                 <span
-                  class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full bg-primary"
+                  class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full {isActive
+                    ? 'bg-accent-foreground'
+                    : 'bg-primary'}"
                   role="img"
                   aria-label={changedLabel(badge.changed)}
                   title={changedLabel(badge.changed)}
@@ -540,7 +546,9 @@
               {#if badge.ahead > 0 || badge.behind > 0}
                 <!-- Ahead/behind chip: halves render only when non-zero. -->
                 <span
-                  class="ab-chip ml-0.5 inline-flex flex-none items-center gap-0.5 text-ui-micro leading-none text-muted-foreground tabular-nums"
+                  class="ab-chip ml-0.5 inline-flex flex-none items-center gap-0.5 text-ui-micro leading-none tabular-nums {isActive
+                    ? 'text-accent-foreground/80'
+                    : 'text-muted-foreground'}"
                   role="img"
                   aria-label={aheadBehindLabel(badge.ahead, badge.behind)}
                   title={aheadBehindLabel(badge.ahead, badge.behind)}
@@ -556,7 +564,9 @@
         <Hint label={`Close ${item.name}`} side="bottom">
           {#snippet child({ props })}
             <Button
-              class="tab-close ml-0.5 h-auto flex-none rounded-tr-lg px-1.5 text-muted-foreground/70 hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground"
+              class="tab-close ml-0.5 h-auto flex-none rounded-tr-lg px-1.5 {isActive
+                ? 'text-accent-foreground/75 hover:bg-accent-foreground/15 hover:text-accent-foreground focus-visible:bg-accent-foreground/15 focus-visible:text-accent-foreground'
+                : 'text-muted-foreground/70 hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground'}"
               variant="ghost"
               size="icon-xs"
               type="button"

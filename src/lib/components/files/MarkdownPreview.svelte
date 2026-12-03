@@ -317,13 +317,13 @@
   .md :global(.tok-controlKeyword),
   .md :global(.tok-moduleKeyword) { color: var(--primary-ink); }
 
-  .md :global(.tok-string),
-  .md :global(.tok-number),
+  .md :global(.tok-string) { color: var(--syntax-string); }
+  .md :global(.tok-number) { color: var(--syntax-number); }
   .md :global(.tok-bool),
   .md :global(.tok-atom),
   .md :global(.tok-null),
   .md :global(.tok-regexp),
-  .md :global(.tok-escape) { color: var(--muted); }
+  .md :global(.tok-escape) { color: var(--syntax-constant); }
 
   .md :global(.tok-comment) {
     color: var(--muted-foreground);
@@ -331,11 +331,11 @@
   }
 
   .md :global(.tok-definition),
-  .md :global(.tok-function) { color: var(--secondary); }
+  .md :global(.tok-function) { color: var(--syntax-function); }
 
   .md :global(.tok-typeName),
   .md :global(.tok-className),
-  .md :global(.tok-namespace) { color: var(--secondary); }
+  .md :global(.tok-namespace) { color: var(--syntax-type); }
 
   .md :global(.tok-variableName),
   .md :global(.tok-propertyName),

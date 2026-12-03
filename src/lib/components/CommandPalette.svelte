@@ -263,13 +263,15 @@
             >{row.name}</li>
           {:else}
             {@const i = row.index}
+            {@const isActive = i === activeIndex}
             <li
               id={optionId(i)}
-              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0"
-              class:active={i === activeIndex}
-              class:bg-accent={i === activeIndex}
+              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0 {isActive
+                ? 'bg-accent text-accent-foreground'
+                : 'text-popover-foreground'}"
+              class:active={isActive}
               role="option"
-              aria-selected={i === activeIndex}
+              aria-selected={isActive}
               onclick={() => run(row.entry)}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
@@ -281,8 +283,9 @@
             >
               {#if row.icon}
                 <span
-                  class="cmd-icon shrink-0 inline-flex items-center justify-center size-4 text-muted-foreground"
-                  class:text-accent-foreground={i === activeIndex}
+                  class="cmd-icon shrink-0 inline-flex items-center justify-center size-4 {isActive
+                    ? 'text-accent-foreground'
+                    : 'text-muted-foreground'}"
                   aria-hidden="true"
                 >
                   <Icon icon={row.icon} size={16} />
@@ -292,7 +295,7 @@
                 {#if row.runs === null}
                   {row.entry.command.title}
                 {:else}
-                  {#each row.runs as run, j (j)}{#if run.hit}<span class="hl text-primary-ink font-bold">{run.text}</span>{:else}{run.text}{/if}{/each}
+                  {#each row.runs as run, j (j)}{#if run.hit}<span class="hl font-bold {isActive ? 'underline' : 'text-primary-ink'}">{run.text}</span>{:else}{run.text}{/if}{/each}
                 {/if}
               </span>
               {#if row.shortcut !== null}

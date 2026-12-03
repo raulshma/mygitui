@@ -612,7 +612,7 @@
           <button
             {...props}
             type="button"
-            class="dsha flex-none cursor-pointer rounded-sm border border-border bg-muted px-1.5 py-px font-mono text-ui-micro text-primary-ink hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            class="dsha flex-none cursor-pointer rounded-sm border border-border bg-muted px-1.5 py-px font-mono text-ui-micro text-primary-ink hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
             onclick={copySha}
             aria-label={`Copy sha ${info.sha}`}
           >{info.sha.slice(0, 7)}</button>
@@ -716,7 +716,7 @@
       />
       <Popover.Root bind:open={detailsOpen}>
         <Popover.Trigger
-          class="details-trigger inline-flex h-auto cursor-pointer items-center gap-1 rounded-full border border-border bg-transparent px-2 py-0.5 text-ui-meta font-normal text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          class="details-trigger inline-flex h-auto cursor-pointer items-center gap-1 rounded-full border border-border bg-transparent px-2 py-0.5 text-ui-meta font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
           aria-label="Commit details"
         >
           <Icon icon={iconInfo} size={13} />
@@ -1098,7 +1098,7 @@
                       {#snippet child({ props })}
                         <Button
                           {...props}
-                          class="size-5.5 rounded-sm px-0 text-muted-foreground hover:bg-accent hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5"
+                          class="size-5.5 rounded-sm px-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
                           variant="ghost"
                           size="icon-sm"
                           type="button"
@@ -1113,7 +1113,7 @@
                       {#snippet child({ props })}
                         <Button
                           {...props}
-                          class="size-5.5 rounded-sm px-0 text-muted-foreground hover:bg-accent hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5"
+                          class="size-5.5 rounded-sm px-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
                           variant="ghost"
                           size="icon-sm"
                           type="button"
