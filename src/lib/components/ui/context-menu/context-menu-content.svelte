@@ -19,10 +19,10 @@
 	<ContextMenuPrimitive.Content
 		bind:ref
 		data-slot="context-menu-content"
-		class={cn(
-			"cn-context-menu-content cn-context-menu-content-logical cn-menu-target cn-menu-translucent z-50 max-h-(--bits-context-menu-content-available-height) origin-(--bits-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto",
-			className
-		)}
+			class={cn(
+				"cn-context-menu-content cn-context-menu-content-logical cn-menu-target z-50 max-h-(--bits-context-menu-content-available-height) origin-(--bits-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto",
+				className
+			)}
 		{...restProps}
 	/>
 </ContextMenuPortal>

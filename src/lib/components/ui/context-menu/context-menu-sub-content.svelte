@@ -22,10 +22,10 @@
 		data-slot="context-menu-sub-content"
 		{align}
 		{alignOffset}
-		class={cn(
-			"cn-context-menu-sub-content cn-menu-target cn-menu-translucent z-50 origin-(--bits-context-menu-content-transform-origin) overflow-hidden",
-			className
-		)}
+			class={cn(
+				"cn-context-menu-sub-content cn-menu-target z-50 origin-(--bits-context-menu-content-transform-origin) overflow-hidden",
+				className
+			)}
 		{...restProps}
 	/>
 </ContextMenuPortal>

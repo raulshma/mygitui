@@ -66,8 +66,7 @@ export default defineConfig({
       "dompurify",
       "markdown-it",
       "shiki/core",
-      "shiki/engine/oniguruma",
-      "shiki/wasm",
+      "shiki/engine/javascript",
     ],
   },
 

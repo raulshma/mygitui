@@ -476,10 +476,14 @@ export class HistoryStore {
       this.#releasedCommits += page.commits.length;
       released = true;
     }
-    // Fully drained: drop the consumed prefix wholesale (the head cursor
-    // alone would otherwise retain every released page until the restart).
+    // Drop consumed slots promptly: if the buffer drained, reset wholesale;
+    // otherwise compact once a batch of released pages has accumulated so
+    // consumed references aren't pinned inside `#pending`.
     if (this.#pendingHead === this.#pending.length) {
       this.#pending = [];
+      this.#pendingHead = 0;
+    } else if (this.#pendingHead >= 16) {
+      this.#pending = this.#pending.slice(this.#pendingHead);
       this.#pendingHead = 0;
     }
     if (released) {

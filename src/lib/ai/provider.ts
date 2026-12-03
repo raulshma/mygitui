@@ -41,9 +41,18 @@ export interface AiGenerateRequest {
   onServing?: (backend: AiBackend, model: string | null) => void;
 }
 
+/** Options controlling how invasive a health probe may be. */
+export interface AiProbeOptions {
+  /**
+   * When `true`, only inspect an already-running server/config and never
+   * launch a managed child process (used for passive startup/idle checks).
+   */
+  passive?: boolean;
+}
+
 /** Result of a backend reachability/auth probe (supervisor input). */
 export interface AiProbeResult {
-  status: "ok" | "down" | "unauthenticated";
+  status: "ok" | "down" | "unauthenticated" | "unknown";
   /** Safe (secret-free) failure description when not `ok`. */
   error?: string;
 }
@@ -79,7 +88,7 @@ export interface AiProvider {
    * down (unreachable) from unauthenticated (reachable, rejected).
    * Optional — the supervisor falls back to {@link available}.
    */
-  check?(): Promise<AiProbeResult>;
+  check?(options?: AiProbeOptions): Promise<AiProbeResult>;
   /**
    * Resolves the whole server connection (base URL, built auth header
    * incl. the current password, API generation) in one call. Optional

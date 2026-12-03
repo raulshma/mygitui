@@ -18,10 +18,21 @@
    * evicts a repo's entry via {@link evictFileIndex} so a closed repo's
    * paths (up to the 50k-entry backend cap) never outlive its tab.
    */
+  const MAX_CACHED_REPOS = 3;
   const cache = new Map<
     string,
     { index: PathIndex; fetchedAt: number }
   >();
+
+  function setCachedIndex(repoId: string, index: PathIndex): void {
+    cache.delete(repoId);
+    cache.set(repoId, { index, fetchedAt: Date.now() });
+    while (cache.size > MAX_CACHED_REPOS) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
 
   /** Drops `repoId`'s cached file index (tab close — see closeTab). */
   export function evictFileIndex(repoId: string): void {
@@ -123,7 +134,7 @@
       try {
         const result: { entries: FileIndexEntry[] } = await fileIndex(repoId);
         const fresh = buildIndex(result.entries);
-        cache.set(repoId, { index: fresh, fetchedAt: Date.now() });
+        setCachedIndex(repoId, fresh);
         // Only apply when still on the same repo dialog instance.
         index = fresh;
       } catch (err) {

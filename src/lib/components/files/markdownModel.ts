@@ -124,7 +124,7 @@ const grammarCache = new Map<
 >();
 
 /** Bounded LRU cache of highlighted fence HTML (`${lang}\0${code}` → HTML). */
-export const FENCE_CACHE_MAX = 256;
+export const FENCE_CACHE_MAX = 64;
 const fenceHighlightCache = new Map<string, string | null>();
 
 function getCachedFenceByKey(cacheKey: string): string | null | undefined {

@@ -105,8 +105,8 @@
   const iconAdd = $derived(appIcon("add")!);
   const iconMore = $derived(appIcon("more-vert")!);
 
-  let list = $state<BranchInfo[]>([]);
-  let remoteList = $state<RemoteBranchInfo[]>([]);
+  let list = $state.raw<BranchInfo[]>([]);
+  let remoteList = $state.raw<RemoteBranchInfo[]>([]);
   /** Whether the repo has any remote configured (remote-section empty hint). */
   let hasRemotes = $state(true);
   let loading = $state(false);

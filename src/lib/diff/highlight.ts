@@ -22,6 +22,7 @@
  */
 
 import type { HighlighterCore, LanguageRegistration } from "shiki/core";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 
 let version = 0;
 
@@ -122,9 +123,9 @@ const LANG_BY_EXT: Record<string, SupportedLang> = {
 /** Lines longer than this are not highlighted (grammar cost guard). */
 const MAX_LINE_CHARS = 800;
 /** Distinct cache entries cap (LRU-ish by insertion; oldest dropped). */
-const CACHE_CAP = 20_000;
+const CACHE_CAP = 5_000;
 /** Bounded memo cap for path → language lookups (rows share paths heavily). */
-const LANG_CACHE_CAP = 4_096;
+const LANG_CACHE_CAP = 2_048;
 /** Parse this many lines between yields to keep the main thread responsive. */
 const YIELD_EVERY = 200;
 /** Coalesce token-landed notifications (avoids a full owner re-scan per file). */
@@ -174,9 +175,9 @@ async function getHighlighter(lang: SupportedLang): Promise<HighlighterCore | nu
   if (failedLangs.has(lang)) return null;
   highlighterPromise ??= (async () => {
     try {
-      const [{ createHighlighterCore }, { createOnigurumaEngine }] = await Promise.all([
+      const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
         import("shiki/core"),
-        import("shiki/engine/oniguruma"),
+        import("shiki/engine/javascript"),
       ]);
       return await createHighlighterCore({
         themes: [
@@ -184,7 +185,10 @@ async function getHighlighter(lang: SupportedLang): Promise<HighlighterCore | nu
           import("shiki/themes/github-dark.mjs"),
         ],
         langs: [],
-        engine: createOnigurumaEngine(import("shiki/wasm")),
+        // JS RegExp engine avoids loading the ~608 KB Oniguruma WASM binary
+        // and its non-shrinkable WASM linear memory (~15–30 MB), while letting
+        // V8 GC reclaim compiled regexes if the highlighter is disposed.
+        engine: createJavaScriptRegexEngine({ forgiving: true }),
       });
     } catch {
       return null; // permanent plain-text degrade
@@ -311,3 +315,15 @@ export function onTokensLanded(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
+
+/** Trims token/path caches when a repository tab closes so old diffs do not linger. */
+export function trimHighlightCaches(): void {
+  if (cache.size > 1_000) {
+    evictOldest(cache, cache.size - 1_000);
+  }
+  if (langCache.size > 512) {
+    evictOldest(langCache, langCache.size - 512);
+  }
+}
+
+registerRepoEvictor(() => trimHighlightCaches());

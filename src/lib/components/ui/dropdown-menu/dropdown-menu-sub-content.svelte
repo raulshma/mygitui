@@ -22,10 +22,10 @@
 		data-slot="dropdown-menu-sub-content"
 		{align}
 		{alignOffset}
-		class={cn(
-			"cn-dropdown-menu-sub-content cn-menu-target cn-menu-translucent z-50 origin-(--bits-dropdown-menu-content-transform-origin) overflow-hidden",
-			className
-		)}
+			class={cn(
+				"cn-dropdown-menu-sub-content cn-menu-target z-50 origin-(--bits-dropdown-menu-content-transform-origin) overflow-hidden",
+				className
+			)}
 		{...restProps}
 	/>
 </DropdownMenuPortal>

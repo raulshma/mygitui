@@ -697,6 +697,63 @@ describe("AiStore SSE liveness loop", () => {
     await vi.waitFor(() => expect(streamAuth.length).toBe(2));
     expect(streamAuth[1]).toBe(`Basic ${btoa("opencode:generated-two")}`);
   });
+
+  it("startup does not spawn a stopped managed server, and stopManagedServe prevents respawn on other backend updates", async () => {
+    let registry = {
+      running: false,
+      url: null as string | null,
+      error: null as string | null,
+      password: null as string | null,
+    };
+    const serve = {
+      status: vi.fn(async () => registry),
+      start: vi.fn(async () => {
+        registry = {
+          running: true,
+          url: "http://127.0.0.1:53013",
+          error: null,
+          password: "pw",
+        };
+        return registry;
+      }),
+    };
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/info")) return jsonResponse(200, { version: "2.0.18", pid: 9 });
+      return new Response(new ReadableStream(), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const opencode = new OpenCodeProvider({
+      resolve: () => "managed",
+      managed: () => serve as never,
+      fetchImpl,
+    });
+    const openrouter = mockProvider("openrouter", { status: "down", error: "no key" });
+    const store = new AiStore({
+      storage: memStorage(),
+      providers: { opencode, openrouter },
+      isTauri: () => true,
+      supervisor: { scheduler: deadScheduler(), jitter: () => 0 },
+    });
+
+    await vi.waitFor(() => expect(serve.status).toHaveBeenCalled());
+    expect(serve.start).not.toHaveBeenCalled();
+    expect(store.supervisor.status("opencode").status).toBe("unknown");
+
+    // Explicit check spawns once.
+    await store.supervisor.check("opencode");
+    expect(serve.start).toHaveBeenCalledTimes(1);
+    expect(store.supervisor.status("opencode").status).toBe("ok");
+
+    // Idle stop tears down and resets status; subsequent openrouter emissions must not respawn.
+    registry = { running: false, url: null, error: null, password: null };
+    await store.stopManagedServe();
+    expect(store.supervisor.status("opencode").status).toBe("unknown");
+
+    await store.supervisor.check("openrouter");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(serve.start).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ---------------------------------------------------------------------------

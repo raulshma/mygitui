@@ -215,14 +215,45 @@
         // Opened elsewhere in the same frame — the re-parent path wins.
       }
     }
-    const detachRenderer = untrack(() => session.attachRenderer?.() ?? null);
+    let detachRenderer: (() => void) | null = null;
+    const ensureRenderer = (): void => {
+      if (detachRenderer) return;
+      detachRenderer = untrack(() => session.attachRenderer?.() ?? null);
+    };
+    const releaseRenderer = (): void => {
+      const detach = detachRenderer;
+      if (!detach) return;
+      detachRenderer = null;
+      detach();
+    };
+
+    ensureRenderer();
     untrack(() => refit());
 
     let refitTimer: ReturnType<typeof setTimeout> | null = null;
     let refitRaf: number | null = null;
 
+    const cancelRefit = (): void => {
+      if (refitTimer !== null) {
+        clearTimeout(refitTimer);
+        refitTimer = null;
+      }
+      if (refitRaf !== null) {
+        cancelAnimationFrame(refitRaf);
+        refitRaf = null;
+      }
+    };
+
     const scheduleRefit = (): void => {
-      if (host.clientWidth === 0 || host.clientHeight === 0) return;
+      if (host.clientWidth === 0 || host.clientHeight === 0) {
+        // Panel hidden by TabGroup (`hidden`) or collapsed sidebar: release
+        // the WebGL2 context + glyph atlas so GPU process VRAM is reclaimed
+        // while the PTY session stays alive in the background.
+        cancelRefit();
+        releaseRenderer();
+        return;
+      }
+      ensureRenderer();
       if (refitTimer !== null || refitRaf !== null) return;
       refitTimer = setTimeout(() => {
         refitTimer = null;
@@ -242,16 +273,9 @@
     const observer = new ResizeObserver(scheduleRefit);
     observer.observe(host);
     return () => {
-      if (refitTimer !== null) {
-        clearTimeout(refitTimer);
-        refitTimer = null;
-      }
-      if (refitRaf !== null) {
-        cancelAnimationFrame(refitRaf);
-        refitRaf = null;
-      }
+      cancelRefit();
       observer.disconnect();
-      detachRenderer?.();
+      releaseRenderer();
     };
   });
 

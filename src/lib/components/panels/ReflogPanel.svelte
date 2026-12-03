@@ -49,10 +49,10 @@
 
   const iconRefresh = $derived(appIcon("refresh")!);
 
-  let branchList = $state<BranchInfo[]>([]);
+  let branchList = $state.raw<BranchInfo[]>([]);
   /** Selected ref: "HEAD" (default) or a local branch name. */
   let selectedRef = $state<string>("HEAD");
-  let entries = $state<ReflogEntry[]>([]);
+  let entries = $state.raw<ReflogEntry[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
 
