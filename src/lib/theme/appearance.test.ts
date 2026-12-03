@@ -232,7 +232,7 @@ describe("lazy composer & CSS cache (cold module boot)", () => {
     window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(customConfig));
     window.localStorage.setItem(
       APPEARANCE_CSS_CACHE_KEY,
-      JSON.stringify({ v: 1, code, css: cachedCss }),
+      JSON.stringify({ v: 2, code, css: cachedCss }),
     );
 
     const fresh = await import("./appearance.svelte");

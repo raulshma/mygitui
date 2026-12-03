@@ -78,10 +78,10 @@
     "run-success": "bg-[var(--app-added-bg)] text-[var(--app-added)]",
     "run-failure": "bg-[var(--app-deleted-bg)] text-[var(--app-deleted)]",
     "run-running": "bg-primary/10 text-primary-ink",
-    "run-queued": "bg-accent text-muted-foreground",
-    "run-cancelled": "bg-accent text-muted-foreground",
-    "run-skipped": "bg-accent text-muted-foreground",
-    "run-unknown": "bg-accent text-muted-foreground",
+    "run-queued": "bg-muted text-muted-foreground",
+    "run-cancelled": "bg-muted text-muted-foreground",
+    "run-skipped": "bg-muted text-muted-foreground",
+    "run-unknown": "bg-muted text-muted-foreground",
   };
   const runTone: Record<string, string> = {
     "run-success": "text-[var(--app-added)]",

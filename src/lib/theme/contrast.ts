@@ -73,17 +73,14 @@ function oklchToLinearSrgb({ l, c, h }: Oklch): [number, number, number] {
 	];
 }
 
-function linearToSrgb(channel: number): number {
-	const v = Math.min(Math.max(channel, 0), 1);
-	return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
+function clamp01(channel: number): number {
+	return Math.min(Math.max(channel, 0), 1);
 }
 
-/** WCAG 2.x relative luminance of an oklch color (gamma-encoded channels). */
+/** WCAG 2.x relative luminance of an oklch color (linear-light sRGB channels). */
 export function relativeLuminance(color: Oklch): number {
 	const [r, g, b] = oklchToLinearSrgb(color);
-	return (
-		0.2126 * linearToSrgb(r) + 0.7152 * linearToSrgb(g) + 0.0722 * linearToSrgb(b)
-	);
+	return 0.2126 * clamp01(r) + 0.7152 * clamp01(g) + 0.0722 * clamp01(b);
 }
 
 /** WCAG 2.x contrast ratio; `null` when either side is not oklch. */
@@ -91,8 +88,8 @@ export function contrastRatio(a: string, b: string): number | null {
 	const ca = parseOklch(a);
 	const cb = parseOklch(b);
 	if (!ca || !cb) return null;
-	const la = relativeLuminance(ca);
-	const lb = relativeLuminance(cb);
+	const la = luminanceOf(ca);
+	const lb = luminanceOf(cb);
 	const [hi, lo] = la >= lb ? [la, lb] : [lb, la];
 	return (hi + 0.05) / (lo + 0.05);
 }
@@ -104,19 +101,27 @@ function luminanceOf(color: Oklch): number {
 		: relativeLuminance(color);
 }
 
+function contrastLuminance(lumA: number, lumB: number): number {
+	const hi = Math.max(lumA, lumB);
+	const lo = Math.min(lumA, lumB);
+	return (hi + 0.05) / (lo + 0.05);
+}
+
 /**
- * The best achievable contrast for a hue/chroma pair against `bg`: scan the
- * lightness axis finely and take the max (chroma can make luminance
- * non-monotonic in-gamut, so a plain endpoint check is not enough).
+ * The best achievable contrast for a hue/chroma pair against `bgs`: scan the
+ * lightness axis finely and take the max minimum-contrast across all surfaces.
  */
-function bestContrast(c: number, h: number, bg: Oklch): { l: number; ratio: number } {
-	const bgLum = luminanceOf(bg);
+function bestContrast(c: number, h: number, bgLums: number[]): { l: number; ratio: number } {
 	let best = { l: 0, ratio: 0 };
 	for (let i = 0; i <= 100; i++) {
 		const l = i / 100;
 		const lum = relativeLuminance({ l, c, h, alpha: null });
-		const ratio = (Math.max(lum, bgLum) + 0.05) / (Math.min(lum, bgLum) + 0.05);
-		if (ratio > best.ratio) best = { l, ratio };
+		let minRatio = Infinity;
+		for (const bgLum of bgLums) {
+			const ratio = contrastLuminance(lum, bgLum);
+			if (ratio < minRatio) minRatio = ratio;
+		}
+		if (minRatio > best.ratio) best = { l, ratio: minRatio };
 	}
 	return best;
 }
@@ -132,35 +137,51 @@ function bestContrast(c: number, h: number, bg: Oklch): { l: number; ratio: numb
  * any theme color). Unparsable inputs pass through.
  */
 export function inkFor(color: string, bg: string, target = 4.5): string {
+	return inkForSurfaces(color, [bg], target);
+}
+
+/**
+ * Like {@link inkFor}, but ensures `color` reaches `target` contrast against
+ * every valid oklch surface in `surfaces` simultaneously (e.g. `muted-foreground`
+ * on `background`, `card`, `popover`, and `muted`).
+ */
+export function inkForSurfaces(color: string, surfaces: readonly string[], target = 4.5): string {
 	const parsed = parseOklch(color);
-	const bgParsed = parseOklch(bg);
-	if (!parsed || !bgParsed) return color;
-	const ratio = contrastRatio(color, bg);
-	if (ratio !== null && ratio >= target) return color;
-	const repaired = repair(parsed, bgParsed, target);
+	if (!parsed) return color;
+	const bgLums: number[] = [];
+	for (const surface of surfaces) {
+		const bgParsed = parseOklch(surface);
+		if (bgParsed) bgLums.push(luminanceOf(bgParsed));
+	}
+	if (bgLums.length === 0) return color;
+	const fgLum = luminanceOf(parsed);
+	if (bgLums.every((bgLum) => contrastLuminance(fgLum, bgLum) >= target)) {
+		return color;
+	}
+	const repaired = repair(parsed, bgLums, target);
 	return repaired === null ? color : oklchToCss(repaired);
 }
 
-function repair(color: Oklch, bg: Oklch, target: number): Oklch | null {
-	const bgLum = luminanceOf(bg);
-	// Direction: away from the background on the lightness axis (darker text
-	// on a lighter surface, lighter text on a darker one) — that is the only
-	// direction contrast grows in.
-	const towardLight = luminanceOf(color) >= bgLum;
+function searchDirection(
+	color: Oklch,
+	bgLums: number[],
+	target: number,
+	towardLight: boolean,
+	startL: number,
+): Oklch | null {
 	const passes = (cand: Oklch): boolean => {
 		const lum = relativeLuminance(cand);
-		const ratio = (Math.max(lum, bgLum) + 0.05) / (Math.min(lum, bgLum) + 0.05);
-		return ratio >= target;
+		return bgLums.every((bgLum) => contrastLuminance(lum, bgLum) >= target);
 	};
-	let lo = towardLight ? color.l : 0;
-	let hi = towardLight ? 1 : color.l;
+	let lo = towardLight ? startL : 0;
+	let hi = towardLight ? 1 : startL;
 	let best: Oklch | null = null;
 	for (let i = 0; i < 24; i++) {
 		const mid = (lo + hi) / 2;
 		const cand: Oklch = { ...color, l: mid };
 		if (passes(cand)) {
 			best = cand;
-			// Keep moving toward the ORIGINAL lightness (smaller change wins).
+			// Keep moving toward startL (smaller change wins).
 			if (towardLight) hi = mid;
 			else lo = mid;
 		} else if (towardLight) {
@@ -170,14 +191,145 @@ function repair(color: Oklch, bg: Oklch, target: number): Oklch | null {
 		}
 		if (hi - lo < 0.002) break;
 	}
-	if (best) return best;
+	return best;
+}
+
+function repair(color: Oklch, bgLums: number[], target: number): Oklch | null {
+	const avgBgLum = bgLums.reduce((sum, l) => sum + l, 0) / bgLums.length;
+	const primaryTowardLight = luminanceOf(color) >= avgBgLum;
+
+	// First try moving away from the background in the original polarity.
+	const sameSide = searchDirection(color, bgLums, target, primaryTowardLight, color.l);
+	if (sameSide) return sameSide;
+
+	// If the original polarity cannot reach `target` (e.g. white text on a bright
+	// midtone fill), search the opposite polarity from the boundary inward.
+	const oppositeSide = searchDirection(
+		color,
+		bgLums,
+		target,
+		!primaryTowardLight,
+		primaryTowardLight ? 0.5 : 0.5,
+	);
+	if (oppositeSide) return oppositeSide;
+
 	// Chroma fallback: gray-ward at the best-scan lightness until it passes.
-	const { l } = bestContrast(color.c, color.h, bg);
+	const { l } = bestContrast(color.c, color.h, bgLums);
+	const passes = (cand: Oklch): boolean => {
+		const lum = relativeLuminance(cand);
+		return bgLums.every((bgLum) => contrastLuminance(lum, bgLum) >= target);
+	};
 	for (let k = 0; k <= 20; k++) {
 		const cand: Oklch = { l, c: color.c * (1 - k / 20), h: color.h, alpha: color.alpha };
 		if (passes(cand)) return cand;
 	}
 	return null;
+}
+
+const CONTRAST_PAIRS: ReadonlyArray<readonly [fill: string, fg: string]> = [
+	["background", "foreground"],
+	["card", "card-foreground"],
+	["popover", "popover-foreground"],
+	["primary", "primary-foreground"],
+	["secondary", "secondary-foreground"],
+	["accent", "accent-foreground"],
+	["destructive", "destructive-foreground"],
+	["sidebar", "sidebar-foreground"],
+	["sidebar-primary", "sidebar-primary-foreground"],
+	["sidebar-accent", "sidebar-accent-foreground"],
+];
+
+const LIGHT_SYNTAX_TOKENS: Readonly<Record<string, string>> = {
+	"syntax-string": "oklch(0.45 0.14 148)",
+	"syntax-number": "oklch(0.45 0.17 255)",
+	"syntax-function": "oklch(0.46 0.19 295)",
+	"syntax-type": "oklch(0.47 0.15 48)",
+	"syntax-constant": "oklch(0.45 0.16 215)",
+};
+
+const DARK_SYNTAX_TOKENS: Readonly<Record<string, string>> = {
+	"syntax-string": "oklch(0.79 0.14 148)",
+	"syntax-number": "oklch(0.79 0.12 240)",
+	"syntax-function": "oklch(0.79 0.13 295)",
+	"syntax-type": "oklch(0.80 0.13 60)",
+	"syntax-constant": "oklch(0.80 0.11 200)",
+};
+
+/**
+ * Returns surfaces from `candidates` that exist on `scheme` and share the same
+ * dark/light polarity as `anchor` (preventing impossible simultaneous targets
+ * if a custom theme uses an inverted surface token).
+ */
+function samePolaritySurfaces(
+	scheme: Record<string, string>,
+	anchorKey: string,
+	candidates: readonly string[],
+): string[] {
+	const anchorRaw = scheme[anchorKey];
+	const anchor = anchorRaw ? parseOklch(anchorRaw) : null;
+	const anchorIsDark = anchor ? luminanceOf(anchor) < 0.35 : null;
+	const out: string[] = [];
+	for (const key of candidates) {
+		const raw = scheme[key];
+		if (!raw) continue;
+		const parsed = parseOklch(raw);
+		if (!parsed) continue;
+		if (anchorIsDark !== null && (luminanceOf(parsed) < 0.35) !== anchorIsDark) continue;
+		out.push(raw);
+	}
+	return out;
+}
+
+/**
+ * Shared contrast guardrails applied to both built-in presets and tweakcn
+ * custom themes:
+ * - repairs every fill/foreground token pair below 4.5:1
+ * - ensures `muted-foreground` reads ≥4.5:1 on same-polarity container surfaces
+ * - derives readable `--primary-ink` and press-in `--primary-hover`
+ * - derives contrast-checked `--syntax-*` tokens for the code editor & markdown
+ */
+export function applySchemeContrastGuardrails(scheme: Record<string, string>): void {
+	for (const [fill, fg] of CONTRAST_PAIRS) {
+		if (scheme[fill] && scheme[fg]) {
+			scheme[fg] = inkFor(scheme[fg], scheme[fill]);
+		}
+	}
+
+	const primaryAnchor = scheme.background ? "background" : "card";
+	const textSurfaces = samePolaritySurfaces(scheme, primaryAnchor, [
+		"background",
+		"card",
+		"popover",
+		"muted",
+	]);
+	if (scheme["muted-foreground"] && textSurfaces.length > 0) {
+		scheme["muted-foreground"] = inkForSurfaces(scheme["muted-foreground"], textSurfaces);
+	}
+
+	const inkSurfaces = samePolaritySurfaces(scheme, primaryAnchor, [
+		"background",
+		"card",
+		"popover",
+	]);
+	if (scheme.primary && inkSurfaces.length > 0) {
+		scheme["primary-ink"] = inkForSurfaces(scheme.primary, inkSurfaces);
+	}
+
+	if (scheme.primary && scheme["primary-foreground"]) {
+		scheme["primary-hover"] = hoverShift(scheme.primary, scheme["primary-foreground"]);
+	}
+
+	const codeAnchor = scheme.card ? "card" : "background";
+	const codeSurfaces = samePolaritySurfaces(scheme, codeAnchor, ["card", "background", "muted"]);
+	if (codeSurfaces.length > 0) {
+		const anchorParsed = parseOklch(codeSurfaces[0]);
+		const isDark = anchorParsed ? luminanceOf(anchorParsed) < 0.35 : false;
+		const defaults = isDark ? DARK_SYNTAX_TOKENS : LIGHT_SYNTAX_TOKENS;
+		for (const [key, fallback] of Object.entries(defaults)) {
+			const base = scheme[key] ?? fallback;
+			scheme[key] = inkForSurfaces(base, codeSurfaces);
+		}
+	}
 }
 
 /**

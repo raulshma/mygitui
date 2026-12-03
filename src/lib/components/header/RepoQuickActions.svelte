@@ -318,7 +318,7 @@
   <Hint label={primaryTitle}>
     {#snippet child({ props })}
       <Button
-        class="sync-main gap-ui-3 border-0 px-2 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
+        class="sync-main gap-ui-3 border-0 px-2 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
         variant="ghost"
         {...props}
         aria-label={primaryAriaLabel}
@@ -354,7 +354,7 @@
     <Hint label={pinTitle(verb)}>
       {#snippet child({ props })}
         <Button
-          class="sync-pin-btn flex-none gap-ui-3 border-0 border-l border-border px-ui-3 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
+          class="sync-pin-btn flex-none gap-ui-3 border-0 border-l border-border px-ui-3 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
           variant="ghost"
           data-sync-pin={verb}
           {...props}
@@ -384,7 +384,7 @@
   <Hint label="Fetch / Pull / Push">
     {#snippet child({ props })}
       <Button
-        class="sync-menu-btn flex-none gap-ui-3 border-0 border-l border-border px-ui-2 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
+        class="sync-menu-btn flex-none gap-ui-3 border-0 border-l border-border px-ui-2 text-ui-meta transition-colors duration-[120ms] hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:-outline-offset-2 focus-visible:ring-0"
         variant="ghost"
         {...props}
         aria-label="More sync actions"

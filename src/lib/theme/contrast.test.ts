@@ -63,6 +63,18 @@ describe("contrast math", () => {
 		expect(contrastRatio("oklch(0.205 0 0)", "oklch(0.985 0 0)")).toBeGreaterThan(7);
 	});
 
+	it("matches WCAG 2.x linear-light relative luminance (muted-foreground on muted = 4.64:1)", () => {
+		expect(contrastRatio("oklch(0.54 0 0)", "oklch(0.97 0 0)")).toBeCloseTo(4.64, 1);
+		expect(contrastRatio("oklch(0.54 0 0)", WHITE)).toBeCloseTo(5.06, 1);
+	});
+
+	it("flips white foreground on bright midtone fill to dark ink reaching 4.5:1", () => {
+		const terracotta = "oklch(0.67 0.13 39)";
+		const fg = inkFor(WHITE, terracotta);
+		expect(contrastRatio(fg, terracotta)).toBeGreaterThanOrEqual(4.5);
+		expect(parseOklch(fg)!.l).toBeLessThan(0.5);
+	});
+
 	it("monotonic lightness means monotonic luminance for neutrals", () => {
 		const low = relativeLuminance(parseOklch("oklch(0.2 0 0)")!);
 		const high = relativeLuminance(parseOklch("oklch(0.8 0 0)")!);

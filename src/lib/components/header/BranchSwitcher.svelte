@@ -612,12 +612,15 @@
             </li>
           {/if}
           {#if row.kind === "create"}
+            {@const isActive = i === activeIndex}
             <li
               id={`branch-opt-${i}`}
-              class="row create-row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 text-primary-ink hover:bg-accent [&.active]:bg-accent"
-              class:active={i === activeIndex}
+              class="row create-row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 {isActive
+                ? 'bg-accent text-accent-foreground'
+                : 'text-primary-ink hover:bg-accent hover:text-accent-foreground'}"
+              class:active={isActive}
               role="option"
-              aria-selected={i === activeIndex}
+              aria-selected={isActive}
               onclick={() => activate(row)}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
@@ -627,23 +630,30 @@
               }}
               onmouseenter={() => (activeIndex = i)}
             >
-              <span class="marker w-3.5 flex-none text-center text-primary-ink"></span>
+              <span class="marker w-3.5 flex-none text-center text-current"></span>
               <span class="create-icon inline-flex flex-none items-center">
                 <Icon icon={iconAdd} size={14} />
               </span>
               <span
-                class="bname min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-medium text-primary-ink"
+                class="bname min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-medium text-current"
                 >Create branch "{row.name}"</span
               >
             </li>
           {:else if row.kind === "local"}
+            {@const isActive = i === activeIndex}
+            {@const isHead = row.branch.is_head}
+            {@const onAccentOrSecondary = isActive || isHead}
             <li
               id={`branch-opt-${i}`}
-              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 hover:bg-accent [&.head]:bg-secondary [&.head]:text-secondary-foreground [&.active]:bg-accent"
-              class:head={row.branch.is_head}
-              class:active={i === activeIndex}
+              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 {isActive
+                ? 'bg-accent text-accent-foreground'
+                : isHead
+                  ? 'bg-secondary text-secondary-foreground'
+                  : 'text-popover-foreground hover:bg-accent hover:text-accent-foreground'}"
+              class:head={isHead}
+              class:active={isActive}
               role="option"
-              aria-selected={i === activeIndex}
+              aria-selected={isActive}
               onclick={() => activate(row)}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
@@ -654,45 +664,51 @@
               onmouseenter={() => (activeIndex = i)}
               oncontextmenu={(event) => localMenu(event, row.branch)}
             >
-              <Hint label={row.branch.is_head ? "Current branch" : ""}>
+              <Hint label={isHead ? "Current branch" : ""}>
                 {#snippet child({ props })}
                   <span
-                    class="marker w-3.5 flex-none text-center text-primary-ink"
+                    class="marker w-3.5 flex-none text-center {onAccentOrSecondary ? 'text-current' : 'text-primary-ink'}"
                     {...props}
                   >
-                    {row.branch.is_head ? "●" : ""}
+                    {isHead ? "●" : ""}
                   </span>
                 {/snippet}
               </Hint>
               <Hint label={row.branch.name}>
                 {#snippet child({ props })}
                   <span
-                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-popover-foreground"
+                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
                     {...props}
                   >
                     {row.branch.name}
                   </span>
                 {/snippet}
               </Hint>
-              <span class="sha flex-none font-mono text-ui-micro text-muted-foreground">
+              <span
+                class="sha flex-none font-mono text-ui-micro {onAccentOrSecondary
+                  ? 'text-current opacity-80'
+                  : 'text-muted-foreground'}"
+              >
                 {row.branch.sha.slice(0, 7)}
               </span>
               {#if row.branch.upstream}
                 <Hint label={row.branch.upstream}>
                   {#snippet child({ props })}
                     <span
-                      class="upstream min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro text-muted-foreground"
+                      class="upstream min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro {onAccentOrSecondary
+                        ? 'text-current opacity-80'
+                        : 'text-muted-foreground'}"
                       {...props}
                     >
                       {row.branch.upstream}
                       {#if row.branch.ahead > 0 || row.branch.behind > 0}
-                        <span class="ab pl-1.5 text-primary-ink"
+                        <span class="ab pl-1.5 {onAccentOrSecondary ? 'text-current opacity-100' : 'text-primary-ink'}"
                           >↑{row.branch.ahead} ↓{row.branch.behind}</span
                         >
                       {/if}
                       {#if row.branch.gone}
                         <span
-                          class="gone ml-1.5 rounded-full border border-destructive px-ui-35 text-ui-micro text-destructive"
+                          class="gone ml-1.5 rounded-full border border-destructive bg-popover px-ui-35 text-ui-micro text-destructive"
                           >gone</span
                         >
                       {/if}
@@ -704,7 +720,7 @@
                 <Hint label="Switch, push, rename, or delete this branch">
                   {#snippet child({ props })}
                     <Button
-                      class="relative size-6 after:absolute after:-inset-1 after:content-['']"
+                      class="relative size-6 text-current opacity-80 hover:bg-current/10 hover:text-current hover:opacity-100 after:absolute after:-inset-1 after:content-['']"
                       variant="ghost"
                       size="icon-xs"
                       type="button"
@@ -723,12 +739,15 @@
               </span>
             </li>
           {:else}
+            {@const isActive = i === activeIndex}
             <li
               id={`branch-opt-${i}`}
-              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 hover:bg-accent [&.active]:bg-accent"
-              class:active={i === activeIndex}
+              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 {isActive
+                ? 'bg-accent text-accent-foreground'
+                : 'text-popover-foreground hover:bg-accent hover:text-accent-foreground'}"
+              class:active={isActive}
               role="option"
-              aria-selected={i === activeIndex}
+              aria-selected={isActive}
               onclick={() => activate(row)}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
@@ -739,23 +758,29 @@
               onmouseenter={() => (activeIndex = i)}
               oncontextmenu={(event) => remoteMenu(event, row.rb)}
             >
-              <span class="marker w-3.5 flex-none text-center text-primary-ink" aria-hidden="true"></span>
+              <span class="marker w-3.5 flex-none text-center text-current" aria-hidden="true"></span>
               <Hint label={`${row.rb.remote}/${row.rb.name}`}>
                 {#snippet child({ props })}
                   <span
-                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-popover-foreground"
+                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
                     {...props}
                   >
                     {row.rb.remote}/{row.rb.name}
                   </span>
                 {/snippet}
               </Hint>
-              <span class="sha flex-none font-mono text-ui-micro text-muted-foreground">
+              <span
+                class="sha flex-none font-mono text-ui-micro {isActive
+                  ? 'text-current opacity-80'
+                  : 'text-muted-foreground'}"
+              >
                 {row.rb.sha.slice(0, 7)}
               </span>
               {#if row.rb.tracked_by}
                 <span
-                  class="tracked min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-ui-micro text-muted-foreground"
+                  class="tracked min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-ui-micro {isActive
+                    ? 'text-current opacity-80'
+                    : 'text-muted-foreground'}"
                 >
                   tracked by {row.rb.tracked_by}
                 </span>
@@ -764,7 +789,7 @@
                 <Hint label="Checkout or switch, copy, or delete this remote branch">
                   {#snippet child({ props })}
                     <Button
-                      class="relative size-6 after:absolute after:-inset-1 after:content-['']"
+                      class="relative size-6 text-current opacity-80 hover:bg-current/10 hover:text-current hover:opacity-100 after:absolute after:-inset-1 after:content-['']"
                       variant="ghost"
                       size="icon-xs"
                       type="button"

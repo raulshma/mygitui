@@ -28,7 +28,7 @@ import {
 	type AppearanceConfig,
 } from "./preset/codec.js";
 import { getFont, type FontHeadingName } from "./preset/values.js";
-import { hoverShift, inkFor } from "./contrast.js";
+import { applySchemeContrastGuardrails } from "./contrast.js";
 import { tweakcnThemes } from "./tweakcn/store.svelte.js";
 import type { CustomTheme } from "./tweakcn/types.js";
 import { appSettings } from "$lib/state/appSettings.svelte";
@@ -49,7 +49,7 @@ const STYLE_ELEMENT_ID = "mygitui-appearance";
 const FONT_ELEMENT_ID = "mygitui-appearance-fonts";
 
 const FALLBACK_SANS = "'Inter Variable', sans-serif";
-const CSS_CACHE_VERSION = 1;
+const CSS_CACHE_VERSION = 2;
 
 /**
  * Preset code of the defaults. The default config's tokens and fonts are
@@ -670,13 +670,11 @@ export function fontPreviewFamily(name: FontHeadingName): string {
 	return getFont(name)?.family ?? FALLBACK_SANS;
 }
 
-const CUSTOM_CONTRAST_FILLS = ["primary", "secondary", "accent", "sidebar-primary"] as const;
-
 /**
  * Composes `:root` / `.dark` vars for a tweakcn custom theme, honoring the
  * user's menuAccent ("bold" mirrors primary onto accent) and running the same
- * WCAG 4.5:1 contrast guardrails and `--primary-ink` / `--primary-hover`
- * derivation as the built-in composer.
+ * WCAG 4.5:1 contrast guardrails and `--primary-ink` / `--primary-hover` /
+ * `--syntax-*` derivation as the built-in composer.
  */
 export function buildCustomThemeVars(
 	theme: CustomTheme,
@@ -696,20 +694,8 @@ export function buildCustomThemeVars(
 		if (dark["primary-foreground"]) dark["accent-foreground"] = dark["primary-foreground"];
 	}
 
-	for (const scheme of [light, dark]) {
-		for (const fill of CUSTOM_CONTRAST_FILLS) {
-			const fgKey = `${fill}-foreground`;
-			if (scheme[fill] && scheme[fgKey]) {
-				scheme[fgKey] = inkFor(scheme[fgKey], scheme[fill]);
-			}
-		}
-		if (scheme.primary && scheme.background) {
-			scheme["primary-ink"] = inkFor(scheme.primary, scheme.background);
-		}
-		if (scheme.primary && scheme["primary-foreground"]) {
-			scheme["primary-hover"] = hoverShift(scheme.primary, scheme["primary-foreground"]);
-		}
-	}
+	applySchemeContrastGuardrails(light);
+	applySchemeContrastGuardrails(dark);
 
 	return { light, dark };
 }

@@ -40,17 +40,17 @@ const ANSI_COLORS = [
   "var(--destructive)",
   "var(--app-added)",
   "var(--app-modified)",
-  "var(--primary)",
+  "var(--primary-ink)",
   "var(--app-renamed)",
-  "var(--secondary)",
+  "var(--syntax-constant)",
   "var(--foreground)",
-  "var(--border)",
+  "var(--muted-foreground)",
   "var(--destructive)",
   "var(--app-added)",
   "var(--app-modified)",
-  "var(--primary)",
+  "var(--primary-ink)",
   "var(--app-renamed)",
-  "var(--secondary)",
+  "var(--syntax-constant)",
   "var(--foreground)",
 ];
 
@@ -86,7 +86,7 @@ export function actionLogSegments(input: string): ActionLogSegment[] {
     let background = style.background;
     if (style.inverse) {
       [color, background] = [
-        background ?? "var(--accent)",
+        background ?? "var(--background)",
         color ?? "var(--foreground)",
       ];
     }

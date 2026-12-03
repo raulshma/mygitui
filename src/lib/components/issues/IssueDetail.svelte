@@ -314,10 +314,9 @@
             </h1>
             <div class="mt-1 flex flex-wrap items-center gap-2 text-ui-meta text-muted-foreground">
               <span
-                class="rounded-full px-2 py-px"
-                class:bg-[var(--app-added-bg)]={issue.state === "open"}
-                class:text-[var(--app-added)]={issue.state === "open"}
-                class:bg-accent={issue.state === "closed"}
+                class="rounded-full px-2 py-px {issue.state === 'open'
+                  ? 'bg-[var(--app-added-bg)] text-[var(--app-added)]'
+                  : 'bg-muted text-muted-foreground'}"
               >{issue.state === "open" ? "Open" : "Closed"}</span>
               <span>opened {dateLabel(issue.created_at)} by {issue.author.login || "ghost"}</span>
               {#if issue.closed_at !== null}<span>closed {dateLabel(issue.closed_at)}</span>{/if}

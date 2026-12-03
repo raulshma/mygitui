@@ -114,16 +114,16 @@
         },
       ".cm-selectionMatch": {
         backgroundColor:
-          "color-mix(in srgb, var(--muted) 25%, transparent)",
+          "color-mix(in srgb, var(--primary) 14%, transparent)",
       },
       ".cm-searchMatch": {
         backgroundColor:
-          "color-mix(in srgb, var(--muted) 30%, transparent)",
-        outline: "1px solid var(--muted)",
+          "color-mix(in srgb, var(--primary) 22%, transparent)",
+        outline: "1px solid color-mix(in srgb, var(--primary) 55%, transparent)",
       },
       ".cm-searchMatch-selected": {
         backgroundColor:
-          "color-mix(in srgb, var(--primary) 35%, transparent)",
+          "color-mix(in srgb, var(--primary) 38%, transparent)",
       },
       ".cm-panels": {
         backgroundColor: "var(--muted)",
@@ -139,8 +139,8 @@
         padding: "0.05rem 0.3rem",
       },
       ".cm-tooltip": {
-        backgroundColor: "var(--accent)",
-        color: "var(--foreground)",
+        backgroundColor: "var(--popover)",
+        color: "var(--popover-foreground)",
         border: "1px solid var(--border)",
       },
     });
@@ -148,18 +148,18 @@
       c.HighlightStyle.define([
         { tag: tags.keyword, color: "var(--primary-ink)" },
         { tag: [tags.controlKeyword, tags.moduleKeyword], color: "var(--primary-ink)" },
-        { tag: tags.string, color: "var(--muted)" },
-        { tag: tags.number, color: "var(--muted)" },
+        { tag: tags.string, color: "var(--syntax-string)" },
+        { tag: tags.number, color: "var(--syntax-number)" },
         {
           tag: tags.comment,
           color: "var(--muted-foreground)",
           fontStyle: "italic",
         },
-        { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "var(--secondary)" },
-        { tag: [tags.typeName, tags.className], color: "var(--secondary)" },
+        { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "var(--syntax-function)" },
+        { tag: [tags.typeName, tags.className], color: "var(--syntax-type)" },
         { tag: [tags.variableName, tags.propertyName], color: "var(--foreground)" },
         { tag: tags.heading, color: "var(--primary-ink)", fontWeight: "bold" },
-        { tag: tags.link, color: "var(--muted)", textDecoration: "underline" },
+        { tag: tags.link, color: "var(--primary-ink)", textDecoration: "underline" },
         { tag: tags.invalid, color: "var(--destructive)" },
         // Markdown source + general coverage polish.
         { tag: tags.strong, fontWeight: "600" },
@@ -168,11 +168,11 @@
         { tag: tags.quote, color: "var(--muted-foreground)", fontStyle: "italic" },
         { tag: tags.contentSeparator, color: "var(--primary-ink)" },
         { tag: tags.monospace, fontFamily: "var(--app-font-mono, ui-monospace, Consolas, monospace)" },
-        { tag: [tags.escape, tags.regexp], color: "var(--muted)" },
-        { tag: [tags.atom, tags.bool, tags.null], color: "var(--muted)" },
+        { tag: [tags.escape, tags.regexp], color: "var(--syntax-constant)" },
+        { tag: [tags.atom, tags.bool, tags.null], color: "var(--syntax-constant)" },
         { tag: [tags.operator, tags.operatorKeyword], color: "var(--muted-foreground)" },
         { tag: [tags.punctuation, tags.bracket], color: "var(--muted-foreground)" },
-        { tag: [tags.namespace, tags.labelName], color: "var(--secondary)" },
+        { tag: [tags.namespace, tags.labelName], color: "var(--syntax-type)" },
         { tag: tags.meta, color: "var(--muted-foreground)", fontStyle: "italic" },
       ]),
     );

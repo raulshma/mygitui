@@ -669,7 +669,7 @@
           class="scope-chip inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border px-2 py-px text-ui-meta leading-[1.45] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {scope.id ===
           activeScopeId
             ? "border-primary/40 bg-primary/10 text-primary-ink"
-            : "border-border bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}"
+            : "border-border bg-muted/50 text-muted-foreground hover:bg-accent hover:text-accent-foreground"}"
           type="button"
           aria-pressed={scope.id === activeScopeId}
           title={scope.path

@@ -499,7 +499,7 @@ import {
             <Hint label="Add panel">
               {#snippet child({ props })}
                 <Button
-                  class="panel-add h-auto flex-none rounded-b-none rounded-t-sm border-b border-b-transparent px-2 py-1 text-ui-base leading-none hover:text-primary-ink focus-visible:bg-accent focus-visible:text-primary-ink"
+                  class="panel-add h-auto flex-none rounded-b-none rounded-t-sm border-b border-b-transparent px-2 py-1 text-ui-base leading-none hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
                   variant="ghost"
                   size="sm"
                   type="button"

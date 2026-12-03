@@ -49,6 +49,7 @@
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
   import PanelHeader from "$lib/components/layout/PanelHeader.svelte";
   import OverflowMenu from "$lib/components/layout/OverflowMenu.svelte";
+  import OverlayScrollbar from "$lib/components/layout/OverlayScrollbar.svelte";
   import {
     closeRepo,
     checkpoints,
@@ -2363,7 +2364,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           {#snippet child({ props })}
             <Button
               {...props}
-              class="size-5 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-accent hover:text-foreground [&_svg:not([class*='size-'])]:size-3"
+              class="size-5 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3"
               variant="ghost"
               size="icon-xs"
               type="button"
@@ -2701,8 +2702,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     {/snippet}
 
     {#if hasSubmodules}
+      <div class="relative flex-1 min-h-0 flex flex-col">
       <div
-        class="tree multi-repo-tree flex-1 min-h-0 overflow-y-auto [scrollbar-gutter:stable] pb-3 outline-none"
+        class="tree multi-repo-tree flex-1 min-h-0 overflow-y-auto no-scrollbar pb-3 outline-none"
         role="tree"
         aria-label="Repositories and submodules"
         tabindex="-1"
@@ -3013,7 +3015,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                   <Button
                     variant="outline"
                     size="xs"
-                    class="gap-ui-35 rounded-sm px-2.5 py-1 bg-muted text-primary-ink hover:bg-accent hover:text-primary-ink text-ui-meta dark:bg-muted dark:hover:bg-accent [&_svg:not([class*='size-'])]:size-3.5"
+                    class="gap-ui-35 rounded-sm px-2.5 py-1 bg-muted text-primary-ink hover:bg-accent hover:text-accent-foreground text-ui-meta dark:bg-muted dark:hover:bg-accent [&_svg:not([class*='size-'])]:size-3.5"
                     onclick={() => void updateSubmodule(info)}
                     disabled={moduleBusy !== null}
                   >
@@ -3131,13 +3133,16 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           </div>
         {/each}
       </div>
+      <OverlayScrollbar viewport={treeElement} />
+      </div>
     {:else if index !== null && index.total === 0 && extraModules.length === 0}
       <EmptyState icon={iconCheck} title="No changes" hint="Your working tree is clean." />
     {:else if sections.length === 0 && extraModules.length === 0}
       <EmptyState title="No matching changes" hint={`Nothing matches “${filterText}”.`} />
     {:else}
+      <div class="relative flex-1 min-h-0 flex flex-col">
       <div
-        class="tree flex-1 min-h-0 overflow-y-auto [scrollbar-gutter:stable] pb-3 outline-none"
+        class="tree flex-1 min-h-0 overflow-y-auto no-scrollbar pb-3 outline-none"
         role="tree"
         aria-label="Changed files"
         tabindex="-1"
@@ -3355,6 +3360,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             {/if}
           </div>
         {/each}
+      </div>
+      <OverlayScrollbar viewport={treeElement} />
       </div>
     {/if}
   {:else if statusError !== null}

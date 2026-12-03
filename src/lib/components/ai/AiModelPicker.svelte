@@ -134,7 +134,7 @@
       {#snippet child({ props })}
         <button
           {...props}
-          class="inline-flex size-5 cursor-pointer flex-none items-center justify-center rounded-sm border-0 bg-transparent p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+          class="inline-flex size-5 cursor-pointer flex-none items-center justify-center rounded-sm border-0 bg-transparent p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
           type="button"
           disabled={disabled}
           aria-label="Model for AI runs in this repository"

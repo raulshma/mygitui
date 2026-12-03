@@ -637,7 +637,7 @@
       </Hint>
       <Button
         variant="ghost"
-        class="sync-act min-h-7 gap-1.5 rounded-full border border-border bg-transparent px-2.5 text-xs text-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent"
+        class="sync-act min-h-7 gap-1.5 rounded-full border border-border bg-transparent px-2.5 text-xs text-foreground hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent"
         type="button"
         disabled={netBusy || !currentBranch}
         title={currentBranch
@@ -658,12 +658,12 @@
           : "Push is unavailable without a current branch"}
         onclick={onBarPush}
       >
-        {#if ahead > 0}<Badge variant="secondary" class="sync-count ahead rounded-full bg-primary-foreground px-1.5 h-auto py-0 text-ui-micro font-semibold leading-tight tabular-nums text-primary-ink">↑ {ahead}</Badge>{/if}
+        {#if ahead > 0}<Badge variant="secondary" class="sync-count ahead rounded-full bg-primary-foreground/20 px-1.5 h-auto py-0 text-ui-micro font-semibold leading-tight tabular-nums text-primary-foreground">↑ {ahead}</Badge>{/if}
         Push
       </Button>
       <Button
         variant="ghost"
-        class="sync-act min-h-7 gap-1.5 rounded-full border border-border bg-transparent px-2.5 text-xs text-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent"
+        class="sync-act min-h-7 gap-1.5 rounded-full border border-border bg-transparent px-2.5 text-xs text-foreground hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent"
         type="button"
         disabled={netBusy}
         title={`Fetch from ${primaryRemote.name} (prune)`}

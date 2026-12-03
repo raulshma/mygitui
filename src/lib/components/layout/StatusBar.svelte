@@ -1329,7 +1329,7 @@
     <div class="flex items-center gap-2">
       <span class="min-w-0 flex-1 text-ui-meta font-semibold">Auto-fetch cadence</span>
       <button
-        class="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+        class="inline-flex size-5 cursor-pointer items-center justify-center rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
         type="button"
         aria-label="Close auto-fetch cadence"
         onclick={() => {

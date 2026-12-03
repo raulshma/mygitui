@@ -1100,7 +1100,7 @@
                       <Hint label={expandedDeviceRows[device.profile.id] ? "Hide sync details" : "Show sync details"}>
                         {#snippet child({ props })}
                           <button
-                            class="row-action inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
+                            class="row-action inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
                             type="button"
                             {...props}
                             aria-label={`${expandedDeviceRows[device.profile.id] ? "Hide" : "Show"} sync details for ${device.profile.name}`}
@@ -1125,7 +1125,7 @@
                       <Hint label="Edit device">
                         {#snippet child({ props })}
                           <button
-                            class="row-action inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
+                            class="row-action inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
                             type="button"
                             {...props}
                             aria-label={`Edit device ${device.profile.name}`}

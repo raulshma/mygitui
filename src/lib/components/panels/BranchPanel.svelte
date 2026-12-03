@@ -720,7 +720,7 @@
           <ul class="list m-0 list-none p-0" role="list" aria-label="Local branches">
             {#each localPage.visible as branch (branch.name)}
               <li
-                class="row flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 pl-1 pr-2 {branch.is_head ? "bg-secondary/60" : "hover:bg-muted/60"}"
+                class="row flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 pl-1 pr-2 {branch.is_head ? "bg-secondary text-secondary-foreground" : "text-foreground hover:bg-muted/60"}"
                 class:head={branch.is_head}
                 oncontextmenu={(e) => branchMenu(e, branch)}
               >
@@ -774,26 +774,26 @@
                 {:else}
                   <Hint label="Current branch">
                     {#snippet child({ props })}
-                      <span class="marker w-3.5 shrink-0 text-center text-primary-ink" {...props} aria-label="Current branch">
+                      <span class="marker w-3.5 shrink-0 text-center {branch.is_head ? 'text-current' : 'text-primary-ink'}" {...props} aria-label="Current branch">
                         {branch.is_head ? "●" : ""}
                       </span>
                     {/snippet}
                   </Hint>
                   <Hint label={branch.name}>
                     {#snippet child({ props })}
-                      <span class="bname min-w-12 max-w-44 shrink truncate font-mono text-xs font-semibold text-foreground" {...props}>{branch.name}</span>
+                      <span class="bname min-w-12 max-w-44 shrink truncate font-mono text-xs font-semibold text-current" {...props}>{branch.name}</span>
                     {/snippet}
                   </Hint>
-                  <span class="sha shrink-0 font-mono text-ui-micro text-muted-foreground">{shortSha(branch.sha)}</span>
+                  <span class="sha shrink-0 font-mono text-ui-micro {branch.is_head ? 'text-current opacity-80' : 'text-muted-foreground'}">{shortSha(branch.sha)}</span>
                   {#if branch.upstream}
                     <Hint label={branch.upstream}>
                       {#snippet child({ props })}
-                        <span class="upstream min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground" {...props}>
+                        <span class="upstream min-w-0 flex-1 truncate font-mono text-ui-micro {branch.is_head ? 'text-current opacity-80' : 'text-muted-foreground'}" {...props}>
                           {branch.upstream}
                           {#if branch.ahead > 0 || branch.behind > 0}
-                            <span class="ab pl-1.5 text-primary-ink tabular-nums">↑{branch.ahead} ↓{branch.behind}</span>
+                            <span class="ab pl-1.5 tabular-nums {branch.is_head ? 'text-current opacity-100' : 'text-primary-ink'}">↑{branch.ahead} ↓{branch.behind}</span>
                           {/if}
-                          {#if branch.gone}<Badge variant="outline" class="gone ml-1.5 h-auto shrink-0 rounded-full border-destructive px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
+                          {#if branch.gone}<Badge variant="outline" class="gone ml-1.5 h-auto shrink-0 rounded-full border-destructive bg-card px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
                         </span>
                       {/snippet}
                     </Hint>
@@ -816,12 +816,14 @@
                         {/snippet}
                       </Hint>
                     {:else}
-                      <Badge variant="secondary" class="head-chip h-auto shrink-0 rounded-full bg-foreground px-1.5 py-0 text-ui-micro font-semibold tracking-[0.04em] text-background">HEAD</Badge>
+                      <Badge variant="secondary" class="head-chip h-auto shrink-0 rounded-full bg-secondary-foreground px-1.5 py-0 text-ui-micro font-semibold tracking-[0.04em] text-secondary">HEAD</Badge>
                     {/if}
                     <Hint label="Push, merge, rename, reset, or delete this branch">
                       {#snippet child({ props })}
                         <Button
-                          class="relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-4"
+                          class="relative after:absolute after:-inset-1 after:content-[''] [&_svg:not([class*='size-'])]:size-4 {branch.is_head
+                            ? 'text-current opacity-80 hover:bg-current/10 hover:text-current hover:opacity-100'
+                            : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground'}"
                           variant="ghost"
                           size="icon-xs"
                           type="button"

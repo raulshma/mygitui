@@ -126,12 +126,12 @@
   const chipTone: Record<string, string> = {
     "chip-pass": "bg-primary/15 text-primary-ink",
     "chip-fail": "bg-destructive/15 text-destructive",
-    "chip-pending": "bg-accent text-muted-foreground",
-    "chip-skipping": "bg-accent text-muted-foreground",
+    "chip-pending": "bg-muted text-muted-foreground",
+    "chip-skipping": "bg-muted text-muted-foreground",
     "chip-none": "bg-muted text-muted-foreground",
     "chip-pr-open": "bg-primary/15 text-primary-ink",
     "chip-pr-merged": "bg-primary/10 text-primary-ink",
-    "chip-pr-closed": "bg-accent text-muted-foreground",
+    "chip-pr-closed": "bg-muted text-muted-foreground",
     "check-pass": "text-primary-ink",
     "check-fail": "text-destructive font-bold",
     "check-pending": "text-muted-foreground",
@@ -139,10 +139,10 @@
     "run-success": "bg-[var(--app-added-bg)] text-[var(--app-added)]",
     "run-failure": "bg-[var(--app-deleted-bg)] text-[var(--app-deleted)]",
     "run-running": "bg-primary/10 text-primary-ink",
-    "run-queued": "bg-accent text-muted-foreground",
-    "run-cancelled": "bg-accent text-muted-foreground",
-    "run-skipped": "bg-accent text-muted-foreground",
-    "run-unknown": "bg-accent text-muted-foreground",
+    "run-queued": "bg-muted text-muted-foreground",
+    "run-cancelled": "bg-muted text-muted-foreground",
+    "run-skipped": "bg-muted text-muted-foreground",
+    "run-unknown": "bg-muted text-muted-foreground",
   };
 
   type ForgeTab = "prs" | "notifications" | "actions";
@@ -971,7 +971,7 @@
         </Hint>
       {/if}
       {#if review}
-        <span class="review flex-none rounded-full bg-accent px-2 py-[0.02rem] text-foreground">{review}</span>
+        <span class="review flex-none rounded-full bg-muted px-2 py-[0.02rem] text-foreground">{review}</span>
       {/if}
       {#if pr.mergeable === "CONFLICTING"}
         <span class="warn flex-none rounded-full bg-destructive/15 px-2 py-[0.02rem] font-semibold text-destructive">Merge conflicts</span>
@@ -1315,7 +1315,7 @@
                     {/snippet}
                   </Hint>
                   {#if thread.outdated}
-                    <span class="outdated flex-none rounded-full bg-accent px-2 py-px">Outdated</span>
+                    <span class="outdated flex-none rounded-full bg-muted px-2 py-px text-muted-foreground">Outdated</span>
                   {/if}
                   <span class="author flex-none font-semibold text-foreground">{thread.author || "ghost"}</span>
                   {#if prAgeLabel(thread.created_at)}
@@ -1564,7 +1564,7 @@
           Install guide
         </Button>
       {:else if banner.kind === "unauthed"}
-        <code class="cmd rounded-sm bg-accent px-2 py-px font-mono text-xs text-foreground">{GH_AUTH_COMMAND}</code>
+        <code class="cmd rounded-sm bg-muted px-2 py-px font-mono text-xs text-foreground">{GH_AUTH_COMMAND}</code>
         <Button class={tb} variant="outline" type="button" onclick={() => void copyAuthCommand()}>Copy</Button>
       {/if}
     </div>
@@ -1770,7 +1770,7 @@
                         <span class="notif-meta flex min-w-0 flex-[1_1_100%] flex-wrap items-center gap-ui-375 text-ui-micro text-muted-foreground">
                           <span class="repo flex-none">{item.repository}</span>
                           {#if item.reason}
-                            <span class="reason flex-none rounded-full bg-accent px-2 py-px text-foreground">{notificationReasonLabel(item.reason)}</span>
+                            <span class="reason flex-none rounded-full bg-muted px-2 py-px text-foreground">{notificationReasonLabel(item.reason)}</span>
                           {/if}
                           {#if prAgeLabel(item.updated_at)}
                             <span class="age text-ui-micro text-muted-foreground">{prAgeLabel(item.updated_at)} ago</span>

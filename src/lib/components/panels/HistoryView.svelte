@@ -2083,8 +2083,8 @@
             class="row group absolute inset-x-0 flex cursor-pointer items-center border-b border-border/45 py-0 text-ui-base {sidebar ? "gap-1 pr-2 pl-2" : "gap-1.5 pr-2.5 pl-3"} {v.idx === selectedIdx
               ? "bg-secondary text-secondary-foreground"
               : multiSet.has(v.commit.sha)
-                ? "bg-secondary/45 hover:bg-secondary/60"
-                : "hover:bg-accent"}"
+                ? "bg-primary/15 text-foreground hover:bg-primary/20"
+                : "text-foreground hover:bg-accent hover:text-accent-foreground"}"
             class:selected={v.idx === selectedIdx}
             class:multisel={v.idx !== selectedIdx && multiSet.has(v.commit.sha)}
             role="option"
@@ -2161,7 +2161,7 @@
             {#if v.commit.refs.length > 2}
               <button
                 type="button"
-                class="ref ref-more inline-flex flex-none cursor-pointer items-center whitespace-nowrap rounded-sm border border-transparent bg-muted px-1 text-ui-micro leading-[1.4] tabular-nums text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                class="ref ref-more inline-flex flex-none cursor-pointer items-center whitespace-nowrap rounded-sm border border-transparent bg-muted px-1 text-ui-micro leading-[1.4] tabular-nums text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                 aria-label={`${v.commit.refs.length - 2} more refs: ${v.commit.refs.slice(2).map(shortRefName).join(", ")}`}
                 aria-haspopup="dialog"
                 aria-expanded={refsPopover?.sha === v.commit.sha}
@@ -2202,7 +2202,7 @@
                     <button
                       {...props}
                       type="button"
-                      class="checkout-action inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+                      class="checkout-action inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-current opacity-75 hover:bg-current/10 hover:opacity-100"
                       aria-label={branch ? `Switch to ${branch}` : "Checkout commit (detached HEAD)"}
                       onclick={(e) => {
                         e.stopPropagation();
@@ -2219,7 +2219,7 @@
                   <button
                     {...props}
                     type="button"
-                    class="branch-action inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+                    class="branch-action inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-current opacity-75 hover:bg-current/10 hover:opacity-100"
                     aria-label="Create branch here"
                     onclick={(e) => {
                       e.stopPropagation();
@@ -2239,7 +2239,9 @@
                      Hidden while the hover/focus actions overlay covers it. -->
                 <span
                   {...props}
-                  class="date flex-none cursor-help text-ui-micro text-muted-foreground tabular-nums {rowActive ? 'invisible' : 'group-hover:invisible'}"
+                  class="date flex-none cursor-help text-ui-micro tabular-nums {v.idx === selectedIdx
+                    ? 'text-secondary-foreground/75'
+                    : 'text-muted-foreground group-hover:text-accent-foreground/75'} {rowActive ? 'invisible' : 'group-hover:invisible'}"
                   >{formatRelativeTime(v.commit.author.time)}</span
                 >
               {/snippet}
@@ -2375,7 +2377,7 @@
     {#if selectedInfo}
       <Button
         variant="ghost"
-        class="detail-open flex-none h-auto w-full justify-start truncate rounded-none border-t border-border bg-popover px-3 py-1 text-left text-ui-meta font-normal text-primary-ink hover:bg-accent hover:text-primary-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring dark:hover:bg-accent"
+        class="detail-open flex-none h-auto w-full justify-start truncate rounded-none border-t border-border bg-popover px-3 py-1 text-left text-ui-meta font-normal text-primary-ink hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring dark:hover:bg-accent"
         onclick={() => (detailOpen = true)}
         aria-expanded="false"
       >
@@ -2651,7 +2653,7 @@
                 <button
                   {...props}
                   type="button"
-                  class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                  class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                   aria-label={`Copy ${shortRefName(ref)}`}
                   onclick={() => void copyRef(ref)}
                 >
@@ -2670,7 +2672,7 @@
                   <button
                     {...props}
                     type="button"
-                    class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                    class="inline-flex size-5 flex-none cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                     aria-label={isLocal ? `Switch to ${refName}` : "Checkout commit (detached HEAD)"}
                     onclick={() => {
                       refsPopover = null;

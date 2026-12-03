@@ -15,7 +15,7 @@
  * Pure functions — the applier turns the result into CSS.
  */
 import type { AppearanceConfig } from "./codec.js";
-import { inkFor, hoverShift } from "../contrast.js";
+import { applySchemeContrastGuardrails } from "../contrast.js";
 import { getBaseColor, getTheme } from "./themes.js";
 import {
 	getFont,
@@ -93,29 +93,14 @@ function applyRadius(light: SchemeVars, radius: AppearanceConfig["radius"]): voi
 
 /**
  * Contrast guardrails (see `lib/theme/contrast.ts`): every fill/foreground
- * pair the UI actually paints text into must reach 4.5:1, and the primary
- * token gets readable ink and hover variants. Runs last so a "bold" menu
- * accent (accent := primary) is guarded with primary's values. Pairs that
- * already pass keep their exact hand-tuned strings.
+ * pair the UI paints text into must reach 4.5:1, and primary/syntax tokens
+ * get readable derived variants. Runs last so a "bold" menu accent
+ * (accent := primary) is guarded with primary's values. Pairs that already
+ * pass keep their exact hand-tuned strings.
  */
-const CONTRAST_FILLS = ["primary", "secondary", "accent", "sidebar-primary"] as const;
-
 function applyContrastGuardrails(light: SchemeVars, dark: SchemeVars): void {
-	for (const scheme of [light, dark]) {
-		for (const fill of CONTRAST_FILLS) {
-			const fgKey = `${fill}-foreground`;
-			if (scheme[fill] && scheme[fgKey]) {
-				// Repair the FOREGROUND against its fill.
-				scheme[fgKey] = inkFor(scheme[fgKey], scheme[fill]);
-			}
-		}
-		if (scheme.primary && scheme.background) {
-			scheme["primary-ink"] = inkFor(scheme.primary, scheme.background);
-		}
-		if (scheme.primary && scheme["primary-foreground"]) {
-			scheme["primary-hover"] = hoverShift(scheme.primary, scheme["primary-foreground"]);
-		}
-	}
+	applySchemeContrastGuardrails(light);
+	applySchemeContrastGuardrails(dark);
 }
 
 const RADIUS_VALUES: Record<AppearanceConfig["radius"], string> = {
