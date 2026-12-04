@@ -107,6 +107,13 @@ describe("toLogFilter", () => {
     ]);
     expect(parsePathsFilter("a\n\nb , \nc")).toEqual(["a", "b", "c"]);
   });
+
+  it("includes limit only when a positive commit cap is provided", () => {
+    expect(toLogFilter(EMPTY_FILTER).limit).toBeUndefined();
+    expect(toLogFilter(EMPTY_FILTER, { limit: 0 }).limit).toBeUndefined();
+    expect(toLogFilter(EMPTY_FILTER, { limit: -5 }).limit).toBeUndefined();
+    expect(toLogFilter(EMPTY_FILTER, { limit: 2500 }).limit).toBe(2500);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -315,3 +315,11 @@ export type { KnownHostKey } from "./gen/KnownHostKey";
 export type { UpdateInfo } from "./gen/UpdateInfo";
 /** Throttled download-progress emission (`updater_download_and_install`). */
 export type { UpdateProgress } from "./gen/UpdateProgress";
+
+// ---------------------------------------------------------------------------
+// Performance & WebView2 memory config (Rust: src-tauri/src/perf_config.rs)
+// ---------------------------------------------------------------------------
+
+export type { GpuMode } from "./gen/GpuMode";
+export type { PerformanceConfig } from "./gen/PerformanceConfig";
+export type { PerformanceStatePayload } from "./gen/PerformanceStatePayload";

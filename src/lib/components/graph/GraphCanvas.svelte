@@ -55,6 +55,7 @@
   import { emitUiEvent } from "$lib/palette/events";
   import { THEME_SCHEME_EVENT } from "$lib/theme";
   import { APPEARANCE_EVENT } from "$lib/theme/appearance.svelte";
+  import { appSettings } from "$lib/state/appSettings.svelte";
   import { applyDprTransform, pixelSize, scrollToRowTarget, visibleRange } from "./layout";
   import { hitTest, type HitResult } from "./hitTest";
   import { FALLBACK_THEME, readTheme, type ThemeColors } from "./palette";
@@ -170,15 +171,27 @@
   // Viewport sizing (ResizeObserver + DPR)
   // ---------------------------------------------------------------------------
 
+  function resolvedDpr(): number {
+    const raw = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const cap = appSettings.graphMaxDpr;
+    return cap > 0 ? Math.min(raw, cap) : raw;
+  }
+
   function syncViewport(): void {
     const el = scrollEl;
     if (!el) return;
     const w = el.clientWidth;
     const h = el.clientHeight;
     if (w !== viewport.w || h !== viewport.h) viewport = { w, h };
-    const ratio = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const ratio = resolvedDpr();
     if (ratio !== dpr) dpr = ratio;
   }
+
+  $effect(() => {
+    void appSettings.graphMaxDpr;
+    const ratio = resolvedDpr();
+    if (ratio !== dpr) dpr = ratio;
+  });
 
   $effect(() => {
     const el = scrollEl;
@@ -234,7 +247,7 @@
   $effect(() => {
     const ratio = dpr;
     const sync = () => {
-      const next = window.devicePixelRatio || 1;
+      const next = resolvedDpr();
       if (next !== dpr) dpr = next;
     };
     const stop = watchMedia(`(resolution: ${ratio}dppx)`, sync);
@@ -273,7 +286,14 @@
   $effect(() => {
     const canvas = canvasEl;
     const ctx = canvasCtx;
-    if (!canvas || !ctx || viewport.w <= 0 || viewport.h <= 0) return;
+    if (!canvas) return;
+    if (viewport.w <= 0 || viewport.h <= 0) {
+      // Collapsed sidebar or hidden tab: drop the GPU/Skia backing store.
+      if (canvas.width !== 0) canvas.width = 0;
+      if (canvas.height !== 0) canvas.height = 0;
+      return;
+    }
+    if (!ctx) return;
     const size = pixelSize(viewport.w, viewport.h, dpr);
     if (canvas.width !== size.w) canvas.width = size.w;
     if (canvas.height !== size.h) canvas.height = size.h;

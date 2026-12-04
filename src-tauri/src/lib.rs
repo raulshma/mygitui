@@ -24,6 +24,7 @@ mod maintenance;
 mod mergetool;
 mod opencode;
 mod ops;
+mod perf_config;
 mod popout;
 mod process;
 mod projects;
@@ -113,6 +114,26 @@ pub fn run() {
                 let _ = remote_app.emit(event, payload.clone());
             });
             *app.state::<CliArgs>().0.lock() = cli_args;
+            // Create the main window here (`"create": false` in tauri.conf.json)
+            // so `PerfState`'s configured WebView2 browser args apply to the
+            // very first WebView2 environment created by the process.
+            let config_base_args = app
+                .config()
+                .app
+                .windows
+                .first()
+                .and_then(|w| w.additional_browser_args.clone());
+            let perf_state = perf_config::PerfState::load(app.handle(), config_base_args);
+            let applied_browser_args = perf_state.applied_browser_args();
+            if let Some(main_cfg) = app.config().app.windows.first().cloned() {
+                let mut builder =
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?;
+                if let Some(args) = applied_browser_args.as_deref() {
+                    builder = builder.additional_browser_args(args);
+                }
+                builder.build()?;
+            }
+            app.manage(perf_state);
             // Custom title bar (TitleBar.svelte): on Windows/Linux drop the
             // native chrome entirely so the app bar owns dragging and the
             // window controls. macOS keeps a decorated window and instead
@@ -386,7 +407,22 @@ pub fn run() {
             updater::updater_check,
             updater::updater_download_and_install,
             updater::updater_relaunch,
+            perf_config::perf_config_get,
+            perf_config::perf_config_set,
+            perf_config::perf_trim_memory,
+            perf_config::perf_relaunch,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(perf) = window.app_handle().try_state::<perf_config::PerfState>() {
+                    if perf.low_memory_on_background() {
+                        if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                            perf_config::apply_memory_target_level(&wv, !focused);
+                        }
+                    }
+                }
+            }
+        })
         // Windows are created hidden so the window-state plugin's restore
         // (position/size/maximize) lands before anything is on screen; this
         // shows each window — main and popouts alike — once its document

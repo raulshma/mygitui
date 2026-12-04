@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import GraphCanvas from "$lib/components/graph/GraphCanvas.svelte";
 import Host from "$lib/components/graph/GraphCanvas.test.host.svelte";
+import { appSettings } from "$lib/state/appSettings.svelte";
 import type { LogPage } from "$lib/ipc/types";
 
 // The locked-down vite.config.js has no `resolve.conditions: ["browser"]` for
@@ -96,6 +97,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   getContextSpy.mockRestore();
+  appSettings.reset();
 });
 
 // ---------------------------------------------------------------------------
@@ -323,6 +325,45 @@ describe("GraphCanvas", () => {
       nowSpy.mockRestore();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("clamps canvas DPR to appSettings.graphMaxDpr and clears backing store when hidden", async () => {
+    const origDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    try {
+      appSettings.update({ graphMaxDpr: 1 });
+      const { getByRole } = render(GraphCanvas, {
+        props: {
+          pages: [pageOf(5)],
+          onCommitClick: () => {},
+          onReachEnd: () => {},
+        },
+      });
+      giveViewport(200, 100);
+      const canvas = getByRole("img") as HTMLCanvasElement;
+      await vi.waitFor(() => {
+        expect(canvas.width).toBe(200);
+        expect(canvas.height).toBe(100);
+      });
+
+      appSettings.update({ graphMaxDpr: 2 });
+      await vi.waitFor(() => {
+        expect(canvas.width).toBe(400);
+        expect(canvas.height).toBe(200);
+      });
+
+      giveViewport(0, 0);
+      await vi.waitFor(() => {
+        expect(canvas.width).toBe(0);
+        expect(canvas.height).toBe(0);
+      });
+    } finally {
+      if (origDpr) {
+        Object.defineProperty(window, "devicePixelRatio", origDpr);
+      } else {
+        delete (window as unknown as { devicePixelRatio?: number }).devicePixelRatio;
+      }
     }
   });
 });

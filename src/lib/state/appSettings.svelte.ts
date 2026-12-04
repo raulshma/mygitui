@@ -112,6 +112,28 @@ export interface AppSettingsData {
   githubNotifications: boolean;
   /** Footer PR/checks/run chips and their background snapshot polling. */
   githubStatusChips: boolean;
+  /**
+   * Maximum commits loaded per repository history stream (`0` = unlimited).
+   * Capping large repositories avoids streaming tens of thousands of commits
+   * into V8 heap when browsing recent history.
+   */
+  historyCommitLimit: number;
+  /**
+   * Unmount inactive workspace tab panels instead of keeping them mounted
+   * with `display: none`. Frees DOM nodes and store listeners on switch;
+   * terminal PTY sessions remain alive in TerminalStore.
+   */
+  unmountInactivePanels: boolean;
+  /**
+   * Unmount modal dialogs/overlays shortly after closing instead of keeping
+   * them mounted in the DOM permanently.
+   */
+  unmountClosedOverlays: boolean;
+  /**
+   * Maximum device-pixel-ratio multiplier for the commit graph `<canvas>`
+   * (`0` = native display DPR; `1` / `1.5` / `2` = capped to save GPU VRAM).
+   */
+  graphMaxDpr: number;
 }
 
 export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
@@ -134,7 +156,18 @@ export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
   githubIssues: true,
   githubNotifications: true,
   githubStatusChips: true,
+  historyCommitLimit: 0,
+  unmountInactivePanels: false,
+  unmountClosedOverlays: true,
+  graphMaxDpr: 1.5,
 };
+
+/** Commit-history cap bounds (`0` = unlimited). */
+export const HISTORY_COMMIT_LIMIT_MIN = 0;
+export const HISTORY_COMMIT_LIMIT_MAX = 250_000;
+
+/** Allowed graph DPR caps (`0` = native display DPR). */
+export const GRAPH_MAX_DPR_OPTIONS = [0, 1, 1.5, 2] as const;
 
 /** Terminal font size bounds shared by the setting and the terminal store. */
 export const TERMINAL_FONT_MIN = 9;
@@ -235,6 +268,26 @@ export function parseAppSettings(data: unknown): AppSettingsData {
   }
   if (typeof raw.githubStatusChips === "boolean") {
     out.githubStatusChips = raw.githubStatusChips;
+  }
+  if (
+    typeof raw.historyCommitLimit === "number" &&
+    Number.isFinite(raw.historyCommitLimit)
+  ) {
+    out.historyCommitLimit = Math.round(
+      clamp(raw.historyCommitLimit, HISTORY_COMMIT_LIMIT_MIN, HISTORY_COMMIT_LIMIT_MAX),
+    );
+  }
+  if (typeof raw.unmountInactivePanels === "boolean") {
+    out.unmountInactivePanels = raw.unmountInactivePanels;
+  }
+  if (typeof raw.unmountClosedOverlays === "boolean") {
+    out.unmountClosedOverlays = raw.unmountClosedOverlays;
+  }
+  if (
+    typeof raw.graphMaxDpr === "number" &&
+    (GRAPH_MAX_DPR_OPTIONS as readonly number[]).includes(raw.graphMaxDpr)
+  ) {
+    out.graphMaxDpr = raw.graphMaxDpr;
   }
   return out;
 }
@@ -351,6 +404,26 @@ export class AppSettingsStore {
   /** Footer GitHub chips and their background snapshot polling. */
   get githubStatusChips(): boolean {
     return this.#value.githubStatusChips;
+  }
+
+  /** Commit limit per history stream (`0` = unlimited). */
+  get historyCommitLimit(): number {
+    return this.#value.historyCommitLimit;
+  }
+
+  /** Unmount inactive workspace tab panels instead of hiding via CSS. */
+  get unmountInactivePanels(): boolean {
+    return this.#value.unmountInactivePanels;
+  }
+
+  /** Unmount closed modal overlays after their close transition finishes. */
+  get unmountClosedOverlays(): boolean {
+    return this.#value.unmountClosedOverlays;
+  }
+
+  /** Max backing-store DPR for GraphCanvas (`0` = native DPR). */
+  get graphMaxDpr(): number {
+    return this.#value.graphMaxDpr;
   }
 
   /** Patch settings and persist (partial update, validated on write). */

@@ -59,6 +59,7 @@
   import type { BranchInfo, CommitInfo, DiffSide, FileDiff, MergeResult } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
   import { describeError } from "$lib/errors";
+import { appSettings } from "$lib/state/appSettings.svelte";
   import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
   import { branchesFor, invalidateRefs } from "$lib/stores/refs.svelte";
   import GraphCanvas from "$lib/components/graph/GraphCanvas.svelte";
@@ -886,6 +887,7 @@
   });
 
   $effect(() => {
+    void appSettings.historyCommitLimit;
     store.start(repoId, { root });
     return () => store.destroy();
   });

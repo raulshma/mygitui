@@ -51,6 +51,7 @@ import {
   type RestoredSelection,
 } from "./history-logic";
 import { describeError } from "$lib/errors";
+import { appSettings } from "$lib/state/appSettings.svelte";
 
 /** Debounce for filter edits before the stream restarts (ms). */
 export const FILTER_DEBOUNCE_MS = 200;
@@ -378,9 +379,13 @@ export class HistoryStore {
       // renderer eventually OOMs). Filter edits restart through the explicit
       // debounced `setFilter` path instead.
       const snapshot = untrack(() => this.filter);
+      const limit = untrack(() => appSettings.historyCommitLimit);
       streamLog(
         repoId,
-        toLogFilter(snapshot, { follow: this.#follow }),
+        toLogFilter(snapshot, {
+          follow: this.#follow,
+          ...(limit > 0 ? { limit } : {}),
+        }),
         (page) => this.#onPage(token, page),
         this.#consumerId,
       )

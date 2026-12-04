@@ -60,6 +60,7 @@ import {
 } from "$lib/layout/drawerPlan";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
+  import { appSettings } from "$lib/state/appSettings.svelte";
   import UnifiedTabStrip from "./UnifiedTabStrip.svelte";
 
   let {
@@ -134,6 +135,19 @@ import {
   // the body never renders a frame without it. An OPEN drawer mounts its
   // panel the same way (first drawer open must not wait for a visit).
   $effect.pre(() => {
+    if (appSettings.unmountInactivePanels) {
+      const activeOnly = node.tabs.filter(
+        (panel) =>
+          panel === activePanel || (groupDrawerPanels.get(panel)?.open ?? false),
+      );
+      if (
+        mounted.length !== activeOnly.length ||
+        activeOnly.some((panel, i) => mounted[i] !== panel)
+      ) {
+        mounted = activeOnly;
+      }
+      return;
+    }
     const additions = node.tabs.filter(
       (panel) =>
         (panel === activePanel ||
