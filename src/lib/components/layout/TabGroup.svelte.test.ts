@@ -10,11 +10,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet } from "svelte";
 import type { TabsNode } from "$lib/layout/layoutModel";
 import { setInFlightDrag } from "$lib/layout/panelDnd";
+import { appSettings } from "$lib/state/appSettings.svelte";
 import TabGroup from "./TabGroup.svelte";
 
 afterEach(() => {
   cleanup();
   setInFlightDrag(null);
+  appSettings.reset();
 });
 
 const node: TabsNode = {
@@ -214,5 +216,43 @@ describe("TabGroup drag and drop", () => {
       nodeId: "t1",
       asTabs: true,
     });
+  });
+});
+
+describe("TabGroup memory unmount mode", () => {
+  it("keeps visited panels mounted when unmountInactivePanels is false and unmounts them when true", async () => {
+    const renderPanel = (id: string) =>
+      createRawSnippet(() => ({
+        render: () => `<div data-testid="panel-${id}">${id}</div>`,
+      }));
+
+    appSettings.update({ unmountInactivePanels: false });
+    const view = render(
+      TabGroup,
+      groupProps({
+        node: { kind: "tabs", id: "t1", tabs: ["status", "history"], active: 0 },
+        renderPanel,
+      }),
+    );
+    expect(screen.getByTestId("panel-status")).toBeTruthy();
+
+    await view.rerender(
+      groupProps({
+        node: { kind: "tabs", id: "t1", tabs: ["status", "history"], active: 1 },
+        renderPanel,
+      }),
+    );
+    expect(screen.getByTestId("panel-status")).toBeTruthy();
+    expect(screen.getByTestId("panel-history")).toBeTruthy();
+
+    appSettings.update({ unmountInactivePanels: true });
+    await view.rerender(
+      groupProps({
+        node: { kind: "tabs", id: "t1", tabs: ["status", "history"], active: 0 },
+        renderPanel,
+      }),
+    );
+    expect(screen.getByTestId("panel-status")).toBeTruthy();
+    expect(screen.queryByTestId("panel-history")).toBeNull();
   });
 });

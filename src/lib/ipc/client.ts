@@ -145,6 +145,9 @@ import type {
   ForgePrFile,
   ForgeReviewThread,
   ForgeSnapshot,
+  GpuMode,
+  PerformanceConfig,
+  PerformanceStatePayload,
 } from "./types";
 
 // Payload types live in ./types (generated from Rust via ts-rs); the names
@@ -3223,4 +3226,33 @@ export function updaterDownloadAndInstall(
  */
 export function updaterRelaunch(): Promise<void> {
   return call<void>("updater_relaunch", {});
+}
+
+// ---------------------------------------------------------------------------
+// Performance & WebView2 memory configuration (Rust: src-tauri/src/perf_config.rs)
+// ---------------------------------------------------------------------------
+
+export type { GpuMode, PerformanceConfig, PerformanceStatePayload };
+
+/** Reads persisted startup WebView2 flags and live background-trim state. */
+export function perfConfigGet(): Promise<PerformanceStatePayload> {
+  return call<PerformanceStatePayload>("perf_config_get", {});
+}
+
+/** Saves startup WebView2 flags and applies live background-trim settings. */
+export function perfConfigSet(
+  config: PerformanceConfig,
+): Promise<PerformanceStatePayload> {
+  return call<PerformanceStatePayload>("perf_config_set", { config });
+}
+
+/** Asks WebView2 (Windows) to trim caches right now. */
+export function perfTrimMemory(): Promise<boolean> {
+  if (!isTauri()) return Promise.resolve(false);
+  return call<boolean>("perf_trim_memory", {});
+}
+
+/** Relaunches the app so modified WebView2 startup flags take effect. */
+export function perfRelaunch(): Promise<void> {
+  return call<void>("perf_relaunch", {});
 }

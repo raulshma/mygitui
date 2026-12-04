@@ -65,6 +65,10 @@ futures-util = "0.3.34"
 gdk = "0.18"
 gtk = "0.18"
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 # unwinding (not abort) is required: the op-queue contains panics via
 # catch_unwind so a worker panic cannot take down the whole app.

@@ -103,10 +103,52 @@
    * expression, and a state write there throws `state_unsafe_mutation`
    * (Svelte forbids writes during template evaluation).
    */
-  function lazyOverlay<T>(load: () => Promise<T>) {
+  const OVERLAY_UNMOUNT_DELAY_MS = 250;
+
+  function lazyOverlay<T>(load: () => Promise<T>, isOpen?: () => boolean) {
     let promise: Promise<T> | null = null;
     let landed = $state(false);
     let mod = $state.raw<T | null>(null);
+    let unmountTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (isOpen) {
+      $effect(() => {
+        const openNow = isOpen();
+        const shouldUnmount = appSettings.unmountClosedOverlays;
+        if (openNow) {
+          if (unmountTimer !== null) {
+            clearTimeout(unmountTimer);
+            unmountTimer = null;
+          }
+          if (mod !== null && !landed) {
+            landed = true;
+          }
+          return;
+        }
+        if (!shouldUnmount) {
+          if (unmountTimer !== null) {
+            clearTimeout(unmountTimer);
+            unmountTimer = null;
+          }
+          return;
+        }
+        if (landed && unmountTimer === null) {
+          unmountTimer = setTimeout(() => {
+            unmountTimer = null;
+            if (!isOpen() && appSettings.unmountClosedOverlays) {
+              landed = false;
+            }
+          }, OVERLAY_UNMOUNT_DELAY_MS);
+        }
+        return () => {
+          if (unmountTimer !== null) {
+            clearTimeout(unmountTimer);
+            unmountTimer = null;
+          }
+        };
+      });
+    }
+
     return {
       chunk: (): Promise<T> => {
         if (!promise) {
@@ -135,27 +177,53 @@
   }
 
   const overviewOverlay = lazyOverlay(() => import("$lib/overview/OverviewView.svelte"));
-  const switcherOverlay = lazyOverlay(() => import("$lib/components/QuickSwitcher.svelte"));
-  const paletteOverlay = lazyOverlay(() => import("$lib/components/CommandPalette.svelte"));
+  const switcherOverlay = lazyOverlay(
+    () => import("$lib/components/QuickSwitcher.svelte"),
+    () => isSwitcherOpen(),
+  );
+  const paletteOverlay = lazyOverlay(
+    () => import("$lib/components/CommandPalette.svelte"),
+    () => isPaletteOpen(),
+  );
   const contextMenuOverlay = lazyOverlay(
     () => import("$lib/components/menu/ContextMenu.svelte"),
+    () => contextMenu.open,
   );
-  const cloneOverlay = lazyOverlay(() => import("$lib/components/CloneDialog.svelte"));
-  const addDeviceOverlay = lazyOverlay(() => import("$lib/components/AddDeviceDialog.svelte"));
-  const hostKeyOverlay = lazyOverlay(() => import("$lib/components/HostKeyDialog.svelte"));
-  const deviceAuthOverlay = lazyOverlay(() => import("$lib/components/DeviceAuthDialog.svelte"));
-  const confirmOverlay = lazyOverlay(() => import("$lib/components/safety/ConfirmDialog.svelte"));
+  const cloneOverlay = lazyOverlay(
+    () => import("$lib/components/CloneDialog.svelte"),
+    () => cloneOpen,
+  );
+  const addDeviceOverlay = lazyOverlay(
+    () => import("$lib/components/AddDeviceDialog.svelte"),
+    () => addDevice.open,
+  );
+  const hostKeyOverlay = lazyOverlay(
+    () => import("$lib/components/HostKeyDialog.svelte"),
+    () => Boolean(remoteDevices.hostkeyPending),
+  );
+  const deviceAuthOverlay = lazyOverlay(
+    () => import("$lib/components/DeviceAuthDialog.svelte"),
+    () => Boolean(remoteDevices.authPending),
+  );
+  const confirmOverlay = lazyOverlay(
+    () => import("$lib/components/safety/ConfirmDialog.svelte"),
+    () => removeDeviceOpen,
+  );
   const appearanceOverlay = lazyOverlay(
     () => import("$lib/components/AppearanceDialog.svelte"),
+    () => appearanceOpen,
   );
   const settingsOverlay = lazyOverlay(
     () => import("$lib/components/settings/SettingsDialog.svelte"),
+    () => settingsOpen,
   );
   const shortcutsOverlay = lazyOverlay(
     () => import("$lib/components/help/ShortcutsOverlay.svelte"),
+    () => isShortcutsOpen(),
   );
   const aiResultOverlay = lazyOverlay(
     () => import("$lib/components/ai/AiResultDialog.svelte"),
+    () => aiResultOpen,
   );
 
   /**

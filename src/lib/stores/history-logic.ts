@@ -80,13 +80,17 @@ export function parsePathsFilter(raw: string): string[] {
  */
 export function toLogFilter(
   fields: HistoryFilterFields,
-  opts: { follow?: boolean } = {},
+  opts: { follow?: boolean; limit?: number } = {},
 ): LogFilter {
   const pickaxeRegex = fields.pickaxeRegex?.trim() || null;
   // File-history walks (follow) are single-path and never branch-scoped.
   const scopeRef = opts.follow ? "" : fields.scopeRef?.trim() || "";
   const paths = parsePathsFilter(fields.path);
   const singlePath = paths.length === 1 ? (paths[0] as string) : null;
+  const limit =
+    typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0
+      ? Math.round(opts.limit)
+      : undefined;
   return {
     text: fields.text.trim() || null,
     regex: fields.regex,
@@ -99,6 +103,7 @@ export function toLogFilter(
     follow: opts.follow ?? false,
     pickaxe: fields.pickaxe.trim() || null,
     ...(pickaxeRegex !== null ? { pickaxe_regex: pickaxeRegex } : {}),
+    ...(limit !== undefined ? { limit } : {}),
   };
 }
 

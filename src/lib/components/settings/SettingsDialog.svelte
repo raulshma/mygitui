@@ -51,6 +51,8 @@
     APP_SETTINGS_KEY,
     AppSettingsStore,
     AUTOFETCH_MINUTES_MAX,
+    HISTORY_COMMIT_LIMIT_MAX,
+    HISTORY_COMMIT_LIMIT_MIN,
     parseAppSettings,
     TERMINAL_FONT_MAX,
     TERMINAL_FONT_MIN,
@@ -65,7 +67,16 @@
   import { updater } from "$lib/stores/updater.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { forgeStore } from "$lib/stores/forge.svelte";
-  import { forgeHosts } from "$lib/ipc/client";
+  import {
+    forgeHosts,
+    perfConfigGet,
+    perfConfigSet,
+    perfRelaunch,
+    perfTrimMemory,
+    type GpuMode,
+    type PerformanceConfig,
+    type PerformanceStatePayload,
+  } from "$lib/ipc/client";
   import { customApps, type CustomAppsStore } from "$lib/openwith/customApps.svelte";
   import {
     terminalThemePref,
@@ -244,6 +255,7 @@
     | "ai"
     | "updates"
     | "keybinds"
+    | "performance"
     | "advanced";
 
   let {
@@ -584,6 +596,114 @@
   const updateBusy = $derived(
     updater.status === "checking" || updater.status === "downloading",
   );
+
+  const DEFAULT_PERF_CONFIG: PerformanceConfig = {
+    gpu_mode: "auto",
+    low_memory_js: false,
+    single_renderer_process: false,
+    low_memory_on_background: true,
+  };
+
+  let perfState = $state<PerformanceStatePayload>({
+    config: { ...DEFAULT_PERF_CONFIG },
+    applied_args: "",
+    pending_args: "",
+    restart_required: false,
+    webview_trim_supported: false,
+  });
+  let perfSaving = $state(false);
+  let perfTrimming = $state(false);
+
+  async function refreshPerfState(): Promise<void> {
+    if (!isTauri()) return;
+    try {
+      perfState = await perfConfigGet();
+    } catch {
+      // Outside Tauri or pre-boot: retain safe local defaults.
+    }
+  }
+
+  async function updatePerfConfig(patch: Partial<PerformanceConfig>): Promise<void> {
+    const next: PerformanceConfig = { ...perfState.config, ...patch };
+    perfState = { ...perfState, config: next };
+    if (!isTauri()) return;
+    perfSaving = true;
+    try {
+      perfState = await perfConfigSet(next);
+    } catch {
+      toast("Could not save performance configuration", { kind: "error" });
+    } finally {
+      perfSaving = false;
+    }
+  }
+
+  async function trimMemoryNow(): Promise<void> {
+    if (!isTauri()) {
+      toast("Memory trimming runs inside the desktop app", { kind: "info" });
+      return;
+    }
+    perfTrimming = true;
+    try {
+      const trimmed = await perfTrimMemory();
+      toast(
+        trimmed
+          ? "Requested WebView memory trim"
+          : "WebView memory trimming is supported on Windows only",
+        { kind: "info" },
+      );
+    } catch {
+      toast("Could not trim WebView memory", { kind: "error" });
+    } finally {
+      perfTrimming = false;
+    }
+  }
+
+  function applyLowRamPreset(): void {
+    settings.update({
+      unmountInactivePanels: true,
+      unmountClosedOverlays: true,
+      historyCommitLimit: 2500,
+      graphMaxDpr: 1,
+    });
+    void updatePerfConfig({
+      gpu_mode: "software",
+      low_memory_js: true,
+      single_renderer_process: true,
+      low_memory_on_background: true,
+    });
+    toast("Low-RAM preset applied (restart to apply WebView2 flags)", { kind: "success" });
+  }
+
+  function restorePerformanceDefaults(): void {
+    settings.update({
+      unmountInactivePanels: APP_SETTINGS_DEFAULTS.unmountInactivePanels,
+      unmountClosedOverlays: APP_SETTINGS_DEFAULTS.unmountClosedOverlays,
+      historyCommitLimit: APP_SETTINGS_DEFAULTS.historyCommitLimit,
+      graphMaxDpr: APP_SETTINGS_DEFAULTS.graphMaxDpr,
+    });
+    void updatePerfConfig({ ...DEFAULT_PERF_CONFIG });
+    toast("Performance settings restored to defaults", { kind: "info" });
+  }
+
+  function setGpuMode(value: string): void {
+    if (value === "auto" || value === "in-process" || value === "software") {
+      void updatePerfConfig({ gpu_mode: value satisfies GpuMode });
+    }
+  }
+
+  function setGraphMaxDpr(value: string): void {
+    const parsed = Number(value);
+    if (parsed === 0 || parsed === 1 || parsed === 1.5 || parsed === 2) {
+      settings.update({ graphMaxDpr: parsed });
+    }
+  }
+
+  $effect(() => {
+    if (!open || !isTauri()) return;
+    if (active === "performance" || query.trim() !== "") {
+      void untrack(() => refreshPerfState());
+    }
+  });
 
   // --- Advanced: inspector + diagnostics + danger reset -----------------------
 
@@ -1506,6 +1626,164 @@
       ],
     },
     {
+      id: "performance",
+      label: "Performance & Memory",
+      icon: "cleaning-services",
+      blurb: "Control WebView2 processes, GPU rendering, and DOM/cache retention.",
+      intro:
+        "The native Rust backend uses ~15–25 MB; most RAM is held by Chromium/WebView2 GPU and renderer processes. Software GPU mode eliminates the separate WebView2 GPU process (~70–90 MB on Windows) after a restart.",
+      rows: [
+        {
+          kind: "action",
+          id: "perf-presets",
+          title: "Memory profile",
+          status: () =>
+            perfState.restart_required
+              ? "Restart required for WebView2 startup changes to take effect"
+              : "Active profile matches running WebView2 flags",
+          description:
+            "Apply aggressive WebView2 + UI memory savings in one click, or restore defaults.",
+          keywords: "preset low ram memory profile restart trim optimize",
+          buttons: [
+            {
+              label: "Apply Low-RAM preset",
+              onclick: applyLowRamPreset,
+              disabled: () => perfSaving,
+            },
+            {
+              label: "Restore defaults",
+              onclick: restorePerformanceDefaults,
+              disabled: () => perfSaving,
+            },
+            {
+              label: "Restart now",
+              onclick: () => void perfRelaunch(),
+              hidden: () => !perfState.restart_required,
+            },
+          ],
+        },
+        {
+          kind: "segmented",
+          id: "perf-gpu-mode",
+          title: "GPU acceleration (WebView2)",
+          description:
+            "Hardware uses a separate GPU process; In-process shares the browser process; Software disables GPU compositing to cut the ~80 MB GPU process (Windows, restart required).",
+          keywords: "gpu webview2 hardware software acceleration compositing process ram",
+          options: [
+            { value: "auto", label: "Hardware" },
+            { value: "in-process", label: "In-process" },
+            { value: "software", label: "Software" },
+          ],
+          get: () => perfState.config.gpu_mode,
+          set: setGpuMode,
+          disabled: () => perfSaving,
+        },
+        {
+          kind: "toggle",
+          id: "perf-low-mem-js",
+          title: "Compact JavaScript heap",
+          description:
+            "Pass --js-flags=--optimize-for-size to V8 at launch to favor smaller JS heaps over peak throughput (Windows WebView2, restart required).",
+          keywords: "v8 javascript heap optimize size memory startup flag",
+          get: () => perfState.config.low_memory_js,
+          set: (value) => void updatePerfConfig({ low_memory_js: value }),
+          disabled: () => perfSaving,
+        },
+        {
+          kind: "toggle",
+          id: "perf-single-renderer",
+          title: "Single WebView2 renderer process",
+          description:
+            "Pass --renderer-process-limit=1 so popout windows share one renderer process instead of spawning extras (Windows WebView2, restart required).",
+          keywords: "renderer process limit single popout webview2",
+          get: () => perfState.config.single_renderer_process,
+          set: (value) => void updatePerfConfig({ single_renderer_process: value }),
+          disabled: () => perfSaving,
+        },
+        {
+          kind: "toggle",
+          id: "perf-bg-trim",
+          title: "Trim WebView2 memory when unfocused",
+          description:
+            "Lowers Windows WebView2 MemoryUsageTargetLevel when the window loses focus or minimizes, reclaiming cached pages and JS/Blink buffers automatically.",
+          keywords: "trim background unfocused minimize memory target level webview2 windows",
+          get: () => perfState.config.low_memory_on_background,
+          set: (value) => void updatePerfConfig({ low_memory_on_background: value }),
+          disabled: () => perfSaving,
+        },
+        {
+          kind: "action",
+          id: "perf-trim-now",
+          title: "Reclaim WebView memory now",
+          description:
+            "Requests Windows WebView2 to release idle V8/Blink/Skia caches immediately.",
+          keywords: "trim gc flush reclaim memory now",
+          buttons: [
+            {
+              label: () => (perfTrimming ? "Trimming…" : "Trim memory now"),
+              onclick: () => void trimMemoryNow(),
+              disabled: () => perfTrimming,
+            },
+          ],
+        },
+        {
+          kind: "toggle",
+          id: "perf-unmount-panels",
+          title: "Unmount inactive workspace panels",
+          description:
+            "Drops hidden sidebar and tab panels from the DOM instead of keeping them mounted with display:none. Terminal PTY sessions stay alive in the background.",
+          keywords: "unmount inactive panels keepalive dom memory",
+          get: () => settings.unmountInactivePanels,
+          set: (value) => settings.update({ unmountInactivePanels: value }),
+        },
+        {
+          kind: "toggle",
+          id: "perf-unmount-overlays",
+          title: "Unmount closed dialogs",
+          description:
+            "Tears down Command Palette, Quick Switcher, Appearance, and Settings DOM trees shortly after closing.",
+          keywords: "unmount closed overlays dialogs modals dom memory",
+          get: () => settings.unmountClosedOverlays,
+          set: (value) => settings.update({ unmountClosedOverlays: value }),
+        },
+        {
+          kind: "number",
+          id: "perf-history-limit",
+          title: "Commit history load limit",
+          description:
+            "Maximum commits streamed per repository log (0 = unlimited). Capping large repositories (e.g. 2500) trims JS heap and backend revwalk memory.",
+          keywords: "history commit limit stream cap log memory",
+          ariaLabel: "Maximum commits to load per history stream (0 for unlimited)",
+          min: HISTORY_COMMIT_LIMIT_MIN,
+          max: HISTORY_COMMIT_LIMIT_MAX,
+          unit: "commits",
+          get: () => settings.historyCommitLimit,
+          set: (value) =>
+            settings.update({
+              historyCommitLimit: Number.isFinite(value)
+                ? value
+                : APP_SETTINGS_DEFAULTS.historyCommitLimit,
+            }),
+        },
+        {
+          kind: "segmented",
+          id: "perf-graph-dpr",
+          title: "Commit graph pixel density",
+          description:
+            "Caps the commit-graph canvas backing resolution to save GPU/Skia texture memory on high-DPI displays.",
+          keywords: "graph canvas dpr resolution hidpi vram gpu texture",
+          options: [
+            { value: "0", label: "Native" },
+            { value: "2", label: "2×" },
+            { value: "1.5", label: "1.5×" },
+            { value: "1", label: "1×" },
+          ],
+          get: () => String(settings.graphMaxDpr),
+          set: setGraphMaxDpr,
+        },
+      ],
+    },
+    {
       id: "advanced",
       label: "Advanced",
       icon: "inventory",
@@ -1642,7 +1920,7 @@
         />
       </div>
     {:else if row.kind === "segmented"}
-      <div class="setting-row {ROW_CARD}">
+      <div class="setting-row {ROW_CARD} {row.disabled?.() ? 'opacity-60' : ''}">
         <span class={ROW_TEXT}>
           <span id={`settings-${row.id}-label`} class={ROW_TITLE}>{row.title}</span>
           <span class={ROW_DESC}>{resolveText(row.description ?? "")}</span>
@@ -1657,7 +1935,7 @@
               type="button"
               role="radio"
               aria-checked={row.get() === option.value}
-              disabled={option.disabled === true}
+              disabled={option.disabled === true || (row.disabled?.() ?? false)}
               class="rounded-md px-2.5 py-1 text-ui-meta transition-colors focus-visible:-outline-offset-1 focus-visible:outline-2 focus-visible:outline-primary {pillClass(
                 option,
                 row.get(),

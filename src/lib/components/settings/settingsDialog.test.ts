@@ -672,6 +672,36 @@ describe("export / import + new toggles (batch B)", () => {
     expect(parsed["mygitui-settings-export"]).toBe(true);
     expect((parsed.data as Record<string, unknown>)["mygitui.railPins"]).toEqual(["reflog"]);
   });
+
+  it("configures memory optimizations and presets in Performance & Memory", async () => {
+    render(SettingsDialog, { open: true, settings, apps });
+    await fireEvent.click(screen.getByRole("button", { name: "Performance & Memory" }));
+
+    const unmountPanels = screen.getByLabelText("Unmount inactive workspace panels");
+    expect(switchState(unmountPanels)).toBe(false);
+    await fireEvent.click(unmountPanels);
+    expect(settings.value.unmountInactivePanels).toBe(true);
+
+    await fireEvent.click(screen.getByRole("radio", { name: "1×" }));
+    expect(settings.value.graphMaxDpr).toBe(1);
+
+    const historyLimit = screen.getByLabelText(
+      "Maximum commits to load per history stream (0 for unlimited)",
+    ) as HTMLInputElement;
+    await fireEvent.change(historyLimit, { target: { value: "3000" } });
+    expect(settings.value.historyCommitLimit).toBe(3000);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Restore defaults" }));
+    expect(settings.value.unmountInactivePanels).toBe(false);
+    expect(settings.value.graphMaxDpr).toBe(1.5);
+    expect(settings.value.historyCommitLimit).toBe(0);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Apply Low-RAM preset" }));
+    expect(settings.value.unmountInactivePanels).toBe(true);
+    expect(settings.value.unmountClosedOverlays).toBe(true);
+    expect(settings.value.historyCommitLimit).toBe(2500);
+    expect(settings.value.graphMaxDpr).toBe(1);
+  });
 });
 
 describe("settings registry wiring", () => {

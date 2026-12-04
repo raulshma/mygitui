@@ -30,12 +30,16 @@ pub async fn open_popout(
         existing.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let browser_args = app
+    let config_args = app
         .config()
         .app
         .windows
         .iter()
         .find_map(|w| w.additional_browser_args.clone());
+    let browser_args = app
+        .try_state::<crate::perf_config::PerfState>()
+        .map(|s| s.applied_browser_args())
+        .unwrap_or(config_args);
     let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(query.into()))
         .title(title)
         .inner_size(960.0, 680.0)

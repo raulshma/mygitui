@@ -52,6 +52,10 @@ describe("parseAppSettings", () => {
       githubIssues: true,
       githubNotifications: false,
       githubStatusChips: false,
+      historyCommitLimit: 5000,
+      unmountInactivePanels: true,
+      unmountClosedOverlays: false,
+      graphMaxDpr: 1,
       rogue: true,
     });
     expect(out).toEqual({
@@ -74,6 +78,10 @@ describe("parseAppSettings", () => {
       githubIssues: true,
       githubNotifications: false,
       githubStatusChips: false,
+      historyCommitLimit: 5000,
+      unmountInactivePanels: true,
+      unmountClosedOverlays: false,
+      graphMaxDpr: 1,
     });
   });
 
@@ -115,6 +123,17 @@ describe("parseAppSettings", () => {
     // Unknown locales re-default until a catalog registers them.
     expect(parseAppSettings({ locale: "de" }).locale).toBe("en");
     expect(parseAppSettings({ locale: 42 }).locale).toBe("en");
+  });
+
+  it("validates memory and graph performance preferences", () => {
+    expect(parseAppSettings({ historyCommitLimit: 5000 }).historyCommitLimit).toBe(5000);
+    expect(parseAppSettings({ historyCommitLimit: -10 }).historyCommitLimit).toBe(0);
+    expect(parseAppSettings({ historyCommitLimit: 999999 }).historyCommitLimit).toBe(250_000);
+    expect(parseAppSettings({ unmountInactivePanels: true }).unmountInactivePanels).toBe(true);
+    expect(parseAppSettings({ unmountClosedOverlays: false }).unmountClosedOverlays).toBe(false);
+    expect(parseAppSettings({ graphMaxDpr: 1 }).graphMaxDpr).toBe(1);
+    expect(parseAppSettings({ graphMaxDpr: 0 }).graphMaxDpr).toBe(0);
+    expect(parseAppSettings({ graphMaxDpr: 3 }).graphMaxDpr).toBe(1.5);
   });
 });
 
