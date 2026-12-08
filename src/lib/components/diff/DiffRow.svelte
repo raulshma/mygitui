@@ -32,6 +32,7 @@
   import { cachedTokens, type TokenSpan } from "$lib/diff/highlight";
   import { observeRowMeasure } from "$lib/components/diff/rowMeasure";
   import ImageCompare from "$lib/components/diff/ImageCompare.svelte";
+  import { isMarkdownPath, type LoadTextFn } from "$lib/components/diff/markdownPath";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
 
   /**
@@ -55,6 +56,9 @@
     onMeasure = undefined,
     onToggleCollapse,
     onLoadImage,
+    onLoadText = undefined,
+    markdownPreview = false,
+    onToggleMarkdownPreview = undefined,
     onStageHunk,
     onDiscardHunk,
     /** Owning file path (syntax highlighting); null disables it. */
@@ -95,6 +99,9 @@
     onMeasure?: (rowIndex: number, textHeight: number) => void;
     onToggleCollapse?: (path: string) => void;
     onLoadImage?: LoadImageFn;
+    onLoadText?: LoadTextFn;
+    markdownPreview?: boolean;
+    onToggleMarkdownPreview?: (path: string) => void;
     /** Stage/unstage this hunk. */
     onStageHunk?: (fileIndex: number, hunkIndex: number) => void;
     /** Discard this hunk (workdir-only; checkpointed upstream). */
@@ -295,6 +302,22 @@
     </Hint>
     {#if row.file.is_image}<span class="chip shrink-0 rounded-full border border-border px-2 text-ui-micro leading-[1.4] uppercase tracking-[0.04em] text-muted-foreground">image</span>{/if}
     {#if row.file.binary}<span class="chip shrink-0 rounded-full border border-border px-2 text-ui-micro leading-[1.4] uppercase tracking-[0.04em] text-muted-foreground">binary</span>{/if}
+    {#if !row.file.binary && !row.file.is_image && isMarkdownPath(row.file.path) && onLoadText}
+      <div class="inline-flex shrink-0 overflow-hidden rounded border border-border bg-background text-ui-micro" role="group" aria-label={`Diff view for ${row.file.path}`}>
+        <button
+          type="button"
+          class={`cursor-pointer border-0 px-2 py-0.5 leading-[1.3] transition-colors ${!markdownPreview ? "bg-accent font-medium text-foreground" : "bg-transparent text-muted-foreground hover:text-foreground"}`}
+          aria-pressed={!markdownPreview}
+          onclick={() => { if (markdownPreview) onToggleMarkdownPreview?.(row.file.path); }}
+        >Source</button>
+        <button
+          type="button"
+          class={`cursor-pointer border-0 border-l border-l-border px-2 py-0.5 leading-[1.3] transition-colors ${markdownPreview ? "bg-accent font-medium text-foreground" : "bg-transparent text-muted-foreground hover:text-foreground"}`}
+          aria-pressed={markdownPreview}
+          onclick={() => { if (!markdownPreview) onToggleMarkdownPreview?.(row.file.path); }}
+        >Preview</button>
+      </div>
+    {/if}
     <span class="counts flex shrink-0 gap-ui-3 font-mono text-ui-micro tabular-nums">
       <span class="adds rounded-[3px] px-1 text-[var(--app-added)] bg-[var(--app-added-bg)]">+{row.file.additions}</span>
       <span class="dels rounded-[3px] px-1 text-[var(--app-deleted)] bg-[var(--app-deleted-bg)]">−{row.file.deletions}</span>
@@ -572,5 +595,23 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="row image block w-full" style:height={`${rowHeight(row)}px`} oncontextmenu={(e) => onRowMenu?.(e, row)}>
     <ImageCompare file={row.file} {onLoadImage} />
+  </div>
+
+{:else if row.kind === "markdown-preview"}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="row markdown-preview block w-full" oncontextmenu={(e) => onRowMenu?.(e, row)}>
+    {#await import("./MarkdownDiffCompare.svelte")}
+      <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading markdown preview…</div>
+    {:then { default: MarkdownDiffCompare }}
+      <MarkdownDiffCompare
+        file={row.file}
+        mode={row.mode}
+        {onLoadText}
+        onSwitchToSource={() => onToggleMarkdownPreview?.(row.file.path)}
+        onMeasure={(h) => {
+          if (rowIndex !== undefined) onMeasure?.(rowIndex, h);
+        }}
+      />
+    {/await}
   </div>
 {/if}

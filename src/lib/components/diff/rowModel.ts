@@ -23,6 +23,7 @@
 import type { DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
 import { visualColumns } from "$lib/components/diff/textWidth";
 import { ROW_HEIGHTS } from "$lib/components/diff/metrics";
+import { isMarkdownPath } from "$lib/components/diff/markdownPath";
 
 // Back-compat re-export: the row heights moved to diff/metrics.ts (the shared
 // geometry module), but rowModel remains the canonical import for the model's
@@ -105,6 +106,11 @@ export interface RowImage {
   kind: "image";
   file: FileDiff;
 }
+export interface RowMarkdownPreview {
+  kind: "markdown-preview";
+  file: FileDiff;
+  mode: DiffMode;
+}
 
 export type DiffRow =
   | RowFileHeader
@@ -114,7 +120,8 @@ export type DiffRow =
   | RowSingle
   | RowPair
   | RowBinary
-  | RowImage;
+  | RowImage
+  | RowMarkdownPreview;
 
 export interface RowModel {
   rows: DiffRow[];
@@ -163,6 +170,8 @@ export interface RowModelOptions {
    * (pure adds/deletes, even blank ones) always stay.
    */
   hideWhitespaceRows?: boolean;
+  /** File paths currently toggled to rendered markdown preview diff. */
+  markdownPreviewPaths?: ReadonlySet<string>;
 }
 
 /**
@@ -301,6 +310,8 @@ export function rowHeight(row: DiffRow): number {
       return ROW_HEIGHTS.binary;
     case "image":
       return ROW_HEIGHTS.image;
+    case "markdown-preview":
+      return ROW_HEIGHTS.markdownPreview;
   }
 }
 
@@ -485,6 +496,11 @@ export function buildRowModel(
     }
     if (file.binary) {
       rows.push({ kind: "binary" });
+      fileIndexes.push(fileIndex);
+      continue;
+    }
+    if (options.markdownPreviewPaths?.has(file.path) && isMarkdownPath(file.path)) {
+      rows.push({ kind: "markdown-preview", file, mode });
       fileIndexes.push(fileIndex);
       continue;
     }

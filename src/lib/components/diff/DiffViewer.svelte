@@ -46,6 +46,7 @@
     type FindSpan,
     type LoadImageFn,
   } from "$lib/components/diff/rowModel";
+  import type { LoadTextFn } from "$lib/components/diff/markdownPath";
   import {
     buildLayout,
     firstVisibleRow,
@@ -89,6 +90,7 @@
     mode = $bindable(readDiffModePref()),
     wrap = $bindable(readWrapPref()),
     onLoadImage,
+    onLoadText = undefined,
     repoId = undefined,
     /** Hunk-level actions: `stage` = stage hunks, `unstage` = unstage hunks. */
     hunkStaging = undefined,
@@ -108,6 +110,7 @@
     /** Wrap long lines (default from the persisted `mygitui.diff.wrap`). */
     wrap?: boolean;
     onLoadImage?: LoadImageFn;
+    onLoadText?: LoadTextFn;
     /** Required for hunk actions (targets the IPC by repo id). */
     repoId?: string;
     hunkStaging?: "stage" | "unstage";
@@ -156,6 +159,8 @@
 
   /** Collapsed file sections, keyed by path. */
   let collapsed: Record<string, boolean> = $state({});
+  /** Markdown files toggled to rendered preview diff, keyed by path. */
+  let markdownPreview: Record<string, boolean> = $state({});
 
   let viewportEl: HTMLDivElement | undefined = $state();
   let scrollTop = $state(0);
@@ -177,6 +182,9 @@
     typeof initialRow === "number" && initialRow > 0 ? initialRow : null;
 
   const collapsedSet = $derived(new Set(Object.keys(collapsed).filter((p) => collapsed[p])));
+  const markdownPreviewSet = $derived(
+    new Set(Object.keys(markdownPreview).filter((p) => markdownPreview[p])),
+  );
 
   // -- narrow-container defaults (plan §7.5) ------------------------------------
   //
@@ -207,6 +215,7 @@
     buildRowModel(files, effMode, collapsedSet, {
       ignoreWhitespaceFiles: diffPrefs.ignoreWs,
       hideWhitespaceRows: diffPrefs.hideWs,
+      markdownPreviewPaths: markdownPreviewSet,
     }),
   );
 
@@ -544,7 +553,12 @@
         run: () => void copyText(lineText, "line"),
       });
     }
-    if (row.kind !== "file-header" && row.kind !== "binary" && row.kind !== "image") {
+    if (
+      row.kind !== "file-header" &&
+      row.kind !== "binary" &&
+      row.kind !== "image" &&
+      row.kind !== "markdown-preview"
+    ) {
       const file = files[row.fileIndex];
       const hunkText = hunkPatchText(file, row.hunkIndex);
       if (hunkText !== null) {
@@ -624,6 +638,10 @@
 
   function toggleCollapse(path: string): void {
     collapsed[path] = !collapsed[path];
+  }
+
+  function toggleMarkdownPreview(path: string): void {
+    markdownPreview[path] = !markdownPreview[path];
   }
 
   function cycleMode(): void {
@@ -1338,9 +1356,16 @@
                 wrap={effWrap}
                 rowIndex={slice.firstRow + i}
                 heightPx={effWrap ? heights[slice.firstRow + i] : undefined}
-                onMeasure={effWrap ? wrapFeedback.measure : undefined}
+                onMeasure={effWrap || row.kind === "markdown-preview"
+                  ? wrapFeedback.measure
+                  : undefined}
                 onToggleCollapse={toggleCollapse}
                 {onLoadImage}
+                {onLoadText}
+                markdownPreview={row.kind === "file-header"
+                  ? markdownPreviewSet.has(row.file.path)
+                  : false}
+                onToggleMarkdownPreview={toggleMarkdownPreview}
                 onStageHunk={repoId && hunkStaging ? stageHunk : undefined}
                 onDiscardHunk={repoId && hunkDiscard ? discardHunk : undefined}
                 actionBusy={mutating}

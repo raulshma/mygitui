@@ -30,6 +30,7 @@
   import CommitDetail from "$lib/components/panels/CommitDetail.svelte";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
+  import { createTextLoader } from "$lib/components/diff/textLoad";
   import Icon from "$lib/components/icons/Icon.svelte";
   import EmptyState from "../layout/EmptyState.svelte";
   import UnifiedTabStrip from "$lib/components/layout/UnifiedTabStrip.svelte";
@@ -286,6 +287,11 @@
   const imageLoader = $derived.by(() => {
     const { oldSide, newSide } = diffScopeSides(diffScope);
     return createImageLoader(repoId, { old: oldSide, new: newSide });
+  });
+
+  const textLoader = $derived.by(() => {
+    const { oldSide, newSide } = diffScopeSides(diffScope);
+    return createTextLoader(repoId, { old: oldSide, new: newSide });
   });
 
   /**
@@ -810,6 +816,7 @@
               hunkDiscard={hunkActions.discard}
               {onMutated}
               onLoadImage={imageLoader}
+              onLoadText={textLoader}
               initialScrollTop={diffInitialScroll ?? undefined}
               initialRow={diffInitialRow ?? undefined}
               onScrollChange={onDiffScroll}

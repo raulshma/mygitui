@@ -450,6 +450,7 @@ describe("stats and heights", () => {
         pair: ROW_HEIGHTS.line,
         binary: ROW_HEIGHTS.binary,
         image: ROW_HEIGHTS.image,
+        "markdown-preview": ROW_HEIGHTS.markdownPreview,
       }[row.kind];
       expect(rowHeight(row)).toBe(expected);
     }

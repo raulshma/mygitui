@@ -35,6 +35,7 @@
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import { fileChangeKind, fileKindLabel, fileKindLetter } from "$lib/components/diff/rowModel";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
+  import { createTextLoader } from "$lib/components/diff/textLoad";
   import BlameView from "$lib/components/panels/BlameView.svelte";
   import type { CompareResult } from "$lib/components/panels/compare";
   import { openPanelPopout } from "$lib/layout/popout";
@@ -249,12 +250,28 @@
         })
       : undefined,
   );
+  const detailTextLoader = $derived(
+    info && info.parents.length > 0
+      ? createTextLoader(repoId, {
+          old: { commit: info.parents[0] },
+          new: { commit: info.sha },
+        })
+      : undefined,
+  );
   const compareImageLoader = $derived(
     compare
       ? createImageLoader(repoId, {
           // CompareBar results carry their exact sides (three-dot bases and
           // worktree/index/head targets are not plain commits); range
           // compares fall back to the base→target commit sides.
+          old: compare.sides?.old ?? { commit: compare.base },
+          new: compare.sides?.new ?? { commit: compare.target },
+        })
+      : undefined,
+  );
+  const compareTextLoader = $derived(
+    compare
+      ? createTextLoader(repoId, {
           old: compare.sides?.old ?? { commit: compare.base },
           new: compare.sides?.new ?? { commit: compare.target },
         })
@@ -975,7 +992,7 @@
           {/if}
         </div>
         <div class="dtabbody flex min-h-0 flex-1 flex-col">
-          <DiffViewer files={compare.files} onLoadImage={compareImageLoader} containerNarrow={panel.narrow} />
+          <DiffViewer files={compare.files} onLoadImage={compareImageLoader} onLoadText={compareTextLoader} containerNarrow={panel.narrow} />
         </div>
       {:else if detailError}
         <div class="dstate m-auto flex flex-col items-center gap-2 text-ui-base text-muted-foreground">
@@ -1038,6 +1055,7 @@
             bind:this={diffViewer}
             files={detailFiles}
             onLoadImage={detailImageLoader}
+            onLoadText={detailTextLoader}
             containerNarrow={panel.narrow}
           />
         </div>
@@ -1139,6 +1157,7 @@
                 bind:this={diffViewer}
                 files={detailFiles!}
                 onLoadImage={detailImageLoader}
+                onLoadText={detailTextLoader}
                 containerNarrow={panel.narrow}
               />
             </div>
