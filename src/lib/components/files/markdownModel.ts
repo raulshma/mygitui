@@ -50,11 +50,13 @@ function createMarkdownParser() {
 
 const md = createMarkdownParser();
 
+export type MdToken = ReturnType<typeof md.parse>[number];
+
 /** Longest fence we grammar-parse (beyond that: plain text, still escaped). */
 const MAX_FENCE_CHARS = 100_000;
 
 /** Escapes a raw-text slice for HTML (fence bodies and unstyled gaps). */
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -62,25 +64,26 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-/**
- * Renders one document to unsanitized HTML (with anchors + fences). Split
- * from `renderMarkdown` so the perf gate can time the parse/render cost
- * alone — DOMPurify is linear but jsdom's implementation is ~100x slower
- * than the webview's native parser, so timing it there measures jsdom.
- */
-export function renderMarkdownHtml(source: string): {
+export function parseMarkdownTokens(source: string): MdToken[] {
+  return md.parse(source, {});
+}
+
+export function renderMarkdownTokens(
+  tokens: MdToken[],
+  fenceIdStart = 0,
+): {
   html: string;
   fences: MdFence[];
 } {
   const env = {};
-  const tokens = md.parse(source, env);
   const fences: MdFence[] = [];
 
   for (const token of tokens) {
-    if (token.level !== 0 || !token.map) continue;
-    token.attrSet("data-source-line", String(token.map[0]));
+    if (token.level === 0 && token.map) {
+      token.attrSet("data-source-line", String(token.map[0]));
+    }
     if (token.type === "fence") {
-      const id = fences.length;
+      const id = fenceIdStart + fences.length;
       token.attrSet("data-fence-id", String(id));
       fences.push({
         id,
@@ -93,6 +96,24 @@ export function renderMarkdownHtml(source: string): {
   return { html: md.renderer.render(tokens, md.options, env), fences };
 }
 
+export function sanitizeMarkdownHtml(raw: string): string {
+  return DOMPurify.sanitize(raw);
+}
+
+/**
+ * Renders one document to unsanitized HTML (with anchors + fences). Split
+ * from `renderMarkdown` so the perf gate can time the parse/render cost
+ * alone — DOMPurify is linear but jsdom's implementation is ~100x slower
+ * than the webview's native parser, so timing it there measures jsdom.
+ */
+export function renderMarkdownHtml(source: string): {
+  html: string;
+  fences: MdFence[];
+} {
+  const tokens = parseMarkdownTokens(source);
+  return renderMarkdownTokens(tokens, 0);
+}
+
 /**
  * Renders + sanitizes one document. Top-level blocks (paragraph, heading,
  * list, blockquote, table, hr, fence — anything with a source map at
@@ -102,7 +123,7 @@ export function renderMarkdownHtml(source: string): {
  */
 export function renderMarkdown(source: string): RenderedMarkdown {
   const { html: raw, fences } = renderMarkdownHtml(source);
-  return { html: DOMPurify.sanitize(raw), fences };
+  return { html: sanitizeMarkdownHtml(raw), fences };
 }
 
 // -- async fence highlighting (Lezer, reusing the editor's grammars) -----------

@@ -12,10 +12,15 @@
   import type { FileDiff, RepoId } from "$lib/ipc/types";
   import { onRepoChange } from "$lib/events/repoEvents";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
+  import { createTextLoader } from "$lib/components/diff/textLoad";
   import { Button } from "$lib/components/ui/button/index.js";
   import { describeError } from "$lib/errors";
 
   let { repoId }: { repoId: RepoId } = $props();
+
+  const textLoader = $derived(
+    createTextLoader(repoId, { old: "head", new: "worktree" }),
+  );
 
   let files = $state<FileDiff[]>([]);
   let loading = $state(false);
@@ -124,7 +129,7 @@
     </p>
   {:else}
     <div class="viewer flex min-h-0 flex-1 flex-col [&>*]:min-h-0 [&>*]:flex-1">
-      <DiffViewer {files} />
+      <DiffViewer {files} onLoadText={textLoader} />
     </div>
   {/if}
 </section>

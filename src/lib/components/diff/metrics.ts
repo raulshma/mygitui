@@ -28,6 +28,7 @@ export const ROW_HEIGHTS = {
   line: 20,
   binary: 56,
   image: 384,
+  markdownPreview: 240,
 } as const;
 
 /**

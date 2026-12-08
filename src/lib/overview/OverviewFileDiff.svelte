@@ -13,6 +13,7 @@
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import EmptyState from "$lib/components/layout/EmptyState.svelte";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
+  import { createTextLoader } from "$lib/components/diff/textLoad";
   import { describeError } from "$lib/errors";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -40,6 +41,7 @@
 
   /** Image-diff URLs per side; `$derived` keeps the identity stable. */
   const imageLoader = $derived(createImageLoader(repoId, sides));
+  const textLoader = $derived(createTextLoader(repoId, sides));
 
   // `$state.raw`: pages arrive as immutable IPC payloads and are always
   // replaced (`[...files, ...page]`) — a large diff would otherwise be
@@ -125,7 +127,7 @@
     {:else if landed && files.length === 0}
       <EmptyState icon={iconDifference} title="No differences" />
     {:else if files.length > 0}
-      <DiffViewer {files} {repoId} onLoadImage={imageLoader} />
+      <DiffViewer {files} {repoId} onLoadImage={imageLoader} onLoadText={textLoader} />
     {:else}
       <div class="flex items-center gap-2 p-2 text-ui-meta text-muted-foreground" aria-busy="true">
         <span class="inline-block size-1.5 animate-pulse rounded-full bg-primary" aria-hidden="true"></span>
