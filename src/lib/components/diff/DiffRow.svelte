@@ -1,3 +1,19 @@
+<script module lang="ts">
+  type MdCompareComponent = typeof import("./MarkdownDiffCompare.svelte").default;
+  let cachedMdCompare: MdCompareComponent | null = null;
+  let mdComparePromise: Promise<MdCompareComponent> | null = null;
+
+  function loadMdCompare(): Promise<MdCompareComponent> {
+    if (!mdComparePromise) {
+      mdComparePromise = import("./MarkdownDiffCompare.svelte").then((m) => {
+        cachedMdCompare = m.default;
+        return m.default;
+      });
+    }
+    return mdComparePromise;
+  }
+</script>
+
 <script lang="ts">
   /**
    * One virtualized row of the diff (see rowModel.ts for the row kinds).
@@ -59,6 +75,7 @@
     onLoadText = undefined,
     markdownPreview = false,
     onToggleMarkdownPreview = undefined,
+    onMeasureMarkdown = undefined,
     onStageHunk,
     onDiscardHunk,
     /** Owning file path (syntax highlighting); null disables it. */
@@ -102,6 +119,7 @@
     onLoadText?: LoadTextFn;
     markdownPreview?: boolean;
     onToggleMarkdownPreview?: (path: string) => void;
+    onMeasureMarkdown?: (path: string, mode: "split" | "unified", heightPx: number) => void;
     /** Stage/unstage this hunk. */
     onStageHunk?: (fileIndex: number, hunkIndex: number) => void;
     /** Discard this hunk (workdir-only; checkpointed upstream). */
@@ -238,6 +256,14 @@
   function selCls(active: boolean): string {
     return active ? "[&>*]:bg-[var(--diff-sel-bg)]!" : "";
   }
+  let mdCompare = $state<MdCompareComponent | null>(cachedMdCompare);
+  $effect(() => {
+    if (row.kind === "markdown-preview" && !mdCompare) {
+      void loadMdCompare().then((c) => {
+        mdCompare = c;
+      });
+    }
+  });
 </script>
 
 <!-- Line text: find-match spans win over everything (they must stay
@@ -600,18 +626,19 @@
 {:else if row.kind === "markdown-preview"}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="row markdown-preview block w-full" oncontextmenu={(e) => onRowMenu?.(e, row)}>
-    {#await import("./MarkdownDiffCompare.svelte")}
-      <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading markdown preview…</div>
-    {:then { default: MarkdownDiffCompare }}
-      <MarkdownDiffCompare
+    {#if mdCompare}
+      {@const MdCompare = mdCompare}
+      <MdCompare
         file={row.file}
         mode={row.mode}
         {onLoadText}
         onSwitchToSource={() => onToggleMarkdownPreview?.(row.file.path)}
         onMeasure={(h) => {
-          if (rowIndex !== undefined) onMeasure?.(rowIndex, h);
+          onMeasureMarkdown?.(row.file.path, row.mode, h);
         }}
       />
-    {/await}
+    {:else}
+      <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading markdown preview…</div>
+    {/if}
   </div>
 {/if}

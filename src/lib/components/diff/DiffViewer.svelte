@@ -221,15 +221,33 @@
 
   // -- wrap: estimated heights + measured corrections --------------------------
 
-  /** Measured (DOM-true) heights for rendered rows, keyed by row index. */
+  /** Measured (DOM-true) heights for wrapped rows, keyed by row index. */
   let heightOverrides = $state<Record<number, number>>({});
+  /** Measured heights for markdown preview rows, keyed by `${path}\0${mode}` so wrap/width invalidations never drop them. */
+  let markdownHeights = $state<Record<string, number>>({});
 
   /** Wrap metrics for the current viewport width; null = wrap off. */
   const wrapCtx = $derived(effWrap ? wrapMetrics(viewportW, effMode) : null);
 
-  const baseHeights = $derived(
+  const rawBaseHeights = $derived(
     wrapCtx ? wrappedHeights(model.rows, wrapCtx) : rowHeights(model.rows),
   );
+
+  const baseHeights = $derived.by(() => {
+    const keys = Object.keys(markdownHeights);
+    if (keys.length === 0) return rawBaseHeights;
+    let patched = rawBaseHeights;
+    for (let i = 0; i < model.rows.length; i++) {
+      const row = model.rows[i];
+      if (row.kind !== "markdown-preview") continue;
+      const h = markdownHeights[`${row.file.path}\0${row.mode}`];
+      if (h !== undefined && patched[i] !== h) {
+        if (patched === rawBaseHeights) patched = rawBaseHeights.slice();
+        patched[i] = h;
+      }
+    }
+    return patched;
+  });
 
   /** Layout heights: estimates corrected by measured rows where available. */
   const heights = $derived.by(() => {
@@ -642,6 +660,13 @@
 
   function toggleMarkdownPreview(path: string): void {
     markdownPreview[path] = !markdownPreview[path];
+  }
+
+  function measureMarkdown(path: string, rowMode: DiffMode, heightPx: number): void {
+    const key = `${path}\0${rowMode}`;
+    if (markdownHeights[key] !== heightPx) {
+      markdownHeights = { ...markdownHeights, [key]: heightPx };
+    }
   }
 
   function cycleMode(): void {
@@ -1356,9 +1381,8 @@
                 wrap={effWrap}
                 rowIndex={slice.firstRow + i}
                 heightPx={effWrap ? heights[slice.firstRow + i] : undefined}
-                onMeasure={effWrap || row.kind === "markdown-preview"
-                  ? wrapFeedback.measure
-                  : undefined}
+                onMeasure={effWrap ? wrapFeedback.measure : undefined}
+                onMeasureMarkdown={measureMarkdown}
                 onToggleCollapse={toggleCollapse}
                 {onLoadImage}
                 {onLoadText}
