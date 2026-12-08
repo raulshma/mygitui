@@ -11,6 +11,22 @@
   markdown-it + DOMPurify model loads lazily so non-markdown diffs pay zero
   bundle cost.
 -->
+<script module lang="ts">
+  import type { FileDiff as FileDiffType } from "$lib/ipc/types";
+  import type { LoadTextFn as LoadTextFnType } from "./markdownPath";
+  import type { MarkdownDiffResult as MdDiffResultType } from "./markdownDiffModel";
+
+  interface CachedMdDiff {
+    loader: LoadTextFnType;
+    diff: MdDiffResultType;
+    expandedIds: Set<number>;
+    expandAll: boolean;
+  }
+
+  /** Keyed by FileDiff identity so re-streams invalidate automatically. */
+  const mdDiffCache = new WeakMap<FileDiffType, CachedMdDiff>();
+</script>
+
 <script lang="ts">
   import { openUrl } from "@tauri-apps/plugin-opener";
   import type { FileDiff } from "$lib/ipc/types";
@@ -49,9 +65,10 @@
   );
 
   // Measure height whenever DOM updates (load, expand, mode change, resize).
+  // Skip while loading so the spinner's tiny height never shrinks the row.
   $effect(() => {
     const el = rootEl;
-    if (!el || !onMeasure) return;
+    if (!el || !onMeasure || loading || !diff) return;
     const report = () => {
       const h = el.offsetHeight;
       if (h > 0) onMeasure(Math.ceil(h / 20) * 20);
@@ -69,17 +86,28 @@
     const loader = onLoadText;
     const gen = ++generation;
 
+    if (!loader) {
+      loading = false;
+      diff = null;
+      error = "Markdown preview is unavailable for this diff surface.";
+      return;
+    }
+
+    const cached = mdDiffCache.get(currentFile);
+    if (cached && cached.loader === loader) {
+      diff = cached.diff;
+      expandedIds = new Set(cached.expandedIds);
+      expandAll = cached.expandAll;
+      error = null;
+      loading = false;
+      return;
+    }
+
     loading = true;
     error = null;
     diff = null;
     expandedIds = new Set();
     expandAll = false;
-
-    if (!loader) {
-      loading = false;
-      error = "Markdown preview is unavailable for this diff surface.";
-      return;
-    }
 
     const kind = fileChangeKind(currentFile);
     const oldPath = currentFile.old_path ?? currentFile.path;
@@ -91,7 +119,14 @@
     ])
       .then(([oldText, newText, mod]) => {
         if (gen !== generation) return;
-        diff = mod.buildMarkdownDiff(oldText ?? "", newText ?? "");
+        const result = mod.buildMarkdownDiff(oldText ?? "", newText ?? "");
+        mdDiffCache.set(currentFile, {
+          loader,
+          diff: result,
+          expandedIds: new Set(),
+          expandAll: false,
+        });
+        diff = result;
         loading = false;
       })
       .catch((err: unknown) => {
@@ -151,6 +186,14 @@
     if (next.has(id)) next.delete(id);
     else next.add(id);
     expandedIds = next;
+    const cached = mdDiffCache.get(file);
+    if (cached) cached.expandedIds = next;
+  }
+
+  function toggleExpandAll(): void {
+    expandAll = !expandAll;
+    const cached = mdDiffCache.get(file);
+    if (cached) cached.expandAll = expandAll;
   }
 
   function onContentClick(event: MouseEvent): void {
@@ -208,7 +251,7 @@
         <button
           type="button"
           class="cursor-pointer rounded border border-border bg-background px-2 py-0.5 text-ui-micro text-foreground hover:bg-accent"
-          onclick={() => (expandAll = !expandAll)}
+          onclick={toggleExpandAll}
         >
           {expandAll ? "Collapse unchanged" : "Expand all unchanged"}
         </button>

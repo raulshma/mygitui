@@ -106,4 +106,92 @@ describe("DiffViewer markdown preview diff", () => {
       expect(screen.getByRole("button", { name: "Source" }).getAttribute("aria-pressed")).toBe("true");
     });
   });
+
+  it("preserves markdown preview height and does not remount on wrap invalidation or scroll", async () => {
+    const observers: Array<{ el: Element; cb: ResizeObserverCallback }> = [];
+    const OrigRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockRO {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(el: Element) {
+        observers.push({ el, cb: this.cb });
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const longMd = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1} content.`).join("\n\n");
+      const loader = vi.fn(async (_path: string, old: boolean) =>
+        old ? longMd : `${longMd}\n\nAdded tail paragraph.`,
+      );
+
+      const { container } = render(DiffViewer, {
+        props: {
+          files: [makeMdFile()],
+          mode: "unified",
+          wrap: true,
+          onLoadText: loader,
+        },
+      });
+
+      const viewport = container.querySelector(".viewport") as HTMLElement;
+      Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 500 });
+      Object.defineProperty(viewport, "clientWidth", { configurable: true, value: 820 });
+      for (const obs of observers) {
+        if (obs.el === viewport) {
+          obs.cb(
+            [{ target: viewport, contentRect: { width: 820, height: 500 } as DOMRectReadOnly } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      }
+
+      await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+
+      await waitFor(() => {
+        expect(container.querySelector(".md-diff-added")).toBeTruthy();
+      });
+
+      const mdEl = container.querySelector(".md-diff") as HTMLElement;
+      Object.defineProperty(mdEl, "offsetHeight", { configurable: true, value: 1600 });
+      for (const obs of observers) {
+        if (obs.el === mdEl) {
+          obs.cb(
+            [{ target: mdEl, contentRect: { width: 820, height: 1600 } as DOMRectReadOnly } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      }
+
+      // Simulate vertical scrollbar appearing (viewport width shrinks 820 -> 805, triggering wrapCtx invalidation).
+      Object.defineProperty(viewport, "clientWidth", { configurable: true, value: 805 });
+      for (const obs of observers) {
+        if (obs.el === viewport) {
+          obs.cb(
+            [{ target: viewport, contentRect: { width: 805, height: 500 } as DOMRectReadOnly } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        }
+      }
+      await new Promise((r) => requestAnimationFrame(r));
+
+      // Content height must stay 40 + 1600 = 1640px (not revert to 280px).
+      const content = container.querySelector(".content") as HTMLElement;
+      expect(content.style.height).toBe("1640px");
+
+      // Scroll down past the old 240px estimate + 400px overscan (640px).
+      viewport.scrollTop = 900;
+      await fireEvent.scroll(viewport);
+      await new Promise((r) => requestAnimationFrame(r));
+
+      expect(screen.queryByText("Rendering markdown diff…")).toBeNull();
+      expect(container.querySelector(".md-diff-added")).toBeTruthy();
+      expect(loader).toHaveBeenCalledTimes(2);
+    } finally {
+      globalThis.ResizeObserver = OrigRO;
+    }
+  });
 });
