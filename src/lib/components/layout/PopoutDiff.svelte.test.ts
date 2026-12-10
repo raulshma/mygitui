@@ -30,6 +30,7 @@ vi.mock("svelte", () =>
 // Keep the (lazy) Shiki pipeline out of the test entirely.
 vi.mock("$lib/diff/highlight", () => ({
   cachedTokens: () => null,
+  fileShebangLanguage: () => null,
   requestTokens: () => {},
   onTokensLanded: () => () => {},
   syntaxVersion: () => 0,
@@ -123,6 +124,52 @@ describe("PopoutDiff stale-page guard", () => {
     // entry interleaved into the reset array). The header status span is
     // the single role="status" once loading cleared; DiffViewer's body
     // also renders the path, so query by role, not by text.
+    expect(screen.getByRole("status").textContent).toBe("1 file");
+  });
+
+  it("waits for the cleanup cancel before opening the replacement stream", async () => {
+    // Deferred cancel: the replacement stream (same consumer slot) must
+    // not open until the previous run's cancel has landed — otherwise the
+    // late cancel would kill the NEW stream and blank the popout.
+    let releaseCancel: (() => void) | null = null;
+    setTransport(((command: string, args?: Record<string, unknown>) => {
+      if (command === "repo_diff_stream_cancel") {
+        return new Promise<void>((resolve) => {
+          releaseCancel = resolve;
+        });
+      }
+      if (command !== "repo_diff_stream") return Promise.resolve();
+      const channel = args?.on_page as {
+        onmessage: (files: FileDiff[]) => void;
+      };
+      return new Promise<void>((resolve) => {
+        streams.push({
+          deliver: (files) => channel.onmessage(files),
+          finish: () => resolve(),
+        });
+      });
+    }) as Transport);
+
+    render(PopoutDiff, { repoId: "r1" });
+    await tick();
+    expect(streams).toHaveLength(1);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await tick();
+    await tick();
+    // The cleanup cancel is still in flight: no replacement stream yet.
+    expect(releaseCancel).not.toBeNull();
+    expect(streams).toHaveLength(1);
+
+    releaseCancel!();
+    await tick();
+    await tick();
+    expect(streams).toHaveLength(2);
+
+    streams[1]!.deliver([file("src/fresh.ts")]);
+    streams[1]!.finish();
+    await tick();
+    await tick();
     expect(screen.getByRole("status").textContent).toBe("1 file");
   });
 });

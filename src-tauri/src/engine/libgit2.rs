@@ -2464,14 +2464,7 @@ impl GitEngine for Libgit2Engine {
         after: Option<&str>,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
-        self.log_for_consumer(
-            repo,
-            filter,
-            limit,
-            after,
-            DEFAULT_LOG_CONSUMER,
-            cancel,
-        )
+        self.log_for_consumer(repo, filter, limit, after, DEFAULT_LOG_CONSUMER, cancel)
     }
 
     fn log_for_consumer(
@@ -4104,7 +4097,14 @@ mod perf_parity_tests {
         while !(main_done && popout_done) {
             if !main_done {
                 let (page, next) = engine
-                    .log_for_consumer(&repo, &filter, 3, main_cursor.as_deref(), "log:history", None)
+                    .log_for_consumer(
+                        &repo,
+                        &filter,
+                        3,
+                        main_cursor.as_deref(),
+                        "log:history",
+                        None,
+                    )
                     .expect("main page");
                 main_seen.extend(page.iter().map(|c| c.sha.clone()));
                 main_done = next.is_none();

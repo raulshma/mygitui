@@ -74,10 +74,13 @@ generated output — do not commit it.
   `--no-commit`, `-X ours|theirs`), merged-branch cleanup wizard, remote
   branch checkout and deletion
 - **Tags**: lightweight + annotated + signed (`git tag -s`), push tags
-- **History**: virtualized canvas graph (250k commits), regex + pickaxe
-  (`-S`/`-G`) filters, two-ref compare, blame with jump-to-commit, file
-  history popout (rename-following), describe line, bookmarks, archive
-  export
+- **History**: virtualized canvas graph (large histories; warm per-page
+  cost is frame-budgeted in `src-tauri/benches/perf.rs`, and the cold
+  first page over 100k commits — the full topological-order build —
+  measures ≈1.2 s on a desktop workstation, tracked by the nightly
+  bench), regex + pickaxe (`-S`/`-G`) filters, two-ref compare, blame
+  with jump-to-commit, file history popout (rename-following), describe
+  line, bookmarks, archive export
 - **Rewriting**: interactive rebase (reorder, squash/fixup/drop/edit/
   reword, `exec` lines), autosquash `fixup!`/`squash!`, cherry-pick and
   revert sequences with a 3-way conflict editor + external mergetool

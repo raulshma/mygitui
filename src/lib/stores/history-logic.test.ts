@@ -239,6 +239,24 @@ describe("toLogFilter", () => {
     expect(regexSyntaxError("(bad")).not.toBeNull();
     expect(regexSyntaxError("[invalid")).not.toBeNull();
   });
+
+  it("regexSyntaxError rejects constructs the Rust regex engine lacks", () => {
+    // JS accepts all of these; Rust's `regex` rejects them — they must
+    // surface inline, not as a backend stream error.
+    expect(regexSyntaxError("foo(?=bar)")).toMatch(/lookahead/);
+    expect(regexSyntaxError("foo(?!bar)")).toMatch(/lookahead/);
+    expect(regexSyntaxError("(?<=foo)bar")).toMatch(/lookbehind/);
+    expect(regexSyntaxError("(?<!foo)bar")).toMatch(/lookbehind/);
+    expect(regexSyntaxError("(?>foo)")).toMatch(/atomic/);
+    expect(regexSyntaxError("(a)\\1")).toMatch(/backreference/);
+    expect(regexSyntaxError("(?<word>a)\\k<word>")).toMatch(/backreference/);
+    // Named groups are supported by both engines (incl. Rust's (?P<…>)).
+    expect(regexSyntaxError("(?<word>a+)")).toBeNull();
+    expect(regexSyntaxError("(?P<word>a+)")).toBeNull();
+    // Lookaround-shaped text in a character class or escaped is literal.
+    expect(regexSyntaxError("[(?=]")).toBeNull();
+    expect(regexSyntaxError("\\(\\?=x")).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------

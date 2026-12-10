@@ -20,7 +20,12 @@
 //! - cold topo first page (100k, fresh engine per iteration: no cached
 //!   order, so the timed call is the full topo-order build over the whole
 //!   history + the first 500-commit page — the "open a huge repo" cost the
-//!   warm bench above does not show; task 2.7). Fixture: $MYGITUI_BENCH_COLD_REPO
+//!   warm bench above does not show; task 2.7). Measured ≈1.2 s for the
+//!   first page over a 100k-commit linear history (release build, median
+//!   of 10 fresh-engine samples on a desktop workstation; the topo build
+//!   dominates, subsequent pages serve from the cached order warm). The
+//!   nightly job tracks this bench against its saved baseline so the
+//!   cold-open cost can't regress silently. Fixture: $MYGITUI_BENCH_COLD_REPO
 //!   (a prebuilt repo; nightly points it at `fixtures/commits-100k` from
 //!   `scripts/make-fixtures.sh --full`) or an in-process linear history of
 //!   $MYGITUI_BENCH_COLD_COMMITS commits (default 100_000). The repo handle
@@ -272,8 +277,7 @@ fn bulk_history_repo() -> PathBuf {
 /// bench's in-process fixture at 100k; `suffix` keeps concurrent bench
 /// fixtures in distinct temp dirs).
 fn bulk_history_repo_with(commits: usize, suffix: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("mygitui-bench-{suffix}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mygitui-bench-{suffix}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let repo = Repository::init(&dir).unwrap();
@@ -375,7 +379,10 @@ fn bench_log_250k(c: &mut Criterion) {
 /// [`bulk_history_repo`] scaled to `$MYGITUI_BENCH_COLD_COMMITS`
 /// (default 100_000, for local runs at smaller sizes / quick checks).
 fn cold_history_repo() -> (PathBuf, bool, usize) {
-    if let Ok(dir) = std::env::var("MYGITUI_BENCH_COLD_REPO").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var("MYGITUI_BENCH_COLD_REPO")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
         let repo = Repository::open(&dir).expect("MYGITUI_BENCH_COLD_REPO");
         let mut walk = repo.revwalk().expect("revwalk");
         walk.push(repo.head().expect("head").target().expect("head oid"))

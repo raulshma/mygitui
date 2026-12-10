@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   cachedTokens,
   evictOldest,
+  fileShebangLanguage,
   languageFor,
   onTokensLanded,
   requestTokens,
@@ -284,9 +285,74 @@ describe("shiki/core tokenization", () => {
     const tokens = cachedTokens(shebang, path)!;
     expect(tokens.map((t) => t.text).join("")).toBe(shebang);
     expect(tokens.some((t) => t.color !== null)).toBe(true);
-    // Documented limitation: without an extension/filename match, lines
-    // after the shebang stay plain (no language to parse them with).
+    // Without a file-level hint, lines after the shebang stay plain (no
+    // language to parse them with) — the hint test below lifts that.
     expect(cachedTokens(body, path)).toBeNull();
+  });
+
+  it("fileShebangLanguage resolves from the new file's first line (task 2.15 review fix)", () => {
+    const hunks = [
+      {
+        lines: [
+          { text: "#!/usr/bin/env python3", new_no: 1, old_no: 1 },
+          { text: "print('hi')", new_no: 2, old_no: 2 },
+        ],
+      },
+    ];
+    expect(fileShebangLanguage(hunks)).toBe("python");
+    // New file's line 1 wins over the old file's (shebang changed).
+    expect(
+      fileShebangLanguage([
+        {
+          lines: [
+            { text: "#!/bin/bash", new_no: null, old_no: 1 },
+            { text: "#!/usr/bin/env node", new_no: 1, old_no: null },
+          ],
+        },
+      ]),
+    ).toBe("javascript");
+    // Purely deleted first line: fall back to old_no 1.
+    expect(
+      fileShebangLanguage([
+        { lines: [{ text: "#!/usr/bin/env ruby", new_no: null, old_no: 1 }] },
+      ]),
+    ).toBe("ruby");
+    // Non-script first lines / empty hunks resolve to null.
+    expect(
+      fileShebangLanguage([
+        { lines: [{ text: "plain text", new_no: 1, old_no: 1 }] },
+      ]),
+    ).toBeNull();
+    expect(fileShebangLanguage([])).toBeNull();
+    expect(fileShebangLanguage([{ lines: [] }])).toBeNull();
+  });
+
+  it("highlights the whole extensionless script when given the file shebang hint", async () => {
+    setScheme("dark");
+    const path = "scripts/hint-hook";
+    const hunks = [
+      {
+        lines: [
+          { text: "#!/usr/bin/env bash", new_no: 1, old_no: 1 },
+          { text: "echo deploying the hint-marker", new_no: 2, old_no: 2 },
+        ],
+      },
+    ];
+    const hint = fileShebangLanguage(hunks);
+    expect(hint).toBe("shellscript");
+
+    const body = "echo deploying the hint-marker";
+    requestTokens(path, [body], hint);
+
+    await vi.waitFor(
+      () => {
+        expect(cachedTokens(body, path, hint)).not.toBeNull();
+      },
+      { timeout: 15_000 },
+    );
+    const tokens = cachedTokens(body, path, hint)!;
+    expect(tokens.map((t) => t.text).join("")).toBe(body);
+    expect(tokens.some((t) => t.color !== null)).toBe(true);
   });
 
   it("skips oversize lines and unknown extensions", () => {

@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  ALL_CONTEXT_LINES,
   diffPrefs,
   readContextLinesPref,
   readIgnoreWsPref,
@@ -99,9 +100,12 @@ describe("context lines pref", () => {
     expect(readContextLinesPref()).toBe(0);
   });
 
-  it("clamps writes into [0, 100]", () => {
+  it("clamps writes into [0, ALL_CONTEXT_LINES] and round-trips All", () => {
+    setContextLines(ALL_CONTEXT_LINES + 1);
+    expect(diffPrefs.contextLines).toBe(ALL_CONTEXT_LINES);
+    expect(readContextLinesPref()).toBe(ALL_CONTEXT_LINES);
     setContextLines(500);
-    expect(diffPrefs.contextLines).toBe(100);
+    expect(diffPrefs.contextLines).toBe(500);
     setContextLines(-3);
     expect(diffPrefs.contextLines).toBe(0);
   });

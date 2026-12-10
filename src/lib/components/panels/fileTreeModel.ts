@@ -426,7 +426,13 @@ const BADGE_SEVERITY: readonly BadgeKind[] = [
   "untracked",
 ];
 
-function badgeOfKind(kind: ChangeKind): BadgeKind {
+/**
+ * Badge for one side's kind, or null when the kind carries no change
+ * (`ignored`/`unmodified`): per the `repo_status` contract rule, ignored
+ * entries are not changes, so they must never badge a file or roll up
+ * into a folder dot.
+ */
+function badgeOfKind(kind: ChangeKind): BadgeKind | null {
   switch (kind) {
     case "added":
       return "added";
@@ -439,6 +445,9 @@ function badgeOfKind(kind: ChangeKind): BadgeKind {
       return "conflicted";
     case "untracked":
       return "untracked";
+    case "ignored":
+    case "unmodified":
+      return null;
     default:
       return "modified";
   }
@@ -454,11 +463,15 @@ export function buildStatusBadges(entries: StatusEntry[]): Map<string, BadgeKind
   const byPath = new Map<string, BadgeKind>();
   const dirs = new Map<string, Set<BadgeKind>>();
   for (const entry of entries) {
-    // Index-side change wins over worktree-side (what a commit would take).
-    const badge =
-      entry.index !== "unmodified"
-        ? badgeOfKind(entry.index)
-        : badgeOfKind(entry.worktree);
+    // Index-side change wins over worktree-side (what a commit would take);
+    // ignored/unmodified sides carry no badge and never roll up (contract:
+    // ignored is not a change).
+    const kind =
+      entry.index !== "unmodified" && entry.index !== "ignored"
+        ? entry.index
+        : entry.worktree;
+    const badge = badgeOfKind(kind);
+    if (badge === null) continue;
     if (!byPath.has(entry.path) || byPath.get(entry.path) === "untracked") {
       byPath.set(entry.path, badge);
     }

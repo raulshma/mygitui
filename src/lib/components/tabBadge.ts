@@ -9,6 +9,7 @@
  * strip never needs its own fetch or the refs cache.
  */
 
+import { entryHasChange } from "$lib/changeKind";
 import type { RepoStatus } from "$lib/ipc/types";
 
 /** The badge inputs for one tab (all zero while `status` is still null). */
@@ -28,13 +29,9 @@ export interface TabBadge {
  */
 export function tabBadge(status: RepoStatus | null | undefined): TabBadge {
   if (status == null) return { changed: 0, ahead: 0, behind: 0 };
-  const isChange = (kind: string): boolean =>
-    kind !== "unmodified" && kind !== "ignored";
   return {
     changed: new Set(
-      status.entries
-        .filter((entry) => isChange(entry.index) || isChange(entry.worktree))
-        .map((entry) => entry.path),
+      status.entries.filter(entryHasChange).map((entry) => entry.path),
     ).size,
     ahead: status.ahead,
     behind: status.behind,

@@ -276,6 +276,26 @@ function offerDivergedRecovery(
 }
 
 /**
+ * Offers the diverged-push lease recovery for a DIRECT `pushRepo` failure
+ * on surfaces that bypass {@link pushCurrentBranch} (branch ops, the
+ * Remote Panel — task 1.17): toasts the byte-identical sync failure line
+ * ("Push failed: …") carrying a "Push with lease" action. Returns whether
+ * it offered (false when the attempt already leased or the error isn't a
+ * diverged-push rejection) so callers can fall back to their own failure
+ * toast instead of double-toasting.
+ */
+export function offerPushLeaseRecovery(
+  repoId: RepoId,
+  branch: string,
+  attemptedLease: boolean,
+  err: unknown,
+): boolean {
+  if (attemptedLease || !isDivergedPushError(err)) return false;
+  offerDivergedRecovery("push", repoId, branch, false, err);
+  return true;
+}
+
+/**
  * Fetches the repo's primary remote. Skips with `no-remote` instead of
  * erroring when the repository has no remote configured. Concurrent
  * calls for the same repo/prune share one network operation.

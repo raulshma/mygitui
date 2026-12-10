@@ -29,9 +29,11 @@
   import { ai } from "$lib/ai/ai.svelte";
   import { formatHunkText } from "$lib/ai/features";
   import {
+    fileShebangLanguage,
     onTokensLanded,
     requestTokens,
     setScheme as setSyntaxScheme,
+    type SupportedLang,
   } from "$lib/diff/highlight";
   import { currentScheme, THEME_SCHEME_EVENT } from "$lib/theme";
   import {
@@ -274,6 +276,22 @@
       };
     });
   });
+
+  /**
+   * Per-file shebang language hint (task 2.15), memoized by file-object
+   * identity: stream pages append new arrays but reuse the file objects,
+   * so the WeakMap survives paging without rescanning hunks per row.
+   */
+  const shebangHintByFile = new WeakMap<object, SupportedLang | null>();
+  function shebangHintFor(file: FileDiff | undefined): SupportedLang | null {
+    if (!file) return null;
+    let hint = shebangHintByFile.get(file);
+    if (hint === undefined) {
+      hint = fileShebangLanguage(file.hunks);
+      shebangHintByFile.set(file, hint);
+    }
+    return hint;
+  }
 
   // -- wrap: estimated heights + measured corrections --------------------------
 
@@ -829,7 +847,7 @@
     for (const [fileIndex, texts] of textsByFile) {
       const file = files[fileIndex];
       if (!file || file.binary || file.is_image) continue;
-      requestTokens(file.path, texts);
+      requestTokens(file.path, texts, shebangHintFor(file));
     }
   });
 
@@ -906,6 +924,26 @@
     return hunk ? hunkFingerprint(hunk) : null;
   }
 
+  /**
+   * Render options the displayed diff was built with (tasks 1.8/1.9), in
+   * the two wire shapes the stage/discard clients take. Every mutation
+   * sends these — never the live prefs — so the backend recomputes its
+   * source diff with identical options and indices/fingerprints resolve
+   * against this render (see the `renderPrefs` doc above).
+   */
+  function stageRenderOptions() {
+    return {
+      whitespace: renderPrefs.wsMode,
+      context_lines: renderPrefs.contextLines,
+    };
+  }
+  function discardRenderOptions() {
+    return {
+      whitespace: renderPrefs.wsMode,
+      contextLines: renderPrefs.contextLines,
+    };
+  }
+
   function stageHunk(fileIndex: number, hunkIndex: number): void {
     if (!repoId || !hunkStaging) return;
     const file = files[fileIndex];
@@ -922,11 +960,7 @@
         },
       ],
       unstage,
-      // Render options the displayed diff was built with (tasks 1.8/1.9):
-      // the backend recomputes its source diff with the same ws/context so
-      // the fingerprint + hunk index resolve against this render.
-      whitespace: renderPrefs.wsMode,
-      context_lines: renderPrefs.contextLines,
+      ...stageRenderOptions(),
     })
       .then(() => onMutated?.())
       .catch((err: unknown) => {
@@ -954,9 +988,7 @@
       ],
       {
         checkpoint: appSettings.checkpointsEnabled,
-        // Render options (tasks 1.8/1.9), same integrity rule as staging.
-        whitespace: renderPrefs.wsMode,
-        contextLines: renderPrefs.contextLines,
+        ...discardRenderOptions(),
       },
     )
       .then(() => onMutated?.())
@@ -967,39 +999,66 @@
   }
 
   /**
-   * Task 1.10 multi-hunk stage: EVERY hunk of one file in ONE `stage`
-   * call (multi-target request, same fingerprints + renderPrefs snapshot
-   * as the per-hunk path). Deliberately NOT a multi-hunk line selection:
-   * `LineSelection` stays single-hunk (the selection controller's
-   * begin/extend is hunk-confined), so multi-hunk value ships as whole-
-   * hunk targets instead of selection-model surgery.
+   * Task 1.10 multi-hunk stage: whole-hunk targets batched into ONE
+   * `stage` call (multi-target request, same fingerprints + renderPrefs
+   * snapshot as the per-hunk path). Deliberately NOT a multi-hunk line
+   * selection: `LineSelection` stays single-hunk (the selection
+   * controller's begin/extend is hunk-confined), so multi-hunk value
+   * ships as whole-hunk targets instead of selection-model surgery.
+   * Callers guard `repoId`/`hunkStaging` and own `beginMutation()`.
    */
+  function stageHunkTargets(
+    targets: Parameters<typeof stage>[1]["targets"],
+    failureLabel: string,
+  ): void {
+    const unstage = hunkStaging === "unstage";
+    stage(repoId!, { targets, unstage, ...stageRenderOptions() })
+      .then(() => onMutated?.())
+      .catch((err: unknown) => {
+        endMutation();
+        toast(`${failureLabel} failed: ${describeError(err)}`, {
+          kind: "error",
+        });
+      });
+  }
+
+  /** EVERY hunk of one file in ONE `stage` call (file-header button). */
   function stageAllHunksInFile(fileIndex: number): void {
     if (!repoId || !hunkStaging) return;
     const file = files[fileIndex];
     if (!file || file.hunks.length === 0 || !beginMutation()) return;
-    const unstage = hunkStaging === "unstage";
-    stage(repoId, {
-      targets: file.hunks.map((_, hunkIndex) => ({
+    stageHunkTargets(
+      file.hunks.map((_, hunkIndex) => ({
         hunk: {
           path: file.path,
           hunk: hunkIndex,
           fingerprint: fingerprintAt(fileIndex, hunkIndex),
         },
       })),
-      unstage,
-      // Render options (tasks 1.8/1.9), same integrity rule as per-hunk staging.
-      whitespace: renderPrefs.wsMode,
-      context_lines: renderPrefs.contextLines,
-    })
-      .then(() => onMutated?.())
-      .catch((err: unknown) => {
-        endMutation();
-        toast(
-          `${unstage ? "Unstage" : "Stage"} all hunks failed: ${describeError(err)}`,
-          { kind: "error" },
-        );
-      });
+      `${hunkStaging === "unstage" ? "Unstage" : "Stage"} all hunks`,
+    );
+  }
+
+  /**
+   * EVERY hunk of EVERY rendered file in ONE `stage` call (toolbar
+   * overflow action) — the multi-file half of task 1.10.
+   */
+  function stageAllHunksEverywhere(): void {
+    if (!repoId || !hunkStaging) return;
+    const targets = files.flatMap((file, fileIndex) =>
+      file.hunks.map((_, hunkIndex) => ({
+        hunk: {
+          path: file.path,
+          hunk: hunkIndex,
+          fingerprint: fingerprintAt(fileIndex, hunkIndex),
+        },
+      })),
+    );
+    if (targets.length === 0 || !beginMutation()) return;
+    stageHunkTargets(
+      targets,
+      `${hunkStaging === "unstage" ? "Unstage" : "Stage"} all hunks`,
+    );
   }
 
   // -- M12: line-granular selection -------------------------------------------
@@ -1072,9 +1131,7 @@
         },
       ],
       unstage,
-      // Render options (tasks 1.8/1.9), same integrity rule as hunk staging.
-      whitespace: renderPrefs.wsMode,
-      context_lines: renderPrefs.contextLines,
+      ...stageRenderOptions(),
     })
       .then(() => {
         selectionCtl.clearLines();
@@ -1107,9 +1164,7 @@
       ],
       {
         checkpoint: appSettings.checkpointsEnabled,
-        // Render options (tasks 1.8/1.9), same integrity rule as staging.
-        whitespace: renderPrefs.wsMode,
-        contextLines: renderPrefs.contextLines,
+        ...discardRenderOptions(),
       },
     )
       .then(() => {
@@ -1671,6 +1726,8 @@
       {collapsedCount}
       onExpandAll={expandAllFiles}
       onCollapseAll={collapseAllFiles}
+      onStageAllHunks={repoId && hunkStaging ? stageAllHunksEverywhere : undefined}
+      stageAllLabel={hunkStaging === "unstage" ? "Unstage all hunks" : "Stage all hunks"}
     />
 
     {#if findOpen}
@@ -1771,6 +1828,9 @@
                 stageLabel={hunkStaging === "unstage" ? "Unstage hunk" : "Stage hunk"}
                 filePath={syntaxEnabled
                   ? (files[model.fileIndexes[slice.firstRow + i]]?.path ?? null)
+                  : null}
+                highlightLang={syntaxEnabled
+                  ? shebangHintFor(files[model.fileIndexes[slice.firstRow + i]])
                   : null}
                 syntaxRevision={syntaxTick}
                 wordHighlights={diffPrefs.wordHighlights}

@@ -17,6 +17,9 @@ import type {
   RepoSummaryCommit,
   StatusEntry,
 } from "$lib/ipc/types";
+import { isChangeKind, kindLetter } from "$lib/changeKind";
+
+export { kindLetter };
 
 // ---------------------------------------------------------------------------
 // Library (the repo source)
@@ -132,16 +135,10 @@ export interface StatusGroups {
   untracked: StatusEntry[];
 }
 
-/**
- * Whether a status side counts as a change (mirrors `tabBadge.ts`'s
- * `isChange`: every kind except `unmodified`/`ignored` counts — including
- * `typechanged`, `untracked` and `conflicted`). Inlined rather than imported
- * because `tabBadge` only exposes the aggregate changed count, while the
- * Overview needs this per-side breakdown.
- */
-function isChangeKind(kind: ChangeKind): boolean {
-  return kind !== "unmodified" && kind !== "ignored";
-}
+// Per-side change classification (`isChangeKind`) and the kind letter come
+// from the shared `$lib/changeKind` module — every kind except
+// `unmodified`/`ignored` counts, including `typechanged`, `untracked` and
+// `conflicted`.
 
 /**
  * Groups entries into Staged / Changed / Untracked, preserving the backend's
@@ -164,30 +161,6 @@ export function groupStatusEntries(entries: StatusEntry[]): StatusGroups {
     }
   }
   return groups;
-}
-
-/** One-letter kind badge for a row (`M`/`A`/`D`/`R`/`C`/`T`/`U`, `!`, `·`). */
-export function kindLetter(kind: ChangeKind): string {
-  switch (kind) {
-    case "added":
-      return "A";
-    case "deleted":
-      return "D";
-    case "modified":
-      return "M";
-    case "renamed":
-      return "R";
-    case "copied":
-      return "C";
-    case "typechanged":
-      return "T";
-    case "untracked":
-      return "U";
-    case "conflicted":
-      return "!";
-    default:
-      return "·";
-  }
 }
 
 /** Splits `a/b/c.txt` into base `c.txt` + dir `a/b` (rows show both). */

@@ -289,6 +289,21 @@ describe("ipc client command wrappers", () => {
     });
   });
 
+  it("repoStatus forwards includeIgnored only when the caller sets it (task 1.7)", async () => {
+    const { transport, calls } = mockTransport(() => REPO_STATUS);
+    setTransport(transport);
+
+    await repoStatus("repo-1", undefined, { includeIgnored: false });
+    expect(calls[0]?.args).toEqual({ repo_id: "repo-1", include_ignored: false });
+
+    await repoStatus("repo-1", undefined, { includeIgnored: true });
+    expect(calls[1]?.args).toEqual({ repo_id: "repo-1", include_ignored: true });
+
+    // Omitted options keep the historical arg shape (backend defaults on).
+    await repoStatus("repo-1");
+    expect(calls[2]?.args).toEqual({ repo_id: "repo-1" });
+  });
+
   it("commitMessage resolves the repo_commit_message payload verbatim", async () => {
     const { transport, calls } = mockTransport(() => "subject\n\nbody");
     setTransport(transport);

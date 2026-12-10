@@ -134,17 +134,28 @@ describe("DiffToolbar icon toggles", () => {
 		).toBe("true");
 	});
 
-	it("offers context presets 3/5/10 and stores the choice", async () => {
+	it("offers context presets 3/5/10/All and stores the choice", async () => {
 		render(DiffToolbar, { ...baseProps() });
 		await tick();
 
 		const select = screen.getByRole("combobox", { name: "Context lines" }) as HTMLSelectElement;
-		expect([...select.options].map((o) => o.value)).toEqual(["3", "5", "10"]);
+		expect([...select.options].map((o) => o.value)).toEqual(["3", "5", "10", "1000000"]);
+		expect([...select.options].map((o) => o.textContent?.trim())).toEqual([
+			"3",
+			"5",
+			"10",
+			"All",
+		]);
 		expect(select.value).toBe("3");
 
 		await fireEvent.change(select, { target: { value: "5" } });
 		await tick();
 		expect(diffPrefs.contextLines).toBe(5);
+
+		// All-context preset: unbounded context merges every hunk.
+		await fireEvent.change(select, { target: { value: "1000000" } });
+		await tick();
+		expect(diffPrefs.contextLines).toBe(1_000_000);
 	});
 });
 

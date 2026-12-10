@@ -26,6 +26,7 @@ vi.mock("svelte", async () => {
 // Keep the (lazy) Shiki pipeline out of the test entirely.
 vi.mock("$lib/diff/highlight", () => ({
   cachedTokens: () => null,
+  fileShebangLanguage: () => null,
   requestTokens: () => {},
   onTokensLanded: () => () => {},
   syntaxVersion: () => 0,

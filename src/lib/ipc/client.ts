@@ -528,13 +528,20 @@ export function closeRepo(repoId: RepoId): Promise<void> {
  * Snapshot of branch state + working-copy entries. `paths` (a watcher
  * batch's changed paths) makes the backend rescan only those paths and
  * merge them into its cached status; omitted = full rescan.
+ * `options.includeIgnored` (task 1.7): `false` drops ignored-only entries
+ * backend-side (the Status panel's persisted toggle, sent by the tab
+ * store); omitted = backend default (include).
  */
 export function repoStatus(
   repoId: RepoId,
   paths?: string[],
+  options?: { includeIgnored?: boolean },
 ): Promise<RepoStatus> {
   const args: Record<string, unknown> = { repo_id: repoId };
   if (paths !== undefined) args.paths = paths;
+  if (options?.includeIgnored !== undefined) {
+    args.include_ignored = options.includeIgnored;
+  }
   return call<RepoStatus>("repo_status", args);
 }
 

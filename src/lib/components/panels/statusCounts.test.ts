@@ -193,4 +193,30 @@ describe("ensure (fetch scheduling)", () => {
     await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS * 2);
     expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
   });
+
+  it("with explicit paths, only those entries are queued (windowed lazy rule)", async () => {
+    const snap = status([entry("a.txt"), entry("b.txt"), entry("c.txt")]);
+    ensure("r1", snap, ["b.txt"]);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledWith("r1", ["b.txt"]);
+    expect(countsFor("r1", "b.txt")).toBeDefined();
+    expect(countsFor("r1", "a.txt")).toBeUndefined();
+
+    // Widening the window queues the rest under the same generation.
+    ensure("r1", snap, ["a.txt", "b.txt", "c.txt"]);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+    expect(countsFor("r1", "c.txt")).toBeDefined();
+  });
+
+  it("tolerates mock-shaped statuses without an entries array", async () => {
+    const broken = {
+      ...status([entry("a.txt")]),
+      entries: undefined as unknown as StatusEntry[],
+    };
+    ensure("r1", broken);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS * 2);
+    expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
+  });
 });

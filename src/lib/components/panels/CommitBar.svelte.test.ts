@@ -28,7 +28,10 @@ vi.mock("$lib/toast", () => ({
 }));
 
 import CommitBar from "./CommitBar.svelte";
-import { resetStatusCountsCache } from "./statusCounts.svelte";
+import {
+  ensure as ensureStatusCounts,
+  resetStatusCountsCache,
+} from "./statusCounts.svelte";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -268,13 +271,15 @@ describe("CommitBar commit-checked (task 1.2)", () => {
         worktree_deletions: 0,
       },
     ]);
-    render(CommitBar, {
-      repoId: "r1",
-      status: makeStatus([
-        { path: "a.ts", old_path: null, index: "modified", worktree: "unmodified" },
-      ]),
-    });
+    const status = makeStatus([
+      { path: "a.ts", old_path: null, index: "modified", worktree: "unmodified" },
+    ]);
+    render(CommitBar, { repoId: "r1", status });
     await tick();
+    // Counts are driven by StatusPanel's rendered windows now (the
+    // lazy-window rule), not by CommitBar — simulate that fetch landing
+    // for the staged row, which completes the totals gate.
+    ensureStatusCounts("r1", status, ["a.ts"]);
 
     // Counts fetch is debounced (300ms) + batched inside the store.
     expect(await screen.findByText("+2 −1 staged", {}, { timeout: 3000 })).toBeTruthy();

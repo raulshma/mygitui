@@ -131,7 +131,7 @@ pub async fn stage_all(
             remote,
             "stage",
             move |git, _ws| {
-                let status = git.status()?;
+                let status = git.status(true)?;
                 let targets: Vec<StageTarget> = status
                     .entries
                     .iter()
