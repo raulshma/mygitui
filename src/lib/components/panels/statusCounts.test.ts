@@ -210,6 +210,24 @@ describe("ensure (fetch scheduling)", () => {
     expect(countsFor("r1", "c.txt")).toBeDefined();
   });
 
+  it("a null counts resolution degrades to no counts instead of throwing", async () => {
+    // Regression: an unmocked repo_status_counts resolves null in some
+    // harnesses; runRound used to throw on rows.length and surface as
+    // an unhandled rejection (broke 57 e2e specs' error tracking).
+    mocks.repoStatusCounts.mockResolvedValueOnce(
+      null as unknown as FileCounts[],
+    );
+    const snap = status([entry("a.txt")]);
+    ensure("r1", snap);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "a.txt")).toBeUndefined();
+
+    // The next generation retries and caches normally.
+    ensure("r1", status([entry("a.txt")]));
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+  });
+
   it("tolerates mock-shaped statuses without an entries array", async () => {
     const broken = {
       ...status([entry("a.txt")]),

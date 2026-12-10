@@ -473,6 +473,9 @@ function BOOTSTRAP(options: TauriMockOptions): void {
     "branch_trash_list",
     "device_list",
     "device_scan_repos",
+    // Lazy per-file +/- counts (task 1.1): decoration only, so the
+    // generic empty-list fallback is the right fixture default.
+    "repo_status_counts",
   ]);
 
   const EMPTY_LOG_PAGE = { commits: [], rows: [], next_cursor: null, generation: 0 };
