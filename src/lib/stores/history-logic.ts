@@ -169,22 +169,72 @@ export function parseLogRange(raw: string): ParsedLogRange | null {
 }
 
 /**
- * Lightweight inline regex check for the filter popover (task 1.13):
- * compiles `pattern` with JS `RegExp` and returns the error message, or
- * `null` when it compiles (or is empty). LIMITATION: JS and Rust-regex
- * syntax differ slightly (e.g. JS accepts lookahead `(?=...)`/`(?!)` that
- * the Rust engine rejects, and Rust accepts `(?P<name>...)` that JS does
- * not), so this is a heuristic early warning only — the backend remains
- * the final arbiter and its stream error still surfaces on submit.
+ * Inline regex check for the filter popover (task 1.13): returns an error
+ * message, or `null` when `pattern` is valid syntax for the BACKEND Rust
+ * `regex` engine (or empty). Two translations make the JS-side check
+ * faithful instead of heuristic:
+ *  - Rust-only `(?P<name>…)` groups are rewritten to the JS `(?<name>…)`
+ *    spelling before compiling (JS rejects the `P` form outright);
+ *  - constructs JS accepts but Rust rejects — lookahead/lookbehind,
+ *    atomic groups, backreferences (incl. `\k<name>`) — are rejected up
+ *    front by {@link rustUnsupportedRegexReason}, so they surface inline
+ *    instead of as a backend stream error after the debounce restart.
+ * The backend remains the final arbiter for anything subtler.
  */
 export function regexSyntaxError(pattern: string): string | null {
   if (pattern === "") return null;
+  const unsupported = rustUnsupportedRegexReason(pattern);
+  if (unsupported !== null) return unsupported;
   try {
-    new RegExp(pattern);
+    new RegExp(pattern.replaceAll("(?P<", "(?<"));
     return null;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
+}
+
+/**
+ * The first construct in `pattern` that Rust's `regex` crate rejects but
+ * JS accepts, or null. Scans outside character classes with escape
+ * awareness. Named groups (`(?<name>…)`, `(?P<name>…)`) are supported by
+ * both engines and pass.
+ */
+function rustUnsupportedRegexReason(pattern: string): string | null {
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!inClass && next !== undefined && next >= "1" && next <= "9") {
+        return `backreference \\${next} is not supported by the Rust regex engine`;
+      }
+      if (!inClass && next === "k" && pattern[i + 2] === "<") {
+        return "named backreference \\k<…> is not supported by the Rust regex engine";
+      }
+      i++; // skip the escaped char (e.g. `\(` must not open a group)
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (!inClass && ch === "(") {
+      if (pattern.startsWith("?=", i + 1)) {
+        return "lookahead (?=…) is not supported by the Rust regex engine";
+      }
+      if (pattern.startsWith("?!", i + 1)) {
+        return "negative lookahead (?!…) is not supported by the Rust regex engine";
+      }
+      if (pattern.startsWith("?<=", i + 1)) {
+        return "lookbehind (?<=…) is not supported by the Rust regex engine";
+      }
+      if (pattern.startsWith("?<!", i + 1)) {
+        return "negative lookbehind (?<!…) is not supported by the Rust regex engine";
+      }
+      if (pattern.startsWith("?>", i + 1)) {
+        return "atomic group (?>…) is not supported by the Rust regex engine";
+      }
+    }
+  }
+  return null;
 }
 
 /**

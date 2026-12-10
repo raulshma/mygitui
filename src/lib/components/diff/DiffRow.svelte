@@ -45,7 +45,11 @@
     SIGN_W,
     TEXT_PAD_R,
   } from "$lib/components/diff/metrics";
-  import { cachedTokens, type TokenSpan } from "$lib/diff/highlight";
+  import {
+    cachedTokens,
+    type SupportedLang,
+    type TokenSpan,
+  } from "$lib/diff/highlight";
   import { observeRowMeasure } from "$lib/components/diff/rowMeasure";
   import ImageCompare from "$lib/components/diff/ImageCompare.svelte";
   import { isMarkdownPath, type LoadTextFn } from "$lib/components/diff/markdownPath";
@@ -80,6 +84,12 @@
     onDiscardHunk,
     /** Owning file path (syntax highlighting); null disables it. */
     filePath = null,
+    /**
+     * File-level shebang language hint (task 2.15): resolved by the
+     * viewer from the file's first line; covers extensionless scripts
+     * whose path detects no language.
+     */
+    highlightLang = undefined,
     /** Token-cache revision: bumping it repaints rows once parses land. */
     syntaxRevision = 0,
     /** Word-level highlight rendering (diff toolbar preference; default on). */
@@ -136,6 +146,8 @@
     /** Discard this hunk (workdir-only; checkpointed upstream). */
     onDiscardHunk?: (fileIndex: number, hunkIndex: number) => void;
     filePath?: string | null;
+    /** File-level shebang hint for extensionless scripts (see prop doc). */
+    highlightLang?: SupportedLang | null;
     syntaxRevision?: number;
     wordHighlights?: boolean;
     findSpans?: readonly FindSpan[] | undefined;
@@ -169,7 +181,7 @@
     // land in the cache (non-reactive), so rows must be told to repaint.
     void syntaxRevision;
     if (filePath === null) return null;
-    return cachedTokens(line.text, filePath);
+    return cachedTokens(line.text, filePath, highlightLang ?? null);
   }
 
   /** Task 1.10: roving tab stop — only the active row's designated gutter. */

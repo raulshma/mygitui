@@ -25,6 +25,7 @@
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "$lib/entry/dragdrop";
+import { statusHasChanges } from "$lib/changeKind";
 import { tabStore } from "$lib/stores/tabs.svelte";
 
 /** Fallback + suffix (matches the static tauri.conf.json window title). */
@@ -62,7 +63,9 @@ function inPopoutWindow(): boolean {
 export function syncWindowTitle(): void {
   if (inPopoutWindow()) return; // popouts keep their Rust-provided title
   const tab = tabStore.active;
-  const dirty = (tab?.status?.entries.length ?? 0) > 0;
+  // Ignored-only trees are clean (shared classification in changeKind.ts,
+  // per the repo_status contract rule in docs/contracts.md).
+  const dirty = statusHasChanges(tab?.status?.entries ?? []);
   const title = tab
     ? `${tab.name}${dirty ? " *" : ""} — ${APP_NAME}`
     : APP_NAME;

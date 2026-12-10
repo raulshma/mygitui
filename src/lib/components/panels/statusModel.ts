@@ -194,29 +194,8 @@ export function splitPath(path: string): { dir: string; base: string } {
   return { dir: path.slice(0, cut + 1), base: path.slice(cut + 1) };
 }
 
-/** One-character change-kind letter (A/M/D/R/C/T/U, `!` for conflicts). */
-export function kindLetter(kind: ChangeKind): string {
-  switch (kind) {
-    case "added":
-      return "A";
-    case "deleted":
-      return "D";
-    case "modified":
-      return "M";
-    case "renamed":
-      return "R";
-    case "copied":
-      return "C";
-    case "typechanged":
-      return "T";
-    case "untracked":
-      return "U";
-    case "conflicted":
-      return "!";
-    default:
-      return "·";
-  }
-}
+/** One-character change-kind letter (shared classification — see `$lib/changeKind`). */
+export { kindLetter } from "$lib/changeKind";
 
 /** CSS modifier class for a change kind (colors live in StatusPanel.svelte). */
 export function kindClass(kind: ChangeKind): string {

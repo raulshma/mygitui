@@ -18,11 +18,11 @@
  * Language detection (task 2.15): extension first, then well-known
  * filenames (`Dockerfile*`, `Makefile`/`GNUmakefile`, `CMakeLists.txt`,
  * `.editorconfig`), then — for paths with no detected language — a
- * per-line shebang heuristic (`#!/usr/bin/env python3`). The request API
- * receives line texts without indices or file contents, so shebang
- * detection fires on any line starting with `#!` (in practice only a
- * file's first line): that line highlights in the interpreter's language
- * while the rest of an extensionless script stays plain. Shiki has no
+ * file-level shebang hint (`#!/usr/bin/env python3`): the viewer resolves
+ * it once per file from the file's first line (`fileShebangLanguage`) and
+ * passes it to `cachedTokens`/`requestTokens`, so every line of an
+ * extensionless script highlights, not just the `#!` line (which the
+ * per-line fallback still covers for hint-less callers). Shiki has no
  * ignore-file grammar, so `.gitignore`/`.gitattributes` stay plain.
  *
  * Color scheme: `setScheme("light" | "dark")` selects the theme (a no-op
@@ -103,7 +103,7 @@ const LANG_LOADERS = {
   perl: () => import("shiki/langs/perl.mjs"),
 } satisfies Record<string, () => Promise<{ default: LanguageRegistration[] }>>;
 
-type SupportedLang = keyof typeof LANG_LOADERS;
+export type SupportedLang = keyof typeof LANG_LOADERS;
 
 /** Extension → Shiki language id (small, high-signal map). */
 const LANG_BY_EXT: Record<string, SupportedLang> = {
@@ -281,10 +281,10 @@ function languageForInterpreter(raw: string): SupportedLang | null {
  * (`#!/usr/bin/python3 -u`) and `env` indirection
  * (`#!/usr/bin/env -S python3 -u`, `#!/usr/bin/env FOO=1 ruby`).
  *
- * Limitation: this sees one line of text, not the file — callers apply it
- * only when the path itself detected no language, so an extensionless
- * script gets its shebang line highlighted and the remaining lines stay
- * plain (see the module doc).
+ * This sees one line of text, not the file — callers that have the file
+ * should resolve the hint once via {@link fileShebangLanguage} and pass
+ * it to `cachedTokens`/`requestTokens` so the WHOLE script highlights;
+ * applied bare, only the `#!` line itself resolves.
  */
 export function shebangLanguage(line: string): SupportedLang | null {
   if (!line.startsWith("#!")) return null;
@@ -311,9 +311,44 @@ export function shebangLanguage(line: string): SupportedLang | null {
   return languageForInterpreter(interpreter);
 }
 
-/** Path language wins; shebang is only a fallback for undetected paths. */
-function languageForLine(text: string, path: string): SupportedLang | null {
-  return languageFor(path) ?? shebangLanguage(text);
+/** One diff line's worth of the fields the shebang scan needs. */
+export interface ShebangScanLine {
+  text: string;
+  new_no?: number | null;
+  old_no?: number | null;
+}
+
+/**
+ * The language implied by a file's shebang (its first line), looked up
+ * across the file's hunks: prefer the line the NEW file numbers 1 (present
+ * unless the first line was purely deleted), else the OLD file's line 1.
+ * Returns null when the first line carries no known interpreter — the
+ * common case for non-scripts, so callers can pass the result blindly as
+ * the `langHint` to `cachedTokens`/`requestTokens`.
+ */
+export function fileShebangLanguage(
+  hunks: readonly { lines: readonly ShebangScanLine[] }[],
+): SupportedLang | null {
+  let firstOld: string | undefined;
+  for (const hunk of hunks) {
+    for (const line of hunk.lines) {
+      if (line.new_no === 1) return shebangLanguage(line.text);
+      if (firstOld === undefined && line.old_no === 1) firstOld = line.text;
+    }
+  }
+  return firstOld === undefined ? null : shebangLanguage(firstOld);
+}
+
+/**
+ * Path language wins; then the caller's file-level shebang hint; then the
+ * per-line shebang fallback for undetected paths.
+ */
+function languageForLine(
+  text: string,
+  path: string,
+  langHint?: SupportedLang | null,
+): SupportedLang | null {
+  return languageFor(path) ?? langHint ?? shebangLanguage(text);
 }
 
 // -- highlighter lifecycle ----------------------------------------------------
@@ -383,25 +418,38 @@ function cacheKey(lang: string, text: string, scheme = currentScheme): string {
   return `${scheme}\u0000${lang}\u0000${text}`;
 }
 
-/** Synchronous render-path lookup: tokens only when already parsed. */
-export function cachedTokens(text: string, path: string): TokenSpan[] | null {
-  const lang = languageForLine(text, path);
+/**
+ * Synchronous render-path lookup: tokens only when already parsed.
+ * `langHint` is the file-level shebang language (see
+ * {@link fileShebangLanguage}) for paths that detect no language.
+ */
+export function cachedTokens(
+  text: string,
+  path: string,
+  langHint?: SupportedLang | null,
+): TokenSpan[] | null {
+  const lang = languageForLine(text, path, langHint);
   if (lang === null || text.length > MAX_LINE_CHARS) return null;
   return cache.get(cacheKey(lang, text)) ?? null;
 }
 
 /** Schedules a background parse for the visible lines (best effort). */
-export function requestTokens(path: string, texts: string[]): void {
+export function requestTokens(
+  path: string,
+  texts: string[],
+  langHint?: SupportedLang | null,
+): void {
   const scheme = currentScheme;
   const generation = schemeGeneration;
-  // Group by language: a detected path language covers every line, but for
-  // an undetected path only `#!` lines resolve (to the interpreter's
-  // language) — normally one group, two only in exotic mixes.
+  // Group by language: a detected path language (or the file-level
+  // shebang hint) covers every line; without either, only `#!` lines
+  // resolve (to the interpreter's language) — normally one group, two
+  // only in exotic mixes.
   const byLang = new Map<SupportedLang, Array<{ text: string; key: string }>>();
   const allPending: Array<{ text: string; key: string }> = [];
   for (const text of texts) {
     if (text.length === 0 || text.length > MAX_LINE_CHARS) continue;
-    const lang = languageForLine(text, path);
+    const lang = languageForLine(text, path, langHint);
     if (lang === null) continue;
     const key = cacheKey(lang, text, scheme);
     if (cache.has(key) || inFlight.has(key)) continue;

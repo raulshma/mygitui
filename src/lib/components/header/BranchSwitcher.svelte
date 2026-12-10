@@ -367,6 +367,11 @@
         run: () => void controller.push(branch, true),
       },
       {
+        id: "push-lease",
+        label: "Push with lease",
+        run: () => void controller.push(branch, false, true),
+      },
+      {
         id: "rename",
         label: "Rename…",
         run: () => {

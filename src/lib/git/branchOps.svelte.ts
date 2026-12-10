@@ -46,6 +46,8 @@ import { toast } from "$lib/toast";
 import { describeError, describeGitError } from "$lib/errors";
 import { isMergedPreview } from "$lib/components/safety/safetyModel";
 import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
+import { statusHasChanges } from "$lib/changeKind";
+import { offerPushLeaseRecovery } from "$lib/git/sync";
 
 /**
  * Reactive controller for one repo's branch mutations. Create one per
@@ -350,17 +352,26 @@ export class BranchOpsController {
         toast("No remote configured — cannot push", { kind: "error" });
         return;
       }
-      const stats = await pushRepo(this.#repoId, {
-        remote: remote.name,
-        branch: branch.name,
-        force: false,
-        force_with_lease: force,
-        set_upstream: setUpstream,
-        refs: [],
-        tags: false,
-        delete: false,
-        atomic: false,
-      });
+      let stats: Awaited<ReturnType<typeof pushRepo>>;
+      try {
+        stats = await pushRepo(this.#repoId, {
+          remote: remote.name,
+          branch: branch.name,
+          force: false,
+          force_with_lease: force,
+          set_upstream: setUpstream,
+          refs: [],
+          tags: false,
+          delete: false,
+          atomic: false,
+        });
+      } catch (err) {
+        // Diverged push (task 1.17): the lease-recovery toast is the
+        // failure surface — swallow here so #run doesn't double-toast.
+        // Any other error rethrows into #run's standard failure toast.
+        if (offerPushLeaseRecovery(this.#repoId, branch.name, force, err)) return;
+        throw err;
+      }
       toast(
         `Pushed ${branch.name} (${stats.updated_refs.length} ref${
           stats.updated_refs.length === 1 ? "" : "s"
@@ -372,10 +383,15 @@ export class BranchOpsController {
 
   // -- internals ---------------------------------------------------------------
 
-  /** True when the repo's working copy has entries (dirty). */
+  /**
+   * True when the working copy has real changes (dirty). Ignored-only
+   * trees are clean — shared classification (`$lib/changeKind`), per the
+   * `repo_status` contract rule — so a branch switch never opens the
+   * stash/discard choice over ignored files alone.
+   */
   #dirtyWorktree(): boolean {
     const tab = tabStore.tabs.find((t) => t.id === this.#repoId);
-    return Boolean(tab?.status && tab.status.entries.length > 0);
+    return statusHasChanges(tab?.status?.entries ?? []);
   }
 
   /** Reload hook + owner notification (call after a completed mutation). */

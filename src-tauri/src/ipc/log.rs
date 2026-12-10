@@ -410,10 +410,7 @@ mod tests {
     /// consumer id) with `begin_stream`'s `"default"` fallback (task 2.6).
     #[test]
     fn cursor_consumer_key_is_kind_prefixed_with_default_fallback() {
-        assert_eq!(
-            log_cursor_consumer(StreamKind::Log, None),
-            "log:default"
-        );
+        assert_eq!(log_cursor_consumer(StreamKind::Log, None), "log:default");
         assert_eq!(
             log_cursor_consumer(StreamKind::Log, Some("")),
             "log:default"

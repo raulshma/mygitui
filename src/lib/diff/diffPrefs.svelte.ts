@@ -19,7 +19,7 @@
  *
  * Context (task 1.8): `contextLines` is the EFFECTIVE hunk context sent on
  * diff queries (default 3 = the backend default); the toolbar offers
- * 3/5/10 presets.
+ * 3/5/10 presets plus All ({@link ALL_CONTEXT_LINES}, hunk-merge-everything).
  */
 import type { WhitespaceMode } from "$lib/ipc/gen/WhitespaceMode";
 
@@ -45,6 +45,13 @@ export const WHITESPACE_MODE_LABELS: Record<WhitespaceMode, string> = {
 
 /** The backend's default hunk context when a query omits it. */
 export const DEFAULT_CONTEXT_LINES = 3;
+
+/**
+ * The "all context" preset (task 1.8): effectively unbounded hunk context,
+ * so every change in a file merges into one hunk. Sent verbatim as the
+ * query's `context_lines` (libgit2 `u32` / git `-U<n>` both accept it).
+ */
+export const ALL_CONTEXT_LINES = 1_000_000;
 
 /** Type guard for a stored/foreign whitespace-mode value. */
 export function isWhitespaceMode(value: unknown): value is WhitespaceMode {
@@ -98,7 +105,8 @@ export function readWsModePref(): WhitespaceMode {
 
 /**
  * Read the persisted hunk context (effective lines; default 3). Stored
- * values must be integers in [0, 100]; anything else falls back.
+ * values must be integers in [0, {@link ALL_CONTEXT_LINES}]; anything else
+ * falls back.
  */
 export function readContextLinesPref(): number {
   try {
@@ -108,7 +116,7 @@ export function readContextLinesPref(): number {
     return typeof value === "number" &&
       Number.isInteger(value) &&
       value >= 0 &&
-      value <= 100
+      value <= ALL_CONTEXT_LINES
       ? value
       : DEFAULT_CONTEXT_LINES;
   } catch {
@@ -172,9 +180,9 @@ export function setIgnoreWs(value: boolean): void {
   setWsMode(value ? "ignore_all" : "all");
 }
 
-/** Sets the effective hunk context lines (persisted, clamped to [0, 100]). */
+/** Sets the effective hunk context lines (persisted, clamped to [0, {@link ALL_CONTEXT_LINES}]). */
 export function setContextLines(lines: number): void {
-  const clamped = Math.max(0, Math.min(100, Math.trunc(lines) || 0));
+  const clamped = Math.max(0, Math.min(ALL_CONTEXT_LINES, Math.trunc(lines) || 0));
   diffPrefs.contextLines = clamped;
   try {
     localStorage.setItem(CONTEXT_LINES_KEY, JSON.stringify(clamped));

@@ -46,6 +46,7 @@
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { pageRows } from "$lib/git/branchListModel";
+  import { offerPushLeaseRecovery } from "$lib/git/sync";
   import { toast } from "$lib/toast";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { Switch } from "$lib/components/ui/switch/index.js";
@@ -108,6 +109,12 @@
   let forceWithLease = $state(false);
   /** Plain-force escape hatch: overwrite unconditionally (no lease). */
   let forcePlain = $state(false);
+  /**
+   * Pending plain-force push awaiting confirmation (task 0.12): plain
+   * force is the unsafe escape hatch, so it always asks first;
+   * force-with-lease and safe pushes run directly.
+   */
+  let plainForcePush = $state<{ remote: RemoteInfo } | null>(null);
   let setUpstream = $state(false);
   /** Push all refs as one atomic transaction (--atomic; routes via CLI). */
   let atomic = $state(false);
@@ -266,6 +273,22 @@
         onMutated?.();
       }
     } catch (err) {
+      // Diverged push against the primary remote (task 1.17): offer the
+      // lease recovery inline instead of a prose-only failure. The
+      // recovery pushes via the primary remote, so only offer it when
+      // this attempt targeted that same remote.
+      if (
+        action === "push" &&
+        remote.name === primaryRemote?.name &&
+        offerPushLeaseRecovery(
+          repoId,
+          branchFor(remote),
+          forceWithLease && !forcePlain,
+          err,
+        )
+      ) {
+        return;
+      }
       toast(
         `${remote.name} ${action} failed: ${err instanceof Error ? err.message : String(err)}`,
         { kind: "error" },
@@ -302,6 +325,23 @@
   }
 
   function onPush(remote: RemoteInfo): void {
+    // Plain force is destructive without a lease: confirm first (task
+    // 0.12). Lease and safe pushes run directly.
+    if (forcePlain) {
+      plainForcePush = { remote };
+      return;
+    }
+    pushRemote(remote);
+  }
+
+  /** Confirmed plain-force push (see the ConfirmDialog below). */
+  function onPlainForcePushConfirmed(): void {
+    const pending = plainForcePush;
+    plainForcePush = null;
+    if (pending) pushRemote(pending.remote);
+  }
+
+  function pushRemote(remote: RemoteInfo): void {
     // Exactly one force flavor reaches the backend (the switches are
     // mutually exclusive, and plain force wins defensively here): a leased
     // push sends force:false + force_with_lease:true because a `+` refspec
@@ -1286,4 +1326,20 @@
   confirmLabel="Delete remote branch"
   danger
   onConfirm={() => void onDeleteRemoteBranchConfirmed()}
+/>
+
+<!-- Plain-force push confirmation (task 0.12): the unsafe escape hatch
+     always asks first; force-with-lease needs no confirmation. -->
+<ConfirmDialog
+  bind:open={
+    () => plainForcePush !== null,
+    (v) => {
+      if (!v) plainForcePush = null;
+    }
+  }
+  title={plainForcePush ? `Plain-force push to ${plainForcePush.remote.name}?` : ""}
+  message="This overwrites the remote branch unconditionally — unseen remote commits are lost. Prefer force-with-lease unless you are sure."
+  confirmLabel="Force push"
+  danger
+  onConfirm={onPlainForcePushConfirmed}
 />

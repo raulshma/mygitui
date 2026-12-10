@@ -23,6 +23,7 @@
    */
   import type { DiffMode } from "./rowModel";
   import {
+    ALL_CONTEXT_LINES,
     diffPrefs,
     setContextLines,
     setHideWs,
@@ -57,6 +58,8 @@
     collapsedCount = 0,
     onExpandAll = undefined,
     onCollapseAll = undefined,
+    onStageAllHunks = undefined,
+    stageAllLabel = "Stage all hunks",
   }: {
     /** Effective layout mode (owner applies narrow-container defaults). */
     mode: DiffMode;
@@ -85,6 +88,10 @@
     onExpandAll?: () => void;
     /** Collapse every file (task 1.11). */
     onCollapseAll?: () => void;
+    /** Stage/unstage EVERY hunk of EVERY file in one call (task 1.10). */
+    onStageAllHunks?: () => void;
+    /** Overflow label for the all-hunks action ("Unstage all hunks" in unstage mode). */
+    stageAllLabel?: string;
   } = $props();
 
   const iconSplit = $derived(appIcon("compare-arrows")!);
@@ -92,8 +99,13 @@
   const iconWrap = $derived(appIcon("wrap-text")!);
   const iconWs = $derived(appIcon("difference")!);
 
-  /** Hunk-context presets offered by the stepper (task 1.8). */
-  const CONTEXT_PRESETS = [3, 5, 10] as const;
+  /** Hunk-context presets offered by the stepper (task 1.8, all-context per review). */
+  const CONTEXT_PRESETS: readonly { value: number; label: string }[] = [
+    { value: 3, label: "3" },
+    { value: 5, label: "5" },
+    { value: 10, label: "10" },
+    { value: ALL_CONTEXT_LINES, label: "All" },
+  ];
 
   /**
    * Backend-affecting pref edits (whitespace mode, context) re-run the
@@ -316,8 +328,8 @@
     value={diffPrefs.contextLines}
     onchange={(e) => changeContextLines(Number(e.currentTarget.value))}
   >
-    {#each CONTEXT_PRESETS as preset (preset)}
-      <option value={preset}>{preset}</option>
+    {#each CONTEXT_PRESETS as preset (preset.value)}
+      <option value={preset.value}>{preset.label}</option>
     {/each}
   </select>
   <OverflowMenu label="More diff options">
@@ -332,7 +344,12 @@
           Open in editor
         </DropdownMenu.Item>
       {/if}
-      {#if onCopyDiff || onOpenInEditor}
+      {#if onStageAllHunks}
+        <DropdownMenu.Item class="cursor-pointer" onclick={onStageAllHunks}>
+          {stageAllLabel}
+        </DropdownMenu.Item>
+      {/if}
+      {#if onCopyDiff || onOpenInEditor || onStageAllHunks}
         <DropdownMenu.Separator />
       {/if}
       <DropdownMenu.CheckboxItem

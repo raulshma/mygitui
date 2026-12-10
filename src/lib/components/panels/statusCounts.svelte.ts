@@ -6,8 +6,11 @@
  * only for the paths the panel actually renders, and caches them keyed by
  * (repoId, path, status generation):
  *
- * - `ensure(repoId, status)` is called whenever a fresh status snapshot
- *   arrives (the CommitBar drives it for every scope — see CommitBar.svelte).
+ * - `ensure(repoId, status, paths?)` is called by the Status panel for
+ *   the rows in its current rendered windows (task 1.1 lazy-window rule):
+ *   only those paths are queued — a full-status sweep would diff the
+ *   whole tree behind a 10k-entry refresh. (No `paths` = every countable
+ *   entry; tests and small callers use that.)
  *   The STATUS OBJECT IDENTITY is the generation: a new snapshot object
  *   bumps the repo's generation and drops its cached counts, so a counts
  *   row can never outlive the status it was computed against.
@@ -197,20 +200,34 @@ async function runRound(repoId: string): Promise<void> {
 }
 
 /**
- * Ensures counts for every countable entry of `status` (task 1.1): a new
- * status OBJECT for this repo invalidates the repo's cache first (identity
- * = generation), then any path not already cached (that the backend hasn't
- * already been asked about this generation) is queued for a debounced,
- * batched fetch. Cheap to call on every snapshot: unchanged generations
- * with a warm cache queue nothing.
+ * Ensures counts for the countable entries of `status` named by `paths`
+ * (task 1.1 windowed: the Status panel passes its rendered-window paths;
+ * omitted `paths` = every countable entry). A new status OBJECT for this
+ * repo invalidates the repo's cache first (identity = generation), then
+ * any wanted path not already cached (that the backend hasn't already
+ * been asked about this generation) is queued for a debounced, batched
+ * fetch. Cheap to call repeatedly: unchanged generations with a warm
+ * cache queue nothing.
  */
-export function ensure(repoId: string, status: RepoStatus | null): void {
+export function ensure(
+  repoId: string,
+  status: RepoStatus | null,
+  paths?: readonly string[],
+): void {
   if (!repoId || !status) return;
   if (lastStatusByRepo.get(repoId) !== status) {
     lastStatusByRepo.set(repoId, status);
     invalidateRepo(repoId);
   }
-  const missing = pathsForEntries(status.entries).filter(
+  // Defensive: mock-shaped snapshots without an entries array (e2e
+  // fixtures) must never throw here (review wart: null-rows rejection).
+  const allEntries = Array.isArray(status.entries) ? status.entries : [];
+  const wanted = paths === undefined ? null : new Set(paths);
+  const entries =
+    wanted === null
+      ? allEntries
+      : allEntries.filter((entry) => wanted.has(entry.path));
+  const missing = pathsForEntries(entries).filter(
     (path) => cache[cacheKey(repoId, path)] === undefined,
   );
   if (missing.length === 0) return;

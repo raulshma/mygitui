@@ -255,10 +255,14 @@ impl RemoteGitEngine {
             .collect())
     }
 
-    pub fn status(&self) -> Result<RepoStatus, String> {
+    pub fn status(&self, include_ignored: bool) -> Result<RepoStatus, String> {
         // -uall matches the local engine: untracked directories are listed
-        // as individual files, not collapsed to `dir/`. Combine with the
-        // in-progress state probe in one compound exec using the cached git_dir.
+        // as individual files, not collapsed to `dir/`. `--ignored` (only
+        // when the caller opted in, task 1.7) lists ignored dirs collapsed,
+        // like the local engine's `recurse_ignored_dirs` off. Combine with
+        // the in-progress state probe in one compound exec using the cached
+        // git_dir.
+        let ignored_flag = if include_ignored { " --ignored" } else { "" };
         let gdir = self.git_dir()?;
         let cmd = format!(
             "{} || exit $?; \
@@ -269,7 +273,9 @@ impl RemoteGitEngine {
              {{ [ -d \"$d/rebase-merge\" ] || [ -d \"$d/rebase-apply\" ]; }} && echo REBASING; \
              [ -f \"$d/BISECT_LOG\" ] && echo BISECTING; \
              exit 0",
-            self.command("status --porcelain=v2 -z --branch -uall"),
+            self.command(&format!(
+                "status --porcelain=v2 -z --branch -uall{ignored_flag}"
+            )),
             shell_quote(gdir),
         );
         let combined = self
@@ -361,24 +367,34 @@ impl RemoteGitEngine {
         let author_date_active = filter.author_date.unwrap_or(false)
             && (filter.after_unix.is_some() || filter.before_unix.is_some());
         let mut fetch = if capped { limit } else { limit + 1 };
-        let mut commits: Vec<CommitInfo>;
-        loop {
+        // Whether the last fetch window provably drained the walk, and the
+        // last SCANNED sha in it. Hitting the 10k over-fetch bound is NOT
+        // exhaustion: only an exhausted walk may emit `next_cursor: None`
+        // (docs/contracts.md), so a capped window resumes after its last
+        // scanned commit instead of silently dropping later matches.
+        let (mut commits, window_exhausted, last_scanned_sha) = loop {
             let args = log_args(filter, fetch, after);
             let raw = self.git_out(&args)?;
             let scanned = parse_log_records(&raw);
             let exhausted = scanned.len() < fetch;
-            commits = scanned
+            let last_sha = scanned.last().map(|c| c.sha.clone());
+            let page: Vec<CommitInfo> = scanned
                 .into_iter()
                 .filter(|c| !author_date_active || author_date_matches(c, filter))
                 .collect();
-            if !author_date_active || exhausted || commits.len() > limit || fetch >= 10_000 {
-                break;
+            if !author_date_active || exhausted || page.len() > limit || fetch >= 10_000 {
+                break (page, exhausted, last_sha);
             }
             fetch = (fetch * 4).min(10_000);
-        }
+        };
         let next_cursor = if commits.len() > limit {
             commits.truncate(limit);
             commits.last().map(|c| c.sha.clone())
+        } else if !window_exhausted && !capped {
+            // Over-fetch bound reached with the window unexhausted (and no
+            // hard `filter.limit` cap in play): continue after the last
+            // scanned commit rather than falsely exhausting the walk.
+            last_scanned_sha
         } else {
             None
         };
@@ -672,14 +688,21 @@ impl RemoteGitEngine {
         cached: bool,
         render: DiffRenderOptions,
     ) -> Result<(), String> {
-        // indices: (hunk index within the file's unstaged diff, optional
-        // new-side line ranges). The recomputation carries the RENDER's
-        // ws/context options (tasks 1.8/1.9) so the indices address the
-        // same hunks the user saw.
+        // indices: (hunk index within the file's recomputed diff, optional
+        // new-side line ranges, expected fingerprint). The recomputation
+        // carries the RENDER's ws/context options (tasks 1.8/1.9) so the
+        // indices address the same hunks the user saw, and fingerprinted
+        // selections are verified against it before anything applies.
+        // Patch source mirrors the render direction: stage/discard read
+        // the index→workdir diff; unstage (reverse + cached) reads the
+        // staged HEAD→index diff (`--cached`) its indices were rendered
+        // from.
         let ws = render.whitespace.cli_flag();
         let context = diff_context_flag(render.context_lines);
+        let staged_patch = reverse && cached;
+        let cached_flag = if staged_patch { " --cached" } else { "" };
         let patch_raw = self.git_out(&format!(
-            "-c core.quotePath=false diff{ws} --no-color --no-ext-diff {context} -- {}",
+            "-c core.quotePath=false diff{ws} --no-color --no-ext-diff {context}{cached_flag} -- {}",
             literal_spec(path)
         ))?;
         let files = split_patch(&patch_raw);
@@ -688,11 +711,21 @@ impl RemoteGitEngine {
             .find(|f| f.path == path)
             .ok_or_else(|| format!("no unstaged diff for {path}"))?;
         let mut body = file.header.clone();
-        for (idx, ranges) in indices {
-            let raw = file
-                .hunks
-                .get(*idx as usize)
-                .ok_or_else(|| format!("hunk {idx} not found in diff for {path}"))?;
+        for (idx, ranges, fingerprint) in indices {
+            let raw = file.hunks.get(*idx as usize).ok_or_else(|| {
+                if fingerprint.is_some() {
+                    format!(
+                        "hunk {idx} not found in the current diff for `{path}` \
+                         (a fingerprint was supplied — the file changed since \
+                         the diff was rendered; refresh and retry)"
+                    )
+                } else {
+                    format!("hunk {idx} not found in diff for {path}")
+                }
+            })?;
+            if let Some(expected) = fingerprint {
+                verify_hunk_fingerprint(path, *idx, raw, expected)?;
+            }
             match ranges {
                 None => body.push_str(raw),
                 Some(ranges) => body.push_str(&filter_hunk_lines(raw, ranges)),
@@ -3491,35 +3524,83 @@ pub fn filter_hunk_lines(raw: &str, ranges: &[(u32, u32)]) -> String {
     out
 }
 
-/// One per-file hunk selection: (hunk index within the file's unstaged
-/// diff, optional new-side line ranges).
-type HunkSelection = (u32, Option<Vec<(u32, u32)>>);
+/// One per-file hunk selection: (hunk index within the file's recomputed
+/// diff, optional new-side line ranges, expected render-time fingerprint).
+/// The fingerprint is verified against the recomputed patch in
+/// `apply_hunk_patch` (same canonical spec as the local `diffcore` lane)
+/// so a stale remote render can never silently stage the wrong hunk.
+type HunkSelection = (u32, Option<Vec<(u32, u32)>>, Option<String>);
 
 /// Group hunk targets by path, preserving hunk order per path.
 fn group_hunks_by_path<'a>(targets: &'a [&'a StageTarget]) -> Vec<(String, Vec<HunkSelection>)> {
     let mut out: Vec<(String, Vec<HunkSelection>)> = Vec::new();
     for t in targets {
         match t {
-            // NOTE: the render-time `fingerprint` is not verified on the
-            // remote lane (its patch is rebuilt from CLI `git diff` text);
-            // the field is accepted and ignored here.
-            StageTarget::Hunk { path, hunk, .. } => match out.iter_mut().find(|(p, _)| p == path) {
-                Some((_, list)) => list.push((*hunk, None)),
-                None => out.push((path.clone(), vec![(*hunk, None)])),
+            StageTarget::Hunk {
+                path,
+                hunk,
+                fingerprint,
+            } => match out.iter_mut().find(|(p, _)| p == path) {
+                Some((_, list)) => list.push((*hunk, None, fingerprint.clone())),
+                None => out.push((path.clone(), vec![(*hunk, None, fingerprint.clone())])),
             },
             StageTarget::Lines {
-                path, hunk, ranges, ..
+                path,
+                hunk,
+                ranges,
+                fingerprint,
             } => {
                 let ranges: Vec<(u32, u32)> = ranges.iter().map(|r| (r.start, r.end)).collect();
                 match out.iter_mut().find(|(p, _)| p == path) {
-                    Some((_, list)) => list.push((*hunk, Some(ranges))),
-                    None => out.push((path.clone(), vec![(*hunk, Some(ranges))])),
+                    Some((_, list)) => list.push((*hunk, Some(ranges), fingerprint.clone())),
+                    None => out.push((
+                        path.clone(),
+                        vec![(*hunk, Some(ranges), fingerprint.clone())],
+                    )),
                 }
             }
             StageTarget::File(_) => {}
         }
     }
     out
+}
+
+/// The canonical hunk fingerprint ([`crate::diffcore::hunk_fingerprint`],
+/// shared byte-exact with the FE helper) over one raw unified hunk from a
+/// recomputed `git diff` patch, or None when the hunk doesn't parse.
+fn raw_hunk_fingerprint(raw: &str) -> Option<String> {
+    let hunk = parse_hunk(raw)?;
+    let refs: Vec<(char, &str)> = hunk
+        .lines
+        .iter()
+        .map(|line| (line.origin, line.text.as_str()))
+        .collect();
+    Some(crate::diffcore::hunk_fingerprint(
+        hunk.old_start,
+        hunk.new_start,
+        &refs,
+    ))
+}
+
+/// Reject a fingerprinted selection whose recomputed hunk fingerprint
+/// differs from the render-time one (mirrors `diffcore::verify_fingerprints`
+/// error text). Unfingerprinted selections never reach here.
+fn verify_hunk_fingerprint(path: &str, idx: u32, raw: &str, expected: &str) -> Result<(), String> {
+    let actual = raw_hunk_fingerprint(raw).ok_or_else(|| {
+        format!(
+            "hunk {idx} unreadable in the current diff for `{path}` \
+             (a fingerprint was supplied — the file changed since the \
+             diff was rendered; refresh and retry)"
+        )
+    })?;
+    if actual != expected {
+        return Err(format!(
+            "hunk fingerprint mismatch for `{path}` hunk {idx}: \
+             expected {expected}, actual {actual} — the file changed \
+             since the diff was rendered; refresh and retry"
+        ));
+    }
+    Ok(())
 }
 
 /// `--name-status -z` records → PreviewFiles.
@@ -4054,6 +4135,57 @@ mod tests {
         let args = log_args(&LogFilter::default(), 50, None);
         assert!(args.contains("%x00%s%x01"), "expected %s in format: {args}");
         assert!(!args.contains("%B"), "unexpected %B in format: {args}");
+    }
+
+    #[test]
+    fn remote_raw_hunk_fingerprint_matches_pinned_vector() {
+        // Same fixture as `diffcore::fingerprint_tests` (shared byte-exact
+        // with the FE helper): keep/old/new/new2/tail, starts 1/1.
+        let raw = "@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+new2\n tail\n";
+        assert_eq!(
+            raw_hunk_fingerprint(raw).as_deref(),
+            Some("e601e3266c754f02")
+        );
+        assert!(verify_hunk_fingerprint("a.txt", 0, raw, "e601e3266c754f02").is_ok());
+        let err = verify_hunk_fingerprint("a.txt", 2, raw, "0000000000000000").unwrap_err();
+        assert!(err.contains("fingerprint mismatch"), "{err}");
+        assert!(err.contains("hunk 2"), "{err}");
+    }
+
+    #[test]
+    fn group_hunks_by_path_carries_fingerprints() {
+        let targets = [
+            StageTarget::Hunk {
+                path: "a.txt".into(),
+                hunk: 0,
+                fingerprint: Some("fp-a".into()),
+            },
+            StageTarget::Lines {
+                path: "a.txt".into(),
+                hunk: 1,
+                ranges: vec![crate::engine::types::LineRange { start: 2, end: 3 }],
+                fingerprint: Some("fp-b".into()),
+            },
+            StageTarget::Hunk {
+                path: "b.txt".into(),
+                hunk: 0,
+                fingerprint: None,
+            },
+            StageTarget::File("c.txt".into()),
+        ];
+        let refs: Vec<&StageTarget> = targets.iter().collect();
+        let groups = group_hunks_by_path(&refs);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].0, "a.txt");
+        assert_eq!(
+            groups[0].1,
+            vec![
+                (0, None, Some("fp-a".to_string())),
+                (1, Some(vec![(2, 3)]), Some("fp-b".to_string())),
+            ]
+        );
+        assert_eq!(groups[1].0, "b.txt");
+        assert_eq!(groups[1].1, vec![(0, None, None)]);
     }
 
     #[test]

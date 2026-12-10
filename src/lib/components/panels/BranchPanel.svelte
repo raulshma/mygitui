@@ -505,6 +505,11 @@
       { id: "push", label: "Push", run: () => void ops.push(branch, false) },
       { id: "upstream", label: "Push and set upstream", run: () => void ops.push(branch, true) },
       {
+        id: "push-lease",
+        label: "Push with lease",
+        run: () => void ops.push(branch, false, true),
+      },
+      {
         id: "show-in-history",
         label: "Show in History",
         run: () => showInHistory(branch.sha),

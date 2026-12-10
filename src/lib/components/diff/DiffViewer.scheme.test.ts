@@ -26,6 +26,7 @@ vi.mock("svelte", async () => {
 
 vi.mock("$lib/diff/highlight", () => ({
   cachedTokens: () => null,
+  fileShebangLanguage: () => null,
   requestTokens: () => {},
   onTokensLanded: () => () => {},
   syntaxVersion: () => 0,

@@ -27,6 +27,7 @@ import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { evictFileIndex } from "$lib/components/files/QuickOpen.svelte";
 import { favoriteRepos, FAVORITES_LAUNCH_CAP } from "$lib/stores/favoriteRepos.svelte";
 import { appSettings } from "$lib/state/appSettings.svelte";
+import { statusIgnoredPrefs } from "$lib/components/panels/statusTreePrefs.svelte";
 import { runRepoEvictors } from "$lib/state/repoEvictors";
 import { describeError } from "$lib/errors";
 
@@ -806,10 +807,13 @@ export class TabStore {
         const batch = state.paths;
         state.paths = null;
         try {
+          // Show-ignored rides every refresh (task 1.7): the persisted
+          // toggle decides whether ignored entries are in the payload.
+          const includeIgnored = statusIgnoredPrefs.show;
           tab.status =
             batch === null
-              ? await repoStatus(id)
-              : await repoStatus(id, [...batch]);
+              ? await repoStatus(id, undefined, { includeIgnored })
+              : await repoStatus(id, [...batch], { includeIgnored });
           tab.statusError = null;
         } catch (err) {
           console.warn(`[tabs] repo_status failed for ${id}:`, err);

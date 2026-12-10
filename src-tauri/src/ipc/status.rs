@@ -10,7 +10,7 @@ use std::path::Path;
 use tauri::{Manager, State};
 
 use crate::engine::types::{
-    DiffRenderOptions, DiffSide, FileCounts, RepoId, RepoInfo, RepoStatus, RepoSummary,
+    ChangeKind, DiffRenderOptions, DiffSide, FileCounts, RepoId, RepoInfo, RepoStatus, RepoSummary,
     RepoSummaryCommit,
 };
 use crate::repo::{default_engine, normalize_root, RepoManager};
@@ -60,10 +60,18 @@ pub async fn repo_close(repo_id: RepoId, app: tauri::AppHandle) -> Result<(), St
 /// trigger a full rescan. Same `RepoStatus` shape and ordering either way;
 /// remote repos always rescan fully (see `RepoHandle::status` for the exact
 /// rules).
+///
+/// `include_ignored` (task 1.7, additive): `Some(false)` drops ignored-only
+/// entries from the payload — the Status panel sends it from its persisted
+/// show-ignored toggle so ignored-heavy trees don't pay for entries nobody
+/// renders. Absent/`true` keeps them (the historical behavior). The local
+/// scan still computes them (the cached snapshot is toggle-independent);
+/// filtering happens here, on the way out.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn repo_status(
     repo_id: RepoId,
     paths: Option<Vec<String>>,
+    include_ignored: Option<bool>,
     state: State<'_, RepoManager>,
 ) -> Result<RepoStatus, String> {
     let handle = get_handle(&state, &repo_id)?;
@@ -72,16 +80,35 @@ pub async fn repo_status(
             &handle,
             remote,
             "status",
-            move |git, _ws| git.status(),
+            move |git, _ws| git.status(include_ignored.unwrap_or(true)),
         ))
         .await;
     }
     let repo = handle.repo()?;
     let status_handle = handle.clone();
-    finish_op(enqueue_read(&handle, &repo, "status", move |_ctx, repo| {
+    let status = finish_op(enqueue_read(&handle, &repo, "status", move |_ctx, repo| {
         status_handle.status(repo, paths.as_deref())
     }))
-    .await
+    .await?;
+    Ok(if include_ignored == Some(false) {
+        without_ignored(status)
+    } else {
+        status
+    })
+}
+
+/// Drops entries that carry no real change on either side (ignored-only
+/// rows) — the `include_ignored: false` payload trim (task 1.7). Mirrors
+/// the FE's shared `isChangeKind` (`$lib/changeKind`): `unmodified` and
+/// `ignored` never count as changes.
+fn without_ignored(mut status: RepoStatus) -> RepoStatus {
+    fn is_change(kind: ChangeKind) -> bool {
+        !matches!(kind, ChangeKind::Unmodified | ChangeKind::Ignored)
+    }
+    status
+        .entries
+        .retain(|entry| is_change(entry.index) || is_change(entry.worktree));
+    status
 }
 
 /// Per-file line counts for exactly `paths` (task 1.1): the lazy companion
@@ -587,5 +614,37 @@ mod summary_tests {
             Some("https://github.com/example/repo.git")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_ignored_drops_only_ignored_only_entries() {
+        use super::without_ignored;
+        use crate::engine::types::{RepoStatus, StatusEntry};
+        let entry = |path: &str, index: ChangeKind, worktree: ChangeKind| StatusEntry {
+            path: path.to_string(),
+            old_path: None,
+            index,
+            worktree,
+        };
+        let status = RepoStatus {
+            branch: Some("main".into()),
+            head: None,
+            detached: false,
+            ahead: 0,
+            behind: 0,
+            merging: false,
+            rebasing: false,
+            sequencer: false,
+            bisecting: false,
+            entries: vec![
+                entry("node_modules", ChangeKind::Unmodified, ChangeKind::Ignored),
+                entry("src/a.txt", ChangeKind::Unmodified, ChangeKind::Modified),
+                entry("src/b.txt", ChangeKind::Added, ChangeKind::Unmodified),
+                entry("build.log", ChangeKind::Ignored, ChangeKind::Ignored),
+            ],
+        };
+        let trimmed = without_ignored(status);
+        let paths: Vec<&str> = trimmed.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["src/a.txt", "src/b.txt"]);
     }
 }

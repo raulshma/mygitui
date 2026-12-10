@@ -136,7 +136,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     selectionActions,
     toggleSelection,
   } from "./statusSelection";
-  import { countsFor as statusCountsFor, formatSideCounts } from "./statusCounts.svelte";
+  import {
+    countsFor as statusCountsFor,
+    ensure as ensureStatusCounts,
+    formatSideCounts,
+  } from "./statusCounts.svelte";
   import {
     STATUS_ROW_DRAG_TYPE,
     dropAction,
@@ -898,6 +902,62 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     void subDisplayByKey;
     Object.values(folderCollapsed);
     untrack(() => syncTreeWindows());
+  });
+
+  /**
+   * Task 1.1 (lazy-window rule): fetch +/- counts for the file rows in the
+   * CURRENT rendered windows (main repo + submodules), never the whole
+   * status. Re-runs when `windowBounds` changes (scroll/resize/collapse,
+   * via syncTreeWindows) or a fresh snapshot/repo resolution lands; the
+   * walk itself is untracked so counts-cache writes can't retrigger it,
+   * and `ensure` no-ops for already-cached paths.
+   */
+  $effect(() => {
+    void windowBounds;
+    void status;
+    void submodulesMap;
+    untrack(() => {
+      const pathsByRepo = new Map<
+        string,
+        { status: RepoStatus; paths: string[] }
+      >();
+      walkTreeSections((boundsKey, items, _rowsTop, isCollapsed) => {
+        if (isCollapsed) return;
+        const bounds = windowBounds.get(boundsKey);
+        const first = bounds ? Math.min(items.length, bounds.first) : 0;
+        const last = bounds
+          ? Math.max(first, Math.min(items.length, bounds.last))
+          : items.length;
+        const filePaths: string[] = [];
+        for (let i = first; i < last; i++) {
+          const item = items[i];
+          if (item?.type === "file") filePaths.push(item.row.entry.path);
+        }
+        if (filePaths.length === 0) return;
+        let targetRepoId: string | null = repoId;
+        let targetStatus: RepoStatus | null = status;
+        if (boundsKey.startsWith("sub:")) {
+          // Bounds key: `sub:<module path>:<section>` — strip both ends.
+          const rest = boundsKey.slice("sub:".length);
+          const cut = rest.lastIndexOf(":");
+          const subPath = cut >= 0 ? rest.slice(0, cut) : rest;
+          const sub = submodulesMap[subPath];
+          targetRepoId = sub?.repoId ?? null;
+          targetStatus = sub?.status ?? null;
+        }
+        if (!targetRepoId || !targetStatus) return;
+        const existing = pathsByRepo.get(targetRepoId);
+        if (existing) existing.paths.push(...filePaths);
+        else
+          pathsByRepo.set(targetRepoId, {
+            status: targetStatus,
+            paths: [...filePaths],
+          });
+      });
+      for (const [targetRepoId, entry] of pathsByRepo) {
+        ensureStatusCounts(targetRepoId, entry.status, entry.paths);
+      }
+    });
   });
 
   /** Slices one section's display items to its measured window. */
@@ -2706,7 +2766,12 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             <DropdownMenu.CheckboxItem
               class="cursor-pointer"
               checked={showIgnored}
-              onCheckedChange={(next) => statusIgnoredPrefs.setShow(next)}
+              onCheckedChange={(next) => {
+                statusIgnoredPrefs.setShow(next);
+                // The toggle now rides the status request (task 1.7):
+                // refetch so the snapshot gains/loses its ignored entries.
+                if (repoId) void refreshStatus(repoId);
+              }}
             >
               Show ignored files
             </DropdownMenu.CheckboxItem>

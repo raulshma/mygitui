@@ -81,11 +81,7 @@
     headCommitInPage,
     stagedPaths,
   } from "$lib/commit/commitBarModel";
-  import {
-    countsFor as statusCountsFor,
-    ensure as ensureStatusCounts,
-    sumSideCounts,
-  } from "./statusCounts.svelte";
+  import { countsFor as statusCountsFor, sumSideCounts } from "./statusCounts.svelte";
   import {
     commitExtras,
     rulerLeftCss,
@@ -309,12 +305,13 @@
       selectedCommitPaths.length === 0,
   );
 
-  // -- Task 1.1: staged totals + lazy counts driving ------------------------------
+  // -- Task 1.1: staged totals over the lazy counts cache ------------------------
   //
-  // The header totals read the same lazy counts cache the Status rows
-  // render from; this effect is what populates it (every scope, debounced
-  // and batched inside the store). Untracked reads keep cache writes from
-  // re-triggering the effect.
+  // The header totals read the same lazy cache the Status rows render
+  // from — populated by StatusPanel for its RENDERED WINDOWS only (the
+  // lazy-window rule; review fix). Totals therefore show only once every
+  // staged entry's counts have landed; a partial sum would silently
+  // under-report.
   const stagedTotals = $derived.by(() => {
     if (!activeStatus) {
       return { additions: 0, deletions: 0, binaries: 0, loaded: 0 };
@@ -327,15 +324,9 @@
       "index",
     );
   });
-
-  $effect(() => {
-    const scopesNow = scopeList;
-    untrack(() => {
-      for (const scope of scopesNow) {
-        ensureStatusCounts(scope.repoId, scope.status);
-      }
-    });
-  });
+  const stagedEntryCount = $derived(
+    activeStatus ? stagedPaths(activeStatus.entries).length : 0,
+  );
   const hasMessage = $derived(message.trim().length > 0);
   const canCommit = $derived(
     (amend || hasMessage) && !needsStaged && !commitBusy && !committing,
@@ -889,7 +880,7 @@ ${m.body}` : m.subject;
             {/snippet}
           </Hint>
         {/if}
-        {#if stagedTotals.loaded > 0}
+        {#if stagedEntryCount > 0 && stagedTotals.loaded === stagedEntryCount}
           <!-- Task 1.1: staged +/- totals from the lazy counts cache (the
                same numbers the Status rows render per file). -->
           <span

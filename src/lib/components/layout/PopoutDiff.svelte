@@ -28,6 +28,15 @@
   let error = $state<string | null>(null);
   /** Generation counter; bumping re-triggers the streaming effect. */
   let reload = $state(0);
+  /**
+   * The cleanup-time backend cancel of the previous run, while still in
+   * flight. `$effect` cleanup cannot be awaited, so the replacement run
+   * awaits this promise before opening its stream — otherwise the
+   * late-arriving cancel lands on the NEW stream (same `popout-diff`
+   * consumer slot) and blanks the popout (review finding; RepoView
+   * awaits its cancel before re-streaming for the same reason).
+   */
+  let pendingCancel: Promise<void> | null = null;
 
   $effect(() => {
     const id = repoId;
@@ -40,41 +49,52 @@
     files = [];
     loading = true;
     error = null;
-    streamDiff(
-      id,
-      "head",
-      "worktree",
-      (page) => {
-        // Stale-page guard, twin of RepoView's `diffToken` check in its diff
-        // stream callback: a debounced `reload` bump re-runs this effect and
-        // resets `files` while the previous stream may still be paging —
-        // without the generation gate its late pages interleave into the
-        // fresh array as duplicates.
-        if (generation !== reload) return;
-        files = [...files, ...page];
-      },
-      undefined,
-      // Own stream slot so the popout never supersedes the workspace's
-      // diff stream (per-consumer slots backend-side).
-      "popout-diff",
-      wsMode !== "all",
-      { contextLines, whitespace: wsMode },
-    )
-      .then(() => {
-        if (generation === reload) loading = false;
-      })
-      .catch((err: unknown) => {
-        if (generation !== reload) return;
-        loading = false;
-        error = describeError(err);
-      });
+    const priorCancel = pendingCancel;
+    pendingCancel = null;
+    void (async () => {
+      // Sequence after the previous run's cancel (see pendingCancel): on
+      // first mount there is none and the stream opens immediately.
+      if (priorCancel !== null) await priorCancel.catch(() => {});
+      if (generation !== reload) return;
+      await streamDiff(
+        id,
+        "head",
+        "worktree",
+        (page) => {
+          // Stale-page guard, twin of RepoView's `diffToken` check in its diff
+          // stream callback: a debounced `reload` bump re-runs this effect and
+          // resets `files` while the previous stream may still be paging —
+          // without the generation gate its late pages interleave into the
+          // fresh array as duplicates.
+          if (generation !== reload) return;
+          files = [...files, ...page];
+        },
+        undefined,
+        // Own stream slot so the popout never supersedes the workspace's
+        // diff stream (per-consumer slots backend-side).
+        "popout-diff",
+        wsMode !== "all",
+        { contextLines, whitespace: wsMode },
+      )
+        .then(() => {
+          if (generation === reload) loading = false;
+        })
+        .catch((err: unknown) => {
+          if (generation !== reload) return;
+          loading = false;
+          error = describeError(err);
+        });
+    })();
     return () => {
       // Explicit backend cancel for this popout's own slot (the workspace
       // stream is a different consumer and stays untouched): without it
       // the backend keeps building patches until a replacement stream
-      // supersedes this one. Fire-and-forget — the window/repo may already
-      // be gone by cleanup time.
-      void cancelDiffStream(id, "popout-diff").catch(() => {});
+      // supersedes this one. Recorded (not just fired) so a replacement
+      // run can await it above; on unmount the window/repo may already
+      // be gone, hence the swallowed rejection.
+      pendingCancel = cancelDiffStream(id, "popout-diff")
+        .then(() => undefined)
+        .catch(() => {});
     };
   });
 

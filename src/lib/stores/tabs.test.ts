@@ -281,7 +281,9 @@ describe("closeTab", () => {
     expect(overviewStore.enabled).toBe(false);
     // ...and the neighbor's status was refreshed on activation.
     await vi.waitFor(() => {
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1");
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", undefined, {
+        includeIgnored: false,
+      });
       expect(store.tabs[0]?.status).toEqual(STATUS_1);
     });
   });
@@ -875,13 +877,17 @@ describe("refreshStatus", () => {
 
     // First (running) fetch carries the initial incremental batch.
     expect(mockRepoStatus).toHaveBeenCalledTimes(1);
-    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["a.ts"]);
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["a.ts"], {
+      includeIgnored: false,
+    });
 
     release(STATUS_1);
     await Promise.all([a, b, c, d]);
     // Trailing fetch: full rescan (the coalesced full request upgraded it).
     expect(mockRepoStatus).toHaveBeenCalledTimes(2);
-    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1");
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", undefined, {
+      includeIgnored: false,
+    });
     expect(store.tabs[0]?.status).toEqual(STATUS_2);
   });
 
@@ -922,7 +928,9 @@ describe("startTabEvents", () => {
     });
 
     await vi.waitFor(() => {
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1");
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", undefined, {
+        includeIgnored: false,
+      });
       expect(tabStore.tabs[0]?.status).toEqual(STATUS_2);
     });
   });
@@ -995,7 +1003,9 @@ describe("startTabEvents", () => {
     });
 
     await vi.waitFor(() => {
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", ["src/a.ts"]);
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", ["src/a.ts"], {
+        includeIgnored: false,
+      });
       expect(tabStore.tabs[0]?.status).toEqual(STATUS_2);
     });
   });
@@ -1020,7 +1030,9 @@ describe("startTabEvents", () => {
 
     await vi.waitFor(() => {
       // Both batches are head_moved/full — full rescans, no paths argument.
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1");
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", undefined, {
+        includeIgnored: false,
+      });
       expect(mockRepoStatus).toHaveBeenCalledTimes(2);
     });
   });
@@ -1056,8 +1068,12 @@ describe("startTabEvents", () => {
 
     document.dispatchEvent(new Event("visibilitychange"));
     await vi.waitFor(() => {
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", ["src/a.ts", "src/b.ts"]);
-      expect(mockRepoStatus).toHaveBeenCalledWith("repo-2");
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1", ["src/a.ts", "src/b.ts"], {
+        includeIgnored: false,
+      });
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-2", undefined, {
+        includeIgnored: false,
+      });
       expect(mockRepoStatus).toHaveBeenCalledTimes(2); // one drain per repo
     });
 
@@ -1611,12 +1627,16 @@ describe("Tab.status raw reactivity & batched restoreSession", () => {
     const c = store.refreshStatus("repo-1", ["b.ts", "c.ts"]);
 
     expect(mockRepoStatus).toHaveBeenCalledTimes(1);
-    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["a.ts"]);
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["a.ts"], {
+      includeIgnored: false,
+    });
 
     release(STATUS_1);
     await Promise.all([a, b, c]);
 
     expect(mockRepoStatus).toHaveBeenCalledTimes(2);
-    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["b.ts", "c.ts"]);
+    expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["b.ts", "c.ts"], {
+      includeIgnored: false,
+    });
   });
 });
