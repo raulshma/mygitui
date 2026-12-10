@@ -54,6 +54,12 @@ export function parseHistoryPrefs(raw: string | null): HistoryPrefs | null {
     const s = str(x);
     return DAY_RE.test(s) ? s : "";
   };
+  // Merge-mode whitelist: anything but the generated enum's exact values
+  // (including a missing field from older prefs) collapses to "all".
+  const mergeModeRaw = f?.mergeMode;
+  const mergeMode: HistoryFilterFields["mergeMode"] =
+    mergeModeRaw === "merges" || mergeModeRaw === "no_merges" ? mergeModeRaw : "all";
+  const rangeBaseRaw = str(f?.rangeBaseSha);
   const filter: HistoryFilterFields = {
     text: str(f?.text),
     regex: f?.regex === true,
@@ -65,6 +71,19 @@ export function parseHistoryPrefs(raw: string | null): HistoryPrefs | null {
     pickaxeRegex: str(f?.pickaxeRegex),
     // Branch scope (backend LogFilter.refs walk root); "" = all branches.
     scopeRef: str(f?.scopeRef),
+    // Task 1.13 batch-1 fields: additive; older persisted prefs simply have
+    // none of these keys and parse to the defaults below.
+    firstParent: f?.firstParent === true,
+    mergeMode,
+    excludeRefs: str(f?.excludeRefs),
+    range: str(f?.range),
+    // The resolved symmetric-range merge base is a sha (or "" when the
+    // range is two-dot / unresolved); anything else is dropped.
+    rangeBaseSha: SHA_RE.test(rangeBaseRaw) ? rangeBaseRaw : "",
+    invertGrep: f?.invertGrep === true,
+    committer: str(f?.committer),
+    authorDate: f?.authorDate === true,
+    regexCaseInsensitive: f?.regexCaseInsensitive === true,
   };
   const selectedSha =
     typeof v.selectedSha === "string" && SHA_RE.test(v.selectedSha)

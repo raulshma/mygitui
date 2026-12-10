@@ -33,7 +33,8 @@
    * Message textarea (Ctrl/Cmd+Enter commits; Ctrl/Cmd+Shift+Enter commits
    * and pushes; starts one row tall and grows with the draft up to a cap,
    * then scrolls), compact icon toggles for skip-hooks / author override,
-   * signing + hook status icons, a Fixup action and ONE primary `Commit`
+   * an "allow empty" checkbox shown only when nothing is staged, signing
+   * + hook status icons, a Fixup action and ONE primary `Commit`
    * button with a split caret menu (Commit & Push, Amend last, Sign off —
    * plan §6.2). The AI sparkle rides the textarea's top-right corner
    * (VS Code-style) with the tiny model-override caret beside it
@@ -72,7 +73,19 @@
   import { ai } from "$lib/ai/ai.svelte";
   import AiFeatureButton from "$lib/components/ai/AiFeatureButton.svelte";
   import AiModelPicker from "$lib/components/ai/AiModelPicker.svelte";
-  import { fixupMessage, hasStagedChanges, headCommitInPage } from "$lib/commit/commitBarModel";
+  import {
+    commitSelectedPaths,
+    commitSelectionByRepo,
+    fixupMessage,
+    hasStagedChanges,
+    headCommitInPage,
+    stagedPaths,
+  } from "$lib/commit/commitBarModel";
+  import {
+    countsFor as statusCountsFor,
+    ensure as ensureStatusCounts,
+    sumSideCounts,
+  } from "./statusCounts.svelte";
   import {
     commitExtras,
     rulerLeftCss,
@@ -87,12 +100,20 @@
     status = undefined,
     onCommitted = undefined,
     scopes = undefined,
+    selectedKeys = undefined,
   }: {
     repoId: string;
     /** Explicit status snapshot for the fallback scope; falls back to tabStore. */
     status?: RepoStatus | null;
     /** Called after a successful commit (the owner refreshes the status). */
     onCommitted?: () => void;
+    /**
+     * Task 1.2: StatusPanel row keys currently selected, for "Commit
+     * checked". When omitted, the selection RepoView publishes per repo
+     * (`commitSelectionByRepo`) is used — the in-app path, since the
+     * composer renders inside StatusPanel which RepoView binds up to.
+     */
+    selectedKeys?: string[];
     /**
      * Scope chips (multi-repo STATUS composer, plan §6.1): main repo first,
      * then every dirty submodule. Omitted = single-scope composer (agent
@@ -166,6 +187,8 @@
   let amend = $state(false);
   let signoff = $state(false);
   let noVerify = $state(false);
+  /** Allow an empty commit (nothing staged) — deliberate, default off. */
+  let allowEmpty = $state(false);
   let showAuthor = $state(false);
   let authorName = $state("");
   let authorEmail = $state("");
@@ -251,12 +274,68 @@
 
   const staged = $derived(hasStagedChanges(activeStatus?.entries ?? []));
 
+  // -- Task 1.2: "Commit checked" ------------------------------------------------
+  //
+  // The Changes-section selection (per active scope) pre-stages inside the
+  // commit op (CommitOptions.paths) — GitHub Desktop semantics. The mode is
+  // strictly opt-in: no Changes-row selection (the default flow) leaves the
+  // button, hint and payload exactly as before.
+  const publishedSelection = $derived($commitSelectionByRepo[repoId] ?? []);
+  const selectionKeys = $derived(selectedKeys ?? publishedSelection);
+  const selectedCommitPaths = $derived(
+    commitSelectedPaths(selectionKeys, activeScope.id, activeStatus?.entries ?? []),
+  );
+  const commitCheckedMode = $derived(selectedCommitPaths.length > 0 && !amend);
+
   /**
    * Normal commits need something in the index; amending may reuse HEAD's
-   * message. While the scope's first status is still loading (null) we
-   * keep the button available rather than guessing.
+   * message, and the allow-empty toggle deliberately commits nothing.
+   * Checked paths satisfy the requirement too (the backend stages them in
+   * the same op). While the scope's first status is still loading (null)
+   * we keep the button available rather than guessing.
    */
-  const needsStaged = $derived(!amend && activeStatus !== null && !staged);
+  const needsStaged = $derived(
+    !amend &&
+      !allowEmpty &&
+      activeStatus !== null &&
+      !staged &&
+      selectedCommitPaths.length === 0,
+  );
+  /** The allow-empty toggle only makes sense with nothing staged. */
+  const showAllowEmpty = $derived(
+    !amend &&
+      activeStatus !== null &&
+      !staged &&
+      selectedCommitPaths.length === 0,
+  );
+
+  // -- Task 1.1: staged totals + lazy counts driving ------------------------------
+  //
+  // The header totals read the same lazy counts cache the Status rows
+  // render from; this effect is what populates it (every scope, debounced
+  // and batched inside the store). Untracked reads keep cache writes from
+  // re-triggering the effect.
+  const stagedTotals = $derived.by(() => {
+    if (!activeStatus) {
+      return { additions: 0, deletions: 0, binaries: 0, loaded: 0 };
+    }
+    const stagedSet = new Set(stagedPaths(activeStatus.entries));
+    return sumSideCounts(
+      activeStatus.entries
+        .filter((entry) => stagedSet.has(entry.path))
+        .map((entry) => statusCountsFor(activeRepoId, entry.path)),
+      "index",
+    );
+  });
+
+  $effect(() => {
+    const scopesNow = scopeList;
+    untrack(() => {
+      for (const scope of scopesNow) {
+        ensureStatusCounts(scope.repoId, scope.status);
+      }
+    });
+  });
   const hasMessage = $derived(message.trim().length > 0);
   const canCommit = $derived(
     (amend || hasMessage) && !needsStaged && !commitBusy && !committing,
@@ -281,7 +360,11 @@
   const commitHint = $derived(
     !hasMessage && !amend
       ? "Write a commit message to enable Commit"
-      : needsStaged
+      : commitCheckedMode
+        ? targetLabel
+          ? `Stage and commit the ${selectedCommitPaths.length} checked file(s) on ${targetLabel}, plus anything already staged (Ctrl+Enter)`
+          : `Stage and commit the ${selectedCommitPaths.length} checked file(s), plus anything already staged (Ctrl+Enter)`
+        : needsStaged
         ? targetLabel
           ? `Stage a change before committing to ${targetLabel}`
           : "Stage a change before committing"
@@ -289,9 +372,13 @@
           ? targetLabel
             ? `Amend the previous commit on ${targetLabel} (Ctrl+Enter)`
             : "Amend the previous commit (Ctrl+Enter)"
-          : targetLabel
-            ? `Commit staged changes to ${targetLabel} (Ctrl+Enter)`
-            : "Commit staged changes (Ctrl+Enter)",
+          : allowEmpty && !staged
+            ? targetLabel
+              ? `Create an empty commit on ${targetLabel} (nothing staged, Ctrl+Enter)`
+              : "Create an empty commit (nothing staged, Ctrl+Enter)"
+            : targetLabel
+              ? `Commit staged changes to ${targetLabel} (Ctrl+Enter)`
+              : "Commit staged changes (Ctrl+Enter)",
   );
 
   /**
@@ -439,14 +526,19 @@
     committing = true;
     error = null;
     let sha: string | null = null;
+    // Snapshot the checked paths at click time (the selection could move
+    // while the op runs); absent in the default flow — the index commits
+    // as-is, exactly as before task 1.2.
+    const checkedPaths = commitCheckedMode ? [...selectedCommitPaths] : undefined;
     try {
       sha = await commit(activeRepoId, {
         message: message.trimEnd(),
         amend,
         no_verify: noVerify,
-        allow_empty: false,
+        allow_empty: allowEmpty,
         author: authorOverride(),
         signoff,
+        ...(checkedPaths ? { paths: checkedPaths } : {}),
       });
     } catch (err) {
       error = describeError(err);
@@ -466,6 +558,7 @@
     amend = false;
     noVerify = false;
     signoff = false;
+    allowEmpty = false;
     onCommitted?.();
     if (!pushAfter) {
       toast(`Committed ${sha.slice(0, 7)}`, { kind: "success" });
@@ -518,14 +611,18 @@
   // aren't commit actions (skip hooks, author override), and anything active
   // shows as a text chip so the state survives a glance.
 
-  const anyOption = $derived(amend || signoff || noVerify || showAuthor);
+  const anyOption = $derived(
+    amend || signoff || noVerify || showAuthor || allowEmpty || commitCheckedMode,
+  );
 
   const optionSummary = $derived.by(() => {
     const parts: string[] = [];
+    if (commitCheckedMode) parts.push(`Checked (${selectedCommitPaths.length})`);
     if (amend) parts.push("Amend");
     if (signoff) parts.push("Signed-off");
     if (noVerify) parts.push("Hooks off");
     if (showAuthor) parts.push("Author");
+    if (allowEmpty) parts.push("Allow empty");
     return parts.join(" · ");
   });
 
@@ -630,7 +727,10 @@
         message: fixupMessage(head),
         amend: false,
         no_verify: noVerify,
-        allow_empty: false,
+        // Bound to the same toggle as the plain commit path (fixup always
+        // has staged changes, so the flag is inert there, but the two
+        // commit sites must never diverge).
+        allow_empty: allowEmpty,
         author: authorOverride(),
         signoff: false,
       });
@@ -789,6 +889,18 @@ ${m.body}` : m.subject;
             {/snippet}
           </Hint>
         {/if}
+        {#if stagedTotals.loaded > 0}
+          <!-- Task 1.1: staged +/- totals from the lazy counts cache (the
+               same numbers the Status rows render per file). -->
+          <span
+            class="staged-totals shrink-0 font-mono text-ui-micro tabular-nums text-muted-foreground"
+            title={`${stagedTotals.additions} additions, ${stagedTotals.deletions} deletions across staged files${stagedTotals.binaries ? ` · ${stagedTotals.binaries} binary excluded` : ""}`}
+          >
+            +{stagedTotals.additions} −{stagedTotals.deletions}{stagedTotals.binaries
+              ? ` · ${stagedTotals.binaries} bin`
+              : ""} staged
+          </span>
+        {/if}
         <Hint label="Skip hooks or override the author">
           {#snippet child({ props })}
             <Button
@@ -806,6 +918,26 @@ ${m.body}` : m.subject;
             </Button>
           {/snippet}
         </Hint>
+
+        {#if showAllowEmpty}
+          <Hint label="Allow an empty commit even though nothing is staged">
+            {#snippet child({ props })}
+              <label
+                class="inline-flex flex-none cursor-pointer select-none items-center gap-1 whitespace-nowrap text-muted-foreground hover:text-accent-foreground"
+                {...props}
+              >
+                <input
+                  type="checkbox"
+                  class="size-3.5 shrink-0 accent-primary"
+                  aria-label="Allow empty commit"
+                  bind:checked={allowEmpty}
+                  disabled={commitBusy || committing}
+                />
+                <span class="text-ui-micro leading-normal">allow empty</span>
+              </label>
+            {/snippet}
+          </Hint>
+        {/if}
 
         <Hint label={fixupHint}>
           {#snippet child({ props })}
@@ -891,7 +1023,9 @@ ${m.body}` : m.subject;
 
       <!-- The ONE primary action (§3.2): Commit with a split caret (plan
            §6.2). The caret menu carries Commit & Push, Amend last and Sign
-           off; the primary button's accessible name stays exactly "Commit".
+           off; the primary button's accessible name stays exactly "Commit"
+           in the default flow, and becomes "Commit checked (N)" only while
+           a Changes-section selection is pending pre-stage (task 1.2).
            The unit never wraps — on a narrow panel the chips row scrolls and
            this row stays single-line. -->
       <span class="commit-actions ml-auto inline-flex flex-none items-stretch overflow-hidden rounded-full max-w-full">
@@ -906,6 +1040,8 @@ ${m.body}` : m.subject;
             >
               {#if commitBusy || committing}
                 <span>Committing…</span>
+              {:else if commitCheckedMode}
+                <span>Commit checked ({selectedCommitPaths.length})</span>
               {:else}
                 <span>Commit</span>
               {/if}

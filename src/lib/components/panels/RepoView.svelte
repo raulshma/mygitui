@@ -79,6 +79,8 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     diffScopeSides,
     type DiffScope,
   } from "$lib/components/panels/statusModel";
+  import { publishCommitSelection } from "$lib/commit/commitBarModel";
+  import { tabBadge } from "$lib/components/tabBadge";
   import {
     activeDiffTab,
     diffPageForOpenPaths,
@@ -88,6 +90,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     type DiffTab,
   } from "$lib/components/panels/diffTabs";
   import {
+    cancelDiffStream as cancelDiffStreamApi,
     discard,
     mergeAbort,
     rebaseAbort,
@@ -137,6 +140,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   import ActivityBar from "$lib/components/layout/ActivityBar.svelte";
   import { conflictsStore } from "$lib/components/panels/conflictsStore.svelte";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
+  import { onRepoChange } from "$lib/events/repoEvents";
   import {
     conflictAbortCommand,
     conflictSource,
@@ -246,6 +250,14 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   let selected: string[] = $state([]);
   let hasSubmodules = $state(false);
 
+  // Task 1.2 threading: the CommitBar (rendered inside StatusPanel, below
+  // the bind:selected owner) reads the selection from a per-repo store so
+  // "Commit checked" can offer the checked Changes rows. RepoView is the
+  // bind owner, so publishing here keeps StatusPanel untouched.
+  $effect(() => {
+    publishCommitSelection(repoId, selected);
+  });
+
   // --- Center editor state -------------------------------------------------
 
   /**
@@ -335,14 +347,28 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   let pendingDiffPages: FileDiff[] = [];
   let diffFlushRaf = 0;
 
-  /** Cancels any in-flight diff stream and pending rAF page flush. */
-  function cancelDiffStream(): void {
+  /**
+   * Cancels any in-flight diff stream and pending rAF page flush.
+   * `notifyBackend=false` for callers about to await the backend cancel
+   * themselves before starting a replacement stream (streamDiffTabs):
+   * a fire-and-forget cancel racing the replacement's `begin_stream`
+   * could cancel the NEW stream's slot and blank the diff — awaiting
+   * the trivial cancel IPC first serializes the two.
+   */
+  function cancelDiffStream(notifyBackend = true): void {
     diffToken++;
     if (diffFlushRaf !== 0) {
       cancelAnimationFrame(diffFlushRaf);
       diffFlushRaf = 0;
     }
     pendingDiffPages = [];
+    // Explicit backend cancel (consumer "repo-diff", see streamDiffTabs):
+    // the token bump above only drops FE pages — without this the backend
+    // keeps building patches for a stream nobody is reading. Fire-and-
+    // forget: a navigation that already closed the repo must not surface.
+    if (notifyBackend) {
+      void cancelDiffStreamApi(diffRepoId ?? repoId, "repo-diff").catch(() => {});
+    }
   }
 
   /** Flushes buffered diff pages in one update, keeping `diffFiles[0]` identity. */
@@ -470,13 +496,15 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   }
 
   /**
-   * The ignore-whitespace preference flipped in a diff toolbar (typed bus):
-   * re-stream the workspace diff so the backend query honors the new flag
-   * (the viewer's row model drops the ws-only zero-hunk file entries once
-   * the fresh pages land).
+   * A backend-affecting diff preference flipped in a diff toolbar (typed
+   * bus; tasks 1.8/1.9 generalized the old ignore-ws event to whitespace
+   * mode + context lines): re-stream the workspace diff so the backend
+   * query honors the new options (the viewer's row model drops the
+   * ws-only zero-hunk file entries once the fresh pages land). Scroll
+   * seeds carry over, so the re-stream keeps the reading position.
    */
   $effect(() => {
-    return onUiEvent("diff-ignore-ws-changed", () => {
+    return onUiEvent("diff-prefs-changed", () => {
       if (center.kind !== "diff") return;
       void streamDiffTabs(
         center.tabs,
@@ -488,6 +516,110 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         rowSeedFor(center.activePath),
       );
     });
+  });
+
+  /**
+   * External edits refresh the open diff (task 0.2): the backend watcher
+   * announces `repo-changed` batches, but only the tab store's status (and
+   * the popout diff) reacted — an external save/commit left the workspace
+   * diff stale until it was re-opened. Policy, declared in the filter:
+   * same repo (this tab's repo, or the diff's own repo for a submodule
+   * pane), the diff center open, and the change is a full/head resync or
+   * its paths intersect an open tab's path/old_path. A save bursts
+   * several watcher events, so handling coalesces into ONE trailing
+   * re-stream (same policy as PopoutDiff); while a stream is in flight
+   * the trailing refresh re-arms instead of cancelling it mid-flight
+   * (our own mutations already re-stream via `onEditorMutated`, and the
+   * `diffToken` guard makes any overlap harmless). Tab entries are
+   * refreshed/pruned against the live status first, so a file reverted
+   * externally closes its tab instead of leaving an empty diff behind.
+   * Scroll is preserved through the same seeds as the ws-toggle handler.
+   */
+  let watcherDiffTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleWatcherDiffRefresh(): void {
+    if (watcherDiffTimer) clearTimeout(watcherDiffTimer);
+    watcherDiffTimer = setTimeout(runWatcherDiffRefresh, 400);
+  }
+
+  function runWatcherDiffRefresh(): void {
+    watcherDiffTimer = null;
+    const pane = center;
+    if (pane.kind !== "diff") return;
+    if (diffLoading) {
+      // A stream (often our own mutation's re-stream) is in flight:
+      // restarting now would cancel+replace it and double-stream the
+      // same change. Re-arm the single trailing refresh; watcher events
+      // arriving meanwhile coalesce into this same timer.
+      scheduleWatcherDiffRefresh();
+      return;
+    }
+    const liveStatus =
+      diffRepoId && diffRepoId !== repoId
+        ? (tabStore.tabs.find((t) => t.id === diffRepoId)?.status ?? null)
+        : status;
+    let tabs = pane.tabs;
+    if (liveStatus) {
+      tabs = tabs.flatMap((tab) => {
+        const fresh = liveStatus.entries.find(
+          (e) =>
+            e.path === tab.entry.path ||
+            e.old_path === tab.entry.path ||
+            (tab.entry.old_path !== null && e.path === tab.entry.old_path),
+        );
+        return fresh ? [{ ...tab, entry: fresh }] : [];
+      });
+      if (tabs.length === 0) {
+        clearEditor();
+        return;
+      }
+    }
+    const activeSurvives = tabs.some((t) => t.entry.path === pane.activePath);
+    const activeAt = pane.tabs.findIndex(
+      (t) => t.entry.path === pane.activePath,
+    );
+    const activePath = activeSurvives
+      ? pane.activePath
+      : (tabs[Math.min(Math.max(activeAt, 0), tabs.length - 1)]?.entry.path ??
+        tabs[0]!.entry.path);
+    void streamDiffTabs(
+      tabs,
+      activePath,
+      diffRepoId ?? undefined,
+      diffRoot ?? undefined,
+      diffRepoName ?? undefined,
+      scrollSeedFor(activePath),
+      rowSeedFor(activePath),
+    );
+  }
+
+  $effect(() => {
+    // Registered once; the filter reads the LIVE `repoId` / `diffRepoId` /
+    // `center` at event time (event callbacks run outside effect
+    // tracking), so a repo switch needs no re-registration.
+    const unregister = onRepoChange({
+      filter: (change) => {
+        if (change.repo_id !== repoId && change.repo_id !== diffRepoId) {
+          return false;
+        }
+        if (center.kind !== "diff") return false;
+        if (change.full || change.head_moved) return true;
+        const changed = new Set(change.paths);
+        return center.tabs.some(
+          (t) =>
+            changed.has(t.entry.path) ||
+            (t.entry.old_path !== null && changed.has(t.entry.old_path)),
+        );
+      },
+      handle: scheduleWatcherDiffRefresh,
+    });
+    return () => {
+      unregister();
+      if (watcherDiffTimer) {
+        clearTimeout(watcherDiffTimer);
+        watcherDiffTimer = null;
+      }
+    };
   });
 
   /** Stable attach callback: the workspace registers its capture API once. */
@@ -1877,10 +2009,10 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     };
   });
 
-  /** Unique changed paths — a file staged *and* modified counts once. */
-  const changeCount = $derived(
-    status ? new Set(status.entries.map((entry) => entry.path)).size : 0,
-  );
+  /** Unique changed paths — a file staged *and* modified counts once.
+   * Ignored-only entries never count; a `typechanged` side counts
+   * (`tabBadge` rule). */
+  const changeCount = $derived(tabBadge(status).changed);
 
   // Remote repositories (device_id set): the forge flow runs on the device
   // (see the forgePanel snippet), and the connection state lives in the
@@ -2312,8 +2444,13 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   ): Promise<void> {
     const active = activeDiffTab(tabs, activePath);
     if (!active) return;
-    cancelDiffStream();
+    cancelDiffStream(false);
     const token = diffToken;
+    // Serialize the backend cancel ahead of the replacement stream (see
+    // cancelDiffStream): the cancel IPC is one slot-map lock + an atomic,
+    // and awaiting it closes the cancel-vs-begin_stream race entirely.
+    await cancelDiffStreamApi(targetRepoId ?? repoId, "repo-diff").catch(() => {});
+    if (token !== diffToken) return;
     center = { kind: "diff", tabs, activePath: active.entry.path };
     diffFiles = [];
     diffLoading = true;
@@ -2351,8 +2488,10 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         // Own stream slot so the workspace diff pane never supersedes the
         // agent/commit-detail/popout diff streams (per-consumer slots).
         "repo-diff",
-        // The toolbar's ignore-whitespace flag rides the backend query.
+        // The toolbar's whitespace mode + context ride the backend query
+        // (tasks 1.8/1.9; the legacy bool tracks `wsMode !== "all"`).
         diffPrefs.ignoreWs,
+        { contextLines: diffPrefs.contextLines, whitespace: diffPrefs.wsMode },
       );
       if (token === diffToken) {
         if (diffFlushRaf !== 0) {
@@ -2367,9 +2506,22 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
           cancelAnimationFrame(diffFlushRaf);
           diffFlushRaf = 0;
         }
-        pendingDiffPages = [];
-        diffFiles = [];
-        diffError = err instanceof Error ? err.message : String(err);
+        const message = err instanceof Error ? err.message : String(err);
+        if (diffFiles.length > 0 || pendingDiffPages.length > 0) {
+          // Partial stream (task 2.16): pages that already landed stay
+          // rendered (flush the rAF-buffered ones too). `diffError` is
+          // kept as the failure text, but the editor banner below shows
+          // it as an inline "stream incomplete" notice with Retry
+          // instead of EditorPane's full-screen error state (suppressed
+          // in the prop while files are on screen). The backend aborts
+          // the whole stream on a per-file error — per-file isolation
+          // there is a separate follow-up; FE degradation is the fix.
+          flushDiffPages(token);
+        } else {
+          pendingDiffPages = [];
+          diffFiles = [];
+        }
+        diffError = message;
       }
     } finally {
       if (token === diffToken) diffLoading = false;
@@ -2886,6 +3038,30 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   </div>
 {/snippet}
 {#snippet editorPanel()}
+  <!-- The wrapper hosts the partial-stream banner (task 2.16) above the
+       pane without changing EditorPane's height contract: it fills the
+       panel slot (`h-full`), the banner is flex-none, and the pane div
+       takes the rest. -->
+  <div class="flex h-full min-h-0 flex-col">
+    {#if center.kind === "diff" && diffError !== null && diffFiles.length > 0}
+      <div
+        class="diff-incomplete flex flex-none items-center gap-2 border-b border-border bg-muted px-3 py-1 text-ui-meta text-muted-foreground"
+        role="alert"
+      >
+        <span class="min-w-0 flex-1 truncate" title={diffError}>
+          Stream incomplete — showing {diffFiles.length}
+          {diffFiles.length === 1 ? "file" : "files"} loaded so far. {diffError}
+        </span>
+        {#if diffEntry}
+          <Button
+            class="h-auto flex-none rounded-full px-2.5 py-0.5 text-ui-meta font-normal"
+            variant="outline"
+            onclick={reopenDiff}
+          >Retry</Button>
+        {/if}
+      </div>
+    {/if}
+    <div class="min-h-0 flex-1">
   <EditorPane
     repoId={diffRepoId ?? repoId}
     root={diffRoot ?? root}
@@ -2899,7 +3075,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     onCloseDiffTab={closeDiffTab}
     diffFiles={diffFiles}
     diffLoading={diffLoading}
-    diffError={diffError}
+    diffError={diffFiles.length > 0 ? null : diffError}
     onRetryDiff={diffEntry ? reopenDiff : undefined}
     diffScope={diffScope}
     historyActions={historyActions}
@@ -2971,6 +3147,8 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     diffInitialRow={diffRowSeed}
     onDiffScroll={onDiffScrollCapture}
   />
+    </div>
+  </div>
 {/snippet}
 {#snippet branchesPanel()}
   {#await branchPanelImport() then BranchPanelModule}

@@ -5,6 +5,39 @@
  * of `[object Object]`.
  */
 
+/**
+ * Whether a failure is the backend's diverged-pull refusal: the ff-only
+ * pull lane fails with "pull was not a fast-forward: the branches have
+ * diverged" (`engine/netops.rs` pull_impl). Recovery is a pull with
+ * rebase/merge instead of ff-only. Accepts any thrown value.
+ */
+export function isDivergedPullError(err: unknown): boolean {
+  const text = describeError(err).toLowerCase();
+  return (
+    text.includes("pull was not a fast-forward") ||
+    (text.includes("have diverged") && text.includes("fast-forward"))
+  );
+}
+
+/**
+ * Whether a failure is a non-fast-forward push rejection: the libgit2
+ * lane wraps the remote's reason as "push of `…` rejected: {reason}"
+ * (`engine/netops.rs` push_update_reference), the CLI lanes surface
+ * git's own "! [rejected] … (non-fast-forward)" report (and its "remote
+ * contains work that you do not have locally" hint). Recovery is a
+ * force-with-lease push. Protected-branch/hook refusals never match:
+ * they carry neither phrase. Accepts any thrown value.
+ */
+export function isDivergedPushError(err: unknown): boolean {
+  const text = describeError(err).toLowerCase();
+  return (
+    text.includes("non-fast-forward") ||
+    text.includes("non fast-forward") ||
+    text.includes("remote contains work that you do not have locally") ||
+    (text.includes("rejected") && text.includes("not a fast-forward"))
+  );
+}
+
 /** Best-effort human text for any thrown value. */
 export function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -44,6 +77,15 @@ export function describeGitError(raw: string, subject?: string): string {
   // Server-side hooks.
   if (text.includes("hook declined")) {
     return "A server-side hook on the remote refused this operation.";
+  }
+  // Diverged histories (see isDivergedPullError/isDivergedPushError for
+  // the exact backend phrasings). Specific refusals above win; auth and
+  // permission buckets below must not swallow these.
+  if (isDivergedPullError(raw)) {
+    return "Your branch and the remote have diverged — pull with rebase or merge to reconcile them (fast-forward isn't possible).";
+  }
+  if (isDivergedPushError(raw)) {
+    return "The remote has commits you don't have locally, so the push was rejected as non-fast-forward — pull first, or push with lease to overwrite.";
   }
   // Auth before the generic permission bucket (see doc comment).
   if (

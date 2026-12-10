@@ -10,4 +10,14 @@ author: GitSignature | null,
  * Append a `Signed-off-by:` trailer for the configured committer
  * identity (`git commit -s`). Additive: absent on the wire = false.
  */
-signoff: boolean, };
+signoff: boolean, 
+/**
+ * Task 1.2 ("commit checked"): repo-relative paths pre-staged
+ * (workdir → index) inside this same commit op, before the commit
+ * itself runs — GitHub Desktop semantics for committing a selection
+ * that includes unstaged files. Absent/`null`/empty = commit the
+ * index as-is (the historical behavior). The pre-stage happens BEFORE
+ * the hooks/signing CLI routing decision, so the CLI lane commits the
+ * just-staged index with hooks and signing really running.
+ */
+paths?: Array<string> | null, };

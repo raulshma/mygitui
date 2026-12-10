@@ -8,13 +8,14 @@
    * on mount, re-streams when the backend announces repo changes, and via
    * the Refresh button. Renders DiffViewer alone, filling the window.
    */
-  import { streamDiff } from "$lib/ipc/client";
+  import { cancelDiffStream, streamDiff } from "$lib/ipc/client";
   import type { FileDiff, RepoId } from "$lib/ipc/types";
   import { onRepoChange } from "$lib/events/repoEvents";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import { createTextLoader } from "$lib/components/diff/textLoad";
   import { Button } from "$lib/components/ui/button/index.js";
   import { describeError } from "$lib/errors";
+  import { diffPrefs } from "$lib/diff/diffPrefs.svelte";
 
   let { repoId }: { repoId: RepoId } = $props();
 
@@ -31,11 +32,15 @@
   $effect(() => {
     const id = repoId;
     const generation = reload;
+    // Whitespace mode + hunk context (tasks 1.8/1.9): reading the shared
+    // prefs here re-streams with the new backend options on toolbar flips.
+    const wsMode = diffPrefs.wsMode;
+    const contextLines = diffPrefs.contextLines;
     // Stream the whole worktree diff; pages accumulate into `files`.
     files = [];
     loading = true;
     error = null;
-    const run = streamDiff(
+    streamDiff(
       id,
       "head",
       "worktree",
@@ -52,6 +57,8 @@
       // Own stream slot so the popout never supersedes the workspace's
       // diff stream (per-consumer slots backend-side).
       "popout-diff",
+      wsMode !== "all",
+      { contextLines, whitespace: wsMode },
     )
       .then(() => {
         if (generation === reload) loading = false;
@@ -62,7 +69,12 @@
         error = describeError(err);
       });
     return () => {
-      void run;
+      // Explicit backend cancel for this popout's own slot (the workspace
+      // stream is a different consumer and stays untouched): without it
+      // the backend keeps building patches until a replacement stream
+      // supersedes this one. Fire-and-forget — the window/repo may already
+      // be gone by cleanup time.
+      void cancelDiffStream(id, "popout-diff").catch(() => {});
     };
   });
 

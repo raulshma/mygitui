@@ -11,8 +11,9 @@ import {
   remoteRepoOpen,
   repoStatus,
 } from "$lib/ipc/client";
-import type { RepoChangedEvent } from "$lib/ipc/types";
+import type { OpProgress, RepoChangedEvent } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
+import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { RecentRepoStore, type StorageLike } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
@@ -255,6 +256,36 @@ describe("closeTab", () => {
     expect(store.tabs.map((tab) => tab.id)).toEqual(["repo-1"]);
   });
 
+  it("activates the neighbor through setActive: refreshes it and leaves the overview", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValueOnce(ALPHA);
+    mockOpenRepo.mockResolvedValueOnce(BETA);
+    await store.openTab("C:/repos/alpha");
+    await store.openTab("C:/repos/beta"); // active
+    await vi.waitFor(() =>
+      expect(store.tabs.every((tab) => tab.status !== null)).toBe(true),
+    );
+    await flushAsync(); // settle the open-time background fetches
+    mockRepoStatus.mockClear();
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+
+    store.showRecentRepos();
+    expect(store.recentsOpen).toBe(true);
+    expect(overviewStore.enabled).toBe(true);
+
+    await store.closeTab("repo-2");
+
+    expect(store.activeId).toBe("repo-1");
+    // setActive's #leaveOverview ran (a bare activeId assignment would not).
+    expect(store.recentsOpen).toBe(false);
+    expect(overviewStore.enabled).toBe(false);
+    // ...and the neighbor's status was refreshed on activation.
+    await vi.waitFor(() => {
+      expect(mockRepoStatus).toHaveBeenCalledWith("repo-1");
+      expect(store.tabs[0]?.status).toEqual(STATUS_1);
+    });
+  });
+
   it("falls back to the right neighbor when closing the first tab", async () => {
     const store = freshStore();
     mockOpenRepo.mockResolvedValueOnce(ALPHA);
@@ -404,6 +435,62 @@ describe("closeTab cache hygiene", () => {
     }
   });
 
+  it("clears the op store's in-flight ops for the closed repo (via the eviction registry) and ignores its late done event", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    await store.openTab("C:/repos/alpha");
+    opStore.ops = {
+      "repo-1": [
+        {
+          op_id: "op-1",
+          kind: "fetch",
+          message: "contacting remote",
+          pct: null,
+          done: false,
+          error: null,
+        },
+      ],
+      "repo-9": [
+        {
+          op_id: "op-9",
+          kind: "push",
+          message: "pushing",
+          pct: null,
+          done: false,
+          error: null,
+        },
+      ],
+    };
+
+    try {
+      await store.closeTab("repo-1");
+
+      // clearRepo (registered evictor) drops the ops map entry too — the
+      // explicit clearLogs/clearHistory/clearUndo never touched it.
+      expect(opStore.opsFor("repo-1")).toEqual([]);
+      expect(opStore.busy("repo-1")).toBe(false);
+      expect(opStore.opsFor("repo-9")).toHaveLength(1);
+
+      // The pre-close op's late done event must not resurrect history.
+      const lateDone: OpProgress = {
+        repo_id: "repo-1",
+        op_id: "op-1",
+        kind: "fetch",
+        message: "contacting remote",
+        pct: null,
+        done: true,
+        error: null,
+        outcome: "completed",
+      };
+      opStore.applyProgress(lateDone);
+      expect(opStore.historyFor("repo-1")).toEqual([]);
+      expect(opStore.opsFor("repo-1")).toEqual([]);
+    } finally {
+      opStore.ops = {};
+      opStore.history = {};
+    }
+  });
+
   it("touches no cache for an unknown id (early return)", async () => {
     const store = freshStore();
     const clearConflicts = vi.spyOn(conflictsStore, "clear");
@@ -497,6 +584,8 @@ describe("setActive", () => {
     await vi.waitFor(() =>
       expect(store.tabs.every((tab) => tab.status !== null)).toBe(true),
     );
+    await flushAsync();
+    mockRepoStatus.mockClear();
 
     mockRepoStatus.mockResolvedValueOnce(STATUS_2);
     store.setActive("repo-1");
@@ -504,13 +593,24 @@ describe("setActive", () => {
     await vi.waitFor(() => {
       expect(store.tabs[0]?.status).toEqual(STATUS_2);
     });
+    // Task 2.1 contract (unchanged FE side): activation issues exactly one
+    // no-paths `repo_status` for the newly active tab — the backend may
+    // serve it from its clean-generation cache, but the call still happens.
+    expect(mockRepoStatus).toHaveBeenCalledTimes(1);
+    expect(mockRepoStatus.mock.calls[0]?.[0]).toBe("repo-1");
+    expect(mockRepoStatus.mock.calls[0]?.[1]).toBeUndefined();
   });
 
   it("skips the activation refresh while an op is busy for the repo", async () => {
     const store = freshStore();
-    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockOpenRepo.mockResolvedValueOnce(ALPHA);
+    mockOpenRepo.mockResolvedValueOnce(BETA);
     await store.openTab("C:/repos/alpha");
-    await vi.waitFor(() => expect(store.tabs[0]?.status).not.toBeNull());
+    await store.openTab("C:/repos/beta"); // beta active; switch target is alpha
+    await vi.waitFor(() =>
+      expect(store.tabs.every((tab) => tab.status !== null)).toBe(true),
+    );
+    await flushAsync(); // settle the open-time fetches before counting
 
     mockRepoStatus.mockClear();
     opStore.ops = {
@@ -528,9 +628,58 @@ describe("setActive", () => {
     try {
       store.setActive("repo-1");
       await Promise.resolve(); // a (skipped) refresh would call synchronously
+      expect(store.activeId).toBe("repo-1");
       expect(mockRepoStatus).not.toHaveBeenCalled();
     } finally {
       opStore.ops = {};
+    }
+  });
+
+  it("same-id activation is a no-op (no refresh, no session persist) when no overlay is showing", async () => {
+    const storage = memSessionStorage();
+    const store = new TabStore(new RecentRepoStore(noStorage), storage);
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    await store.openTab(ALPHA.root);
+    await vi.waitFor(() => expect(store.tabs[0]?.status).toEqual(STATUS_1));
+    await flushAsync();
+
+    mockRepoStatus.mockClear();
+    // Sentinel: any session persist would overwrite this value.
+    storage.data.set("mygitui.session", "sentinel");
+
+    store.setActive("repo-1");
+    await flushAsync();
+
+    expect(store.activeId).toBe("repo-1");
+    expect(mockRepoStatus).not.toHaveBeenCalled();
+    expect(storage.data.get("mygitui.session")).toBe("sentinel");
+  });
+
+  it("same-id activation still leaves the overview (and refreshes) while it is showing", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    await store.openTab(ALPHA.root);
+    await vi.waitFor(() => expect(store.tabs[0]?.status).toEqual(STATUS_1));
+    await flushAsync();
+    mockRepoStatus.mockClear();
+    mockRepoStatus.mockResolvedValue(STATUS_2);
+
+    try {
+      store.showRecentRepos();
+      expect(store.recentsOpen).toBe(true);
+      expect(overviewStore.enabled).toBe(true);
+
+      store.setActive("repo-1"); // already active — but the overview shows
+
+      expect(store.recentsOpen).toBe(false);
+      expect(overviewStore.enabled).toBe(false);
+      await vi.waitFor(() => {
+        expect(store.tabs[0]?.status).toEqual(STATUS_2);
+      });
+    } finally {
+      overviewStore.disable();
     }
   });
 });
@@ -776,6 +925,36 @@ describe("startTabEvents", () => {
       expect(mockRepoStatus).toHaveBeenCalledWith("repo-1");
       expect(tabStore.tabs[0]?.status).toEqual(STATUS_2);
     });
+  });
+
+  it("bumps Tab.generation on every repo-changed event for a known tab (not for unknown repos)", async () => {
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    await openTab("C:/repos/alpha"); // singleton store
+    expect(tabStore.tabs[0]?.generation).toBe(0);
+
+    const handlers: Array<(event: RepoChangedEvent) => void> = [];
+    mockOnRepoChanged.mockImplementation((cb) => {
+      handlers.push(cb);
+      return Promise.resolve(() => {});
+    });
+    startTabEvents();
+
+    handlers[0]?.({
+      repo_id: "repo-1",
+      paths: ["src/a.ts"],
+      head_moved: false,
+      full: false,
+    });
+    expect(tabStore.tabs[0]?.generation).toBe(1);
+
+    // Unknown repo: no bump.
+    handlers[0]?.({ repo_id: "who-is-this", paths: [], head_moved: false, full: true });
+    expect(tabStore.tabs[0]?.generation).toBe(1);
+
+    handlers[0]?.({ repo_id: "repo-1", paths: [], head_moved: true, full: false });
+    expect(tabStore.tabs[0]?.generation).toBe(2);
+    await flushAsync();
   });
 
   it("ignores events for unknown repositories", async () => {

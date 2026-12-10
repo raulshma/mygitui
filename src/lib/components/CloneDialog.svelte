@@ -10,16 +10,22 @@
    * + `openTab`) still runs.
    *
    * Backend contract: `cloneRepo(url, destination, depth?, runId?)` → Rust
-   * `repo_clone`, which emits `clone-progress` events
-   * `{url, received, total, objects, run_id?}` (received = bytes;
-   * total/objects = object counts — libgit2 has no total-bytes estimate)
-   * and resolves with the cloned repository path. The blobless path (git
-   * CLI) emits no progress events; the bar stays indeterminate there.
+   * `repo_clone`, and the blobless lane `cloneBlobless(url, destination,
+   * depth?, runId?)` → Rust `clone_blobless` (git CLI). Both lanes emit
+   * `clone-progress` events `{url, received, total, objects, run_id?}`
+   * (received = bytes; total/objects = object counts — libgit2 has no
+   * total-bytes estimate; the CLI lane parses git's stderr progress into
+   * the same payload) and resolve with the cloned repository path. The
+   * minted run id is echoed in every event (the strict discriminator the
+   * progress handler below matches on) and keys cancellation:
+   * `cloneCancel(runId)` aborts either lane, whose command then rejects
+   * with the bare `"cancelled"` error.
    */
   import { onMount } from "svelte";
   import {
     cloneRepo,
     cloneBlobless,
+    cloneCancel,
     pickFolder,
   } from "$lib/ipc/client";
   import type { CloneProgressEvent } from "$lib/ipc/types";
@@ -32,6 +38,7 @@
   import { Checkbox } from "$lib/components/ui/checkbox/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { describeError } from "$lib/errors";
+  import { isCancellationError } from "$lib/stores/ops.svelte";
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -40,6 +47,9 @@
   let shallow = $state(false);
   let blobless = $state(false);
   let cloning = $state(false);
+  /** Cancel requested for the in-flight clone (accepted by `cloneCancel`);
+   * stays set — disabling resubmit — until the clone command settles. */
+  let cancelling = $state(false);
   let error = $state("");
   let progress = $state<CloneProgressEvent | null>(null);
   /** Run id of the clone currently in flight (progress events match it). */
@@ -66,7 +76,9 @@
   /** Element focused before the dialog opened (focus returns there on close). */
   let restoreTo: HTMLElement | null = null;
 
-  const canClone = $derived(url.trim() !== "" && destination.trim() !== "" && !cloning);
+  const canClone = $derived(
+    url.trim() !== "" && destination.trim() !== "" && !cloning && !cancelling,
+  );
   const percent = $derived(
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.objects / progress.total) * 100))
@@ -97,8 +109,9 @@
   });
 
   // Tick the clock while cloning so the stall hint can fire (the interval
-  // only exists for a run with a live progress stream — the blobless path
-  // never emits progress and stays "Contacting remote…").
+  // only exists for a run with a live progress stream — either lane now
+  // streams `clone-progress`; before the first event the dialog stays at
+  // "Contacting remote…").
   $effect(() => {
     if (!cloning || progress === null) return;
     const timer = setInterval(() => (now = Date.now()), 5_000);
@@ -133,14 +146,41 @@
 
   function close(): void {
     if (cloning) {
-      // Keep the dialog up while a clone runs (no cancel in M1).
-      toast("Clone is still running — it continues in the background.", {
-        kind: "info",
-      });
+      // Hide (not cancel): the clone keeps running in the background and
+      // its outcome still toasts / opens the new tab. Aborting it is the
+      // separate "Cancel clone" button's job.
+      toast(
+        cancelling
+          ? "Clone cancellation is in flight."
+          : "Clone is still running — it continues in the background.",
+        { kind: "info" },
+      );
       open = false;
       return;
     }
     open = false;
+  }
+
+  /**
+   * Requests cancellation of the in-flight clone via
+   * `cloneCancel(activeRunId)` (either lane — the minted run id keys the
+   * backend's cancel registry). Flags `cancelling` first so the UI
+   * disables resubmit immediately; a `false` reply (clone already
+   * finished/unknown) or an IPC error un-flags it. When accepted the flag
+   * stays set until the clone command settles in `startClone`'s finally,
+   * and its bare `"cancelled"` rejection surfaces as an info toast there.
+   */
+  async function cancelClone(): Promise<void> {
+    const runId = activeRunId;
+    if (runId === null || cancelling) return;
+    cancelling = true;
+    try {
+      const accepted = await cloneCancel(runId);
+      if (!accepted) cancelling = false;
+    } catch (err) {
+      cancelling = false;
+      toast(`Cancel failed: ${describeError(err)}`, { kind: "error" });
+    }
   }
 
   async function browse(): Promise<void> {
@@ -153,6 +193,7 @@
     const targetUrl = url.trim();
     const destPath = destination.trim();
     cloning = true;
+    cancelling = false;
     error = "";
     progress = null;
     const runId = mintRunId();
@@ -161,8 +202,11 @@
     lastProgressAt = Date.now();
     try {
       // Blobless clones route through the git CLI (libgit2 has no --filter).
+      // Both lanes take the minted run id: it echoes in every
+      // clone-progress event (so blobless progress now matches the handler
+      // above) and keys `cloneCancel` for either lane.
       const path = blobless
-        ? await cloneBlobless(targetUrl, destPath, shallow ? 1 : undefined)
+        ? await cloneBlobless(targetUrl, destPath, shallow ? 1 : undefined, runId)
         : await cloneRepo(targetUrl, destPath, shallow ? 1 : undefined, runId);
       toast(`Cloned ${targetUrl} → ${path}`, { kind: "success" });
       open = false;
@@ -174,10 +218,17 @@
       }
     } catch (err) {
       const message = describeError(err);
-      error = message;
-      toast(`Clone failed: ${message}`, { kind: "error" });
+      if (isCancellationError(message)) {
+        // User-cancelled (bare "cancelled" from the backend): info, not an
+        // error — and no error text left in the dialog.
+        toast("Clone cancelled", { kind: "info" });
+      } else {
+        error = message;
+        toast(`Clone failed: ${message}`, { kind: "error" });
+      }
     } finally {
       cloning = false;
+      cancelling = false;
       activeRunId = null;
       activeUrl = null;
     }
@@ -316,8 +367,19 @@
           <Button class="secondary" variant="outline" type="button" onclick={close}>
             {cloning ? "Hide" : "Cancel"}
           </Button>
+          {#if cloning}
+            <Button
+              class="secondary"
+              variant="outline"
+              type="button"
+              disabled={cancelling}
+              onclick={() => void cancelClone()}
+            >
+              {cancelling ? "Cancelling…" : "Cancel clone"}
+            </Button>
+          {/if}
           <Button class="primary" type="submit" disabled={!canClone}>
-            {cloning ? "Cloning…" : "Clone"}
+            {cloning ? (cancelling ? "Cancelling…" : "Cloning…") : "Clone"}
           </Button>
         </div>
       </form>

@@ -329,8 +329,19 @@ export class BranchOpsController {
     );
   }
 
-  /** Pushes one branch to its default remote (optionally setting upstream). */
-  async push(branch: BranchInfo, setUpstream: boolean): Promise<void> {
+  /**
+   * Pushes one branch to its default remote (optionally setting upstream).
+   * `force` requests a force-with-lease push: the lease rides alone
+   * (`force: false`) because a plain `+` refspec cancels it on the backend's
+   * default-branch lane (netops.rs `push_impl_ext`), the CLI flag builder
+   * would emit both flags, and the remote engine prefers plain force —
+   * lease-only is the safe combination (see sync.ts `pushOptions`).
+   */
+  async push(
+    branch: BranchInfo,
+    setUpstream: boolean,
+    force = false,
+  ): Promise<void> {
     await this.#run(`Push ${branch.name}`, async () => {
       const remoteList = await remotesFor(this.#repoId);
       const remote =
@@ -343,7 +354,7 @@ export class BranchOpsController {
         remote: remote.name,
         branch: branch.name,
         force: false,
-        force_with_lease: false,
+        force_with_lease: force,
         set_upstream: setUpstream,
         refs: [],
         tags: false,
@@ -400,6 +411,8 @@ export async function remoteBranchDelete(
   name: string,
 ): Promise<boolean> {
   try {
+    // No lease: deletes never lease (netops.rs push_impl_ext — "deletes and
+    // tags never lease"), so both force flags stay off on this lane.
     await pushRepo(repoId, {
       remote,
       branch: "",

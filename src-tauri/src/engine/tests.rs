@@ -10,8 +10,8 @@ use super::git_engine::{EngineError, GitEngine};
 use super::libgit2::Libgit2Engine;
 // Shared repo_read_file IPC cap (the blob oversize test reads the same bound).
 use super::types::{
-    BlameQuery, ChangeKind, CommitOptions, DiffSide, GitSignature, LineRange, LogFilter,
-    StageRequest, StageTarget,
+    BlameQuery, ChangeKind, CommitOptions, DiffRenderOptions, DiffSide, GitSignature, LineRange,
+    LogFilter, StageRequest, StageTarget, WhitespaceMode,
 };
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
 
@@ -127,6 +127,53 @@ fn diff_between_commits_counts_additions() {
 }
 
 #[test]
+fn diff_empty_tree_to_commit_shows_all_added() {
+    // Root-commit diffs use the well-known empty-tree oid as the old
+    // `Commit` side. That oid is a tree (not a commit) and is typically
+    // absent from a fresh repo's odb, so `side_tree` must materialize it
+    // instead of failing to peel it to a commit.
+    const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let temp = TempRepo::new("diff-empty-tree");
+    temp.write("only.txt", "one\ntwo\n");
+    temp.add_all_and_commit("root");
+
+    let files = ENGINE
+        .diff(
+            &temp,
+            &DiffSide::Commit(EMPTY_TREE_OID.into()),
+            &DiffSide::Commit(temp.head_sha()),
+            None,
+            false,
+        )
+        .expect("diff empty-tree..HEAD");
+    assert_eq!(files.len(), 1, "every file is added: {files:?}");
+    let only = find_by_path(&files, "only.txt");
+    assert_eq!(only.additions, 2);
+    assert_eq!(only.deletions, 0);
+    assert_eq!(only.old_path, None);
+    assert!(
+        only.hunks[0].lines.iter().all(|l| l.origin == '+'),
+        "all-added hunk: {:?}",
+        only.hunks
+    );
+
+    // The empty tree also resolves as the *new* side (all deleted).
+    let reverse = ENGINE
+        .diff(
+            &temp,
+            &DiffSide::Commit(temp.head_sha()),
+            &DiffSide::Commit(EMPTY_TREE_OID.into()),
+            None,
+            false,
+        )
+        .expect("diff HEAD..empty-tree");
+    assert_eq!(reverse.len(), 1, "{reverse:?}");
+    let only = find_by_path(&reverse, "only.txt");
+    assert_eq!(only.additions, 0);
+    assert_eq!(only.deletions, 2);
+}
+
+#[test]
 fn diff_path_filter_is_component_prefix() {
     let repo = open_fixture("basic");
     let old = DiffSide::Commit("HEAD~2".into());
@@ -183,6 +230,311 @@ fn diff_ignore_whitespace_skips_ws_only_changes() {
     assert_eq!(app.additions, 1);
     assert_eq!(app.deletions, 1);
     assert!(app.hunks[0].lines.iter().any(|l| l.text == "three"));
+}
+
+/// `+/-` line texts of `path` in a diff (the visible change surface).
+fn changed_texts(files: &[super::types::FileDiff], path: &str) -> Vec<String> {
+    let file = find_by_path(files, path);
+    file.hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .filter(|l| l.origin == '+' || l.origin == '-')
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+fn render_with(temp: &TempRepo, render: DiffRenderOptions) -> Vec<super::types::FileDiff> {
+    ENGINE
+        .diff_with_options(
+            &temp.repo,
+            &DiffSide::Head,
+            &DiffSide::Worktree,
+            None,
+            render,
+        )
+        .expect("diff with render options")
+}
+
+#[test]
+fn diff_context_lines_zero_and_five() {
+    let temp = TempRepo::new("diff-context");
+    let base: String = (1..=20).map(|i| format!("l{i:02}\n")).collect();
+    temp.write("app.txt", &base);
+    temp.add_all_and_commit("base");
+    temp.write("app.txt", &base.replace("l10\n", "l10-mod\n"));
+
+    let context_count = |render: DiffRenderOptions| -> usize {
+        let files = render_with(&temp, render);
+        let app = find_by_path(&files, "app.txt");
+        assert_eq!(app.hunks.len(), 1, "one hunk: {app:?}");
+        app.hunks[0]
+            .lines
+            .iter()
+            .filter(|l| l.origin == ' ')
+            .count()
+    };
+
+    // Default (None) = libgit2's 3 context lines per side.
+    let default = DiffRenderOptions {
+        whitespace: WhitespaceMode::All,
+        context_lines: None,
+    };
+    assert_eq!(context_count(default), 6, "default context is 3 per side");
+    assert_eq!(
+        context_count(DiffRenderOptions {
+            context_lines: Some(0),
+            ..default
+        }),
+        0,
+        "-U0 carries no context lines"
+    );
+    assert_eq!(
+        context_count(DiffRenderOptions {
+            context_lines: Some(5),
+            ..default
+        }),
+        10,
+        "-U5 widens the hunk to 5 context lines per side"
+    );
+}
+
+#[test]
+fn diff_whitespace_modes_filter_per_mode() {
+    let temp = TempRepo::new("diff-ws-modes");
+    let base = "alpha\n  beta\ngamma\ndelta\n";
+    temp.write("app.txt", base);
+    temp.add_all_and_commit("base");
+
+    let at_eol = DiffRenderOptions {
+        whitespace: WhitespaceMode::IgnoreAtEol,
+        context_lines: None,
+    };
+    let space_change = DiffRenderOptions {
+        whitespace: WhitespaceMode::IgnoreSpaceChange,
+        context_lines: None,
+    };
+    let blank_lines = DiffRenderOptions {
+        whitespace: WhitespaceMode::IgnoreBlankLines,
+        context_lines: None,
+    };
+    let all = DiffRenderOptions::default();
+
+    // End-of-line-only change (trailing spaces): visible by default, hidden
+    // by at-eol (and by ignore-all).
+    temp.write("app.txt", "alpha  \n  beta\ngamma\ndelta\n");
+    assert_eq!(
+        changed_texts(&render_with(&temp, all), "app.txt"),
+        vec!["alpha".to_string(), "alpha  ".to_string()],
+        "strict diff shows the EOL change"
+    );
+    assert!(
+        changed_texts(&render_with(&temp, at_eol), "app.txt").is_empty(),
+        "ignore-at-eol hides trailing-whitespace changes"
+    );
+
+    // Indentation amount change: at-eol keeps it (not an EOL change),
+    // space-change hides it, blank-lines keeps it.
+    temp.write("app.txt", "alpha\n    beta\ngamma\ndelta\n");
+    assert!(
+        changed_texts(&render_with(&temp, at_eol), "app.txt")
+            .iter()
+            .any(|t| t.trim() == "beta"),
+        "ignore-at-eol still reports indentation changes"
+    );
+    assert!(
+        changed_texts(&render_with(&temp, space_change), "app.txt").is_empty(),
+        "ignore-space-change hides indent-amount changes"
+    );
+    assert!(
+        !changed_texts(&render_with(&temp, blank_lines), "app.txt").is_empty(),
+        "ignore-blank-lines keeps content changes"
+    );
+
+    // Pure blank-line insertion: only ignore-blank-lines (and ignore-all)
+    // hide it.
+    temp.write("app.txt", "alpha\n  beta\ngamma\n\ndelta\n");
+    assert!(
+        changed_texts(&render_with(&temp, blank_lines), "app.txt").is_empty(),
+        "ignore-blank-lines hides blank insertions"
+    );
+    assert!(
+        !changed_texts(&render_with(&temp, at_eol), "app.txt").is_empty(),
+        "ignore-at-eol keeps blank-line insertions"
+    );
+}
+
+#[test]
+fn stage_and_discard_fingerprint_match_rendered_ws_mode() {
+    // The 0.3 caveat scenario (task 1.9): the rendered diff was built with
+    // whitespace ignored, so its hunks differ from a default-options
+    // recomputation. Without the ws mode on the request the fingerprint
+    // must reject; with it, stage/discard resolve against the rendered
+    // hunk and apply.
+    let temp = TempRepo::new("stage-ws-fingerprint");
+    temp.write("app.txt", "one\ntwo\n");
+    temp.add_all_and_commit("base");
+    // Line 1: EOL-only change (hidden under IgnoreAll). Line 2: real change.
+    temp.write("app.txt", "one  \nTWO\n");
+
+    let render = DiffRenderOptions {
+        whitespace: WhitespaceMode::IgnoreAll,
+        context_lines: None,
+    };
+    let files = ENGINE
+        .diff_with_options(
+            &temp.repo,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            render,
+        )
+        .expect("ws-filtered diff");
+    let app = find_by_path(&files, "app.txt");
+    let fingerprint = fingerprint_of(&app.hunks[0]);
+
+    let target = || StageTarget::Hunk {
+        path: "app.txt".to_string(),
+        hunk: 0,
+        fingerprint: Some(fingerprint.clone()),
+    };
+
+    // Legacy request (no ws mode): the recomputed default diff has a
+    // different hunk, so the fingerprint rejects and the index is untouched.
+    let err = ENGINE
+        .stage(&temp, &stage_req(vec![target()], false))
+        .expect_err("default-options recomputation must not match the ws render");
+    assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
+    assert_eq!(
+        index_blob(&temp, "app.txt"),
+        "one\ntwo\n",
+        "index untouched"
+    );
+
+    // With the render's ws mode on the request, the same fingerprint lands.
+    let mut request = stage_req(vec![target()], false);
+    request.whitespace = Some(WhitespaceMode::IgnoreAll);
+    ENGINE
+        .stage(&temp, &request)
+        .expect("stage with matching ws mode");
+    assert_eq!(
+        index_blob(&temp, "app.txt"),
+        "one\nTWO\n",
+        "real change staged; the ws-only edit stays unstaged"
+    );
+}
+
+#[test]
+fn discard_fingerprint_matches_rendered_ws_mode() {
+    let temp = TempRepo::new("discard-ws-fingerprint");
+    temp.write("app.txt", "one\ntwo\n");
+    temp.add_all_and_commit("base");
+    temp.write("app.txt", "one  \nTWO\n");
+
+    let render = DiffRenderOptions {
+        whitespace: WhitespaceMode::IgnoreAll,
+        context_lines: None,
+    };
+    let files = ENGINE
+        .diff_with_options(
+            &temp.repo,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            render,
+        )
+        .expect("ws-filtered diff");
+    let app = find_by_path(&files, "app.txt");
+    let fingerprint = fingerprint_of(&app.hunks[0]);
+    let target = StageTarget::Hunk {
+        path: "app.txt".to_string(),
+        hunk: 0,
+        fingerprint: Some(fingerprint),
+    };
+
+    // Without the ws mode the discard fingerprint rejects (workdir intact).
+    assert!(
+        ENGINE
+            .discard(&temp, std::slice::from_ref(&target))
+            .is_err(),
+        "default-options recomputation must not match the ws render"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.repo.workdir().unwrap().join("app.txt")).unwrap(),
+        "one  \nTWO\n",
+        "workdir untouched after rejected discard"
+    );
+
+    ENGINE
+        .discard_with_options(&temp, &[target], render)
+        .expect("discard with matching ws mode");
+    let workdir = std::fs::read_to_string(temp.repo.workdir().unwrap().join("app.txt")).unwrap();
+    assert!(workdir.contains("two"), "deletion restored: {workdir}");
+    assert!(!workdir.contains("TWO"), "addition discarded: {workdir}");
+}
+
+#[test]
+fn stage_fingerprint_matches_rendered_context_lines() {
+    // Task 1.8 integrity mirror of the ws-mode test above: expanded context
+    // merges nearby hunks and shifts old_start, so a hunk fingerprinted
+    // from a -U10 render must stage only when the request carries the same
+    // context; a default-context recomputation rejects it.
+    let temp = TempRepo::new("stage-context-fingerprint");
+    let base: String = (1..=30).map(|i| format!("l{i:02}\n")).collect();
+    temp.write("app.txt", &base);
+    temp.add_all_and_commit("base");
+    // Two changes 7 unchanged lines apart: separate hunks at the default
+    // context (3/side), one merged hunk at context 10.
+    temp.write(
+        "app.txt",
+        &base.replace("l10\n", "L10\n").replace("l18\n", "L18\n"),
+    );
+
+    let render = DiffRenderOptions {
+        whitespace: WhitespaceMode::All,
+        context_lines: Some(10),
+    };
+    let files = ENGINE
+        .diff_with_options(
+            &temp.repo,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            render,
+        )
+        .expect("expanded-context diff");
+    let app = find_by_path(&files, "app.txt");
+    assert_eq!(
+        app.hunks.len(),
+        1,
+        "context 10 merges the two changes into one hunk, got {}",
+        app.hunks.len()
+    );
+    let fingerprint = fingerprint_of(&app.hunks[0]);
+    let target = || StageTarget::Hunk {
+        path: "app.txt".to_string(),
+        hunk: 0,
+        fingerprint: Some(fingerprint.clone()),
+    };
+
+    // Legacy request (no context on it): the recomputed default diff has
+    // two hunks with a different first hunk, so the fingerprint rejects.
+    let err = ENGINE
+        .stage(&temp, &stage_req(vec![target()], false))
+        .expect_err("default-context recomputation must not match the -U10 render");
+    assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
+    assert_eq!(index_blob(&temp, "app.txt"), base, "index untouched");
+
+    // With the render's context on the request, the same fingerprint lands.
+    let mut request = stage_req(vec![target()], false);
+    request.context_lines = Some(10);
+    ENGINE
+        .stage(&temp, &request)
+        .expect("stage with matching context");
+    let staged = index_blob(&temp, "app.txt");
+    assert!(
+        staged.contains("L10\n") && staged.contains("L18\n"),
+        "both merged changes staged: {staged}"
+    );
 }
 
 #[test]
@@ -748,6 +1100,147 @@ fn rename_in_status_reports_old_path() {
 }
 
 #[test]
+fn unstaged_rename_in_status_reports_old_path() {
+    let temp = TempRepo::new("status-wt-rename");
+    let content: String = (0..20)
+        .map(|i| format!("unique line {i} payload\n"))
+        .collect();
+    temp.write("old.txt", &content);
+    temp.add_all_and_commit("add old");
+
+    // Plain `mv` in the workdir (no `git mv`, nothing staged): the
+    // index→workdir rename detection must surface one Renamed row.
+    std::fs::rename(
+        temp.workdir().unwrap().join("old.txt"),
+        temp.workdir().unwrap().join("renamed.txt"),
+    )
+    .expect("mv old");
+
+    let status = ENGINE.status(&temp, None).expect("status");
+    let entry = status
+        .entries
+        .iter()
+        .find(|e| e.path == "renamed.txt")
+        .unwrap_or_else(|| panic!("renamed entry missing: {:?}", status.entries));
+    assert_eq!(entry.worktree, ChangeKind::Renamed);
+    assert_eq!(entry.old_path.as_deref(), Some("old.txt"));
+    assert_eq!(
+        entry.index,
+        ChangeKind::Unmodified,
+        "nothing staged: {:?}",
+        status.entries
+    );
+    assert!(
+        status.entries.iter().all(|e| e.path != "old.txt"),
+        "old path must not remain as a separate row: {:?}",
+        status.entries
+    );
+}
+
+#[test]
+fn unstaged_rename_status_pathspec_needs_both_sides() {
+    let temp = TempRepo::new("status-wt-rename-pathspec");
+    let content: String = (0..20)
+        .map(|i| format!("unique line {i} payload\n"))
+        .collect();
+    temp.write("old.txt", &content);
+    temp.add_all_and_commit("add old");
+    std::fs::rename(
+        temp.workdir().unwrap().join("old.txt"),
+        temp.workdir().unwrap().join("renamed.txt"),
+    )
+    .expect("mv old");
+
+    // Watcher-style batch carrying both sides: rename detected (this is
+    // the union the incremental cache rescans, repo/mod.rs `status`).
+    let batch = ENGINE
+        .status(
+            &temp,
+            Some(&["old.txt".to_string(), "renamed.txt".to_string()]),
+        )
+        .expect("status batch");
+    let entry = batch
+        .entries
+        .iter()
+        .find(|e| e.path == "renamed.txt")
+        .unwrap_or_else(|| panic!("batch rename missing: {:?}", batch.entries));
+    assert_eq!(entry.worktree, ChangeKind::Renamed);
+    assert_eq!(entry.old_path.as_deref(), Some("old.txt"));
+
+    // Single-side pathspec: libgit2 cannot pair what it cannot see, so
+    // the new side reads as plain Untracked (and old is out of scope).
+    // Callers that know only one side get the split view until a full
+    // rescan; the watcher batch normally carries both sides.
+    let single = ENGINE
+        .status(&temp, Some(&["renamed.txt".to_string()]))
+        .expect("status single");
+    let entry = single
+        .entries
+        .iter()
+        .find(|e| e.path == "renamed.txt")
+        .unwrap_or_else(|| panic!("single-side entry missing: {:?}", single.entries));
+    assert_eq!(
+        entry.worktree,
+        ChangeKind::Untracked,
+        "{:?}",
+        single.entries
+    );
+    assert_eq!(entry.old_path.as_deref(), None, "{:?}", single.entries);
+}
+
+#[test]
+fn staged_copy_detected_in_diff_with_old_path() {
+    let temp = TempRepo::new("diff-copy");
+    let content: String = (0..20)
+        .map(|i| format!("unique line {i} payload\n"))
+        .collect();
+    temp.write("src.txt", &content);
+    temp.add_all_and_commit("add src");
+
+    // Duplicate of the committed content staged alongside a one-line
+    // modification of the source. This is the scenario plain copy
+    // detection (`copies(true)` / `git diff -C`) covers: the source's
+    // old side is in the diff, so it can pair as a copy source. A copy
+    // of a wholly unmodified file needs git's `--find-copies-harder`
+    // (libgit2 `copies_from_unmodified` + `include_unmodified`), which
+    // is deliberately not enabled here — it forces similarity scans
+    // against every unchanged file in the repo.
+    temp.write("copy.txt", &content);
+    temp.stage("copy.txt");
+    temp.write(
+        "src.txt",
+        &content.replace("unique line 0 payload", "unique line ZERO payload"),
+    );
+    temp.stage("src.txt");
+
+    let files = ENGINE
+        .diff(&temp, &DiffSide::Head, &DiffSide::Index, None, false)
+        .unwrap();
+    let file = find_by_path(&files, "copy.txt");
+    assert_eq!(
+        file.old_path.as_deref(),
+        Some("src.txt"),
+        "copied delta must surface its source via old_path: {files:?}"
+    );
+}
+
+#[test]
+fn remote_numstat_parses_copy_row() {
+    // `git diff --numstat -z --find-copies` emits the same empty-path
+    // triple as a rename (`add<TAB>del<TAB>\0old\0new\0`) — no status
+    // letter in -z numstat — so the generic triple parser covers C rows.
+    let raw = "0\t0\t\u{0}src.txt\u{0}copy.txt\u{0}2\t1\tmod.txt\u{0}";
+    let rows = crate::remote::parsers::parse_numstat(raw);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].path, "copy.txt");
+    assert_eq!(rows[0].old_path.as_deref(), Some("src.txt"));
+    assert_eq!(rows[0].additions, 0);
+    assert_eq!(rows[0].deletions, 0);
+    assert_eq!(rows[1].path, "mod.txt");
+    assert_eq!(rows[1].old_path, None);
+}
+
+#[test]
 fn word_highlights_mark_changed_words() {
     let temp = TempRepo::new("word-highlights");
     temp.write("story.txt", "hello world\n");
@@ -1134,7 +1627,13 @@ fn log_follows_renames_for_single_path() {
 // ---------------------------------------------------------------------------
 
 fn stage_req(targets: Vec<StageTarget>, unstage: bool) -> StageRequest {
-    StageRequest { targets, unstage }
+    StageRequest {
+        targets,
+        unstage,
+        also_unstage: None,
+        whitespace: None,
+        context_lines: None,
+    }
 }
 
 fn file_target(path: &str) -> StageTarget {
@@ -1159,6 +1658,7 @@ fn commit_opts(message: &str) -> CommitOptions {
         allow_empty: false,
         author: None,
         signoff: false,
+        paths: None,
     }
 }
 
@@ -1220,6 +1720,103 @@ fn stage_and_unstage_modified_file() {
     assert_eq!(index_blob(&temp, "a.txt"), "v1\n", "index back to HEAD");
     // Workdir keeps the change through both directions.
     assert_eq!(workdir_file(&temp, "a.txt"), "v1\nv2\n");
+}
+
+#[test]
+fn stage_mixed_request_applies_both_directions_in_one_call() {
+    let temp = TempRepo::new("stage-mixed");
+    temp.write("a.txt", "a1\n");
+    temp.write("b.txt", "b1\n");
+    temp.add_all_and_commit("base");
+
+    // a.txt: workdir change to stage. b.txt: staged change to unstage.
+    temp.write("a.txt", "a2\n");
+    temp.write("b.txt", "b2\n");
+    temp.stage("b.txt");
+
+    ENGINE
+        .stage(
+            &temp,
+            &StageRequest {
+                targets: vec![file_target("a.txt")],
+                unstage: false,
+                also_unstage: Some(vec![file_target("b.txt")]),
+                whitespace: None,
+                context_lines: None,
+            },
+        )
+        .expect("mixed stage+unstage in one request");
+
+    assert_eq!(
+        index_blob(&temp, "a.txt"),
+        "a2\n",
+        "primary direction staged"
+    );
+    assert_eq!(
+        index_blob(&temp, "b.txt"),
+        "b1\n",
+        "also_unstage direction unstaged"
+    );
+    assert_eq!(
+        workdir_file(&temp, "b.txt"),
+        "b2\n",
+        "unstage leaves workdir untouched"
+    );
+
+    // Backwards compat: a pre-0.14 payload without `also_unstage`
+    // deserializes as an empty opposite-direction list.
+    let legacy: StageRequest =
+        serde_json::from_str(r#"{"targets":[{"file":"a.txt"}],"unstage":false}"#)
+            .expect("legacy payload without also_unstage");
+    assert!(legacy.also_unstage.is_none());
+}
+
+#[test]
+fn stage_mixed_failure_reports_landed_count_and_keeps_earlier_targets() {
+    let temp = TempRepo::new("stage-mixed-partial");
+    temp.write("a.txt", "a1\n");
+    temp.write("b.txt", "b1\n");
+    temp.add_all_and_commit("base");
+    let (path, base, _changed) = three_change_file(&temp);
+
+    temp.write("a.txt", "a2\n");
+    temp.write("b.txt", "b2\n");
+    temp.stage("b.txt"); // staged; the also_unstage phase must not be reached
+
+    let err = ENGINE
+        .stage(
+            &temp,
+            &StageRequest {
+                targets: vec![
+                    file_target("a.txt"),
+                    StageTarget::Hunk {
+                        path: path.to_string(),
+                        hunk: 0,
+                        fingerprint: Some("0000000000000000".to_string()),
+                    },
+                ],
+                unstage: false,
+                also_unstage: Some(vec![file_target("b.txt")]),
+                whitespace: None,
+                context_lines: None,
+            },
+        )
+        .expect_err("bogus fingerprint must stop the request");
+
+    match &err {
+        EngineError::Invalid(msg) => {
+            assert!(msg.contains("applied 1 of 3 targets"), "{msg}");
+            assert!(msg.contains(&format!("failed at {path}")), "{msg}");
+            assert!(msg.contains("fingerprint mismatch"), "{msg}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    // The earlier target landed and stays landed…
+    assert_eq!(index_blob(&temp, "a.txt"), "a2\n");
+    // …execution stopped at the failure: b.txt was never unstaged.
+    assert_eq!(index_blob(&temp, "b.txt"), "b2\n");
+    // The failed hunk left the index untouched.
+    assert_eq!(index_blob(&temp, path), base);
 }
 
 #[test]
@@ -1354,6 +1951,7 @@ fn line_staging_stages_only_middle_change() {
                     path: path.to_string(),
                     hunk: 1,
                     ranges: line_ranges(&[(13, 14)]),
+                    fingerprint: None,
                 }],
                 false,
             ),
@@ -1382,6 +1980,7 @@ fn line_staging_stages_only_middle_change() {
                     path: path.to_string(),
                     hunk: 0,
                     ranges: line_ranges(&[(2, 2)]),
+                    fingerprint: None,
                 }],
                 false,
             ),
@@ -1411,6 +2010,7 @@ fn line_unstaging_reverts_only_selected_change() {
                     path: path.to_string(),
                     hunk: 1,
                     ranges: line_ranges(&[(13, 14)]),
+                    fingerprint: None,
                 }],
                 true,
             ),
@@ -1450,6 +2050,7 @@ fn hunk_staging_and_unstaging_single_hunks() {
                 vec![StageTarget::Hunk {
                     path: "two.txt".to_string(),
                     hunk: 0,
+                    fingerprint: None,
                 }],
                 false,
             ),
@@ -1468,6 +2069,7 @@ fn hunk_staging_and_unstaging_single_hunks() {
                 vec![StageTarget::Hunk {
                     path: "two.txt".to_string(),
                     hunk: 0,
+                    fingerprint: None,
                 }],
                 true,
             ),
@@ -1476,6 +2078,223 @@ fn hunk_staging_and_unstaging_single_hunks() {
     let index = index_blob(&temp, "two.txt");
     assert!(!index.contains("A2"), "{index}");
     assert!(index.contains("B8"), "{index}");
+}
+
+/// Render-time fingerprint of a hunk exactly as the FE computes it from
+/// the `FileDiff` it was handed (see `hunkFingerprint.ts`).
+fn fingerprint_of(hunk: &super::types::DiffHunk) -> String {
+    let lines: Vec<(char, &str)> = hunk
+        .lines
+        .iter()
+        .map(|line| (line.origin, line.text.as_str()))
+        .collect();
+    crate::diffcore::hunk_fingerprint(hunk.old_start, hunk.new_start, &lines)
+}
+
+fn rendered_fingerprint(temp: &TempRepo, path: &str, hunk_idx: u32) -> String {
+    let files = ENGINE
+        .diff(
+            &temp.repo,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            false,
+        )
+        .unwrap();
+    let file = find_by_path(&files, path);
+    fingerprint_of(&file.hunks[hunk_idx as usize])
+}
+
+#[test]
+fn stage_hunk_fingerprint_match_applies() {
+    let temp = TempRepo::new("stage-hunk-fp-match");
+    let (path, _base, _changed) = three_change_file(&temp);
+    let fingerprint = rendered_fingerprint(&temp, path, 0);
+
+    ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Hunk {
+                    path: path.to_string(),
+                    hunk: 0,
+                    fingerprint: Some(fingerprint),
+                }],
+                false,
+            ),
+        )
+        .expect("stage hunk 0 with matching fingerprint");
+    let index = index_blob(&temp, path);
+    assert!(index.contains("L02-mod"), "{index}");
+    assert!(!index.contains("INS-A"), "other hunks unstaged: {index}");
+}
+
+#[test]
+fn stage_hunk_fingerprint_mismatch_errors_and_leaves_index_untouched() {
+    let temp = TempRepo::new("stage-hunk-fp-mismatch");
+    let (path, base, changed) = three_change_file(&temp);
+    let stale = rendered_fingerprint(&temp, path, 0);
+
+    // The file mutates after the diff was rendered (editor save, watcher
+    // race, …): the positional index now names different content.
+    let mutated = changed.replace("L02-mod", "L02-other");
+    temp.write(path, &mutated);
+
+    let err = ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Hunk {
+                    path: path.to_string(),
+                    hunk: 0,
+                    fingerprint: Some(stale.clone()),
+                }],
+                false,
+            ),
+        )
+        .expect_err("stale fingerprint must reject");
+    match err {
+        EngineError::Invalid(msg) => {
+            assert!(msg.contains("fingerprint mismatch"), "{msg}")
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(index_blob(&temp, path), base, "index untouched");
+
+    // The Lines variant carries the same guard.
+    let err = ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Lines {
+                    path: path.to_string(),
+                    hunk: 0,
+                    ranges: line_ranges(&[(2, 2)]),
+                    fingerprint: Some(stale),
+                }],
+                false,
+            ),
+        )
+        .expect_err("stale lines fingerprint must reject");
+    assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
+    assert_eq!(index_blob(&temp, path), base, "index still untouched");
+}
+
+#[test]
+fn stage_hunk_fingerprint_out_of_range_errors_only_when_supplied() {
+    let temp = TempRepo::new("stage-hunk-fp-range");
+    let (path, base, _changed) = three_change_file(&temp);
+
+    let err = ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Hunk {
+                    path: path.to_string(),
+                    hunk: 99,
+                    fingerprint: Some("0123456789abcdef".to_string()),
+                }],
+                false,
+            ),
+        )
+        .expect_err("fingerprinted out-of-range hunk must reject");
+    match err {
+        EngineError::Invalid(msg) => assert!(msg.contains("not found"), "{msg}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(index_blob(&temp, path), base, "index untouched");
+
+    // Legacy callers (no fingerprint) keep the historical silent no-op.
+    ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Hunk {
+                    path: path.to_string(),
+                    hunk: 99,
+                    fingerprint: None,
+                }],
+                false,
+            ),
+        )
+        .expect("unfingerprinted out-of-range hunk stays a no-op");
+    assert_eq!(index_blob(&temp, path), base, "index untouched");
+}
+
+#[test]
+fn discard_hunk_fingerprint_mismatch_errors_and_leaves_workdir_untouched() {
+    let temp = TempRepo::new("discard-hunk-fp");
+    let (path, _base, changed) = three_change_file(&temp);
+    let stale = rendered_fingerprint(&temp, path, 0);
+
+    let mutated = changed.replace("L02-mod", "L02-other");
+    temp.write(path, &mutated);
+
+    let err = ENGINE
+        .discard(
+            &temp,
+            &[StageTarget::Hunk {
+                path: path.to_string(),
+                hunk: 0,
+                fingerprint: Some(stale),
+            }],
+        )
+        .expect_err("stale discard fingerprint must reject");
+    match err {
+        EngineError::Invalid(msg) => {
+            assert!(msg.contains("fingerprint mismatch"), "{msg}")
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(
+        workdir_file(&temp, path),
+        mutated,
+        "workdir untouched by rejected discard"
+    );
+
+    // The recomputed fingerprint for the CURRENT diff discards fine.
+    let current = rendered_fingerprint(&temp, path, 0);
+    ENGINE
+        .discard(
+            &temp,
+            &[StageTarget::Hunk {
+                path: path.to_string(),
+                hunk: 0,
+                fingerprint: Some(current),
+            }],
+        )
+        .expect("discard with matching fingerprint");
+    let after = workdir_file(&temp, path);
+    assert!(after.contains("L02\n"), "hunk discarded: {after}");
+    assert!(!after.contains("L02-other"), "{after}");
+}
+
+#[test]
+fn stage_untracked_hunk_fingerprint_matches_synthesized_hunk() {
+    // Untracked files have no libgit2 patch: both the rendered diff and
+    // the staging core synthesize the all-added hunk — the fingerprints
+    // must still agree (incl. CRLF content, where the two syntheses trim
+    // differently but normalize to the same text).
+    let temp = TempRepo::new("stage-untracked-fp");
+    temp.write("keep.txt", "k\n");
+    temp.add_all_and_commit("base");
+    temp.write_bytes("u.txt", b"U1\r\nU2\r\n");
+
+    let fingerprint = rendered_fingerprint(&temp, "u.txt", 0);
+    ENGINE
+        .stage(
+            &temp,
+            &stage_req(
+                vec![StageTarget::Hunk {
+                    path: "u.txt".to_string(),
+                    hunk: 0,
+                    fingerprint: Some(fingerprint),
+                }],
+                false,
+            ),
+        )
+        .expect("stage untracked hunk with matching fingerprint");
+    assert_eq!(index_blob(&temp, "u.txt"), "U1\r\nU2\r\n");
 }
 
 #[test]
@@ -1491,6 +2310,7 @@ fn line_staging_untracked_file_subset() {
                     path: "u.txt".to_string(),
                     hunk: 0,
                     ranges: line_ranges(&[(2, 3)]),
+                    fingerprint: None,
                 }],
                 false,
             ),
@@ -1514,6 +2334,7 @@ fn binary_hunk_staging_is_rejected() {
                 vec![StageTarget::Hunk {
                     path: "bin.dat".to_string(),
                     hunk: 0,
+                    fingerprint: None,
                 }],
                 false,
             ),
@@ -1588,6 +2409,7 @@ fn commit_author_override_and_empty_guards() {
             &CommitOptions {
                 author: Some(override_author),
                 signoff: false,
+                paths: None,
                 ..commit_opts("authored")
             },
         )
@@ -1834,6 +2656,7 @@ fn discard_hunks_reverses_only_selected_changes() {
             &[StageTarget::Hunk {
                 path: path.to_string(),
                 hunk: 0,
+                fingerprint: None,
             }],
         )
         .expect("discard hunk 0");
@@ -1917,6 +2740,9 @@ fn unstage_handles_pathspec_metacharacters_in_name() {
             &StageRequest {
                 targets: vec![file_target("a[1].txt")],
                 unstage: true,
+                also_unstage: None,
+                whitespace: None,
+                context_lines: None,
             },
         )
         .expect("unstage glob-named file");
@@ -1937,6 +2763,7 @@ fn discard_lines_reverses_selected_lines_only() {
                 path: path.to_string(),
                 hunk: 1,
                 ranges: line_ranges(&[(14, 14)]),
+                fingerprint: None,
             }],
         )
         .expect("discard one line");

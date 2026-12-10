@@ -15,7 +15,10 @@ use git2::{IndexAddOption, Repository, Signature};
 
 use super::git_engine::{EngineError, EngineResult};
 use super::libgit2::Libgit2Engine;
-use super::types::{CommitOptions, GitSignature, HookInfo, SigningInfo, StageRequest, StageTarget};
+use super::types::{
+    CommitOptions, DiffRenderOptions, GitSignature, HookInfo, SigningInfo, StageRequest,
+    StageTarget,
+};
 use crate::diffcore::{self, Selection};
 
 /// Hook names surfaced by `hooks_impl`.
@@ -101,7 +104,7 @@ fn hook_state(path: &Path) -> (bool, bool) {
 }
 
 /// Any commit-gating hook present and runnable? (See COMMIT_GATING_HOOKS.)
-fn commit_hooks_active(repo: &Repository) -> bool {
+pub(crate) fn commit_hooks_active(repo: &Repository) -> bool {
     let dir = hooks_dir(repo);
     COMMIT_GATING_HOOKS
         .iter()
@@ -125,6 +128,24 @@ fn signed_off_message(message: &str, committer: &Signature<'_>) -> String {
         return trailer;
     }
     format!("{body}\n\n{trailer}")
+}
+
+/// `commit.gpgsign` active? The single signing-detection source shared by
+/// the manual commit lane (`signing_info_impl` / `commit_impl`) and the
+/// automated-commit lane (`engine/autocommit.rs`).
+pub(crate) fn signing_active(repo: &Repository) -> EngineResult<bool> {
+    Ok(repo.config()?.get_bool("commit.gpgsign").unwrap_or(false))
+}
+
+/// Would a libgit2 `repo.commit` silently skip something the user configured?
+/// True when commit signing is on or a commit-gating hook is runnable — the
+/// exact condition under which `commit_impl` returns `Unsupported` and the
+/// IPC layer falls back to the git CLI. Automated commits (merge /
+/// cherry-pick / revert / rebase / pull-merge) ask the same question here
+/// and route through the CLI themselves (see `engine/autocommit.rs`); there
+/// is deliberately no `no_verify` escape on those lanes.
+pub(crate) fn commit_cli_needed(repo: &Repository) -> bool {
+    signing_active(repo).unwrap_or(false) || commit_hooks_active(repo)
 }
 
 /// Is `kind` present and runnable? `pre-push` gating lives in the push lane
@@ -162,30 +183,129 @@ pub(crate) fn eol_workdir_conversion_possible(repo: &Repository, workdir: &Path)
 ///   -> `index.remove_path`; single `index.write()` at the end.
 /// * unstage: `git reset <paths>` via one `reset_default` against the HEAD
 ///   tree; on an unborn HEAD entries are removed from the index instead.
-fn stage_files(repo: &Repository, paths: &[&str], unstage: bool) -> EngineResult<()> {
+///
+/// Errors carry the offending path when one is attributable (a per-path
+/// add/remove failure); batch-level failures (index open/write,
+/// `reset_default`) carry `None` — the caller reports sub-batch-granular
+/// landed counts from that.
+fn stage_files(
+    repo: &Repository,
+    paths: &[&str],
+    unstage: bool,
+) -> Result<(), (Option<String>, EngineError)> {
     if paths.is_empty() {
         return Ok(());
     }
     if unstage {
-        let target = head_commit_object(repo)?;
-        repo.reset_default(target.as_ref(), paths.iter().copied())?;
+        let target = head_commit_object(repo).map_err(|e| (None, e))?;
+        repo.reset_default(target.as_ref(), paths.iter().copied())
+            .map_err(|e| (None, EngineError::from(e)))?;
         return Ok(());
     }
 
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
-    let mut index = repo.index()?;
+    let workdir = repo.workdir().ok_or_else(|| {
+        (
+            None,
+            EngineError::Invalid("bare repository has no workdir".into()),
+        )
+    })?;
+    let mut index = repo.index().map_err(|e| (None, EngineError::from(e)))?;
     for path in paths {
         let exists_in_workdir = std::fs::symlink_metadata(workdir.join(path)).is_ok();
-        if exists_in_workdir {
-            index.add_path(Path::new(path))?;
+        let result = if exists_in_workdir {
+            index.add_path(Path::new(path))
         } else {
-            index.remove_path(Path::new(path))?;
+            index.remove_path(Path::new(path))
+        };
+        result.map_err(|e| (Some((*path).to_string()), EngineError::from(e)))?;
+    }
+    index.write().map_err(|e| (None, EngineError::from(e)))?;
+    Ok(())
+}
+
+/// Annotates a multi-target stage failure with how many targets had landed
+/// before it (and which target failed) so the FE toast never reports a
+/// partial application as total — or vice versa. Single-target requests
+/// keep the original error byte-identical (nothing landed before the only
+/// target, and the historical error text/codes are preserved).
+fn stage_failure(
+    landed: usize,
+    total: usize,
+    failed_path: Option<&str>,
+    err: EngineError,
+) -> EngineError {
+    if total <= 1 {
+        return err;
+    }
+    let detail = match err {
+        EngineError::Git(e) => e.message().to_string(),
+        EngineError::Invalid(m) | EngineError::Unsupported(m) | EngineError::Cli(m) => m,
+        EngineError::Io(e) => e.to_string(),
+        EngineError::Cancelled => "operation cancelled".to_string(),
+    };
+    match failed_path {
+        Some(path) => EngineError::Invalid(format!(
+            "applied {landed} of {total} targets; failed at {path}: {detail}"
+        )),
+        None => EngineError::Invalid(format!(
+            "applied {landed} of {total} targets; failed: {detail}"
+        )),
+    }
+}
+
+/// Applies one direction of a stage request: the whole-file targets as one
+/// batched index rewrite, then the hunk/line selections grouped per path
+/// (one `git apply --cached` per path, so hunk indices stay valid). Stops
+/// at the first failing sub-batch; `landed_before`/`total` span the whole
+/// request (primary + `also_unstage` phases) for the failure message.
+/// Returns the running landed count on success.
+fn apply_stage_targets(
+    repo: &Repository,
+    targets: &[StageTarget],
+    unstage: bool,
+    landed_before: usize,
+    total: usize,
+    render: DiffRenderOptions,
+) -> EngineResult<usize> {
+    let mut file_paths: Vec<&str> = Vec::new();
+    let mut selections: std::collections::BTreeMap<String, Vec<Selection>> =
+        std::collections::BTreeMap::new();
+    for target in targets {
+        match target {
+            StageTarget::File(path) => file_paths.push(path.as_str()),
+            StageTarget::Hunk {
+                path,
+                hunk,
+                fingerprint,
+            } => selections
+                .entry(path.clone())
+                .or_default()
+                .push(Selection::Hunk(*hunk, fingerprint.clone())),
+            StageTarget::Lines {
+                path,
+                hunk,
+                ranges,
+                fingerprint,
+            } => selections
+                .entry(path.clone())
+                .or_default()
+                .push(Selection::Lines(*hunk, ranges.clone(), fingerprint.clone())),
         }
     }
-    index.write()?;
-    Ok(())
+    let mut landed = landed_before;
+    match stage_files(repo, &file_paths, unstage) {
+        Ok(()) => landed += file_paths.len(),
+        Err((failed_path, err)) => {
+            return Err(stage_failure(landed, total, failed_path.as_deref(), err));
+        }
+    }
+    for (path, sels) in &selections {
+        match diffcore::apply_selection_with_options(repo, path, sels, unstage, render) {
+            Ok(()) => landed += sels.len(),
+            Err(err) => return Err(stage_failure(landed, total, Some(path), err)),
+        }
+    }
+    Ok(landed)
 }
 
 /// Batched whole-file discard: back to HEAD when tracked there, gone when not.
@@ -308,29 +428,22 @@ fn write_validated_workdir_bytes(
 
 impl Libgit2Engine {
     pub(crate) fn stage_impl(&self, repo: &Repository, req: &StageRequest) -> EngineResult<()> {
-        // Batch all whole-file targets into one index rewrite; hunk/line
-        // selections are grouped per path and applied afterwards as one
-        // `git apply --cached` per path so hunk indices stay valid.
-        let mut file_paths: Vec<&str> = Vec::new();
-        let mut selections: std::collections::BTreeMap<String, Vec<Selection>> =
-            std::collections::BTreeMap::new();
-        for target in &req.targets {
-            match target {
-                StageTarget::File(path) => file_paths.push(path.as_str()),
-                StageTarget::Hunk { path, hunk } => selections
-                    .entry(path.clone())
-                    .or_default()
-                    .push(Selection::Hunk(*hunk)),
-                StageTarget::Lines { path, hunk, ranges } => selections
-                    .entry(path.clone())
-                    .or_default()
-                    .push(Selection::Lines(*hunk, ranges.clone())),
-            }
-        }
-        stage_files(repo, &file_paths, req.unstage)?;
-        for (path, sels) in &selections {
-            diffcore::apply_selection(repo, path, sels, req.unstage)?;
-        }
+        // One call (one op-queue slot at the IPC layer): apply `targets` in
+        // the request direction, then `also_unstage` in the opposite
+        // direction. Execution stops at the first failing sub-batch and the
+        // error reports how many targets landed before it (see
+        // `stage_failure`); targets applied before the failure stay applied.
+        let also_unstage: &[StageTarget] = req.also_unstage.as_deref().unwrap_or(&[]);
+        let total = req.targets.len() + also_unstage.len();
+        // Render options the displayed diff was built with (tasks 1.8/1.9):
+        // diffcore recomputes the source diff with the same ws/context so
+        // positional indices and fingerprints match the render.
+        let render = DiffRenderOptions {
+            whitespace: req.whitespace.unwrap_or_default(),
+            context_lines: req.context_lines,
+        };
+        let landed = apply_stage_targets(repo, &req.targets, req.unstage, 0, total, render)?;
+        apply_stage_targets(repo, also_unstage, !req.unstage, landed, total, render)?;
         Ok(())
     }
 
@@ -349,6 +462,17 @@ impl Libgit2Engine {
         repo: &Repository,
         targets: &[StageTarget],
     ) -> EngineResult<()> {
+        self.discard_impl_with_options(repo, targets, DiffRenderOptions::default())
+    }
+
+    /// [`discard_impl`] with the render options the displayed diff was built
+    /// with (tasks 1.8/1.9; see `stage_impl`).
+    pub(crate) fn discard_impl_with_options(
+        &self,
+        repo: &Repository,
+        targets: &[StageTarget],
+        render: DiffRenderOptions,
+    ) -> EngineResult<()> {
         // Batch all whole-file discards into one index reset; hunk/line
         // selections are grouped per path and applied afterwards as one
         // reverse patch per path so hunk indices stay valid.
@@ -358,19 +482,28 @@ impl Libgit2Engine {
         for target in targets {
             match target {
                 StageTarget::File(path) => file_paths.push(path.as_str()),
-                StageTarget::Hunk { path, hunk } => selections
+                StageTarget::Hunk {
+                    path,
+                    hunk,
+                    fingerprint,
+                } => selections
                     .entry(path.clone())
                     .or_default()
-                    .push(Selection::Hunk(*hunk)),
-                StageTarget::Lines { path, hunk, ranges } => selections
+                    .push(Selection::Hunk(*hunk, fingerprint.clone())),
+                StageTarget::Lines {
+                    path,
+                    hunk,
+                    ranges,
+                    fingerprint,
+                } => selections
                     .entry(path.clone())
                     .or_default()
-                    .push(Selection::Lines(*hunk, ranges.clone())),
+                    .push(Selection::Lines(*hunk, ranges.clone(), fingerprint.clone())),
             }
         }
         discard_files(repo, &file_paths)?;
         for (path, sels) in &selections {
-            diffcore::discard_selection(repo, path, sels)?;
+            diffcore::discard_selection_with_options(repo, path, sels, render)?;
         }
         Ok(())
     }
@@ -411,9 +544,46 @@ impl Libgit2Engine {
         repo: &Repository,
         opts: &CommitOptions,
     ) -> EngineResult<String> {
+        if opts.message.trim().is_empty() {
+            return Err(EngineError::Invalid(
+                "commit message is empty (git refuses empty messages)".into(),
+            ));
+        }
+
+        // Task 1.2 ("commit checked"): pre-stage the selected paths
+        // (workdir -> index, deletions included) inside this same op,
+        // BEFORE the hooks/signing routing below. The ordering is the
+        // point: when this returns `Unsupported` the IPC layer's CLI lane
+        // commits the index as-is, so pre-staged paths land in the commit
+        // with hooks/signing really running (single op-queue slot, no
+        // separate stage call that could interleave or partially fail).
+        // A staging failure errors the whole commit — nothing is committed
+        // (paths staged before the failure stay in the index, exactly like
+        // a multi-target `stage` that reports how many landed).
+        if let Some(paths) = opts.paths.as_deref().filter(|p| !p.is_empty()) {
+            let workdir = repo
+                .workdir()
+                .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
+            // Validate EVERY path before touching the index (a traversal in
+            // target N must not leave targets 1..N staged and the commit
+            // half-prepared), and dedupe ("checked" selections can repeat
+            // a path across sections).
+            let mut deduped: Vec<&str> = Vec::with_capacity(paths.len());
+            for path in paths {
+                super::paths::validate_workdir_path(workdir, path)?;
+                let path: &str = path.as_str();
+                if !deduped.contains(&path) {
+                    deduped.push(path);
+                }
+            }
+            if let Err((failed_path, err)) = stage_files(repo, &deduped, false) {
+                return Err(stage_failure(0, deduped.len(), failed_path.as_deref(), err));
+            }
+        }
+
         // CLI routing (see module note): signing and commit hooks need the
         // real git binary; the IPC layer catches Unsupported and shells out.
-        if self.signing_info_impl(repo)?.active {
+        if signing_active(repo)? {
             return Err(EngineError::Unsupported(
                 "signing active: routed to CLI".into(),
             ));
@@ -421,11 +591,6 @@ impl Libgit2Engine {
         if !opts.no_verify && commit_hooks_active(repo) {
             return Err(EngineError::Unsupported(
                 "hooks present: routed to CLI".into(),
-            ));
-        }
-        if opts.message.trim().is_empty() {
-            return Err(EngineError::Invalid(
-                "commit message is empty (git refuses empty messages)".into(),
             ));
         }
 
@@ -566,8 +731,8 @@ impl Libgit2Engine {
         Ok(oid.to_string())
     }
     pub(crate) fn signing_info_impl(&self, repo: &Repository) -> EngineResult<SigningInfo> {
+        let active = signing_active(repo)?;
         let config = repo.config()?;
-        let active = config.get_bool("commit.gpgsign").unwrap_or(false);
         let format = config
             .get_string("gpg.format")
             .unwrap_or_else(|_| "openpgp".to_string());
@@ -729,9 +894,13 @@ mod batch_and_hook_tests {
                         StageTarget::Hunk {
                             path: "hunk.txt".into(),
                             hunk: 0,
+                            fingerprint: None,
                         },
                     ],
                     unstage: false,
+                    also_unstage: None,
+                    whitespace: None,
+                    context_lines: None,
                 },
             )
             .unwrap();
@@ -758,6 +927,9 @@ mod batch_and_hook_tests {
                         StageTarget::File("c.txt".into()),
                     ],
                     unstage: true,
+                    also_unstage: None,
+                    whitespace: None,
+                    context_lines: None,
                 },
             )
             .unwrap();
@@ -863,6 +1035,163 @@ mod batch_and_hook_tests {
         assert!(!post.present && !post.executable);
         assert!(commit_hooks_active(&repo));
         assert!(!hook_active(&repo, "pre-push"));
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- Task 1.2: commit with pre-staged `paths` ("commit checked") ---------
+
+    fn checked_commit_opts(message: &str, paths: Option<Vec<String>>) -> CommitOptions {
+        CommitOptions {
+            message: message.to_string(),
+            amend: false,
+            no_verify: false,
+            allow_empty: false,
+            author: None,
+            signoff: false,
+            paths,
+        }
+    }
+
+    fn head_tree_content(repo: &Repository, path: &str) -> Option<Vec<u8>> {
+        let head = repo.head().ok()?.peel_to_commit().ok()?;
+        let entry = head.tree().ok()?.get_path(Path::new(path)).ok()?;
+        repo.find_blob(entry.id())
+            .ok()
+            .map(|b| b.content().to_vec())
+    }
+
+    #[test]
+    fn commit_with_paths_prestages_selected_and_leaves_other_unstaged() {
+        let (dir, repo) = temp_repo("commit-paths");
+        commit_files(&repo, &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "init");
+
+        // a.txt modified (to be checked), b.txt modified (not checked),
+        // c.txt new untracked (checked).
+        std::fs::write(dir.join("a.txt"), "a2\nextra\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b2\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "c1\n").unwrap();
+
+        let engine = Libgit2Engine::new();
+        let sha = engine
+            .commit_impl(
+                &repo,
+                &checked_commit_opts("checked", Some(vec!["a.txt".into(), "c.txt".into()])),
+            )
+            .expect("commit checked paths");
+        assert!(!sha.is_empty());
+
+        // HEAD carries the checked worktree contents...
+        assert_eq!(
+            head_tree_content(&repo, "a.txt"),
+            Some(b"a2\nextra\n".to_vec())
+        );
+        assert_eq!(head_tree_content(&repo, "c.txt"), Some(b"c1\n".to_vec()));
+        // ...but NOT the unchecked modification.
+        assert_eq!(head_tree_content(&repo, "b.txt"), Some(b"b1\n".to_vec()));
+        // b.txt stays modified-unstaged in the workdir.
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b2\n");
+        let idx = repo.index().unwrap();
+        let b_blob = repo
+            .find_blob(idx.get_path(Path::new("b.txt"), 0).unwrap().id)
+            .unwrap();
+        assert_eq!(b_blob.content(), b"b1\n", "b.txt index entry untouched");
+        drop(b_blob);
+
+        drop(idx);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_with_paths_stages_before_hooks_routing_so_cli_lane_commits_them() {
+        let (dir, repo) = temp_repo("commit-paths-hooks");
+        commit_files(&repo, &[("a.txt", "a1\n")], "init");
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+
+        // A runnable pre-commit hook forces the CLI lane (`Unsupported`).
+        let hooks = dir.join("my-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let pre_commit = hooks.join("pre-commit");
+        std::fs::write(&pre_commit, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        repo.config()
+            .unwrap()
+            .set_str("core.hooksPath", "my-hooks")
+            .unwrap();
+
+        let engine = Libgit2Engine::new();
+        let opts = checked_commit_opts("hooked checked", Some(vec!["a.txt".into()]));
+        match engine.commit_impl(&repo, &opts) {
+            Err(EngineError::Unsupported(_)) => {}
+            other => panic!("expected hooks Unsupported routing, got {other:?}"),
+        }
+        // The pre-stage already landed in the index before routing...
+        {
+            let idx = repo.index().unwrap();
+            let blob = repo
+                .find_blob(idx.get_path(Path::new("a.txt"), 0).unwrap().id)
+                .unwrap();
+            assert_eq!(blob.content(), b"a2\n", "checked path staged pre-routing");
+        }
+        // ...so the CLI lane (hooks really run there) commits it.
+        drop(repo);
+        let sha = crate::cli::commit_via_cli(&dir, &opts, &mut |_| {}, None)
+            .expect("CLI commit runs the hook and commits the staged path");
+        assert!(!sha.is_empty());
+        let repo = Repository::open(&dir).unwrap();
+        assert_eq!(head_tree_content(&repo, "a.txt"), Some(b"a2\n".to_vec()));
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_with_paths_rejects_escaping_path_before_staging_anything() {
+        let (dir, repo) = temp_repo("commit-paths-escape");
+        commit_files(&repo, &[("a.txt", "a1\n")], "init");
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+
+        let engine = Libgit2Engine::new();
+        let err = engine
+            .commit_impl(
+                &repo,
+                &checked_commit_opts("escape", Some(vec!["a.txt".into(), "../escape.txt".into()])),
+            )
+            .expect_err("escaping path must abort the commit");
+        assert!(err.to_string().contains(".."), "got: {err}");
+        // Nothing staged, nothing committed: HEAD and index both still a1.
+        assert_eq!(head_tree_content(&repo, "a.txt"), Some(b"a1\n".to_vec()));
+        let idx = repo.index().unwrap();
+        let blob = repo
+            .find_blob(idx.get_path(Path::new("a.txt"), 0).unwrap().id)
+            .unwrap();
+        assert_eq!(blob.content(), b"a1\n", "valid path was not pre-staged");
+        drop(blob);
+
+        drop(idx);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_with_clean_paths_only_hits_nothing_to_commit_guard() {
+        let (dir, repo) = temp_repo("commit-paths-clean");
+        commit_files(&repo, &[("a.txt", "a1\n")], "init");
+
+        let engine = Libgit2Engine::new();
+        let err = engine
+            .commit_impl(
+                &repo,
+                &checked_commit_opts("clean", Some(vec!["a.txt".into()])),
+            )
+            .expect_err("staging a clean path commits nothing");
+        assert!(err.to_string().contains("nothing to commit"), "got: {err}");
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);

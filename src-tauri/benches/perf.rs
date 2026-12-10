@@ -15,7 +15,17 @@
 //! - graph layout        (merge-heavy synthetic history: 40 branches merged
 //!   into a 120-commit trunk — lane assignment on a branched DAG)
 //! - log page @ 250k     < 16 ms   (500-commit page + layout over a 250k-
-//!   commit linear history; the topological order is cached)
+//!   commit linear history; WARM cache — the topological order is built
+//!   once by the warm-up call and reused, exactly like later stream pages)
+//! - cold topo first page (100k, fresh engine per iteration: no cached
+//!   order, so the timed call is the full topo-order build over the whole
+//!   history + the first 500-commit page — the "open a huge repo" cost the
+//!   warm bench above does not show; task 2.7). Fixture: $MYGITUI_BENCH_COLD_REPO
+//!   (a prebuilt repo; nightly points it at `fixtures/commits-100k` from
+//!   `scripts/make-fixtures.sh --full`) or an in-process linear history of
+//!   $MYGITUI_BENCH_COLD_COMMITS commits (default 100_000). The repo handle
+//!   and OS page cache stay warm across iterations — "cold" is the
+//!   engine's order cache, matching a freshly opened tab.
 //! - bisect step         < 20 ms   (start + one mark + untimed reset, 500
 //!   linear commits)
 //!
@@ -255,8 +265,15 @@ fn merge_heavy_repo() -> PathBuf {
 /// layout at scale (item 14). Setup mirrors the 500-commit fixture but
 /// skips blob/index churn — the bench only reads commits.
 fn bulk_history_repo() -> PathBuf {
-    const COMMITS: usize = 250_000;
-    let dir = std::env::temp_dir().join(format!("mygitui-bench-bulk-{}", std::process::id()));
+    bulk_history_repo_with(250_000, "bulk")
+}
+
+/// Same one-tree linear history at an arbitrary length (the cold-topo
+/// bench's in-process fixture at 100k; `suffix` keeps concurrent bench
+/// fixtures in distinct temp dirs).
+fn bulk_history_repo_with(commits: usize, suffix: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("mygitui-bench-{suffix}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let repo = Repository::init(&dir).unwrap();
@@ -270,7 +287,7 @@ fn bulk_history_repo() -> PathBuf {
     let tree_oid = index.write_tree().unwrap();
     let tree = repo.find_tree(tree_oid).unwrap();
     let mut parent: Option<git2::Oid> = None;
-    for i in 0..COMMITS {
+    for i in 0..commits {
         let parents: Vec<git2::Commit> = parent
             .map(|oid| vec![repo.find_commit(oid).unwrap()])
             .unwrap_or_default();
@@ -347,6 +364,62 @@ fn bench_log_250k(c: &mut Criterion) {
     });
     group.finish();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolve the cold-topo fixture: `(dir, generated_here, commit_count)`.
+///
+/// `$MYGITUI_BENCH_COLD_REPO` wins (nightly generates it with
+/// `scripts/make-fixtures.sh --full` → `fixtures/commits-100k`, so CI
+/// never pays the in-process generation twice); otherwise a one-tree
+/// linear history is generated in-process, mirroring
+/// [`bulk_history_repo`] scaled to `$MYGITUI_BENCH_COLD_COMMITS`
+/// (default 100_000, for local runs at smaller sizes / quick checks).
+fn cold_history_repo() -> (PathBuf, bool, usize) {
+    if let Ok(dir) = std::env::var("MYGITUI_BENCH_COLD_REPO").filter(|d| !d.is_empty()) {
+        let repo = Repository::open(&dir).expect("MYGITUI_BENCH_COLD_REPO");
+        let mut walk = repo.revwalk().expect("revwalk");
+        walk.push(repo.head().expect("head").target().expect("head oid"))
+            .expect("push head");
+        let count = walk.count();
+        assert!(count >= 500, "cold fixture too small: {count} commits");
+        return (PathBuf::from(dir), false, count);
+    }
+    let commits = std::env::var("MYGITUI_BENCH_COLD_COMMITS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n >= 500)
+        .unwrap_or(100_000);
+    (bulk_history_repo_with(commits, "cold"), true, commits)
+}
+
+/// Task 2.7: cold first page — a FRESH engine per iteration (empty
+/// topo-order cache), so the timed `log` call builds the full
+/// topological order over the whole history and then serves page 1.
+/// That build is the dominant cost (see the module docs); the warm
+/// 250k bench above intentionally excludes it. Sample size is pinned
+/// low: one iteration is a whole-history walk.
+fn bench_cold_topo_first_page(c: &mut Criterion) {
+    let (dir, generated, total) = cold_history_repo();
+    let repo = Repository::open(&dir).unwrap();
+    let filter = LogFilter::default();
+    let mut group = c.benchmark_group("cold_topo");
+    group.throughput(criterion::Throughput::Elements(total as u64));
+    group.sample_size(10);
+    group.bench_function("first_page_fresh_engine", |b| {
+        b.iter_batched(
+            Libgit2Engine::new,
+            |engine| {
+                let (commits, _) = engine.log(&repo, &filter, 500, None).unwrap();
+                assert_eq!(commits.len(), 500);
+                black_box(&commits);
+            },
+            criterion::BatchSize::SmallInput,
+        )
+    });
+    group.finish();
+    if generated {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn bench_status(c: &mut Criterion) {
@@ -631,6 +704,7 @@ criterion_group!(
     bench_log_layout,
     bench_graph_layout,
     bench_log_250k,
+    bench_cold_topo_first_page,
     bench_diff,
     bench_refs_ops,
     bench_cold_open,

@@ -18,6 +18,7 @@ import {
 } from "$lib/ipc/client";
 import type { AuthRequest, OpLog, OpProgress } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
+import { runRepoEvictors } from "$lib/state/repoEvictors";
 import { dismissToast, getToasts } from "$lib/toast";
 import {
   AUTH_PROMPT_TIMEOUT_MS,
@@ -647,6 +648,103 @@ describe("OpStore", () => {
 
     store.stop();
     expect(store.historyFor("repo-2")).toEqual([]);
+  });
+
+  // -- clearRepo eviction + forgotten-repo tombstone --------------------------
+
+  it("clearRepo drops ops, logs (incl. buffered), history and undo for that repo only", () => {
+    const store = new OpStore();
+    // repo-1: a completed op (history + finished log), then a running op.
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", kind: "commit" }));
+    store.applyLog(logEntry({ op_id: "a", repo_id: "repo-1", line: "hook output" }));
+    store.applyProgress(
+      progress({ op_id: "a", repo_id: "repo-1", kind: "commit", done: true, outcome: "completed" }),
+    );
+    store.applyProgress(progress({ op_id: "c", repo_id: "repo-1", kind: "push" }));
+    // Buffered-but-unflushed lines must not resurrect the log session.
+    store.applyLogBatch(logEntry({ op_id: "c", repo_id: "repo-1", kind: "push", line: "tail" }));
+    store.pushUndo("repo-1", { kind: "stage", staged: ["a.txt"], unstaged: [], label: "stage" });
+    // repo-2 keeps everything.
+    store.applyProgress(progress({ op_id: "b", repo_id: "repo-2", kind: "fetch" }));
+    store.pushUndo("repo-2", { kind: "stage", staged: ["b.txt"], unstaged: [], label: "stage" });
+
+    store.clearRepo("repo-1");
+    store.flushLogBuffer("repo-1");
+
+    expect(store.opsFor("repo-1")).toEqual([]);
+    expect(store.busy("repo-1")).toBe(false);
+    expect(store.logsFor("repo-1")).toBeNull();
+    expect(store.historyFor("repo-1")).toEqual([]);
+    expect(store.undoCount("repo-1")).toBe(0);
+    expect(store.opsFor("repo-2")).toHaveLength(1);
+    expect(store.undoCount("repo-2")).toBe(1);
+  });
+
+  it("a late done event after clearRepo does not resurrect history (or the ops entry)", () => {
+    const store = new OpStore();
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", kind: "push" }));
+
+    store.clearRepo("repo-1");
+
+    // Late progress for the pre-close op is dropped whole...
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", kind: "push", pct: 50 }));
+    expect(store.opsFor("repo-1")).toEqual([]);
+    // ...and its done event records no history.
+    store.applyProgress(
+      progress({ op_id: "a", repo_id: "repo-1", kind: "push", done: true, outcome: "completed" }),
+    );
+    expect(store.historyFor("repo-1")).toEqual([]);
+    expect(store.opsFor("repo-1")).toEqual([]);
+  });
+
+  it("a done event alone after clearRepo records no history, but a new op re-lives the repo", () => {
+    const store = new OpStore();
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", kind: "fetch" }));
+    store.applyProgress(
+      progress({ op_id: "a", repo_id: "repo-1", done: true, outcome: "completed" }),
+    );
+
+    store.clearRepo("repo-1");
+    // Even a never-seen op id's done event is ignored while tombstoned.
+    store.applyProgress(
+      progress({ op_id: "ghost", repo_id: "repo-1", done: true, outcome: "completed" }),
+    );
+    expect(store.historyFor("repo-1")).toEqual([]);
+
+    // A genuinely new op (same repo id reused) clears the tombstone: its
+    // progress tracks, and its done event records history again.
+    store.applyProgress(progress({ op_id: "b", repo_id: "repo-1", kind: "push" }));
+    expect(store.opsFor("repo-1").map((op) => op.op_id)).toEqual(["b"]);
+    store.applyProgress(
+      progress({ op_id: "b", repo_id: "repo-1", kind: "push", done: true, outcome: "completed" }),
+    );
+    expect(store.historyFor("repo-1")).toHaveLength(1);
+    expect(store.historyFor("repo-1")[0]).toMatchObject({ op_id: "b", outcome: "succeeded" });
+  });
+
+  it("the singleton is registered with the repo eviction registry", () => {
+    opStore.applyProgress(progress({ op_id: "a", repo_id: "repo-1" }));
+    opStore.applyProgress(
+      progress({ op_id: "a", repo_id: "repo-1", done: true, outcome: "completed" }),
+    );
+    opStore.applyProgress(progress({ op_id: "b", repo_id: "repo-1", kind: "push" }));
+    opStore.pushUndo("repo-1", {
+      kind: "stage",
+      staged: ["a.txt"],
+      unstaged: [],
+      label: "stage",
+    });
+
+    runRepoEvictors("repo-1");
+
+    expect(opStore.opsFor("repo-1")).toEqual([]);
+    expect(opStore.historyFor("repo-1")).toEqual([]);
+    expect(opStore.undoCount("repo-1")).toBe(0);
+    // The pre-eviction op's late done event resurrects nothing.
+    opStore.applyProgress(
+      progress({ op_id: "b", repo_id: "repo-1", kind: "push", done: true, outcome: "completed" }),
+    );
+    expect(opStore.historyFor("repo-1")).toEqual([]);
   });
 });
 

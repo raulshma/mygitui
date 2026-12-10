@@ -38,7 +38,51 @@ export interface HistoryFilterFields {
    * type-compatible.
    */
   scopeRef?: string;
+  // --- History filter parity batch 1 (task 1.13) ---------------------------
+  // All optional (default unset/false/"all") so persisted older filter
+  // literals stay type-compatible, exactly like `pickaxeRegex`/`scopeRef`.
+  /** `--first-parent`: follow only the first-parent chain from each root. */
+  firstParent?: boolean;
+  /** Merge-commit filter (`--merges`/`--no-merges`); "all" = no filter. */
+  mergeMode?: HistoryMergeMode;
+  /**
+   * `^ref` exclusions as typed (comma/newline separated, optional leading
+   * `^` per entry): commits reachable from these refs are hidden.
+   */
+  excludeRefs?: string;
+  /**
+   * Convenience range `A..B` / `A...B` as typed. Applied on Submit
+   * (Enter/blur) by HistoryView — see `parseLogRange`; `toLogFilter`
+   * converts it into `refs` roots + `exclude_refs` entries. A range
+   * supersedes `scopeRef` for the walk roots while both are set.
+   */
+  range?: string;
+  /**
+   * Merge-base sha resolved by HistoryView when a symmetric `A...B` range
+   * is submitted (`repo_merge_base` IPC); `toLogFilter` hides it as an
+   * exclusion. Persisted with the range — resubmitting the range
+   * re-resolves it when the refs have moved since.
+   */
+  rangeBaseSha?: string;
+  /** `--invert-grep`: show commits NOT matching `text`/`regex`. */
+  invertGrep?: boolean;
+  /** `--committer`: substring on the committer's `Name <email>`. */
+  committer?: string;
+  /**
+   * Date bounds compare against the author time instead of the committer
+   * time (the default, matching git's `--since`/`--until`).
+   */
+  authorDate?: boolean;
+  /** `-i` for regex text search (no effect in substring mode). */
+  regexCaseInsensitive?: boolean;
 }
+
+/**
+ * The merge-commit filter's value domain, derived from the generated
+ * backend type (`LogFilter.merge_mode`), so the FE never hand-mirrors the
+ * Rust enum: "all" | "merges" | "no_merges".
+ */
+export type HistoryMergeMode = NonNullable<LogFilter["merge_mode"]>;
 
 export const EMPTY_FILTER: HistoryFilterFields = {
   text: "",
@@ -50,6 +94,15 @@ export const EMPTY_FILTER: HistoryFilterFields = {
   pickaxe: "",
   pickaxeRegex: "",
   scopeRef: "",
+  firstParent: false,
+  mergeMode: "all",
+  excludeRefs: "",
+  range: "",
+  rangeBaseSha: "",
+  invertGrep: false,
+  committer: "",
+  authorDate: false,
+  regexCaseInsensitive: false,
 };
 
 /**
@@ -61,6 +114,77 @@ export function parsePathsFilter(raw: string): string[] {
     .split(/[\n,]/)
     .map((part) => part.trim())
     .filter((part) => part !== "");
+}
+
+/**
+ * Splits the exclude-refs field into its ref list (comma/newline separated,
+ * trimmed, empties dropped). A leading `^` per entry is accepted and
+ * stripped — `^main` and `main` both mean "hide main's reachable set".
+ */
+export function parseRefList(raw: string): string[] {
+  return parsePathsFilter(raw)
+    .map((part) => (part.startsWith("^") ? part.slice(1).trim() : part))
+    .filter((part) => part !== "");
+}
+
+/** A parsed `A..B` / `A...B` range input (task 1.13). */
+export interface ParsedLogRange {
+  /** Left side (an empty side defaults to HEAD, git-style). */
+  a: string;
+  /** Right side (an empty side defaults to HEAD, git-style). */
+  b: string;
+  /** True for `A...B` (symmetric difference), false for `A..B`. */
+  symmetric: boolean;
+}
+
+/**
+ * Parses a range input: `A..B` → `{a, b, symmetric: false}`, `A...B` →
+ * `{..., symmetric: true}`. Plain text without `..` is not a range
+ * (`null`); an empty side means HEAD (git semantics: `..B` = HEAD..B,
+ * `A..` = A..HEAD). Conversion into roots/exclusions lives in
+ * `toLogFilter` (two-dot hides A and roots at B; three-dot roots at both
+ * sides and hides the merge base HistoryView resolved via
+ * `repo_merge_base` into `rangeBaseSha`).
+ */
+export function parseLogRange(raw: string): ParsedLogRange | null {
+  const text = raw.trim();
+  if (text === "") return null;
+  const three = text.indexOf("...");
+  if (three >= 0) {
+    return {
+      a: text.slice(0, three).trim() || "HEAD",
+      b: text.slice(three + 3).trim() || "HEAD",
+      symmetric: true,
+    };
+  }
+  const two = text.indexOf("..");
+  if (two >= 0) {
+    return {
+      a: text.slice(0, two).trim() || "HEAD",
+      b: text.slice(two + 2).trim() || "HEAD",
+      symmetric: false,
+    };
+  }
+  return null;
+}
+
+/**
+ * Lightweight inline regex check for the filter popover (task 1.13):
+ * compiles `pattern` with JS `RegExp` and returns the error message, or
+ * `null` when it compiles (or is empty). LIMITATION: JS and Rust-regex
+ * syntax differ slightly (e.g. JS accepts lookahead `(?=...)`/`(?!)` that
+ * the Rust engine rejects, and Rust accepts `(?P<name>...)` that JS does
+ * not), so this is a heuristic early warning only — the backend remains
+ * the final arbiter and its stream error still surfaces on submit.
+ */
+export function regexSyntaxError(pattern: string): string | null {
+  if (pattern === "") return null;
+  try {
+    new RegExp(pattern);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }
 
 /**
@@ -91,6 +215,32 @@ export function toLogFilter(
     typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0
       ? Math.round(opts.limit)
       : undefined;
+  // --- Range conversion (task 1.13) --------------------------------------
+  // `A..B`  = reachable from B but not A      -> roots [B],   hide [A]
+  // `A...B` = both sides minus the merge base -> roots [A,B], hide [base]
+  // The merge-base sha is resolved by HistoryView on submit (repo_merge_base
+  // IPC) into `rangeBaseSha`; without one a symmetric range degrades to
+  // roots [A,B] with only the plain exclusions hidden. A parsed range
+  // supersedes the branch scope for the roots; file-history walks ignore
+  // the range (like the scope) but still honour plain exclusions.
+  const parsedRange = opts.follow ? null : parseLogRange(fields.range ?? "");
+  const plainExcludes = parseRefList(fields.excludeRefs ?? "");
+  let refs: string[];
+  let excludeRefs: string[];
+  if (parsedRange?.symmetric) {
+    refs = [...new Set([parsedRange.a, parsedRange.b])];
+    const base = fields.rangeBaseSha?.trim() || "";
+    excludeRefs = [...plainExcludes, ...(base !== "" ? [base] : [])];
+  } else if (parsedRange) {
+    refs = [parsedRange.b];
+    excludeRefs = [...plainExcludes, parsedRange.a];
+  } else {
+    refs = scopeRef === "" ? [] : [scopeRef];
+    excludeRefs = plainExcludes;
+  }
+  excludeRefs = [...new Set(excludeRefs)];
+  const committer = fields.committer?.trim() || null;
+  const mergeMode = fields.mergeMode ?? "all";
   return {
     text: fields.text.trim() || null,
     regex: fields.regex,
@@ -99,11 +249,21 @@ export function toLogFilter(
     ...(paths.length > 1 ? { paths } : {}),
     after_unix: dayToUnixSeconds(fields.after, "start"),
     before_unix: dayToUnixSeconds(fields.before, "end"),
-    refs: scopeRef === "" ? [] : [scopeRef],
+    refs,
     follow: opts.follow ?? false,
     pickaxe: fields.pickaxe.trim() || null,
     ...(pickaxeRegex !== null ? { pickaxe_regex: pickaxeRegex } : {}),
     ...(limit !== undefined ? { limit } : {}),
+    // Task 1.13 batch-1 fields: emitted only when non-default, so the
+    // default serialized shape stays byte-identical to the pre-1.13
+    // contract asserted by the toLogFilter tests.
+    ...(fields.firstParent ? { first_parent: true } : {}),
+    ...(mergeMode !== "all" ? { merge_mode: mergeMode } : {}),
+    ...(excludeRefs.length > 0 ? { exclude_refs: excludeRefs } : {}),
+    ...(fields.invertGrep ? { invert_grep: true } : {}),
+    ...(committer !== null ? { committer } : {}),
+    ...(fields.authorDate ? { author_date: true } : {}),
+    ...(fields.regexCaseInsensitive ? { regex_case_insensitive: true } : {}),
   };
 }
 
@@ -268,4 +428,196 @@ export function resolveRestoredSelection(
   const at = index.indexOf(targetSha);
   if (at >= 0) return { kind: "resolved", index: at };
   return streamExhausted ? { kind: "dropped" } : { kind: "pending" };
+}
+
+// ---------------------------------------------------------------------------
+// Selection parts: anchor range/single base + disjoint toggled set (task 1.15)
+// ---------------------------------------------------------------------------
+
+/**
+ * The history multi-selection as two parts (all sha-owned, never row-index
+ * owned, so a stream restart cannot repoint it at unclicked rows):
+ *
+ * - `baseShas` — the anchor selection: a plain click/keyboard move sets it
+ *   to one sha, a shift-click/shift-arrow sets it to the anchor..target
+ *   range in list order. This is the pre-1.15 behavior, unchanged.
+ * - `toggledShas` — disjoint commits toggled on top of the base with
+ *   Ctrl/Cmd-click (or Ctrl/Cmd+arrow/Space). Session-only by design: the
+ *   persisted prefs (`historyPrefs`) store the single primary
+ *   `selectedSha`, never this set, so a disjoint pick set does not survive
+ *   a relaunch while the primary selection still does.
+ *
+ * Precedence (pinned by tests):
+ * - A plain selection or a shift-range REPLACES the whole selection —
+ *   `toggledShas` is cleared (see `singleSelection`/`rangeSelection`).
+ * - A toggle operates on the EFFECTIVE selection: toggling a sha that is
+ *   currently selected (base member or toggled member) removes it;
+ *   toggling an unselected sha adds it to `toggledShas`. Re-toggling a
+ *   removed range member therefore adds it back via the toggled set.
+ *
+ * Invariant: `baseShas` and `toggledShas` are disjoint; every constructor
+ * below maintains it, and `toggleSelectionSha` tolerates (and repairs) an
+ * overlapping input by removing the sha from both parts.
+ */
+export interface HistorySelectionParts {
+  /** Anchor range/single selection, list order. */
+  baseShas: string[];
+  /** Ctrl/Cmd-toggled disjoint additions (session-only, never persisted). */
+  toggledShas: ReadonlySet<string>;
+}
+
+/** A plain single pick: base = [sha], no disjoint toggles. */
+export function singleSelection(sha: string): HistorySelectionParts {
+  return { baseShas: [sha], toggledShas: new Set() };
+}
+
+/**
+ * A shift-range pick (`shas` in list order): REPLACES any toggled set —
+ * the range is the whole selection afterwards.
+ */
+export function rangeSelection(shas: readonly string[]): HistorySelectionParts {
+  return { baseShas: [...shas], toggledShas: new Set() };
+}
+
+/** True when `sha` is in the effective selection (base ∪ toggled). */
+export function selectionContains(parts: HistorySelectionParts, sha: string): boolean {
+  return parts.toggledShas.has(sha) || parts.baseShas.includes(sha);
+}
+
+/**
+ * Toggles one sha in the effective selection (Ctrl/Cmd-click semantics):
+ * selected → removed from whichever part holds it (a range member leaves
+ * the base, a disjoint toggle leaves the set); unselected → added to the
+ * toggled set. Never mutates the input.
+ */
+export function toggleSelectionSha(
+  parts: HistorySelectionParts,
+  sha: string,
+): HistorySelectionParts {
+  if (selectionContains(parts, sha)) {
+    const toggledShas = new Set(parts.toggledShas);
+    toggledShas.delete(sha);
+    return { baseShas: parts.baseShas.filter((s) => s !== sha), toggledShas };
+  }
+  const toggledShas = new Set(parts.toggledShas);
+  toggledShas.add(sha);
+  return { baseShas: [...parts.baseShas], toggledShas };
+}
+
+/**
+ * The effective selection (base ∪ toggled) in loaded-list order:
+ * `indexOf` maps a sha to its row index in the currently loaded log
+ * (-1 when absent). Known shas sort ascending by that index regardless of
+ * the order they were clicked in; shas outside the loaded window keep
+ * their relative order at the end (consumers such as
+ * `orderForCherryPick` drop those). Duplicates across parts collapse.
+ */
+export function effectiveSelectionShas(
+  baseShas: readonly string[],
+  toggledShas: ReadonlySet<string>,
+  indexOf: (sha: string) => number,
+): string[] {
+  const seen = new Set<string>();
+  const union: string[] = [];
+  for (const sha of baseShas) {
+    if (!seen.has(sha)) {
+      seen.add(sha);
+      union.push(sha);
+    }
+  }
+  for (const sha of toggledShas) {
+    if (!seen.has(sha)) {
+      seen.add(sha);
+      union.push(sha);
+    }
+  }
+  const rank = (sha: string): number => {
+    const at = indexOf(sha);
+    return at >= 0 ? at : Number.POSITIVE_INFINITY;
+  };
+  // Array#sort is stable, so unknown shas keep base-then-toggled order.
+  union.sort((a, b) => rank(a) - rank(b));
+  return union;
+}
+
+// ---------------------------------------------------------------------------
+// Jump-to-commit resolution (task 1.15; palette `history.jump-to-sha`)
+// ---------------------------------------------------------------------------
+
+/** True when `value` looks like a (full or short) hex sha — 4..40 chars. */
+export function isShaLike(value: string): boolean {
+  return /^[0-9a-f]{4,40}$/i.test(value);
+}
+
+/**
+ * Outcome of resolving one "Go to commit" input:
+ * - `resolved` — a loaded commit (exact sha, unique short-sha prefix, or a
+ *   branch/tag/ref name); select + scroll to it.
+ * - `parked` — a full 40-char sha that has not reached the loaded log yet;
+ *   the caller parks it on the reveal machine (selects on delivery).
+ * - `needsRefs` — refs were not consulted yet (`refs === null`); the
+ *   caller fetches the ref list and retries. This preserves the historic
+ *   precedence: refs are checked BEFORE the parked-full-sha fallback.
+ * - `error` — inline failure message (empty input, ambiguous short sha,
+ *   or no match); never a toast.
+ */
+export type JumpResolution =
+  | { kind: "resolved"; sha: string }
+  | { kind: "parked"; sha: string }
+  | { kind: "needsRefs" }
+  | { kind: "error"; message: string };
+
+/**
+ * Pure core of the header "Go to commit" field (extracted from the
+ * palette-only jump bar): resolution order is exact loaded sha → unique
+ * short-sha prefix among the loaded commits → ref name (branch/tag/remote,
+ * short or fully qualified; `refs === null` means "not fetched yet") →
+ * a 40-char sha the stream has not reached yet (parked) → inline error.
+ *
+ * All matching is case-insensitive; resolved shas keep the casing of the
+ * loaded commit / ref target as stored.
+ */
+export function resolveJumpTarget(
+  rawInput: string,
+  loadedShas: readonly string[],
+  refs: ReadonlyArray<readonly [string, string]> | null,
+): JumpResolution {
+  const raw = rawInput.trim();
+  if (raw === "") {
+    return { kind: "error", message: "Enter a sha, branch, or tag" };
+  }
+  const needle = raw.toLowerCase();
+  const exact = loadedShas.find((sha) => sha.toLowerCase() === needle);
+  if (exact !== undefined) return { kind: "resolved", sha: exact };
+  if (isShaLike(needle)) {
+    const prefixMatches = loadedShas.filter((sha) =>
+      sha.toLowerCase().startsWith(needle),
+    );
+    if (prefixMatches.length === 1) {
+      return { kind: "resolved", sha: prefixMatches[0] as string };
+    }
+    if (prefixMatches.length > 1) {
+      return {
+        kind: "error",
+        message: `${prefixMatches.length} commits share this short sha — enter more characters`,
+      };
+    }
+  }
+  if (refs === null) return { kind: "needsRefs" };
+  const refHit =
+    refs.find(([name]) => name.toLowerCase() === needle) ??
+    refs.find(
+      ([name]) =>
+        name.toLowerCase() === `refs/heads/${needle}` ||
+        name.toLowerCase() === `refs/tags/${needle}` ||
+        name.toLowerCase() === `refs/remotes/${needle}`,
+    );
+  if (refHit !== undefined) return { kind: "resolved", sha: refHit[1] };
+  if (needle.length === 40 && isShaLike(needle)) {
+    return { kind: "parked", sha: needle };
+  }
+  return {
+    kind: "error",
+    message: `No commit, branch, or tag matches “${raw}”`,
+  };
 }

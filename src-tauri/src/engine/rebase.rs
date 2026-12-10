@@ -39,7 +39,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::io::Read;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use git2::build::CheckoutBuilder;
 use git2::{Commit, MergeOptions, Oid, Repository, StatusOptions};
@@ -52,6 +55,27 @@ use super::types::{RebaseState, RebaseStep};
 /// Actions accepted in `RebaseStep::action`. `exec` runs `new_message` as
 /// a shell command in the repo workdir (`git rebase -i`'s exec lines).
 const ACTIONS: [&str; 7] = ["pick", "squash", "fixup", "drop", "edit", "reword", "exec"];
+
+/// Hard deadline for one `exec` step's shell command. Generous on purpose —
+/// an `exec` may legitimately run a build — but a hung command must not
+/// wedge the mutation lane forever; op-cancel (polled every
+/// [`EXEC_POLL_INTERVAL`]) is the primary abort path, this is the backstop.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Per-stream (stdout/stderr) cap on captured `exec` diagnostics kept for the
+/// failure message; reader threads keep draining past the cap so a chatty
+/// command never blocks on a full pipe, and the true byte total is noted.
+const EXEC_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// Poll tick for the `exec` child wait: `op_cancel` feels instant, and the
+/// timeout overshoot stays negligible next to shelling out at all.
+const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Grace for the pipe-reader threads after the child exits or is killed:
+/// the child's own pipes close at exit, but a grandchild may inherit them
+/// and never EOF — past the grace the thread is detached (same shape as
+/// `cli.rs`'s kill drain) instead of wedging the lane.
+const EXEC_READER_GRACE: Duration = Duration::from_secs(2);
 
 /// Persisted sequencer state (schema in the module docs).
 #[derive(Debug, Serialize, Deserialize)]
@@ -297,6 +321,24 @@ impl Libgit2Engine {
     }
 
     pub(crate) fn rebase_continue_impl(&self, repo: &Repository) -> EngineResult<RebaseState> {
+        self.rebase_continue_ext(repo, None)
+    }
+
+    /// Cancellation-aware continue: `cancel` is the op's token (the ipc
+    /// handler runs this on the fresh-handle mutation lane like
+    /// `rebase_start`). Polled up-front — before the `edit` pause advances
+    /// the persisted position — and once per step (plus inside `exec`) in
+    /// the sequencer loop, so a cancel mid-continue leaves the persisted
+    /// state exactly where it paused: resumable via continue, skippable
+    /// via skip (for a conflict/`exec` pause), or abortable.
+    pub(crate) fn rebase_continue_ext(
+        &self,
+        repo: &Repository,
+        cancel: Option<&AtomicBool>,
+    ) -> EngineResult<RebaseState> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(cancelled_err());
+        }
         let mut st = load_state(repo)?.ok_or_else(|| {
             EngineError::Invalid("no rebase in progress (mygitui/rebase.json missing)".into())
         })?;
@@ -314,7 +356,7 @@ impl Libgit2Engine {
         }
         // A paused `exec` intentionally does NOT advance: continue re-runs it
         // (the user is expected to fix whatever failed first).
-        run_rebase(repo, &mut st, None, worktree_verified)
+        run_rebase(repo, &mut st, cancel, worktree_verified)
     }
 
     /// `git rebase --skip`: drop the paused step entirely. Valid only while
@@ -325,6 +367,21 @@ impl Libgit2Engine {
     /// index/workdir state is force-rolled back to HEAD — the rewritten
     /// sequence so far — so the loop resumes from a clean tree.
     pub(crate) fn rebase_skip_impl(&self, repo: &Repository) -> EngineResult<RebaseState> {
+        self.rebase_skip_ext(repo, None)
+    }
+
+    /// Cancellation-aware skip: same plumbing as [`Self::rebase_continue_ext`]
+    /// — the token is checked up-front (before the conflict rollback or the
+    /// persisted advance) and per step in the loop, so a cancelled skip
+    /// leaves the pause untouched and the skip can simply be retried.
+    pub(crate) fn rebase_skip_ext(
+        &self,
+        repo: &Repository,
+        cancel: Option<&AtomicBool>,
+    ) -> EngineResult<RebaseState> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(cancelled_err());
+        }
         let mut st = load_state(repo)?.ok_or_else(|| {
             EngineError::Invalid("no rebase in progress (mygitui/rebase.json missing)".into())
         })?;
@@ -354,7 +411,7 @@ impl Libgit2Engine {
         };
         st.current += 1;
         save_state(repo, &st)?;
-        run_rebase(repo, &mut st, None, worktree_verified)
+        run_rebase(repo, &mut st, cancel, worktree_verified)
     }
 
     pub(crate) fn rebase_abort_impl(&self, repo: &Repository) -> EngineResult<()> {
@@ -379,8 +436,8 @@ impl Libgit2Engine {
 // ---------------------------------------------------------------------------
 
 /// The sequencer loop. `cancel` is polled once per step (between phases;
-/// same cadence as fetch's between-phase checks) — `None` from
-/// `rebase_continue`, whose op has no token wired yet.
+/// same cadence as fetch's between-phase checks) and inside `exec` steps;
+/// `None` only from the token-less `*_impl` twins (trait forwarding).
 fn run_rebase(
     repo: &Repository,
     st: &mut RebaseFileState,
@@ -429,12 +486,21 @@ fn run_rebase(
             // An exec command runs arbitrary shell code in the workdir and
             // may leave tracked files dirty; re-check before the next pick.
             worktree_verified = false;
-            match run_exec(repo, command) {
+            match run_exec(repo, command, cancel) {
                 Ok(()) => {
                     st.current += 1;
                     continue;
                 }
-                Err(err) => {
+                Err(ExecFailure::Cancelled) => {
+                    // Park on the exec step (so continue re-runs it and skip
+                    // can drop it) but surface the cancel as the op error:
+                    // the persisted state stays resumable either way.
+                    st.paused_for_exec = true;
+                    st.exec_error = Some(format!("exec `{command}` cancelled"));
+                    save_state(repo, st)?;
+                    return Err(cancelled_err());
+                }
+                Err(ExecFailure::Failed(err)) | Err(ExecFailure::TimedOut(err)) => {
                     st.paused_for_exec = true;
                     st.exec_error = Some(err);
                     save_state(repo, st)?;
@@ -462,7 +528,17 @@ fn run_rebase(
             }
         }
 
-        commit_step(repo, &commit, &step, st)?;
+        if let Err(err) = commit_step(repo, &commit, &step, st, cancel) {
+            // The step's commit failed (a gating pre-commit hook or a
+            // signing error on the CLI lane in autocommit.rs, or any
+            // commit error): HEAD did not move but the merged index is
+            // intact. Park `mid_merge` so `rebase_continue` re-commits
+            // that index instead of re-applying the step over a dirty
+            // worktree (which `ensure_clean_worktree` would refuse).
+            st.mid_merge = true;
+            save_state(repo, st)?;
+            return Err(err);
+        }
 
         if step.action == "edit" {
             // Pause after the step's pick landed; the user amends the worktree
@@ -475,16 +551,56 @@ fn run_rebase(
     }
 }
 
+/// Why an `exec` step stopped: a plain command failure (or timeout — the
+/// step parks on the exec pause exactly like a failure, so the user can
+/// fix-and-continue or skip), versus an op cancellation (surfaced as the
+/// op's `EngineError::Cancelled` instead of a parked state).
+#[derive(Debug)]
+enum ExecFailure {
+    Failed(String),
+    TimedOut(String),
+    Cancelled,
+}
+
+/// Runs an `exec` step's command in the repo workdir with the production
+/// bounds ([`EXEC_TIMEOUT`] / [`EXEC_OUTPUT_CAP_BYTES`]).
+fn run_exec(
+    repo: &Repository,
+    command: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), ExecFailure> {
+    run_exec_bounded(repo, command, cancel, EXEC_TIMEOUT, EXEC_OUTPUT_CAP_BYTES)
+}
+
 /// Runs an `exec` step's command in the repo workdir. `sh -c` on Unix,
 /// `cmd /c` on Windows (git's exec lines are shell commands by contract).
-/// Returns the captured diagnostics on failure.
-fn run_exec(repo: &Repository, command: &str) -> Result<(), String> {
+///
+/// Bounded wait (the `cli.rs`/`forge.rs` shape, sized for exec): reader
+/// threads drain both pipes into per-stream capped buffers (past the cap
+/// they keep draining and counting, so the child never blocks on a full
+/// pipe); the calling thread polls `try_wait` every
+/// [`EXEC_POLL_INTERVAL`], checking the cancel token and the `timeout`
+/// deadline between ticks. On cancel/timeout the child is killed and
+/// reaped, the readers get a bounded grace to deliver what they captured
+/// (a grandchild holding the pipes past the grace detaches its reader —
+/// it must not wedge the lane). Returns the captured diagnostics on
+/// failure.
+fn run_exec_bounded(
+    repo: &Repository,
+    command: &str,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<(), ExecFailure> {
     if command.trim().is_empty() {
-        return Err("exec command is empty".into());
+        return Err(ExecFailure::Failed("exec command is empty".into()));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ExecFailure::Cancelled);
     }
     let workdir = repo
         .workdir()
-        .ok_or_else(|| "bare repository has no workdir".to_owned())?;
+        .ok_or_else(|| ExecFailure::Failed("bare repository has no workdir".to_owned()))?;
     #[cfg(windows)]
     let mut cmd = {
         let mut cmd = crate::process::command("cmd");
@@ -497,28 +613,143 @@ fn run_exec(repo: &Repository, command: &str) -> Result<(), String> {
         cmd.arg("-c").arg(command);
         cmd
     };
-    cmd.current_dir(workdir);
+    cmd.current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // Same rules as every other spawn (cli.rs): GIT_* + allowlist, nothing
     // else inherited.
     crate::cli::apply_sanitized_env(&mut cmd);
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to spawn exec command: {err}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let mut detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        if !detail.is_empty() {
-            detail.push('\n');
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| ExecFailure::Failed(format!("failed to spawn exec command: {err}")))?;
+    let (stdout_rx, stderr_rx) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(stdout), Some(stderr)) => (
+            spawn_capped_reader(stdout, max_output_bytes),
+            spawn_capped_reader(stderr, max_output_bytes),
+        ),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExecFailure::Failed(
+                "failed to capture exec output".to_string(),
+            ));
         }
-        detail.push_str(&stderr);
+    };
+
+    enum Kill {
+        Done(std::process::ExitStatus),
+        Cancelled,
+        TimedOut,
+        WaitFailed(String),
     }
-    Err(format!(
-        "exec `{command}` failed (exit {}): {detail}",
-        output.status.code().unwrap_or(-1)
-    ))
+    let started = Instant::now();
+    let outcome = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break Kill::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Kill::Done(status),
+            Ok(None) if started.elapsed() >= timeout => break Kill::TimedOut,
+            Ok(None) => std::thread::sleep(EXEC_POLL_INTERVAL),
+            Err(err) => break Kill::WaitFailed(err.to_string()),
+        }
+    };
+
+    if let Kill::Done(status) = &outcome {
+        let (stdout, stdout_total) = recv_capped(&stdout_rx);
+        let (stderr, stderr_total) = recv_capped(&stderr_rx);
+        if status.success() {
+            return Ok(());
+        }
+        let detail = exec_detail(&stdout, stdout_total, &stderr, stderr_total);
+        return Err(ExecFailure::Failed(format!(
+            "exec `{command}` failed (exit {}): {detail}",
+            status.code().unwrap_or(-1)
+        )));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    // Bounded collection of captured-so-far output for the diagnostics;
+    // past the grace the reader threads detach (their sends then fail
+    // quietly into the dropped receivers).
+    let (stdout, stdout_total) = recv_capped(&stdout_rx);
+    let (stderr, stderr_total) = recv_capped(&stderr_rx);
+    let detail = exec_detail(&stdout, stdout_total, &stderr, stderr_total);
+    match outcome {
+        Kill::Cancelled => Err(ExecFailure::Cancelled),
+        Kill::TimedOut => Err(ExecFailure::TimedOut(format!(
+            "exec `{command}` timed out after {timeout:?}: {detail}"
+        ))),
+        Kill::WaitFailed(err) => Err(ExecFailure::Failed(format!(
+            "failed to wait for exec command: {err}"
+        ))),
+        Kill::Done(_) => unreachable!("exit observed above"),
+    }
+}
+
+/// Drain one child pipe on its own thread, keeping at most `cap` bytes and
+/// counting the true total (draining continues past the cap so the child
+/// never blocks). Sends `(kept, total)` at EOF.
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, usize)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut total = 0usize;
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if kept.len() < cap {
+                        let take = (cap - kept.len()).min(n);
+                        kept.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((kept, total));
+    });
+    rx
+}
+
+/// Bounded receive for a capped-reader result ([`EXEC_READER_GRACE`]):
+/// a reader wedged on a grandchild-held pipe yields nothing instead of
+/// hanging the lane.
+fn recv_capped(rx: &std::sync::mpsc::Receiver<(Vec<u8>, usize)>) -> (Vec<u8>, usize) {
+    rx.recv_timeout(EXEC_READER_GRACE).unwrap_or_default()
+}
+
+/// Join capped stdout/stderr into the failure detail (stdout first, like
+/// the unbounded version), noting any truncation past the kept prefix.
+fn exec_detail(stdout: &[u8], stdout_total: usize, stderr: &[u8], stderr_total: usize) -> String {
+    fn stream_text(kept: &[u8], total: usize) -> String {
+        let mut text = String::from_utf8_lossy(kept).trim().to_string();
+        if total > kept.len() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[output truncated: first {} of {total} bytes kept]",
+                kept.len()
+            ));
+        }
+        text
+    }
+    let stdout_text = stream_text(stdout, stdout_total);
+    let stderr_text = stream_text(stderr, stderr_total);
+    if stderr_text.is_empty() {
+        stdout_text
+    } else if stdout_text.is_empty() {
+        stderr_text
+    } else {
+        format!("{stdout_text}\n{stderr_text}")
+    }
 }
 
 fn finish_rebase(repo: &Repository, st: &mut RebaseFileState) -> EngineResult<RebaseState> {
@@ -594,11 +825,14 @@ fn apply_step(repo: &Repository, commit: &Commit<'_>) -> EngineResult<bool> {
 
 /// Commit the merged/resolved index with the step's semantics and record the
 /// rewrite. HEAD (and its branch, when attached) moves to the new commit.
+/// `cancel` threads to the CLI commit lane (autocommit.rs) so a hung hook
+/// is killed by op-cancel like the manual commit's.
 fn commit_step(
     repo: &Repository,
     orig: &Commit<'_>,
     step: &RebaseStep,
     st: &mut RebaseFileState,
+    cancel: Option<&AtomicBool>,
 ) -> EngineResult<()> {
     let committer = repo.signature().map_err(|e| {
         EngineError::Invalid(format!(
@@ -624,22 +858,36 @@ fn commit_step(
             // Amend HEAD: same parents and author, new tree/message.
             let parents: Vec<Commit<'_>> = head.parents().collect();
             let parent_refs: Vec<&Commit<'_>> = parents.iter().collect();
-            let oid = repo.commit(
-                None,
-                &head.author(),
-                &committer,
+            // Hooks/signing lane (autocommit.rs): `--amend` is the CLI
+            // spelling of this fold — git keeps HEAD's parents and author
+            // (hence no author override) and moves the HEAD ref itself,
+            // matching the plain lane's write-then-move-ref dance below.
+            let oid = super::autocommit::commit_current_index(
+                repo,
                 &message,
-                &tree,
-                &parent_refs,
+                None,
+                true,
+                cancel,
+                |repo| {
+                    let oid = repo.commit(
+                        None,
+                        &head.author(),
+                        &committer,
+                        &message,
+                        &tree,
+                        &parent_refs,
+                    )?;
+                    let ref_name = repo
+                        .find_reference("HEAD")?
+                        .symbolic_target()
+                        .ok()
+                        .flatten()
+                        .unwrap_or("HEAD")
+                        .to_owned();
+                    repo.reference(&ref_name, oid, true, "rebase: fold commit (squash/fixup)")?;
+                    Ok(oid)
+                },
             )?;
-            let ref_name = repo
-                .find_reference("HEAD")?
-                .symbolic_target()
-                .ok()
-                .flatten()
-                .unwrap_or("HEAD")
-                .to_owned();
-            repo.reference(&ref_name, oid, true, "rebase: fold commit (squash/fixup)")?;
             // The folded commit replaces the previous step's rewrite target.
             let entry = st.rewritten.last_mut().ok_or_else(|| {
                 EngineError::Invalid(format!(
@@ -656,13 +904,27 @@ fn commit_step(
                 orig.message().unwrap_or_default().to_owned()
             };
             let parents = [&head];
-            let oid = repo.commit(
-                Some("HEAD"),
-                &orig.author(),
-                &committer,
+            // Hooks/signing lane (autocommit.rs): the merged/resolved
+            // index is already in place and HEAD sits at the replay base
+            // (detached or attached), so `git commit` creates the same
+            // single-parent replay commit with hooks/signing; the
+            // original author rides `--author`/`--date`.
+            let oid = super::autocommit::commit_current_index(
+                repo,
                 &message,
-                &tree,
-                &parents,
+                Some(&orig.author()),
+                false,
+                cancel,
+                |repo| {
+                    Ok(repo.commit(
+                        Some("HEAD"),
+                        &orig.author(),
+                        &committer,
+                        &message,
+                        &tree,
+                        &parents,
+                    )?)
+                },
             )?;
             st.rewritten.push((step.sha.clone(), oid.to_string()));
         }
@@ -1000,6 +1262,116 @@ mod tests {
                 (unmatched.to_string().as_str(), "fixup"),
             ]
         );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hung `exec` command is killed at the injected deadline instead of
+    /// wedging the lane: the bounded runner reports `TimedOut` promptly
+    /// (the 30 s sleep outlives a 200 ms budget by two orders of magnitude;
+    /// the reader grace for the grandchild-held pipes adds ~2 s).
+    #[cfg(not(windows))]
+    #[test]
+    fn exec_timeout_kills_hung_command_promptly() {
+        let (dir, repo) = temp_repo("exec-timeout");
+        let started = Instant::now();
+        let err = run_exec_bounded(
+            &repo,
+            "sleep 30",
+            None,
+            Duration::from_millis(200),
+            EXEC_OUTPUT_CAP_BYTES,
+        )
+        .expect_err("hung exec must time out");
+        assert!(
+            matches!(&err, ExecFailure::TimedOut(msg) if msg.contains("timed out")),
+            "unexpected: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timeout must not wait out the 30 s command (took {:?})",
+            started.elapsed()
+        );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-set cancel token refuses the spawn; a token flipped mid-run
+    /// kills the child through the poll loop — both surface `Cancelled`
+    /// (the sequencer parks the step and returns the cancelled op error).
+    #[cfg(not(windows))]
+    #[test]
+    fn exec_cancel_kills_command_promptly() {
+        let (dir, repo) = temp_repo("exec-cancel");
+
+        let preset = AtomicBool::new(true);
+        match run_exec_bounded(
+            &repo,
+            "sleep 30",
+            Some(&preset),
+            Duration::from_secs(30),
+            EXEC_OUTPUT_CAP_BYTES,
+        ) {
+            Err(ExecFailure::Cancelled) => {}
+            other => panic!("expected Cancelled for pre-set token, got {other:?}"),
+        }
+
+        let token = std::sync::Arc::new(AtomicBool::new(false));
+        let flip = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flip.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        match run_exec_bounded(
+            &repo,
+            "sleep 30",
+            Some(&token),
+            Duration::from_secs(30),
+            EXEC_OUTPUT_CAP_BYTES,
+        ) {
+            Err(ExecFailure::Cancelled) => {}
+            other => panic!("expected Cancelled for flipped token, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancel must not wait out the 30 s command (took {:?})",
+            started.elapsed()
+        );
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Captured diagnostics are capped per stream: a command emitting far
+    /// more than the cap fails with a bounded message that notes the
+    /// truncation (and the readers keep draining so the child cannot
+    /// block on a full pipe).
+    #[cfg(not(windows))]
+    #[test]
+    fn exec_output_is_capped_with_truncation_note() {
+        let (dir, repo) = temp_repo("exec-cap");
+        let err = run_exec_bounded(
+            &repo,
+            "head -c 100000 /dev/zero | tr '\\0' 'x'; exit 1",
+            None,
+            Duration::from_secs(10),
+            1024,
+        )
+        .expect_err("failing exec");
+        match &err {
+            ExecFailure::Failed(msg) => {
+                assert!(msg.contains("truncated"), "got: {msg}");
+                assert!(
+                    msg.len() < 4096,
+                    "diagnostics stay bounded ({} bytes): {msg:.200}…",
+                    msg.len()
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);

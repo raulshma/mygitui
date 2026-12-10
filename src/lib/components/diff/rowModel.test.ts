@@ -20,6 +20,7 @@ import {
   rowHeights,
   rowLineText,
   ROW_HEIGHTS,
+  setAllCollapsed,
 } from "$lib/components/diff/rowModel";
 
 // ---------------------------------------------------------------------------
@@ -686,6 +687,30 @@ describe("findMatches", () => {
       NO_COLLAPSE,
     );
     expect(findMatches(model.rows, "keep-old.txt")).toEqual([]);
+  });
+});
+
+describe("setAllCollapsed (task 1.11)", () => {
+  const files = [file({ path: "a.txt" }), file({ path: "src/b.txt" }), file({ path: "c.txt" })];
+
+  it("collapse-all collects every path; expand-all is empty", () => {
+    expect(setAllCollapsed(files, true)).toEqual(new Set(["a.txt", "src/b.txt", "c.txt"]));
+    expect(setAllCollapsed(files, false)).toEqual(new Set());
+  });
+
+  it("feeds buildRowModel: all collapsed renders headers only, none expanded", () => {
+    const withHunk = [file({ path: "a.txt", hunks: [changeHunk()] }), file({ path: "b.txt", hunks: [changeHunk()] })];
+    const collapsed = buildRowModel(withHunk, "unified", setAllCollapsed(withHunk, true));
+    expect(collapsed.rows.every((r) => r.kind === "file-header")).toBe(true);
+    const expanded = buildRowModel(withHunk, "unified", setAllCollapsed(withHunk, false));
+    expect(expanded.rows.some((r) => r.kind === "line")).toBe(true);
+  });
+
+  it("handles empty input and duplicate paths", () => {
+    expect(setAllCollapsed([], true)).toEqual(new Set());
+    expect(setAllCollapsed([file({ path: "a.txt" }), file({ path: "a.txt" })], true)).toEqual(
+      new Set(["a.txt"]),
+    );
   });
 });
 

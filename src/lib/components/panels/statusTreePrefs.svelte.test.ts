@@ -7,8 +7,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   STATUS_TREE_PREFS_DEBOUNCE_MS,
+  STATUS_VIEW_PREFS_DEFAULTS,
+  STATUS_VIEW_PREFS_KEY,
   parseCollapsedMap,
+  parseStatusViewPrefs,
   StatusTreePrefs,
+  StatusViewPrefs,
 } from "./statusTreePrefs.svelte";
 
 const KEY = "mygitui.status.collapsed./repo";
@@ -101,5 +105,93 @@ describe("StatusTreePrefs", () => {
     localStorage.setItem(KEY, "{not json");
     const prefs = new StatusTreePrefs();
     expect(prefs.snapshot("/repo")).toEqual({});
+  });
+});
+
+describe("parseStatusViewPrefs", () => {
+  it("defaults to list/path/substring for empty or malformed payloads", () => {
+    expect(parseStatusViewPrefs(null)).toEqual(STATUS_VIEW_PREFS_DEFAULTS);
+    expect(parseStatusViewPrefs("tree")).toEqual(STATUS_VIEW_PREFS_DEFAULTS);
+    expect(parseStatusViewPrefs(42)).toEqual(STATUS_VIEW_PREFS_DEFAULTS);
+    expect(parseStatusViewPrefs(["tree"])).toEqual(STATUS_VIEW_PREFS_DEFAULTS);
+    expect(parseStatusViewPrefs({})).toEqual(STATUS_VIEW_PREFS_DEFAULTS);
+  });
+
+  it("keeps valid values and re-defaults junk fields independently", () => {
+    expect(
+      parseStatusViewPrefs({ view: "tree", sort: "status", filterMode: "fuzzy" }),
+    ).toEqual({ view: "tree", sort: "status", filterMode: "fuzzy" });
+    expect(
+      parseStatusViewPrefs({ view: "grid", sort: "name", filterMode: "nope" }),
+    ).toEqual({ view: "list", sort: "name", filterMode: "substring" });
+    expect(
+      parseStatusViewPrefs({ view: 1, sort: null, filterMode: "regex", extra: true }),
+    ).toEqual({ view: "list", sort: "path", filterMode: "regex" });
+  });
+});
+
+describe("StatusViewPrefs", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("defaults to list/path/substring when nothing is stored", () => {
+    const prefs = new StatusViewPrefs();
+    expect(prefs.view).toBe("list");
+    expect(prefs.sort).toBe("path");
+    expect(prefs.filterMode).toBe("substring");
+  });
+
+  it("round-trips view/sort/filterMode through the versioned envelope", () => {
+    const prefs = new StatusViewPrefs();
+    prefs.setView("tree");
+    prefs.setSort("status");
+    prefs.setFilterMode("regex");
+
+    const raw = localStorage.getItem(STATUS_VIEW_PREFS_KEY);
+    expect(JSON.parse(raw!)).toMatchObject({ v: 1 });
+    expect(JSON.parse(raw!).data).toEqual({
+      view: "tree",
+      sort: "status",
+      filterMode: "regex",
+    });
+
+    // A fresh instance (app relaunch) reads the persisted state back.
+    const relaunched = new StatusViewPrefs();
+    expect(relaunched.view).toBe("tree");
+    expect(relaunched.sort).toBe("status");
+    expect(relaunched.filterMode).toBe("regex");
+  });
+
+  it("each setter persists the whole current state", () => {
+    const prefs = new StatusViewPrefs();
+    prefs.setSort("name");
+    expect(JSON.parse(localStorage.getItem(STATUS_VIEW_PREFS_KEY)!).data).toEqual({
+      view: "list",
+      sort: "name",
+      filterMode: "substring",
+    });
+  });
+
+  it("drops a malformed stored payload instead of throwing", () => {
+    localStorage.setItem(STATUS_VIEW_PREFS_KEY, "{not json");
+    const prefs = new StatusViewPrefs();
+    expect(prefs.view).toBe("list");
+    expect(prefs.sort).toBe("path");
+    expect(prefs.filterMode).toBe("substring");
+  });
+
+  it("re-defaults junk fields but keeps valid siblings from storage", () => {
+    localStorage.setItem(
+      STATUS_VIEW_PREFS_KEY,
+      JSON.stringify({
+        v: 1,
+        data: { view: "tree", sort: "bogus", filterMode: "fuzzy" },
+      }),
+    );
+    const prefs = new StatusViewPrefs();
+    expect(prefs.view).toBe("tree");
+    expect(prefs.sort).toBe("path");
+    expect(prefs.filterMode).toBe("fuzzy");
   });
 });

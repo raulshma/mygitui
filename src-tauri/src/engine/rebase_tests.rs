@@ -2,7 +2,7 @@
 //! builds its own commit chain and rewrites it via the rebase sequencer.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use git2::{IndexAddOption, Oid, Repository};
 
@@ -285,6 +285,79 @@ fn cancelled_rebase_start_refuses_up_front() {
         .expect("rebase runs once the token is clear");
     assert!(!state.active);
     assert_ne!(temp.head_sha(), before, "pick replayed");
+}
+
+/// A cancelled continue refuses up-front: the `edit` pause (and HEAD) stay
+/// exactly where they were, so the rebase remains resumable — clearing the
+/// token lets the identical continue finish (task 0.8).
+#[test]
+fn cancelled_rebase_continue_leaves_pause_resumable() {
+    let (temp, c1, c2, c3) = chain_of_three("cancel-continue");
+
+    let plan = vec![pick(&c1), step("edit", &c2, None), pick(&c3)];
+    let state = ENGINE
+        .rebase_start_impl(&temp, &plan, None)
+        .expect("edit rebase");
+    assert!(state.active && state.paused_for_edit && state.current == 1);
+    let before = temp.head_sha();
+
+    let cancel = AtomicBool::new(true);
+    match ENGINE.rebase_continue_ext(&temp, Some(&cancel)) {
+        Err(EngineError::Cancelled) => {}
+        other => panic!("expected EngineError::Cancelled, got {other:?}"),
+    }
+    assert_eq!(temp.head_sha(), before, "cancelled continue moves nothing");
+    let live = ENGINE.rebase_state_impl(&temp).expect("state");
+    assert!(
+        live.active && live.paused_for_edit && live.current == 1,
+        "the edit pause must survive a cancelled continue untouched: {live:?}"
+    );
+
+    // Token clear: the same continue runs to completion.
+    let clear = AtomicBool::new(false);
+    let state = ENGINE
+        .rebase_continue_ext(&temp, Some(&clear))
+        .expect("continue runs once the token is clear");
+    assert!(!state.active);
+    assert_eq!(
+        first_parent_summaries(&temp),
+        ["three", "two", "one", "base"]
+    );
+}
+
+/// A cancelled skip refuses up-front: the conflicted pause (index stages
+/// included) survives untouched, and clearing the token retries the skip
+/// to completion (task 0.8).
+#[test]
+fn cancelled_rebase_skip_leaves_conflict_pause_resumable() {
+    let (temp, c1, c2, _head) = conflicting_chain("cancel-skip");
+
+    let plan = vec![pick(&c2), pick(&c1)];
+    let state = ENGINE
+        .rebase_start_impl(&temp, &plan, None)
+        .expect("rebase start");
+    assert!(state.active && state.paused_for_conflict && state.current == 1);
+    assert!(temp.index_has_conflicts(), "index carries conflict stages");
+
+    let cancel = AtomicBool::new(true);
+    match ENGINE.rebase_skip_ext(&temp, Some(&cancel)) {
+        Err(EngineError::Cancelled) => {}
+        other => panic!("expected EngineError::Cancelled, got {other:?}"),
+    }
+    let live = ENGINE.rebase_state_impl(&temp).expect("state");
+    assert!(
+        live.active && live.paused_for_conflict && live.current == 1,
+        "the conflict pause must survive a cancelled skip untouched: {live:?}"
+    );
+    assert!(temp.index_has_conflicts(), "conflict stages unrolled back");
+
+    let clear = AtomicBool::new(false);
+    let state = ENGINE
+        .rebase_skip_ext(&temp, Some(&clear))
+        .expect("skip runs once the token is clear");
+    assert!(!state.active);
+    assert_eq!(state.current, 2);
+    assert!(!temp.index_has_conflicts());
 }
 
 // ---------------------------------------------------------------------------
@@ -814,6 +887,98 @@ fn skip_failed_exec_advances_past_it() {
     assert!(
         temp.repo.workdir().unwrap().join("extra.txt").exists(),
         "the remaining pick still ran"
+    );
+    assert!(!ENGINE.rebase_state_impl(&temp).expect("state").active);
+}
+
+// ---------------------------------------------------------------------------
+// hooks for rebase step commits (task 0.5, engine/autocommit.rs)
+// ---------------------------------------------------------------------------
+
+/// Install an executable `pre-commit` hook; returns its path for removal.
+/// Hooks run with the workdir as cwd, so markers land at `<workdir>/hook-ran.txt`.
+fn write_pre_commit_hook(repo: &Repository, script: &str) -> PathBuf {
+    let hooks = repo.commondir().join("hooks");
+    std::fs::create_dir_all(&hooks).expect("mkdir hooks");
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hook");
+    }
+    hook
+}
+
+/// A failing `pre-commit` hook must block the rebase pick's commit: the
+/// step does not land, the rebase parks `mid_merge` (so continue re-commits
+/// the already-applied index), and removing the hook lets the identical
+/// `rebase_continue` finish the step.
+#[test]
+fn failing_pre_commit_hook_blocks_pick_and_continue_resumes() {
+    let (temp, c1, _c2, _c3) = chain_of_three("hook-blocks-pick");
+    let base = temp
+        .repo
+        .find_commit(oid(&c1))
+        .expect("c1")
+        .parent(0)
+        .expect("c1 parent")
+        .id()
+        .to_string();
+    let hook = write_pre_commit_hook(
+        &temp.repo,
+        "echo ran >> hook-ran.txt\necho pre-commit blocked the automated commit >&2\nexit 1",
+    );
+
+    match ENGINE.rebase_start_impl(&temp, &[pick(&c1)], None) {
+        Err(EngineError::Cli(msg)) => {
+            assert!(msg.contains("blocked the automated commit"), "got: {msg}")
+        }
+        other => panic!("expected EngineError::Cli, got {other:?}"),
+    }
+
+    // Hook ran, pick uncommitted (HEAD still at the replay base), rebase
+    // parked on the step instead of advancing or dying unresumably.
+    assert!(temp.repo.workdir().unwrap().join("hook-ran.txt").exists());
+    assert_eq!(temp.head_sha(), base, "blocked pick must not commit");
+    let live = ENGINE.rebase_state_impl(&temp).expect("state");
+    assert!(live.active && live.paused_for_conflict && live.current == 0);
+
+    // Hook removed: continue commits the parked index and finishes.
+    std::fs::remove_file(&hook).expect("remove hook");
+    let state = ENGINE.rebase_continue_impl(&temp).expect("continue");
+    assert!(!state.active);
+    assert_eq!(state.rewritten.len(), 1);
+    assert_eq!(state.rewritten[0].0, c1);
+    assert_eq!(state.rewritten[0].1, temp.head_sha());
+    assert_eq!(temp.head_message().trim(), "one");
+    assert!(temp.repo.workdir().unwrap().join("f1.txt").exists());
+}
+
+/// Squash/fixup folds amend HEAD: through the CLI lane (`git commit
+/// --amend`) the pre-commit hook runs for the fold too — once for the pick
+/// commit, once for the amend — and the folded message lands.
+#[test]
+fn squash_amend_runs_pre_commit_hook_through_cli_lane() {
+    let (temp, c1, c2, _c3) = chain_of_three("hook-squash-amend");
+    write_pre_commit_hook(&temp.repo, "echo ran >> hook-ran.txt\nexit 0");
+
+    let plan = vec![pick(&c1), step("squash", &c2, None)];
+    let state = ENGINE
+        .rebase_start_impl(&temp, &plan, None)
+        .expect("squash rebase through the hook lane");
+    assert!(!state.active);
+    assert_eq!(state.rewritten.len(), 1, "squash folds into the pick");
+    assert_eq!(state.rewritten[0].1, temp.head_sha());
+    assert_eq!(temp.head_message().trim_end(), "one\n\ntwo");
+
+    let marker = std::fs::read_to_string(temp.repo.workdir().unwrap().join("hook-ran.txt"))
+        .expect("hook marker");
+    assert_eq!(
+        marker.lines().count(),
+        2,
+        "hook ran for pick AND amend: {marker:?}"
     );
     assert!(!ENGINE.rebase_state_impl(&temp).expect("state").active);
 }

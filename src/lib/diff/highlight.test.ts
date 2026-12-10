@@ -14,6 +14,7 @@ import {
   onTokensLanded,
   requestTokens,
   setScheme,
+  shebangLanguage,
   syntaxVersion,
 } from "./highlight";
 
@@ -33,14 +34,48 @@ describe("languageFor", () => {
 
   it("returns null for dotfiles, extensionless names, trailing slashes, and unknown extensions", () => {
     expect(languageFor("")).toBeNull();
-    expect(languageFor("Makefile")).toBeNull();
+    // Shiki has no ignore-file grammar: these stay plain (task 2.15).
     expect(languageFor(".gitignore")).toBeNull();
+    expect(languageFor(".gitattributes")).toBeNull();
     expect(languageFor("src/.env")).toBeNull();
-    expect(languageFor("dir.ts/Makefile")).toBeNull();
-    expect(languageFor("dir.ts\\Makefile")).toBeNull();
     expect(languageFor("src/foo/")).toBeNull();
     expect(languageFor("src/foo.")).toBeNull();
     expect(languageFor("src/data.bin")).toBeNull();
+  });
+
+  it("detects well-known filenames regardless of extension (task 2.15)", () => {
+    // Dockerfiles: bare, suffixed, nested, other-case, Windows separators.
+    expect(languageFor("Dockerfile")).toBe("docker");
+    expect(languageFor("docker/Dockerfile")).toBe("docker");
+    expect(languageFor("Dockerfile.dev")).toBe("docker");
+    expect(languageFor("deploy\\DOCKERFILE")).toBe("docker");
+    expect(languageFor("app.dockerfile")).toBe("docker");
+    expect(languageFor("Containerfile")).toBe("docker");
+    // Makefiles.
+    expect(languageFor("Makefile")).toBe("make");
+    expect(languageFor("GNUmakefile")).toBe("make");
+    expect(languageFor("dir.ts/Makefile")).toBe("make");
+    expect(languageFor("dir.ts\\Makefile")).toBe("make");
+    expect(languageFor("Makefile.am")).toBe("make");
+    expect(languageFor("rules.mk")).toBe("make");
+    // CMake + editorconfig.
+    expect(languageFor("CMakeLists.txt")).toBe("cmake");
+    expect(languageFor("src/CMakeLists.txt")).toBe("cmake");
+    expect(languageFor("toolchain.cmake")).toBe("cmake");
+    expect(languageFor(".editorconfig")).toBe("ini");
+    expect(languageFor("config/app.ini")).toBe("ini");
+    // Compose files ride the yaml extension mapping.
+    expect(languageFor("docker-compose.yml")).toBe("yaml");
+    expect(languageFor("compose.yaml")).toBe("yaml");
+  });
+
+  it("maps the Svelte-family and script extensions (task 2.15)", () => {
+    expect(languageFor("src/App.svelte")).toBe("svelte");
+    expect(languageFor("src\\Comp.VUE")).toBe("vue");
+    expect(languageFor("src/pages/index.astro")).toBe("astro");
+    expect(languageFor("docs/guide.mdx")).toBe("mdx");
+    expect(languageFor("scripts/tool.pl")).toBe("perl");
+    expect(languageFor("scripts/Tool.pm")).toBe("perl");
   });
 
   it("ignores Object.prototype property names used as extensions", () => {
@@ -61,6 +96,41 @@ describe("languageFor", () => {
     }
     expect(languageFor("dir/file-0.py")).toBe("python");
     expect(languageFor("dir/file-4199.py")).toBe("python");
+  });
+});
+
+describe("shebangLanguage (task 2.15)", () => {
+  it("maps direct interpreter paths, stripping versions and args", () => {
+    expect(shebangLanguage("#!/usr/bin/python3")).toBe("python");
+    expect(shebangLanguage("#!/usr/bin/python3.11 -u")).toBe("python");
+    expect(shebangLanguage("#!/bin/bash")).toBe("shellscript");
+    expect(shebangLanguage("#!/bin/sh -e")).toBe("shellscript");
+    expect(shebangLanguage("#!/usr/bin/perl -w")).toBe("perl");
+    expect(shebangLanguage("#!/usr/bin/php")).toBe("php");
+    expect(shebangLanguage("#!/usr/local/bin/ruby3.2")).toBe("ruby");
+  });
+
+  it("resolves env indirection, -S strings, and VAR=value prefixes", () => {
+    expect(shebangLanguage("#!/usr/bin/env python3")).toBe("python");
+    expect(shebangLanguage("#!/usr/bin/env zsh")).toBe("shellscript");
+    expect(shebangLanguage("#!/usr/bin/env node")).toBe("javascript");
+    expect(shebangLanguage("#!/usr/bin/env -S node --experimental-strip-types")).toBe(
+      "javascript",
+    );
+    expect(shebangLanguage("#!/usr/bin/env -S python3 -u")).toBe("python");
+    expect(shebangLanguage("#!/usr/bin/env FOO=1 ruby")).toBe("ruby");
+    expect(shebangLanguage("#!/usr/bin/env deno run")).toBe("typescript");
+    expect(shebangLanguage("#!/usr/bin/env ts-node")).toBe("typescript");
+    expect(shebangLanguage("#! /usr/bin/env pypy3")).toBe("python");
+  });
+
+  it("returns null for non-shebang lines and unknown interpreters", () => {
+    expect(shebangLanguage("echo hello")).toBeNull();
+    expect(shebangLanguage("# a comment, not a shebang")).toBeNull();
+    expect(shebangLanguage("#!")).toBeNull();
+    expect(shebangLanguage("#!/usr/bin/env")).toBeNull();
+    expect(shebangLanguage("#!/opt/mystery/binary")).toBeNull();
+    expect(shebangLanguage("#!/usr/bin/env mystery-interp")).toBeNull();
   });
 });
 
@@ -164,6 +234,59 @@ describe("shiki/core tokenization", () => {
     const lightColors = cachedTokens(line, path)!.map((t) => t.color);
 
     expect(lightColors).not.toEqual(darkColors);
+  });
+
+  it("tokenizes the filename/extension grammars added by task 2.15", async () => {
+    setScheme("dark");
+    const samples: Array<{ path: string; line: string }> = [
+      { path: "src/App.svelte", line: "<script>let answer = 42;</script>" },
+      { path: "src/Comp.vue", line: "<template><p>{{ msg }}</p></template>" },
+      { path: "Dockerfile", line: "FROM alpine:3.19 AS base" },
+      { path: "Makefile", line: "build: compile test" },
+      { path: "CMakeLists.txt", line: "cmake_minimum_required(VERSION 3.20)" },
+    ];
+
+    for (const sample of samples) {
+      requestTokens(sample.path, [sample.line]);
+    }
+
+    await vi.waitFor(
+      () => {
+        for (const sample of samples) {
+          expect(cachedTokens(sample.line, sample.path)).not.toBeNull();
+        }
+      },
+      { timeout: 15_000 },
+    );
+
+    for (const sample of samples) {
+      const tokens = cachedTokens(sample.line, sample.path)!;
+      expect(tokens.map((t) => t.text).join("")).toBe(sample.line);
+      expect(tokens.some((t) => t.color !== null)).toBe(true);
+    }
+  });
+
+  it("highlights only the shebang line of an extensionless script (task 2.15)", async () => {
+    setScheme("dark");
+    const path = "scripts/deploy-hook";
+    const shebang = "#!/usr/bin/env bash";
+    const body = "echo deploying the shebang-hook-marker";
+
+    requestTokens(path, [shebang, body]);
+
+    await vi.waitFor(
+      () => {
+        expect(cachedTokens(shebang, path)).not.toBeNull();
+      },
+      { timeout: 15_000 },
+    );
+
+    const tokens = cachedTokens(shebang, path)!;
+    expect(tokens.map((t) => t.text).join("")).toBe(shebang);
+    expect(tokens.some((t) => t.color !== null)).toBe(true);
+    // Documented limitation: without an extension/filename match, lines
+    // after the shebang stay plain (no language to parse them with).
+    expect(cachedTokens(body, path)).toBeNull();
   });
 
   it("skips oversize lines and unknown extensions", () => {

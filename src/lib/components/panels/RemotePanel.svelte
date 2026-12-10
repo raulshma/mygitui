@@ -5,7 +5,7 @@
    * Each remote card shows name, fetch URL and (when set) push URL, and
    * carries the network actions as one labeled row per verb: Fetch (prune
    * switch), Pull (branch picker, ff-only default on, rebase switch) and
-   * Push (force + set-upstream switches); boolean options are M3 switches
+   * Push (force-with-lease + set-upstream switches); boolean options are M3 switches
    * right-aligned in a stable column. In-flight ops render inline progress
    * (message + pct bar) from the OpStore; completed ops toast their
    * NetStats (updated refs + objects). Add / remove / set-url forms manage
@@ -99,7 +99,15 @@
   let prune = $state(true);
   let ffOnly = $state(true);
   let rebase = $state(false);
-  let force = $state(false);
+  /**
+   * Force-with-lease on push (the default way to force): overwrites the
+   * remote branch only when it still matches the last-fetched tracking
+   * ref. Mutually exclusive with the plain-force escape below — enabling
+   * one clears the other.
+   */
+  let forceWithLease = $state(false);
+  /** Plain-force escape hatch: overwrite unconditionally (no lease). */
+  let forcePlain = $state(false);
   let setUpstream = $state(false);
   /** Push all refs as one atomic transaction (--atomic; routes via CLI). */
   let atomic = $state(false);
@@ -294,12 +302,18 @@
   }
 
   function onPush(remote: RemoteInfo): void {
+    // Exactly one force flavor reaches the backend (the switches are
+    // mutually exclusive, and plain force wins defensively here): a leased
+    // push sends force:false + force_with_lease:true because a `+` refspec
+    // or a simultaneous plain-force flag silently cancels the lease on the
+    // backend lanes (netops.rs push_impl_ext / cli.rs build_push_args /
+    // remote/engine.rs push — see sync.ts pushOptions).
     void runNet("push", remote, () =>
       pushRepo(repoId, {
         remote: remote.name,
         branch: branchFor(remote),
-        force,
-        force_with_lease: false,
+        force: forcePlain,
+        force_with_lease: forceWithLease && !forcePlain,
         set_upstream: setUpstream,
         refs: [],
         tags: false,
@@ -1104,14 +1118,37 @@
                       </label>
                     {/snippet}
                   </Hint>
-                  <Hint label="Push: overwrite the remote branch">
+                  <Hint label="Push: force-with-lease — overwrite the remote branch only if it still matches the last fetch (refused when stale; fetch first)">
                     {#snippet child({ props })}
                       <label
                         class="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-sm"
                         {...props}
                       >
-                        <Switch bind:checked={force} />
-                        <span class="text-muted-foreground text-xs">force on push</span>
+                        <Switch
+                          checked={forceWithLease}
+                          onCheckedChange={(checked) => {
+                            forceWithLease = checked === true;
+                            if (forceWithLease) forcePlain = false;
+                          }}
+                        />
+                        <span class="text-muted-foreground text-xs">force-with-lease on push</span>
+                      </label>
+                    {/snippet}
+                  </Hint>
+                  <Hint label="Push: plain force — overwrite the remote branch unconditionally, no lease check (unsafe: can clobber unseen remote commits)">
+                    {#snippet child({ props })}
+                      <label
+                        class="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-sm"
+                        {...props}
+                      >
+                        <Switch
+                          checked={forcePlain}
+                          onCheckedChange={(checked) => {
+                            forcePlain = checked === true;
+                            if (forcePlain) forceWithLease = false;
+                          }}
+                        />
+                        <span class="text-muted-foreground text-xs">plain force on push</span>
                       </label>
                     {/snippet}
                   </Hint>

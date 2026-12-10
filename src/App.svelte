@@ -429,8 +429,15 @@
    */
   const showOverview = $derived(overviewStore.enabled || !tabsOpen);
 
-  /** The workspace (repo view + status bar), hidden while the Overview shows. */
-  const showWorkspace = $derived(tabsOpen && !showOverview);
+  /**
+   * The workspace (repo view + status bar) stays mounted while the Overview
+   * shows over open tabs (keep-alive, task 0.1): hiding is CSS-only
+   * (`display:none`) so terminals and dirty editor buffers survive an
+   * Overview round-trip. Only a true tab close (`tabsOpen` -> false) or the
+   * launch frame unmounts it — RepoView's unmount cleanup (terminal
+   * dispose) is reserved for those.
+   */
+  const workspaceMounted = $derived(tabsOpen && !launching);
 
   /** Repository name shown while the last session reopens. */
   const restoreName = $derived(
@@ -851,7 +858,12 @@
           aria-hidden="true"
         ></span>
       </main>
-    {:else if showWorkspace}
+    {:else}
+      {#if workspaceMounted}
+        <!-- Keep-alive (0.1): mounted-but-hidden while the Overview shows
+             over open tabs, so RepoView's terminals/dirty buffers survive;
+             `hidden` (display:none) only. -->
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col" class:hidden={showOverview}>
       {#if active?.openError}
         <!-- Remote tab whose device is unknown/offline (or whose path
              vanished): keep the tab, offer a Retry of the open. -->
@@ -927,7 +939,9 @@
            appear/disappear inside it, so the workspace above never shifts
            (the old in-flow op strip twitched on every auto-fetch tick). -->
       <StatusBar />
-    {:else if showOverview}
+        </div>
+      {/if}
+      {#if showOverview}
       <!-- The Overview: the zero-tabs landing, and the header-toggle overlay
            over open tabs (it replaced the old recents home — the remote
            devices section rides along as the children snippet). Unmounts when
@@ -1255,6 +1269,7 @@
           {/await}
         {/if}
       </main>
+      {/if}
     {/if}
   {/if}
 </div>

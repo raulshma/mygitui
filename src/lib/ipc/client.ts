@@ -149,6 +149,11 @@ import type {
   PerformanceConfig,
   PerformanceStatePayload,
 } from "./types";
+// Diff-query wire shapes: `DiffQuery` is built locally below (not part of
+// the stable re-export surface); `WhitespaceMode` is the task 1.9 enum.
+import type { DiffQuery } from "./gen/DiffQuery";
+import type { WhitespaceMode } from "./gen/WhitespaceMode";
+import type { FileCounts } from "./gen/FileCounts";
 
 // Payload types live in ./types (generated from Rust via ts-rs); the names
 // below were historically declared or re-exported here, so they stay
@@ -534,6 +539,20 @@ export function repoStatus(
 }
 
 /**
+ * Per-file +/- counts for exactly `paths` (task 1.1): the lazy companion
+ * to `repoStatus` — status itself stays diff-free and the Status panel
+ * asks here only for the paths it renders. `index_*` counts are
+ * HEAD→index, `worktree_*` are index→workdir (untracked = additions);
+ * a side is `null` for binary files. Backend caps one call at 500 paths.
+ */
+export function repoStatusCounts(
+  repoId: RepoId,
+  paths: string[],
+): Promise<FileCounts[]> {
+  return call<FileCounts[]>("repo_status_counts", { repo_id: repoId, paths });
+}
+
+/**
  * Read-only Overview summary of the repository at/above `path`: the backend
  * opens the repository transiently (no session, no watcher), computes one
  * status + the HEAD commit, and drops the handle again. Rejects for
@@ -581,17 +600,37 @@ export function repoBlame(
 
 /**
  * Builds the optional backend `DiffQuery` (see ipc/gen/DiffQuery.ts) from
- * the FE-side options: `paths` restricts the diff (prefix-matched) and
- * `ignoreWs` asks for `git diff -w` parity. `undefined` — the arg is left
- * OFF the invoke entirely — means backend defaults; a query is only sent
- * when the caller actually passes an option.
+ * the FE-side options: `paths` restricts the diff (prefix-matched),
+ * `ignoreWs` is the legacy `git diff -w` flag, and `options.whitespace` /
+ * `options.contextLines` are the task 1.9/1.8 successors (an explicit
+ * whitespace mode wins over the legacy bool backend-side; the bool still
+ * rides along, derived from the mode when one is given, for wire compat).
+ * `undefined` — the arg is left OFF the invoke entirely — means backend
+ * defaults; a query is only sent when the caller actually passes an option.
  */
 function diffQuery(
   paths: string[] | undefined,
   ignoreWs: boolean | undefined,
-): { paths: string[]; ignore_whitespace: boolean } | undefined {
-  if (paths === undefined && ignoreWs === undefined) return undefined;
-  return { paths: paths ?? [], ignore_whitespace: ignoreWs ?? false };
+  options?: { contextLines?: number | null; whitespace?: WhitespaceMode | null },
+): DiffQuery | undefined {
+  const whitespace = options?.whitespace ?? undefined;
+  const contextLines = options?.contextLines ?? undefined;
+  if (
+    paths === undefined &&
+    ignoreWs === undefined &&
+    whitespace === undefined &&
+    contextLines === undefined
+  ) {
+    return undefined;
+  }
+  const query: DiffQuery = {
+    paths: paths ?? [],
+    ignore_whitespace:
+      whitespace !== undefined ? whitespace === "ignore_all" : (ignoreWs ?? false),
+  };
+  if (whitespace !== undefined) query.whitespace = whitespace;
+  if (contextLines !== undefined) query.context_lines = contextLines;
+  return query;
 }
 
 /** One-shot diff for small/medium changes; larger diffs should stream. */
@@ -626,16 +665,43 @@ export function streamDiff(
   paths?: string[],
   consumerId?: string,
   ignoreWs?: boolean,
+  // Additive (tasks 1.8/1.9): explicit whitespace mode + hunk context for
+  // the query. `whitespace` wins over the legacy `ignoreWs` bool
+  // backend-side; `contextLines: null`/omitted = backend default (3).
+  options?: { contextLines?: number | null; whitespace?: WhitespaceMode | null },
 ): Promise<void> {
   const args: Record<string, unknown> = {
     repo_id: repoId,
     old: oldSide,
     new: newSide,
   };
-  const query = diffQuery(paths, ignoreWs);
+  const query = diffQuery(paths, ignoreWs, options);
   if (query !== undefined) args.query = query;
   if (consumerId !== undefined) args.consumer_id = consumerId;
   return runStream<FileDiff[]>("repo_diff_stream", args, [], onFilePage);
+}
+
+/**
+ * Cancels the in-flight diff stream for one consumer slot (see
+ * {@link streamDiff}); the backend stops building patches at the next page
+ * boundary. Resolves `true` when a stream slot existed and was cancelled.
+ * Omitted `consumerId` targets the backend "default" slot. Sequencing
+ * note: invoke this before starting a replacement stream for the same
+ * slot so the cancel lands on the old stream, not the new one.
+ *
+ * No-op safe outside Tauri: with no injected transport and no Tauri
+ * runtime it resolves `false` instead of rejecting (mirrors the documented
+ * non-Tauri behavior of the stream wrappers, so fire-and-forget cleanup
+ * never throws in tests/plain-web).
+ */
+export function cancelDiffStream(
+  repoId: RepoId,
+  consumerId?: string,
+): Promise<boolean> {
+  if (transportOverride === null && !isTauri()) return Promise.resolve(false);
+  const args: Record<string, unknown> = { repo_id: repoId };
+  if (consumerId !== undefined) args.consumer_id = consumerId;
+  return call<boolean>("repo_diff_stream_cancel", args);
 }
 
 /**
@@ -741,10 +807,10 @@ export function cloneRepo(
 
 /**
  * Subscribes to `clone-progress` events (emitted by an in-flight
- * `repo_clone`; identify yours by `run_id` — the id you passed to
- * {@link cloneRepo} — falling back to `url` for events predating the
- * field). Same contract as {@link onRepoChanged}: never throws, no-op
- * unlisten outside Tauri.
+ * `repo_clone` or `clone_blobless`; identify yours by `run_id` — the id
+ * you passed to {@link cloneRepo}/{@link cloneBlobless} — falling back to
+ * `url` for events predating the field). Same contract as
+ * {@link onRepoChanged}: never throws, no-op unlisten outside Tauri.
  */
 export function onCloneProgress(
   cb: (event: CloneProgressEvent) => void,
@@ -924,15 +990,40 @@ export function repoBundle(
   });
 }
 
-/** Blobless (partial) clone via the git CLI (`--filter=blob:none`). */
+/**
+ * Blobless (partial) clone via the git CLI (`--filter=blob:none`).
+ * `runId` (FE-minted) is echoed in every `clone-progress` event for this
+ * run (the CLI lane's stderr progress lines are parsed into the same
+ * payload as `repo_clone`'s) and keys cancellation via
+ * {@link cloneCancel} — same role as `repo_clone`'s `run_id`.
+ */
 export function cloneBlobless(
   url: string,
   destination: string,
   depth?: number,
+  runId?: string,
 ): Promise<string> {
   const args: Record<string, unknown> = { url, destination };
   if (depth !== undefined) args.depth = depth;
+  if (runId !== undefined) args.run_id = runId;
   return call<string>("clone_blobless", args);
+}
+
+/**
+ * Cancels the in-flight clone started with `runId` (either lane:
+ * `repo_clone` or `cloneBlobless`); resolves `true` when a live clone was
+ * signalled, `false` when the run id is unknown or already finished
+ * (best-effort, never an error — mirrors `actionCancel`). The clone
+ * command itself then rejects with the bare `"cancelled"` error.
+ *
+ * No-op safe outside Tauri: with no injected transport and no Tauri
+ * runtime it resolves `false` instead of rejecting (mirrors
+ * `cancelDiffStream`, so fire-and-forget cancel paths never throw in
+ * tests/plain-web).
+ */
+export function cloneCancel(runId: string): Promise<boolean> {
+  if (transportOverride === null && !isTauri()) return Promise.resolve(false);
+  return call<boolean>("clone_cancel", { run_id: runId });
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,10 +1340,19 @@ export function mergetoolRun(
 export function discard(
   repoId: RepoId,
   targets: StageTarget[],
-  opts?: { checkpoint?: boolean },
+  opts?: {
+    checkpoint?: boolean;
+    // Additive (tasks 1.8/1.9): the render options the displayed diff was
+    // built with, so fingerprinted hunk targets resolve against the same
+    // recomputed diff (mirrors `StageRequest.whitespace`/`context_lines`).
+    contextLines?: number | null;
+    whitespace?: WhitespaceMode | null;
+  },
 ): Promise<string | null> {
   const args: Record<string, unknown> = { repo_id: repoId, targets };
   if (opts?.checkpoint !== undefined) args.checkpoint = opts.checkpoint;
+  if (opts?.whitespace != null) args.whitespace = opts.whitespace;
+  if (opts?.contextLines != null) args.context_lines = opts.contextLines;
   return call<string | null>("discard", args);
 }
 

@@ -40,6 +40,7 @@ import {
 import { describeError } from "$lib/errors";
 import { onAuthRequest, onOpLog, onOpProgress } from "$lib/events/repoEvents";
 import type { AuthRequest, OpLog, OpProgress, RepoId } from "$lib/ipc/types";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { toast } from "$lib/toast";
 
 /** One in-flight (not yet done) backend op. */
@@ -261,6 +262,23 @@ export class OpStore {
   #firstSeenAt = new Map<string, number>();
 
   /**
+   * Repos dropped by {@link clearRepo} (tab closed) whose late `done`
+   * events must not resurrect history. A repo id is tombstoned on forget
+   * and un-tombstoned when a genuinely new op starts for it (first
+   * non-final progress, or an op-log line from an op that was not in
+   * flight at forget time) — see {@link applyProgress}. Plain sets: pure
+   * bookkeeping with no reactive reader.
+   */
+  #forgotten = new Set<RepoId>();
+  /**
+   * Op ids in flight when their repo was forgotten. Late progress/log
+   * events for these ops are dropped outright (they must neither
+   * resurrect per-repo state nor un-tombstone the repo); a `done` event
+   * for one just retires the id.
+   */
+  #forgottenOps = new Set<string>();
+
+  /**
    * Buffered `op-log` lines per repo, flushed on a
    * {@link OP_LOG_FLUSH_MS} timer (see {@link applyLogBatch}).
    */
@@ -306,6 +324,11 @@ export class OpStore {
    * (and not lose) every line that already arrived.
    */
   applyProgress(p: OpProgress): void {
+    // Late progress for an op that was in flight when its repo closed:
+    // drop it whole — it must not resurrect the ops entry or clear the
+    // repo's tombstone (the matching `done` below still retires auth
+    // dialogs and is history-guarded in `#recordHistory`).
+    if (!p.done && this.#forgottenOps.has(p.op_id)) return;
     this.#flushLogBuffer(p.repo_id);
     if (p.done) {
       this.#finishLog(p);
@@ -338,6 +361,9 @@ export class OpStore {
     }
 
     this.#clearStaleLog(p);
+    // A live progress event for a non-forgotten op: the repo is in use
+    // again (reopened / reused id), so its tombstone comes off.
+    this.#forgotten.delete(p.repo_id);
     const list = this.ops[p.repo_id] ?? [];
     const idx = list.findIndex((op) => op.op_id === p.op_id);
     if (idx === -1) this.#firstSeenAt.set(p.op_id, Date.now());
@@ -364,6 +390,8 @@ export class OpStore {
    * through {@link applyLogBatch} instead.
    */
   applyLog(l: OpLog): void {
+    if (this.#forgottenOps.has(l.op_id)) return;
+    this.#forgotten.delete(l.repo_id);
     const current = this.logs[l.repo_id];
     const next: OpLogSession =
       current && current.op_id === l.op_id
@@ -389,6 +417,8 @@ export class OpStore {
    * buffer synchronously, so nothing is lost across a terminal event.
    */
   applyLogBatch(l: OpLog): void {
+    if (this.#forgottenOps.has(l.op_id)) return;
+    this.#forgotten.delete(l.repo_id);
     const buffered = this.#logBuffers.get(l.repo_id);
     if (buffered !== undefined) {
       buffered.push(l);
@@ -559,6 +589,33 @@ export class OpStore {
     this.history = history;
   }
 
+  /**
+   * Drops ALL per-repo op state — in-flight ops, log session (+ pending
+   * buffered lines), completed history and the undo stack — and
+   * tombstones the repo (see `#forgotten`) so a late `done` event for an
+   * op that was running at close cannot resurrect its history entry.
+   * Registered with the repo eviction registry below, so `closeTab`
+   * drops this store's state through the same fan-out as every other
+   * per-repo cache (its explicit `clearLogs`/`clearHistory`/`clearUndo`
+   * calls stay as harmless no-ops after this runs).
+   */
+  clearRepo(repoId: RepoId): void {
+    this.#forgotten.add(repoId);
+    const active = this.ops[repoId] ?? [];
+    for (const op of active) {
+      this.#forgottenOps.add(op.op_id);
+      this.#firstSeenAt.delete(op.op_id);
+    }
+    if (active.length > 0) {
+      const ops = { ...this.ops };
+      delete ops[repoId];
+      this.ops = ops;
+    }
+    this.clearLogs(repoId); // also drops the pending log buffer + timer
+    this.clearHistory(repoId);
+    this.clearUndo(repoId);
+  }
+
   /** A new op of the same kind discards the previous run's stale output. */
   #clearStaleLog(p: OpProgress): void {
     const current = this.logs[p.repo_id];
@@ -585,6 +642,15 @@ export class OpStore {
    * one. Classification goes through {@link classifyOutcome}.
    */
   #recordHistory(p: OpProgress): void {
+    // Late done event for a closed repo (or an op in flight when it
+    // closed): the history entry died with the tab — never resurrect it.
+    // A genuinely new op clears the tombstone in `applyProgress` /
+    // `applyLog*` before its own done event arrives.
+    if (this.#forgotten.has(p.repo_id) || this.#forgottenOps.has(p.op_id)) {
+      this.#firstSeenAt.delete(p.op_id);
+      this.#forgottenOps.delete(p.op_id);
+      return;
+    }
     const finishedAt = Date.now();
     const startedAt = this.#firstSeenAt.get(p.op_id) ?? finishedAt;
     this.#firstSeenAt.delete(p.op_id);
@@ -668,11 +734,19 @@ export class OpStore {
     this.history = {};
     this.undoStacks = {};
     this.#firstSeenAt.clear();
+    this.#forgotten.clear();
+    this.#forgottenOps.clear();
   }
 }
 
 /** The application-wide op store. */
 export const opStore = new OpStore();
+
+// Per-repo cache: registers with the eviction registry so `closeTab`
+// (the single choke point) drops all op state for the closed repo —
+// including the in-flight ops map the explicit clear* calls never
+// touched — and tombstones it against late done-events.
+registerRepoEvictor((repoId) => opStore.clearRepo(repoId));
 
 // Standalone function API over the singleton (what components import). --
 

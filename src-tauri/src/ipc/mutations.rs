@@ -16,8 +16,9 @@ use tokio::sync::oneshot;
 use crate::cli;
 use crate::engine::git_engine::EngineError;
 use crate::engine::types::{
-    BranchTrashEntry, ChangeKind, CheckpointInfo, CommitOptions, CommitSignature, HookInfo, RepoId,
-    SigningInfo, StageRequest, StageTarget,
+    BranchTrashEntry, ChangeKind, CheckpointInfo, CommitOptions, CommitSignature,
+    DiffRenderOptions, HookInfo, RepoId, SigningInfo, StageRequest, StageTarget, StatusEntry,
+    WhitespaceMode,
 };
 use crate::repo::{RepoHandle, RepoManager};
 
@@ -53,6 +54,67 @@ pub async fn stage(
     .await
 }
 
+/// Whether a status entry becomes a remote stage-all target: the relevant
+/// side (worktree when staging, index when unstaging) must be a real change.
+/// Ignored-only entries never qualify — staging one is refused by git and
+/// unstaging one resets a path that was never staged (mirrors the FE's
+/// `tabBadge` changed-count rule).
+fn stage_all_includes(entry: &StatusEntry, unstage: bool) -> bool {
+    let kind = if unstage { entry.index } else { entry.worktree };
+    kind != ChangeKind::Unmodified && kind != ChangeKind::Ignored
+}
+
+#[cfg(test)]
+mod stage_all_target_tests {
+    use super::*;
+
+    fn entry(index: ChangeKind, worktree: ChangeKind) -> StatusEntry {
+        StatusEntry {
+            path: "a.txt".into(),
+            old_path: None,
+            index,
+            worktree,
+        }
+    }
+
+    #[test]
+    fn stage_all_skips_ignored_only_entries() {
+        // The engine's ignored shape: index unmodified, worktree ignored.
+        let ignored = entry(ChangeKind::Unmodified, ChangeKind::Ignored);
+        assert!(!stage_all_includes(&ignored, false));
+        assert!(!stage_all_includes(&ignored, true));
+        let both_ignored = entry(ChangeKind::Ignored, ChangeKind::Ignored);
+        assert!(!stage_all_includes(&both_ignored, false));
+        assert!(!stage_all_includes(&both_ignored, true));
+    }
+
+    #[test]
+    fn stage_all_includes_real_changes_on_the_relevant_side() {
+        // Untracked and typechanged stage like any real worktree change.
+        assert!(stage_all_includes(
+            &entry(ChangeKind::Unmodified, ChangeKind::Untracked),
+            false
+        ));
+        assert!(stage_all_includes(
+            &entry(ChangeKind::Unmodified, ChangeKind::Typechanged),
+            false
+        ));
+        // A worktree-only change is not an unstage target, and vice versa.
+        assert!(!stage_all_includes(
+            &entry(ChangeKind::Unmodified, ChangeKind::Modified),
+            true
+        ));
+        assert!(stage_all_includes(
+            &entry(ChangeKind::Typechanged, ChangeKind::Unmodified),
+            true
+        ));
+        assert!(!stage_all_includes(
+            &entry(ChangeKind::Unmodified, ChangeKind::Unmodified),
+            false
+        ));
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn stage_all(
     repo_id: RepoId,
@@ -73,16 +135,16 @@ pub async fn stage_all(
                 let targets: Vec<StageTarget> = status
                     .entries
                     .iter()
-                    .filter(|entry| {
-                        if unstage {
-                            entry.index != ChangeKind::Unmodified
-                        } else {
-                            entry.worktree != ChangeKind::Unmodified
-                        }
-                    })
+                    .filter(|entry| stage_all_includes(entry, unstage))
                     .map(|entry| StageTarget::File(entry.path.clone()))
                     .collect();
-                git.stage(&StageRequest { targets, unstage })
+                git.stage(&StageRequest {
+                    targets,
+                    unstage,
+                    also_unstage: None,
+                    whitespace: None,
+                    context_lines: None,
+                })
             },
         ))
         .await;
@@ -138,10 +200,20 @@ pub async fn discard(
     repo_id: RepoId,
     targets: Vec<StageTarget>,
     checkpoint: Option<bool>,
+    // Additive (tasks 1.8/1.9): the render options the displayed diff was
+    // built with, so fingerprinted hunk targets resolve against the same
+    // recomputed diff (mirrors `StageRequest.whitespace`/`context_lines`).
+    // Absent = defaults (`All` whitespace, default context).
+    whitespace: Option<WhitespaceMode>,
+    context_lines: Option<u32>,
     state: State<'_, RepoManager>,
 ) -> Result<Option<String>, String> {
     let handle = get_handle(&state, &repo_id)?;
     let checkpoint = checkpoint_enabled(checkpoint);
+    let render = DiffRenderOptions {
+        whitespace: whitespace.unwrap_or_default(),
+        context_lines,
+    };
     if let Some(remote) = handle.remote() {
         // Same ordering rule as the local path: checkpoint BEFORE discard.
         return finish_op(enqueue_remote_mutation(
@@ -154,14 +226,14 @@ pub async fn discard(
                     || git.checkpoint_create("discard changes"),
                     |err| err,
                 )?;
-                git.discard(&targets)?;
+                git.discard(&targets, render)?;
                 Ok(warning)
             },
         ))
         .await;
     }
     let repo = handle.repo()?;
-    finish_op(discard_op(&handle, repo, targets, checkpoint)).await
+    finish_op(discard_op(&handle, repo, targets, checkpoint, render)).await
 }
 
 /// Enqueued `discard` body (op-queue mutation with the generation bump, like
@@ -172,6 +244,7 @@ fn discard_op(
     repo: Arc<Mutex<git2::Repository>>,
     targets: Vec<StageTarget>,
     checkpoint: bool,
+    render: DiffRenderOptions,
 ) -> oneshot::Receiver<Result<Option<String>, String>> {
     let engine = handle.engine();
     let m3 = handle.m3();
@@ -198,7 +271,9 @@ fn discard_op(
             };
             {
                 let guard = repo.lock();
-                engine.discard(&guard, &targets).map_err(engine_err)?;
+                engine
+                    .discard_with_options(&guard, &targets, render)
+                    .map_err(engine_err)?;
             }
             Ok(warning)
         })();
@@ -237,11 +312,28 @@ pub async fn commit(
     if let Some(remote) = handle.remote() {
         // The device's git runs hooks and signing natively — no CLI
         // fallback needed (the remote engine IS the git CLI there).
+        // Task 1.2: `paths` pre-stages inside this same op (workdir ->
+        // index on the device) before the remote `git commit` runs over
+        // the index — same semantics as the local engine's `commit_impl`
+        // pre-stage / CLI-lane split, in one serial queue slot.
         return finish_op(enqueue_remote_mutation(
             &handle,
             remote,
             "commit",
-            move |git, _ws| git.commit(&options),
+            move |git, _ws| {
+                if let Some(paths) = options.paths.as_deref().filter(|p| !p.is_empty()) {
+                    let targets: Vec<StageTarget> =
+                        paths.iter().map(|p| StageTarget::File(p.clone())).collect();
+                    git.stage(&StageRequest {
+                        targets,
+                        unstage: false,
+                        also_unstage: None,
+                        whitespace: None,
+                        context_lines: None,
+                    })?;
+                }
+                git.commit(&options)
+            },
         ))
         .await;
     }
@@ -1148,6 +1240,7 @@ mod discard_tests {
             handle.repo().expect("local repo"),
             vec![StageTarget::File("a.txt".to_string())],
             checkpoint_enabled(None),
+            DiffRenderOptions::default(),
         )
         .blocking_recv()
         .expect("queue alive")
@@ -1185,6 +1278,7 @@ mod discard_tests {
             handle.repo().expect("local repo"),
             vec![StageTarget::File("a.txt".to_string())],
             false,
+            DiffRenderOptions::default(),
         )
         .blocking_recv()
         .expect("queue alive")
@@ -1224,6 +1318,7 @@ mod discard_tests {
             handle.repo().expect("local repo"),
             vec![StageTarget::File("a.txt".to_string())],
             true,
+            DiffRenderOptions::default(),
         )
         .blocking_recv()
         .expect("queue alive");

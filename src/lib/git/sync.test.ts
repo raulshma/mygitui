@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   pullRepo: vi.fn(),
   pushRepo: vi.fn(),
   remotes: vi.fn(),
+  toast: vi.fn(),
 }));
 
 vi.mock("$lib/ipc/client", () => ({
@@ -20,6 +21,10 @@ vi.mock("$lib/ipc/client", () => ({
   pullRepo: mocks.pullRepo,
   pushRepo: mocks.pushRepo,
   remotes: mocks.remotes,
+}));
+
+vi.mock("$lib/toast", () => ({
+  toast: mocks.toast,
 }));
 
 import {
@@ -43,6 +48,17 @@ const STATS: NetStats = {
 
 function remote(name: string): RemoteInfo {
   return { name, url: `https://host/${name}.git`, push_url: null };
+}
+
+/** A promise the test settles manually (in-flight guard scenarios). */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 beforeEach(() => {
@@ -86,12 +102,43 @@ describe("option construction", () => {
     });
   });
 
+  it("maps rebase/merge pull modes onto the backend flags", () => {
+    expect(pullOptions("origin", "main", "rebase")).toEqual({
+      remote: "origin",
+      branch: "main",
+      ff_only: false,
+      rebase: true,
+    });
+    expect(pullOptions("origin", "main", "merge")).toEqual({
+      remote: "origin",
+      branch: "main",
+      ff_only: false,
+      rebase: false,
+    });
+  });
+
   it("pushes plainly: no force, upstream change, tags, or deletes", () => {
     expect(pushOptions("origin", "main")).toEqual({
       remote: "origin",
       branch: "main",
       force: false,
       force_with_lease: false,
+      set_upstream: false,
+      refs: [],
+      tags: false,
+      delete: false,
+      atomic: false,
+    });
+  });
+
+  it("sends a requested force as force-with-lease, never plain force", () => {
+    // Lease-only combination: a plain `+` refspec (or a simultaneous
+    // --force flag) silently cancels the lease on the backend lanes.
+    expect(pushOptions("origin", "main", true)).toEqual({
+      remote: "origin",
+      branch: "main",
+      force: false,
+      force_with_lease: true,
       set_upstream: false,
       refs: [],
       tags: false,
@@ -192,6 +239,18 @@ describe("pushCurrentBranch", () => {
     );
   });
 
+  it("forwards a force request to the IPC call as force-with-lease", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.pushRepo.mockResolvedValue(STATS);
+
+    await pushCurrentBranch("r1", "main", true);
+
+    expect(mocks.pushRepo).toHaveBeenCalledWith(
+      "r1",
+      expect.objectContaining({ force: false, force_with_lease: true }),
+    );
+  });
+
   it("skips before resolving remotes when there is no branch", async () => {
     await expect(pushCurrentBranch("r1", "")).resolves.toEqual({
       kind: "skipped",
@@ -209,6 +268,170 @@ describe("pushCurrentBranch", () => {
       reason: "no-remote",
     });
     expect(mocks.pushRepo).not.toHaveBeenCalled();
+  });
+});
+
+describe("in-flight guard", () => {
+  it("dedupes concurrent pulls for one repo onto a single IPC call", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    const pending = deferred<NetStats>();
+    mocks.pullRepo.mockReturnValue(pending.promise);
+
+    const first = pullCurrentBranch("r-dedupe", "main");
+    const second = pullCurrentBranch("r-dedupe", "main");
+    // Callers already await: the duplicate gets the very same promise.
+    expect(second).toBe(first);
+
+    pending.resolve(STATS);
+    await expect(first).resolves.toEqual({
+      kind: "done",
+      remote: "origin",
+      stats: STATS,
+    });
+    await expect(second).resolves.toEqual({
+      kind: "done",
+      remote: "origin",
+      stats: STATS,
+    });
+    expect(mocks.pullRepo).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a fresh pull once the previous one settles", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.pullRepo.mockResolvedValue(STATS);
+
+    await pullCurrentBranch("r-sequential", "main");
+    await pullCurrentBranch("r-sequential", "main");
+
+    expect(mocks.pullRepo).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps distinct verbs distinct while one is in flight", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    const pendingFetch = deferred<NetStats>();
+    mocks.fetchRepo.mockReturnValue(pendingFetch.promise);
+    mocks.pullRepo.mockResolvedValue(STATS);
+
+    const fetching = fetchDefaultRemote("r-verbs", true);
+    await expect(pullCurrentBranch("r-verbs", "main")).resolves.toEqual({
+      kind: "done",
+      remote: "origin",
+      stats: STATS,
+    });
+    expect(mocks.pullRepo).toHaveBeenCalledTimes(1);
+
+    pendingFetch.resolve(STATS);
+    await fetching;
+  });
+});
+
+describe("diverged recovery", () => {
+  it("offer rebase/merge retry after a diverged ff-only pull, byte-identical to the caller toast", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.pullRepo
+      .mockRejectedValueOnce(
+        new Error("pull was not a fast-forward: the branches have diverged"),
+      )
+      .mockResolvedValue(STATS);
+
+    await expect(pullCurrentBranch("r-rec-pull", "main")).rejects.toThrow(
+      "have diverged",
+    );
+
+    // One toast, phrased exactly like the header/status-bar/op-store
+    // failure toast so the coalescer merges them into this one.
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+    const [message, opts] = mocks.toast.mock.calls[0] as [
+      string,
+      { kind: string; actions: { label: string; run: () => void }[] },
+    ];
+    expect(message).toBe(
+      "Pull failed: pull was not a fast-forward: the branches have diverged",
+    );
+    expect(opts.kind).toBe("error");
+    expect(opts.actions.map((a) => a.label)).toEqual([
+      "Pull with rebase",
+      "Pull with merge",
+    ]);
+
+    // "Pull with rebase" retries with rebase mode and toasts success.
+    opts.actions[0]!.run();
+    await vi.waitFor(() =>
+      expect(mocks.pullRepo).toHaveBeenCalledWith(
+        "r-rec-pull",
+        pullOptions("origin", "main", "rebase"),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith(
+        "Pulled origin/main (up to date)",
+        { kind: "success" },
+      ),
+    );
+
+    // "Pull with merge" retries with merge mode.
+    opts.actions[1]!.run();
+    await vi.waitFor(() =>
+      expect(mocks.pullRepo).toHaveBeenCalledWith(
+        "r-rec-pull",
+        pullOptions("origin", "main", "merge"),
+      ),
+    );
+  });
+
+  it("offers a lease push after a non-fast-forward rejection", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.pushRepo
+      .mockRejectedValueOnce(
+        new Error("push of `refs/heads/main` rejected: non-fast-forward"),
+      )
+      .mockResolvedValue(STATS);
+
+    await expect(pushCurrentBranch("r-rec-push", "main")).rejects.toThrow(
+      "non-fast-forward",
+    );
+
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+    const [message, opts] = mocks.toast.mock.calls[0] as [
+      string,
+      { kind: string; action: { label: string; run: () => void } },
+    ];
+    expect(message).toBe(
+      "Push failed: push of `refs/heads/main` rejected: non-fast-forward",
+    );
+    expect(opts.action.label).toBe("Push with lease");
+
+    opts.action.run();
+    await vi.waitFor(() =>
+      expect(mocks.pushRepo).toHaveBeenCalledWith(
+        "r-rec-push",
+        pushOptions("origin", "main", true),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith(
+        "Pushed main to origin (up to date)",
+        { kind: "success" },
+      ),
+    );
+  });
+
+  it("stays silent for non-diverged failures and already-leased pushes", async () => {
+    mocks.remotes.mockResolvedValue([remote("origin")]);
+    mocks.pullRepo.mockRejectedValue(new Error("boom"));
+    mocks.pushRepo.mockRejectedValue(
+      new Error("push of `refs/heads/main` rejected: non-fast-forward"),
+    );
+
+    await expect(pullCurrentBranch("r-plain-pull", "main")).rejects.toThrow(
+      "boom",
+    );
+    // The lease was already attempted: offering it again would loop.
+    await expect(
+      pushCurrentBranch("r-plain-push", "main", true),
+    ).rejects.toThrow("non-fast-forward");
+
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 });
 

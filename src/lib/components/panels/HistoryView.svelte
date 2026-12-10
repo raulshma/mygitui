@@ -37,7 +37,10 @@
  * store's own subscription).
    *
    * Keyboard: the list is a role="listbox" — j/k or arrows move the
-   * selection (g/G/Home/End jump), and aria-activedescendant tracks it.
+   * selection (g/G/Home/End jump), Shift extends the anchor range, and
+   * Ctrl/Cmd+arrow/Space toggles disjoint commits (task 1.15); the header
+   * "Go to commit" field jumps by sha/branch/tag. aria-activedescendant
+   * tracks the primary selection.
    */
   import { onDestroy, untrack } from "svelte";
   import {
@@ -51,6 +54,7 @@
     guardCheckpoint,
     pickSaveFile,
     repoDiff,
+    repoMergeBase,
     repoRefs,
     revertCommits,
     stashPush,
@@ -71,7 +75,18 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   import { orderForCherryPick } from "$lib/components/rebase/plannerModel";
   import { HistoryStore } from "$lib/stores/history.svelte";
   import { createHistoryScrollSync } from "$lib/stores/historyScrollSync";
-  import { parsePathsFilter } from "$lib/stores/history-logic";
+  import {
+    effectiveSelectionShas,
+    parseLogRange,
+    parsePathsFilter,
+    rangeSelection,
+    regexSyntaxError,
+    resolveJumpTarget,
+    singleSelection,
+    toggleSelectionSha,
+    type HistoryMergeMode,
+    type HistorySelectionParts,
+  } from "$lib/stores/history-logic";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import {
     loadHistoryPrefs,
@@ -315,9 +330,94 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         f.pickaxe,
         f.pickaxeRegex ?? "",
         f.scopeRef ?? "",
-      ].filter((v) => v !== "").length + (f.regex ? 1 : 0)
+        f.committer ?? "",
+        f.excludeRefs ?? "",
+        f.range ?? "",
+      ].filter((v) => v !== "").length +
+      (f.regex ? 1 : 0) +
+      (f.firstParent ? 1 : 0) +
+      (f.invertGrep ? 1 : 0) +
+      (f.authorDate ? 1 : 0) +
+      (f.regexCaseInsensitive ? 1 : 0) +
+      ((f.mergeMode ?? "all") !== "all" ? 1 : 0)
     );
   });
+
+  // Task 1.13: the store's `filterActive` predates the batch-1 fields, so
+  // the view ORs its own check for them (Clear-all visibility / title).
+  const batch1FilterActive = $derived.by(() => {
+    const f = store.filter;
+    return Boolean(
+      f.firstParent ||
+        f.invertGrep ||
+        f.authorDate ||
+        f.regexCaseInsensitive ||
+        (f.mergeMode ?? "all") !== "all" ||
+        (f.committer ?? "") !== "" ||
+        (f.excludeRefs ?? "") !== "" ||
+        (f.range ?? "") !== "",
+    );
+  });
+
+  // Inline regex validation (task 1.13): JS RegExp compile check on input —
+  // a heuristic early warning (JS/Rust-regex syntax differ slightly; the
+  // backend stays the final arbiter — see `regexSyntaxError`).
+  const textRegexError = $derived(
+    store.filter.regex ? regexSyntaxError(store.filter.text) : null,
+  );
+  const pickaxeRegexError = $derived(
+    regexSyntaxError(store.filter.pickaxeRegex ?? ""),
+  );
+
+  // -- range input (task 1.13): A..B / A...B, applied on submit ------------
+  // The draft is local state (typing must not restart the stream): Enter or
+  // blur submits. Two-dot converts synchronously in `toLogFilter`; the
+  // symmetric form first resolves the merge base via `repo_merge_base`
+  // (the CompareBar pattern) and stores it as `rangeBaseSha`.
+  let rangeDraft = $state(store.filter.range ?? "");
+  let rangeError = $state<string | null>(null);
+  $effect(() => {
+    // Keep the draft in sync with external writes (clear-all, prefs restore).
+    rangeDraft = store.filter.range ?? "";
+  });
+
+  async function submitRange(): Promise<void> {
+    const raw = rangeDraft.trim();
+    if (raw === "") {
+      rangeError = null;
+      if (store.filter.range || store.filter.rangeBaseSha) {
+        store.setFilter({ range: "", rangeBaseSha: "" });
+      }
+      return;
+    }
+    const parsed = parseLogRange(raw);
+    if (!parsed) {
+      rangeError = "Use A..B or A...B — or list plain ^refs under Exclude refs";
+      return;
+    }
+    if (!parsed.symmetric) {
+      rangeError = null;
+      store.setFilter({ range: raw, rangeBaseSha: "" });
+      return;
+    }
+    // Symmetric: already applied with a resolved base? (blur-after-Enter)
+    if (raw === (store.filter.range ?? "") && (store.filter.rangeBaseSha ?? "") !== "") {
+      rangeError = null;
+      return;
+    }
+    rangeError = "Resolving merge base…";
+    try {
+      const base = await repoMergeBase(repoId, parsed.a, parsed.b);
+      if (!base) {
+        rangeError = `No merge base between ${parsed.a} and ${parsed.b} (unrelated histories?)`;
+        return;
+      }
+      rangeError = null;
+      store.setFilter({ range: raw, rangeBaseSha: base });
+    } catch (err) {
+      rangeError = describeError(err);
+    }
+  }
 
   // The popover is portaled to <body> (BranchSwitcher idiom): outside-click
   // closes, Escape closes and restores the trigger's focus.
@@ -417,15 +517,52 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   // -- commit actions (M3 E2) -------------------------------------------------
 
   /**
-   * Multi-selection as SHAS, list order (cherry-pick/revert input) — a
-   * selection-owned machine like the single select: the pick names
+   * Multi-selection BASE as SHAS, list order (cherry-pick/revert input) —
+   * a selection-owned machine like the single select: the pick names
    * commits, not rows, so a stream restart can never repoint it at rows
    * the user did not click (registry #11 — the old index-based list only
-   * survived on an epoch-mirror effect faithfully clearing it).
+   * survived on an epoch-mirror effect faithfully clearing it). A plain
+   * pick sets it to one sha; a shift-range sets it to the anchor range.
+   *
+   * Task 1.15 disjoint toggles ride on top in `toggledShas`: Ctrl/Cmd-click
+   * (or Ctrl/Cmd+arrow/Space) toggles individual commits over this base —
+   * including removing base/range members. Precedence: a plain pick or a
+   * shift-range REPLACES the whole selection (toggled set cleared); a
+   * toggle operates on the effective (base ∪ toggled) set. The toggled
+   * set is SESSION-ONLY — `historyPrefs` persists just the primary
+   * `selectedSha`, so a disjoint pick set never survives a relaunch.
+   * The pure state machine lives in `history-logic`
+   * (`singleSelection`/`rangeSelection`/`toggleSelectionSha`).
    */
   let multiShas = $state<string[]>([]);
-  /** Membership view of `multiShas` — the row template asks 3× per visible row. */
-  const multiSet = $derived(new Set(multiShas));
+  /** Disjoint Ctrl/Cmd-toggled additions (session-only; see above). */
+  let toggledShas = $state<ReadonlySet<string>>(new Set());
+  /**
+   * Effective selection (base ∪ toggled) in loaded-list order — the
+   * cherry-pick/revert/compare input. Re-sorts per stream release
+   * (`store.flat` read) because row indices belong to one stream.
+   */
+  const selectedShas = $derived.by(() => {
+    void store.flat;
+    return effectiveSelectionShas(multiShas, toggledShas, (sha) =>
+      store.indexOfSha(sha),
+    );
+  });
+  /** Membership view of the effective selection — the row template asks 3× per visible row. */
+  const multiSet = $derived(new Set(selectedShas));
+
+  /** Applies a pure selection-parts transition (see `history-logic`). */
+  function applySelectionParts(parts: HistorySelectionParts): void {
+    multiShas = parts.baseShas;
+    toggledShas = parts.toggledShas;
+  }
+
+  /** Ctrl/Cmd-toggle one commit in/out of the effective selection. */
+  function toggleShaInSelection(sha: string): void {
+    applySelectionParts(
+      toggleSelectionSha({ baseShas: multiShas, toggledShas }, sha),
+    );
+  }
   /** Anchor commit for shift-click ranges (last plain click). */
   let anchorSha: string | null = null;
   /** True while a cherry-pick/revert/checkout/archive IPC is in flight. */
@@ -723,44 +860,38 @@ import { appSettings } from "$lib/state/appSettings.svelte";
    */
   let pendingReveal = $state<{ sha: string; toastOnMiss: boolean } | null>(null);
 
-  // -- jump-to-SHA (palette `history.jump-to-sha`) ------------------------------
+  // -- jump-to-SHA ("Go to commit" header field; palette `history.jump-to-sha`) --
   //
-  // A small inline input (not the QuickOpen component — this is one field
-  // with one resolution rule): accepts a sha / short sha / branch / tag.
-  // Success routes through the same `history-select-commit` machine as the
-  // cross-panel reveals (parked retry while the stream delivers; a miss
-  // with toastOnMiss is ONE info toast). Failures surface INLINE — never
-  // as a toast storm.
+  // An always-visible compact field in the filter bar (task 1.15 — before,
+  // the same input only appeared when the palette command opened it; the
+  // palette event now just FOCUSES the field). One field, one resolution
+  // rule (pure core `resolveJumpTarget` in `history-logic`): sha / short
+  // sha / branch / tag / ref. Success routes through the same
+  // `history-select-commit` machine as the cross-panel reveals (parked
+  // retry while the stream delivers; a miss costs ONE info toast from
+  // that machine). Failures surface INLINE — never as a toast storm.
 
-  let jumpOpen = $state(false);
   let jumpError = $state<string | null>(null);
   let jumpInputEl = $state<HTMLInputElement | null>(null);
-  /** Full ref list ([name, sha] pairs), fetched once per open. */
-  let jumpRefs: Array<[string, string]> | null = null;
 
+  /** Palette `history.jump-to-sha`: focus the header field. */
   function openJump(): void {
-    jumpOpen = true;
     jumpError = null;
-    jumpRefs = null;
     requestAnimationFrame(() => jumpInputEl?.focus());
   }
 
-  function closeJump(): void {
-    jumpOpen = false;
+  /** Escape: clear the field + error and hand focus back to the list. */
+  function clearJump(): void {
     jumpError = null;
-    jumpRefs = null;
+    if (jumpInputEl) jumpInputEl.value = "";
+    jumpInputEl?.blur();
+    scrollerEl?.focus({ preventScroll: true });
   }
 
-  /** True when `value` looks like a (full or short) hex sha. */
-  function isShaLike(value: string): boolean {
-    return /^[0-9a-f]{4,40}$/i.test(value);
-  }
-
-  /** Selects a resolved commit through the parked-reveal machine + closes. */
+  /** Selects a resolved commit through the parked-reveal machine. */
   function revealJumpSha(sha: string): void {
-    jumpOpen = false;
     jumpError = null;
-    jumpRefs = null;
+    if (jumpInputEl) jumpInputEl.value = "";
     if (store.revealSha(sha)) {
       select(sha, { scroll: true });
     } else {
@@ -771,62 +902,35 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   }
 
   /**
-   * Resolution order: exact loaded sha → unique short-sha prefix among the
-   * loaded commits → ref name (branch/tag, short or fully qualified) →
-   * a 40-char sha the stream has not reached yet (parked) → inline error.
+   * Two-phase resolve via `resolveJumpTarget` (pure core in
+   * `history-logic`): first against the loaded log only (`refs: null`); a
+   * `needsRefs` outcome fetches the ref list (`repoRefs` — fresh per
+   * submit, since the field is always on screen and a cached list would
+   * miss branches created since) and retries. The loaded-sha list is
+   * materialized per submit (a user gesture, not a render path).
    */
   async function jumpSubmit(): Promise<void> {
-    const raw = (jumpInputEl?.value ?? "").trim();
-    if (raw === "") {
-      jumpError = "Enter a sha, branch, or tag";
-      return;
-    }
-    const needle = raw.toLowerCase();
-    const exact = commitBySha(needle);
-    if (exact) {
-      revealJumpSha(exact.sha);
-      return;
-    }
-    if (isShaLike(needle)) {
-      const prefixMatches = commits.filter((c) => c.sha.startsWith(needle));
-      if (prefixMatches.length === 1) {
-        revealJumpSha(prefixMatches[0].sha);
-        return;
-      }
-      if (prefixMatches.length > 1) {
-        jumpError = `${prefixMatches.length} commits share this short sha — enter more characters`;
-        return;
-      }
-    }
-    // Refs: branches and tags by short or fully qualified name (cached per
-    // open — the list is small and the jump bar is transient).
-    if (jumpRefs === null) {
+    const raw = jumpInputEl?.value ?? "";
+    const loadedShas = commits.map((c) => c.sha);
+    let resolution = resolveJumpTarget(raw, loadedShas, null);
+    if (resolution.kind === "needsRefs") {
+      let refs: Array<[string, string]> = [];
       try {
-        jumpRefs = await repoRefs(repoId);
+        refs = await repoRefs(repoId);
       } catch {
-        jumpRefs = []; // degrade: sha resolution still works
+        refs = []; // degrade: sha resolution still works
       }
+      resolution = resolveJumpTarget(raw, loadedShas, refs);
     }
-    const wanted = needle;
-    const refHit =
-      jumpRefs.find(([name]) => name.toLowerCase() === wanted) ??
-      jumpRefs.find(
-        ([name]) =>
-          name.toLowerCase() === `refs/heads/${wanted}` ||
-          name.toLowerCase() === `refs/tags/${wanted}` ||
-          name.toLowerCase() === `refs/remotes/${wanted}`,
-      );
-    if (refHit) {
-      revealJumpSha(refHit[1]);
+    if (resolution.kind === "error") {
+      jumpError = resolution.message;
       return;
     }
-    // A full sha the stream has not delivered yet: park it on the same
-    // reveal machine (it selects on delivery, one info toast on exhaust).
-    if (needle.length === 40 && isShaLike(needle)) {
-      revealJumpSha(needle);
-      return;
+    // `needsRefs` cannot recur once refs are supplied; `resolved` and
+    // `parked` both select through the reveal machine.
+    if (resolution.kind === "resolved" || resolution.kind === "parked") {
+      revealJumpSha(resolution.sha);
     }
-    jumpError = `No commit, branch, or tag matches “${raw}”`;
   }
 
   function jumpKeydown(event: KeyboardEvent): void {
@@ -835,7 +939,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       void jumpSubmit();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      closeJump();
+      clearJump();
     } else if (jumpError !== null) {
       jumpError = null;
     }
@@ -861,6 +965,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       untrack(() => {
         compare = null;
         multiShas = [];
+        toggledShas = new Set();
         anchorSha = null;
         planner = closedDialog();
         branchFrom = closedDialog();
@@ -939,7 +1044,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       const commit = commits[restored.index] ?? null;
       if (!commit) return;
       selectedInfo = commit;
-      multiShas = [sha];
+      applySelectionParts(singleSelection(sha));
       anchorSha = sha;
       if (restoreScroll) {
         restoreScroll = false;
@@ -1035,9 +1140,9 @@ import { appSettings } from "$lib/state/appSettings.svelte";
     return selectedSha ? store.indexOfSha(selectedSha) : -1;
   });
 
-  /** Shas of the multi-selection (cherry-pick/revert input), list order. */
-  const selectedShas = $derived(multiShas);
-  const filterActive = $derived(store.filterActive);
+  // `selectedShas` (effective base ∪ toggled, loaded order) is derived
+  // beside the selection state above, next to `multiShas`/`toggledShas`.
+  const filterActive = $derived(store.filterActive || batch1FilterActive);
 
   const activeDescendant = $derived(
     selectedIdx >= range.start && selectedIdx < range.end
@@ -1212,7 +1317,8 @@ import { appSettings } from "$lib/state/appSettings.svelte";
     const commit = idx >= 0 ? commits[idx] : null;
     if (commit) selectedInfo = commit;
     if (!opts.keepMulti) {
-      multiShas = [sha];
+      // A plain pick replaces the whole selection (disjoint toggles cleared).
+      applySelectionParts(singleSelection(sha));
       anchorSha = sha;
     }
     if (!sidebar && opts.open !== false) detailOpen = Boolean(selectedInfo);
@@ -1299,8 +1405,17 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   });
 
   /**
-   * List row click: plain click (re)selects one commit; shift-click extends
-   * the multi-selection to the anchor..clicked range (cherry-pick input).
+   * List row click:
+   * - plain click (re)selects one commit and re-anchors;
+   * - shift-click extends the multi-selection to the anchor..clicked range
+   *   REPLACING any disjoint toggles (task 1.15 precedence);
+   * - Ctrl/Cmd-click toggles the clicked commit in/out of the effective
+   *   selection on top of the anchor range (also removing range members),
+   *   without moving the anchor — a later shift-click still ranges from
+   *   the last plain pick. Shift wins when both modifiers are held.
+   * Every variant moves the primary (detail) selection to the clicked row
+   * via `select()`; after a toggle-OFF that primary row is deliberately
+   * outside the pick set until the next plain/shift pick.
    */
   function onRowClick(sha: string, idx: number, event: MouseEvent): void {
     if (event.shiftKey && anchorSha !== null) {
@@ -1315,12 +1430,17 @@ import { appSettings } from "$lib/state/appSettings.svelte";
           const commit = commits[i];
           if (commit) range.push(commit.sha);
         }
-        multiShas = range;
+        applySelectionParts(rangeSelection(range));
         select(sha, { keepMulti: true });
         return;
       }
       // The anchor row is not in the loaded stream anymore: degrade to a
       // plain single pick instead of silently re-pointing the range.
+    }
+    if (event.ctrlKey || event.metaKey) {
+      toggleShaInSelection(sha);
+      select(sha, { keepMulti: true });
+      return;
     }
     anchorSha = sha;
     select(sha);
@@ -1343,6 +1463,18 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   function onKeydown(event: KeyboardEvent): void {
     if (total === 0) return;
     const current = selectedIdx;
+    // Ctrl/Cmd+Space toggles the primary row in place (task 1.15 disjoint
+    // keyboard pick). Plain Space keeps its native behavior here — the row
+    // handler owns plain Space/Enter single-select.
+    if ((event.ctrlKey || event.metaKey) && event.key === " ") {
+      event.preventDefault();
+      const sha = commits[current]?.sha;
+      if (sha) {
+        toggleShaInSelection(sha);
+        select(sha, { keepMulti: true });
+      }
+      return;
+    }
     let next: number;
     switch (event.key) {
       case "j":
@@ -1365,6 +1497,17 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         return;
     }
     event.preventDefault();
+    // Ctrl/Cmd + movement moves the primary to the target row and toggles
+    // THAT row in the effective selection (the keyboard disjoint pick;
+    // Ctrl wins over Shift when both are held). The anchor stays put.
+    if (event.ctrlKey || event.metaKey) {
+      const sha = commits[next]?.sha;
+      if (sha) {
+        toggleShaInSelection(sha);
+        select(sha, { keepMulti: true, scroll: true });
+      }
+      return;
+    }
     // Shift + movement extends the multi-selection over the anchor..target
     // row range (the shift-click machine, driven by keys; Home/End reach
     // the list ends). The anchor stays put, so repeated shifts grow the
@@ -1384,7 +1527,8 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         if (commit) range.push(commit.sha);
       }
       if (range.length > 0) {
-        multiShas = range;
+        // Shift-range REPLACES the selection — disjoint toggles cleared.
+        applySelectionParts(rangeSelection(range));
         const sha = commits[next]?.sha;
         if (sha) select(sha, { keepMulti: true, scroll: true });
         return;
@@ -1418,10 +1562,13 @@ import { appSettings } from "$lib/state/appSettings.svelte";
     detailOpen = true;
   }
 
-  /** The multi-selection as prompt data, newest first (log row order). */
+  /**
+   * The effective multi-selection (base ∪ toggled, disjoint included) as
+   * prompt data, newest first (log row order).
+   */
   function rangeCommits(): Array<{ summary: string; sha: string }> {
     const out: Array<{ summary: string; sha: string }> = [];
-    for (const sha of multiShas) {
+    for (const sha of selectedShas) {
       const row = commitBySha(sha);
       if (row) out.push({ summary: row.summary, sha: row.sha });
     }
@@ -1819,10 +1966,45 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         type="search"
         placeholder="Search commits"
         aria-label="Search commit text"
+        aria-invalid={textRegexError !== null}
         value={store.filter.text}
         oninput={(e) => store.setFilter({ text: e.currentTarget.value })}
       />
     </span>
+
+    <!-- Task 1.15: always-visible "Go to commit" field (sha / short sha /
+         branch / tag / ref) beside the search — before, this input only
+         appeared when the palette command opened it. The palette event
+         (`history-jump-to-sha`) now just focuses this field. Enter or Go
+         submits; failures surface inline below (never as a toast). -->
+    <span class="jump-field inline-flex min-w-0 flex-1 items-center gap-1 {sidebar ? 'basis-28' : 'basis-36'}">
+      <Input
+        class="h-auto min-w-0 flex-1 rounded-sm bg-card dark:bg-card px-2 py-0.5 text-xs md:text-xs placeholder:text-muted-foreground/80"
+        bind:ref={jumpInputEl}
+        type="text"
+        placeholder="Go to commit…"
+        aria-label="Go to commit"
+        aria-invalid={jumpError !== null}
+        onkeydown={jumpKeydown}
+      />
+      <Button
+        class="h-6 shrink-0 rounded-sm px-2.5 text-ui-meta leading-[1.5] font-normal"
+        variant="outline"
+        type="button"
+        aria-label="Go to commit"
+        onclick={() => void jumpSubmit()}
+      >Go</Button>
+    </span>
+    {#if jumpError !== null}
+      <span class="jump-error w-full basis-full text-ui-meta text-destructive" role="alert">{jumpError}</span>
+    {/if}
+    {#if textRegexError !== null}
+      <!-- Task 1.13 inline validation: browser RegExp heuristic; the Rust
+           regex engine remains the final arbiter on submit. -->
+      <span class="regex-error w-full basis-full text-ui-meta text-destructive" role="alert"
+        >Invalid regex: {textRegexError}</span
+      >
+    {/if}
 
     <!-- Workstream D §8.4: the advanced filters (author / path / date range /
          ref scope / regex / pickaxe) collapse into ONE icon-triggered
@@ -2008,44 +2190,6 @@ import { appSettings } from "$lib/state/appSettings.svelte";
     </span>
   </div>
 
-  {#if jumpOpen}
-    <!-- Jump-to-SHA quick open (palette `history.jump-to-sha`): one input,
-         sha / short sha / branch / tag; errors surface inline, never as
-         toasts. -->
-    <div class="jumpbar flex flex-wrap items-center gap-1.5 border-b border-border bg-popover px-2.5 py-1 text-xs" role="search" aria-label="Jump to commit">
-      <span class="relative inline-flex min-w-0 flex-1 basis-40 items-center text-muted-foreground">
-        <span class="pointer-events-none absolute left-[0.45rem] inline-flex opacity-75">
-          <Icon icon={iconSearch} size={12} />
-        </span>
-        <Input
-          class="h-auto rounded-sm bg-card px-6 py-0.5 text-xs placeholder:text-muted-foreground/80"
-          bind:ref={jumpInputEl}
-          type="text"
-          placeholder="Jump to sha, branch, or tag…"
-          aria-label="Jump to commit"
-          aria-invalid={jumpError !== null}
-          onkeydown={jumpKeydown}
-        />
-      </span>
-      <Button
-        class="h-6 shrink-0 rounded-sm px-2.5 text-ui-meta leading-[1.5] font-normal"
-        variant="outline"
-        type="button"
-        onclick={() => void jumpSubmit()}
-      >Go</Button>
-      <Button
-        class="h-6 shrink-0 rounded-sm px-2 text-ui-meta leading-[1.5] font-normal text-muted-foreground"
-        variant="ghost"
-        type="button"
-        aria-label="Close jump-to-commit"
-        onclick={closeJump}
-      >✕</Button>
-      {#if jumpError !== null}
-        <span class="jump-error w-full text-ui-meta text-destructive" role="alert">{jumpError}</span>
-      {/if}
-    </div>
-  {/if}
-
   {#if showCompare}
     <CompareBar {repoId} {root} {onCompare} />
   {/if}
@@ -2116,7 +2260,16 @@ import { appSettings } from "$lib/state/appSettings.svelte";
             onkeydown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                select(v.commit.sha);
+                if (e.ctrlKey || e.metaKey) {
+                  // Ctrl/Cmd+Space/Enter toggles this row (task 1.15);
+                  // stopPropagation keeps the scroller handler from
+                  // toggling a second time on the bubbled event.
+                  e.stopPropagation();
+                  toggleShaInSelection(v.commit.sha);
+                  select(v.commit.sha, { keepMulti: true });
+                } else {
+                  select(v.commit.sha);
+                }
               }
             }}
           >
@@ -2521,6 +2674,17 @@ import { appSettings } from "$lib/state/appSettings.svelte";
           oninput={(e) => store.setFilter({ author: e.currentTarget.value })}
         />
       </label>
+      <!-- Task 1.13: --committer substring (mirrors Author). -->
+      <label class="flex flex-col gap-1 text-ui-micro text-muted-foreground">
+        Committer
+        <Input
+          class="h-auto rounded-sm bg-card dark:bg-card px-2 py-1 text-ui-meta md:text-ui-meta placeholder:text-muted-foreground/80"
+          placeholder="Committer"
+          aria-label="Filter by committer"
+          value={store.filter.committer ?? ""}
+          oninput={(e) => store.setFilter({ committer: e.currentTarget.value })}
+        />
+      </label>
       <label class="flex flex-col gap-1 text-ui-micro text-muted-foreground">
         Path
         <Input
@@ -2580,6 +2744,50 @@ import { appSettings } from "$lib/state/appSettings.svelte";
           {/each}
         </select>
       </label>
+      <!-- Task 1.13: range + plain exclusions. A..B walks from B hiding A;
+           A...B walks from both hiding their merge base (resolved on
+           submit). A range supersedes the Ref scope above while set. -->
+      <label class="flex flex-col gap-1 text-ui-micro text-muted-foreground">
+        Range
+        <Hint label="A..B shows commits reachable from B but not A. A...B shows both sides since their merge base. Press Enter to apply; an empty side means HEAD.">
+          {#snippet child({ props })}
+            <Input
+              {...props}
+              class="h-auto rounded-sm bg-card dark:bg-card px-2 py-1 text-ui-meta md:text-ui-meta placeholder:text-muted-foreground/80"
+              placeholder="Range A..B or A...B (Enter)"
+              aria-label="Commit range A..B or A...B (Enter applies)"
+              aria-invalid={rangeError !== null}
+              value={rangeDraft}
+              oninput={(e) => (rangeDraft = e.currentTarget.value)}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void submitRange();
+                }
+              }}
+              onblur={() => void submitRange()}
+            />
+          {/snippet}
+        </Hint>
+        {#if rangeError !== null}
+          <span class="range-error text-ui-micro text-destructive" role="alert">{rangeError}</span>
+        {/if}
+      </label>
+      <label class="flex flex-col gap-1 text-ui-micro text-muted-foreground">
+        Exclude refs
+        <Hint label="Hide everything reachable from these refs (^ref semantics), comma or newline separated.">
+          {#snippet child({ props })}
+            <Input
+              {...props}
+              class="h-auto rounded-sm bg-card dark:bg-card px-2 py-1 text-ui-meta md:text-ui-meta placeholder:text-muted-foreground/80"
+              placeholder="Exclude refs (^ref, comma-separates)"
+              aria-label="Excluded refs (comma separated)"
+              value={store.filter.excludeRefs ?? ""}
+              oninput={(e) => store.setFilter({ excludeRefs: e.currentTarget.value })}
+            />
+          {/snippet}
+        </Hint>
+      </label>
       <div class="flex flex-col gap-2 border-t border-border pt-2.5">
         <!-- M9: regex mode is live (backend `LogFilter.regex`). -->
         <Hint label="Treat the search text as a regular expression">
@@ -2594,6 +2802,85 @@ import { appSettings } from "$lib/state/appSettings.svelte";
                 aria-label="Treat the search text as a regular expression"
               />
               <span>Regex</span>
+            </label>
+          {/snippet}
+        </Hint>
+        <!-- Task 1.13 batch-1 toggles. -->
+        <Hint label="Follow only the first-parent chain from each root — commits brought in by a merge's side branch are hidden">
+          {#snippet child({ props })}
+            <label
+              {...props}
+              class="first-parent flex cursor-pointer items-center gap-2 text-ui-meta text-muted-foreground"
+            >
+              <Checkbox
+                checked={store.filter.firstParent ?? false}
+                onCheckedChange={(checked) =>
+                  store.setFilter({ firstParent: checked === true })}
+                aria-label="First-parent only"
+              />
+              <span>First-parent only</span>
+            </label>
+          {/snippet}
+        </Hint>
+        <label class="flex flex-col gap-1 text-ui-micro text-muted-foreground">
+          Merge commits
+          <select
+            class="h-auto rounded-sm border border-input bg-card px-2 py-1 text-ui-meta text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-1"
+            aria-label="Merge commits"
+            value={store.filter.mergeMode ?? "all"}
+            onchange={(e) =>
+              store.setFilter({ mergeMode: e.currentTarget.value as HistoryMergeMode })}
+          >
+            <option value="all">All commits</option>
+            <option value="merges">Merges only</option>
+            <option value="no_merges">No merges</option>
+          </select>
+        </label>
+        <Hint label="Show commits that do NOT match the search text (needs a search text above)">
+          {#snippet child({ props })}
+            <label
+              {...props}
+              class="invert-grep flex cursor-pointer items-center gap-2 text-ui-meta text-muted-foreground"
+            >
+              <Checkbox
+                checked={store.filter.invertGrep ?? false}
+                onCheckedChange={(checked) =>
+                  store.setFilter({ invertGrep: checked === true })}
+                aria-label="Invert the search match"
+              />
+              <span>Invert search match</span>
+            </label>
+          {/snippet}
+        </Hint>
+        <Hint label="Compare the After/Before dates against the author time instead of the committer time (they differ on cherry-picks and rebases)">
+          {#snippet child({ props })}
+            <label
+              {...props}
+              class="author-date flex cursor-pointer items-center gap-2 text-ui-meta text-muted-foreground"
+            >
+              <Checkbox
+                checked={store.filter.authorDate ?? false}
+                onCheckedChange={(checked) =>
+                  store.setFilter({ authorDate: checked === true })}
+                aria-label="Compare filter dates against author dates"
+              />
+              <span>Use author dates</span>
+            </label>
+          {/snippet}
+        </Hint>
+        <Hint label="Make the Regex search case-insensitive (only applies while Regex is on)">
+          {#snippet child({ props })}
+            <label
+              {...props}
+              class="regex-ci flex cursor-pointer items-center gap-2 text-ui-meta text-muted-foreground"
+            >
+              <Checkbox
+                checked={store.filter.regexCaseInsensitive ?? false}
+                onCheckedChange={(checked) =>
+                  store.setFilter({ regexCaseInsensitive: checked === true })}
+                aria-label="Regex search ignores case"
+              />
+              <span>Regex ignore case</span>
             </label>
           {/snippet}
         </Hint>
@@ -2614,8 +2901,14 @@ import { appSettings } from "$lib/state/appSettings.svelte";
           placeholder="patch regex (-G)"
           aria-label="Pickaxe: patches adding or removing lines matching this regex"
           value={store.filter.pickaxeRegex ?? ""}
+          aria-invalid={pickaxeRegexError !== null}
           oninput={(e) => store.setFilter({ pickaxeRegex: e.currentTarget.value })}
         />
+        {#if pickaxeRegexError !== null}
+          <span class="pickaxe-regex-error text-ui-micro text-destructive" role="alert"
+            >Invalid regex: {pickaxeRegexError}</span
+          >
+        {/if}
       </div>
     </div>
   {/if}

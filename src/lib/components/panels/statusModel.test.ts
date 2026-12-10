@@ -13,10 +13,16 @@ import {
   diffScopeForEntry,
   diffScopeForSection,
   diffScopeSides,
+  entryMatchesKindFilter,
   filterSections,
+  filterSectionsDetailed,
+  fuzzyScore,
+  groupRows,
   kindClass,
   kindLabel,
   kindLetter,
+  sortStatusRows,
+  statusKindRank,
   SECTION_LABELS,
   SECTION_ORDER,
   splitPath,
@@ -24,6 +30,7 @@ import {
   submoduleChangeCounts,
   submoduleDisplay,
   submoduleNeedsAttention,
+  type GroupedStatusRow,
 } from "$lib/components/panels/statusModel";
 
 function entry(
@@ -81,9 +88,33 @@ describe("classifyEntry", () => {
     ]);
   });
 
-  it("fully unmodified (or ignored) entries produce no sections", () => {
+  it("fully unmodified entries produce no sections", () => {
     expect(classifyEntry(entry("a.ts", UNMODIFIED, UNMODIFIED))).toEqual([]);
-    expect(classifyEntry(entry("a.ts", "ignored", "ignored"))).toEqual([]);
+  });
+
+  it("ignored entries land in the Ignored group only", () => {
+    expect(classifyEntry(entry("a.ts", "ignored", "ignored"))).toEqual([
+      "ignored",
+    ]);
+    expect(classifyEntry(entry("a.ts", UNMODIFIED, "ignored"))).toEqual([
+      "ignored",
+    ]);
+    // Never staged/changes: ignored is not a change.
+    expect(classifyEntry(entry("a.ts", UNMODIFIED, "ignored"))).not.toContain(
+      "changes",
+    );
+  });
+
+  it("typechanged counts as a change on either side", () => {
+    expect(classifyEntry(entry("a.ts", "typechanged", UNMODIFIED))).toEqual([
+      "staged",
+    ]);
+    expect(classifyEntry(entry("a.ts", UNMODIFIED, "typechanged"))).toEqual([
+      "changes",
+    ]);
+    expect(
+      classifyEntry(entry("a.ts", "typechanged", "typechanged")),
+    ).toEqual(["staged", "changes"]);
   });
 });
 
@@ -116,6 +147,8 @@ describe("kindLetter / kindClass", () => {
     expect(kindLetter("copied")).toBe("C");
     expect(kindLetter("untracked")).toBe("U");
     expect(kindLetter("conflicted")).toBe("!");
+    expect(kindLetter("typechanged")).toBe("T");
+    expect(kindLetter("ignored")).toBe("·");
     expect(kindLetter("unmodified")).toBe("·");
   });
 
@@ -124,6 +157,8 @@ describe("kindLetter / kindClass", () => {
     expect(kindClass("deleted")).toBe("k-deleted");
     expect(kindClass("renamed")).toBe("k-renamed");
     expect(kindClass("copied")).toBe("k-renamed");
+    expect(kindClass("typechanged")).toBe("k-modified");
+    expect(kindClass("ignored")).toBe("k-ignored");
     expect(kindClass("conflicted")).toBe("k-conflicted");
     expect(kindClass("untracked")).toBe("k-untracked");
   });
@@ -138,6 +173,8 @@ describe("kindLabel", () => {
     expect(kindLabel("copied")).toBe("Copied");
     expect(kindLabel("untracked")).toBe("Untracked");
     expect(kindLabel("conflicted")).toBe("Conflicted");
+    expect(kindLabel("typechanged")).toBe("Typechanged");
+    expect(kindLabel("ignored")).toBe("Ignored");
     expect(kindLabel("unmodified")).toBe("Unmodified");
   });
 });
@@ -147,7 +184,9 @@ describe("SECTION_LABELS", () => {
     expect(SECTION_LABELS).toEqual({
       staged: "Staged Changes",
       changes: "Changes",
+      ignored: "Ignored",
     });
+    expect(SECTION_ORDER).toEqual(["staged", "changes", "ignored"]);
   });
 });
 
@@ -264,8 +303,28 @@ describe("buildStatusIndex + filterSections", () => {
 
   it("empty needle returns every (non-empty) section in order", () => {
     const sections = filterSections(INDEX, "");
-    expect(sections.map((s) => s.id)).toEqual([...SECTION_ORDER]);
+    // No ignored rows in this fixture, so the Ignored section is skipped.
+    expect(sections.map((s) => s.id)).toEqual(["staged", "changes"]);
     expect(sections[0]?.rows).toHaveLength(3); // Staged Changes
+  });
+
+  it("indexes ignored and typechanged entries into their sections", () => {
+    const idx = buildStatusIndex([
+      entry("node_modules/", UNMODIFIED, "ignored"),
+      entry("link-wt.ts", UNMODIFIED, "typechanged"),
+      entry("link-idx.ts", "typechanged", UNMODIFIED),
+    ]);
+    expect(idx.bySection.ignored).toHaveLength(1);
+    expect(idx.bySection.ignored[0]?.kind).toBe("ignored");
+    expect(idx.bySection.changes[0]?.kind).toBe("typechanged");
+    expect(idx.bySection.staged[0]?.kind).toBe("typechanged");
+    const sections = filterSections(idx, "");
+    expect(sections.map((s) => s.id)).toEqual([
+      "staged",
+      "changes",
+      "ignored",
+    ]);
+    expect(sections[2]?.label).toBe("Ignored");
   });
 
   it("filtering is case-insensitive over path and old_path", () => {
@@ -280,6 +339,377 @@ describe("buildStatusIndex + filterSections", () => {
 
   it("a needle with no hits yields no sections", () => {
     expect(filterSections(INDEX, "zzz-nope")).toEqual([]);
+  });
+
+  it("two-argument calls stay the historical substring behaviour", () => {
+    // Default options: substring, index order, all-rows for empty needle.
+    const sections = filterSections(INDEX, "");
+    expect(sections[0]?.rows).toBe(INDEX.bySection.staged);
+    expect(
+      filterSections(INDEX, "src/").map((s) => s.rows.map((r) => r.base)),
+    ).toEqual([["staged.ts", "both.ts"], ["both.ts", "dirty.ts"]]);
+  });
+});
+
+describe("fuzzyScore", () => {
+  it("returns null when the needle is not a subsequence", () => {
+    expect(fuzzyScore("abc", "ad")).toBeNull();
+    expect(fuzzyScore("src/lib/a.ts", "zz")).toBeNull();
+  });
+
+  it("scores an empty needle as 0", () => {
+    expect(fuzzyScore("abc", "")).toBe(0);
+  });
+
+  it("ranks verbatim/consecutive matches above scattered ones", () => {
+    expect(fuzzyScore("ab.ts", "ab")!).toBeGreaterThan(
+      fuzzyScore("axxb.ts", "ab")!,
+    );
+  });
+
+  it("rewards word-boundary matches over mid-word ones", () => {
+    expect(fuzzyScore("a/lib.ts", "lib")!).toBeGreaterThan(
+      fuzzyScore("alib.ts", "lib")!,
+    );
+  });
+
+  it("matches scattered path needles (the fuzzy-filter use case)", () => {
+    expect(fuzzyScore("src/components/statuspanel.svelte", "scp")).not.toBeNull();
+    expect(fuzzyScore("src/components/statuspanel.svelte", "spl")).not.toBeNull();
+  });
+});
+
+describe("filterSectionsDetailed: modes", () => {
+  const INDEX = buildStatusIndex([
+    entry("axxb.ts", UNMODIFIED, "modified"),
+    entry("ab.ts", UNMODIFIED, "modified"),
+    entry("src/nested.ts", UNMODIFIED, "modified"),
+  ]);
+
+  it("fuzzy mode ranks the best match first within a section", () => {
+    const { sections, error } = filterSectionsDetailed(INDEX, "ab", {
+      mode: "fuzzy",
+    });
+    expect(error).toBeNull();
+    expect(sections).toHaveLength(1);
+    expect(sections[0]?.rows.map((r) => r.base)).toEqual(["ab.ts", "axxb.ts"]);
+  });
+
+  it("fuzzy mode still gates on subsequence (no substring false hits)", () => {
+    const { sections } = filterSectionsDetailed(INDEX, "azb", {
+      mode: "fuzzy",
+    });
+    expect(sections).toEqual([]);
+  });
+
+  it("substring mode keeps index order (no ranking)", () => {
+    const { sections } = filterSectionsDetailed(INDEX, "b.ts", {
+      mode: "substring",
+    });
+    expect(sections[0]?.rows.map((r) => r.base)).toEqual(["axxb.ts", "ab.ts"]);
+  });
+
+  it("regex mode matches case-insensitively over path + old_path", () => {
+    const idx = buildStatusIndex([
+      entry("SRC/One.ts", UNMODIFIED, "modified"),
+      entry("other.ts", UNMODIFIED, "modified", "before.ts"),
+    ]);
+    const hit = filterSectionsDetailed(idx, "^src/", { mode: "regex" });
+    expect(hit.error).toBeNull();
+    expect(hit.sections[0]?.rows.map((r) => r.base)).toEqual(["One.ts"]);
+    const oldHit = filterSectionsDetailed(idx, "BEFORE", { mode: "regex" });
+    expect(oldHit.sections[0]?.rows.map((r) => r.base)).toEqual(["other.ts"]);
+  });
+
+  it("an invalid regex reports an error and no sections (never throws)", () => {
+    const { sections, error } = filterSectionsDetailed(INDEX, "(", {
+      mode: "regex",
+    });
+    expect(sections).toEqual([]);
+    expect(error).toContain("Invalid regex");
+    // The plain helper collapses to the same empty result.
+    expect(filterSections(INDEX, "(", { mode: "regex" })).toEqual([]);
+  });
+
+  it("an empty needle with a regex mode is the identity (no compile)", () => {
+    const { sections, error } = filterSectionsDetailed(INDEX, "", {
+      mode: "regex",
+    });
+    expect(error).toBeNull();
+    expect(sections[0]?.rows).toBe(INDEX.bySection.changes);
+  });
+});
+
+describe("filterSectionsDetailed: kind chips", () => {
+  // One entry per chip situation; `both.ts` changes on both sides.
+  const INDEX = buildStatusIndex([
+    entry("added.ts", UNMODIFIED, "added"),
+    entry("both.ts", "added", "modified"),
+    entry("deleted.ts", UNMODIFIED, "deleted"),
+    entry("moved.ts", "renamed", UNMODIFIED, "before.ts"),
+    entry("copied.ts", UNMODIFIED, "copied"),
+    entry("typed.ts", UNMODIFIED, "typechanged"),
+    entry("fresh.ts", UNMODIFIED, "untracked"),
+    entry("clash.ts", "conflicted", "modified"),
+  ]);
+
+  function pathsFor(kinds: Parameters<typeof filterSections>[2]): string[] {
+    const { sections, error } = filterSectionsDetailed(INDEX, "", kinds);
+    expect(error).toBeNull();
+    const paths = new Set<string>();
+    for (const s of sections) for (const r of s.rows) paths.add(r.entry.path);
+    return [...paths].sort();
+  }
+
+  it("matches a chip on either status side (index or worktree)", () => {
+    // both.ts carries added (index) + modified (worktree): both chips hit it.
+    expect(pathsFor({ kinds: ["added"] })).toEqual(["added.ts", "both.ts"]);
+    expect(pathsFor({ kinds: ["modified"] })).toEqual([
+      "both.ts",
+      "clash.ts",
+      "typed.ts",
+    ]);
+  });
+
+  it("copied rides the Renamed chip; typechanged rides Modified", () => {
+    expect(pathsFor({ kinds: ["renamed"] })).toEqual(["copied.ts", "moved.ts"]);
+    expect(pathsFor({ kinds: ["modified"] })).toContain("typed.ts");
+  });
+
+  it("untracked and conflicted chips select their kinds", () => {
+    expect(pathsFor({ kinds: ["untracked"] })).toEqual(["fresh.ts"]);
+    expect(pathsFor({ kinds: ["conflicted"] })).toEqual(["clash.ts"]);
+    expect(pathsFor({ kinds: ["deleted"] })).toEqual(["deleted.ts"]);
+  });
+
+  it("multiple chips union; empty chips (or none) keep everything", () => {
+    expect(pathsFor({ kinds: ["added", "deleted"] })).toEqual([
+      "added.ts",
+      "both.ts",
+      "deleted.ts",
+    ]);
+    expect(pathsFor({ kinds: [] })).toHaveLength(8);
+    expect(pathsFor(undefined)).toHaveLength(8);
+  });
+
+  it("kinds compose with the needle and accept a Set", () => {
+    const { sections } = filterSectionsDetailed(INDEX, "both", {
+      kinds: new Set(["deleted"]),
+    });
+    expect(sections).toEqual([]);
+    const hit = filterSectionsDetailed(INDEX, "both", {
+      kinds: new Set(["added" as const]),
+    });
+    expect(hit.sections.length).toBeGreaterThan(0);
+  });
+
+  it("entryMatchesKindFilter checks both sides with normalization", () => {
+    const both = entry("x.ts", "copied", "typechanged");
+    expect(entryMatchesKindFilter(both, new Set(["renamed"]))).toBe(true);
+    expect(entryMatchesKindFilter(both, new Set(["modified"]))).toBe(true);
+    expect(entryMatchesKindFilter(both, new Set(["added"]))).toBe(false);
+    expect(entryMatchesKindFilter(both, new Set())).toBe(true);
+    expect(
+      entryMatchesKindFilter(entry("y.ts", "ignored", "ignored"), new Set(["added"])),
+    ).toBe(false);
+  });
+});
+
+describe("sortStatusRows / statusKindRank", () => {
+  function rowsOf(entries: StatusEntry[]) {
+    return buildStatusIndex(entries).rows;
+  }
+
+  it("statusKindRank follows added/deleted/modified/renamed/untracked/conflicted", () => {
+    expect(statusKindRank("added")).toBe(0);
+    expect(statusKindRank("deleted")).toBe(1);
+    expect(statusKindRank("modified")).toBe(2);
+    expect(statusKindRank("typechanged")).toBe(2);
+    expect(statusKindRank("renamed")).toBe(3);
+    expect(statusKindRank("copied")).toBe(3);
+    expect(statusKindRank("untracked")).toBe(4);
+    expect(statusKindRank("conflicted")).toBe(5);
+    expect(statusKindRank("ignored")).toBe(6);
+    expect(statusKindRank("unmodified")).toBe(6);
+  });
+
+  it("path sort is full-path codepoint order, input untouched", () => {
+    const rows = rowsOf([
+      entry("b.ts", UNMODIFIED, "modified"),
+      entry("A.ts", UNMODIFIED, "modified"),
+      entry("a.ts", UNMODIFIED, "modified"),
+    ]);
+    const sorted = sortStatusRows(rows, "path");
+    expect(sorted.map((r) => r.base)).toEqual(["A.ts", "a.ts", "b.ts"]);
+    expect(rows.map((r) => r.base)).toEqual(["b.ts", "A.ts", "a.ts"]);
+  });
+
+  it("name sort is natural basename order across dirs", () => {
+    const rows = rowsOf([
+      entry("x/file10.ts", UNMODIFIED, "modified"),
+      entry("y/file2.ts", UNMODIFIED, "modified"),
+      entry("z/file1.ts", UNMODIFIED, "modified"),
+    ]);
+    expect(sortStatusRows(rows, "name").map((r) => r.entry.path)).toEqual([
+      "z/file1.ts",
+      "y/file2.ts",
+      "x/file10.ts",
+    ]);
+  });
+
+  it("status sort groups by kind rank, ties by path", () => {
+    const rows = rowsOf([
+      entry("u.ts", UNMODIFIED, "untracked"),
+      entry("m2.ts", UNMODIFIED, "modified"),
+      entry("m1.ts", UNMODIFIED, "modified"),
+      entry("d.ts", UNMODIFIED, "deleted"),
+      entry("a.ts", UNMODIFIED, "added"),
+      entry("c.ts", "conflicted", UNMODIFIED),
+      entry("r.ts", UNMODIFIED, "renamed", "old-r.ts"),
+    ]);
+    expect(sortStatusRows(rows, "status").map((r) => r.base)).toEqual([
+      "a.ts",
+      "d.ts",
+      "m1.ts",
+      "m2.ts",
+      "r.ts",
+      "u.ts",
+      "c.ts",
+    ]);
+  });
+});
+
+describe("groupRows (folder-tree grouping)", () => {
+  function summary(grouped: GroupedStatusRow[]): string[] {
+    return grouped.map((g) =>
+      g.type === "folder" ? `/${g.path}/(${g.fileCount})` : g.row.base,
+    );
+  }
+
+  const INDEX = buildStatusIndex([
+    entry("src/lib/b.ts", UNMODIFIED, "modified"),
+    entry("src/lib/a.ts", UNMODIFIED, "modified"),
+    entry("src/z.ts", UNMODIFIED, "modified"),
+    entry("src/aaa/c.ts", UNMODIFIED, "modified"),
+    entry("docs/readme.md", UNMODIFIED, "modified"),
+    entry("root.ts", UNMODIFIED, "modified"),
+  ]);
+
+  it("nests folders first (alphabetical), files after subfolders, count = descendants", () => {
+    const grouped = groupRows(INDEX.bySection.changes);
+    expect(summary(grouped)).toEqual([
+      "/docs/(1)",
+      "readme.md",
+      "/src/(4)",
+      "/src/aaa/(1)",
+      "c.ts",
+      "/src/lib/(2)",
+      "a.ts",
+      "b.ts",
+      "z.ts",
+      "root.ts",
+    ]);
+  });
+
+  it("assigns depths by nesting level", () => {
+    const grouped = groupRows(INDEX.bySection.changes);
+    const byLabel = new Map(
+      grouped.map((g) => [
+        g.type === "folder" ? g.path : g.row.entry.path,
+        g.depth,
+      ]),
+    );
+    expect(byLabel.get("docs")).toBe(0);
+    expect(byLabel.get("docs/readme.md")).toBe(1);
+    expect(byLabel.get("src")).toBe(0);
+    expect(byLabel.get("src/lib")).toBe(1);
+    expect(byLabel.get("src/lib/a.ts")).toBe(2);
+    expect(byLabel.get("src/z.ts")).toBe(1);
+    expect(byLabel.get("root.ts")).toBe(0);
+  });
+
+  it("folder rows carry section-scoped keys and the section id", () => {
+    const grouped = groupRows(INDEX.bySection.changes);
+    const folder = grouped.find(
+      (g): g is Extract<GroupedStatusRow, { type: "folder" }> =>
+        g.type === "folder" && g.path === "src/lib",
+    );
+    expect(folder?.key).toBe("folder:changes:src/lib");
+    expect(folder?.name).toBe("lib");
+    expect(folder?.section).toBe("changes");
+  });
+
+  it("a collapsed folder hides its subtree but keeps its row and count", () => {
+    const grouped = groupRows(INDEX.bySection.changes, {
+      collapsed: (dir) => dir === "src/lib",
+    });
+    expect(summary(grouped)).toEqual([
+      "/docs/(1)",
+      "readme.md",
+      "/src/(4)",
+      "/src/aaa/(1)",
+      "c.ts",
+      "/src/lib/(2)",
+      "z.ts",
+      "root.ts",
+    ]);
+  });
+
+  it("collapsing a parent hides nested folders too", () => {
+    const grouped = groupRows(INDEX.bySection.changes, {
+      collapsed: (dir) => dir === "src",
+    });
+    expect(summary(grouped)).toEqual(["/docs/(1)", "readme.md", "/src/(4)", "root.ts"]);
+  });
+
+  it("groups each section independently (staged vs changes stay apart)", () => {
+    const idx = buildStatusIndex([
+      entry("src/both.ts", "modified", "modified"),
+    ]);
+    const staged = groupRows(idx.bySection.staged);
+    const changes = groupRows(idx.bySection.changes);
+    expect(summary(staged)).toEqual(["/src/(1)", "both.ts"]);
+    expect(summary(changes)).toEqual(["/src/(1)", "both.ts"]);
+    const stagedFolder = staged[0]!;
+    const changesFolder = changes[0]!;
+    expect(stagedFolder.type === "folder" && stagedFolder.key).toBe(
+      "folder:staged:src",
+    );
+    expect(changesFolder.type === "folder" && changesFolder.key).toBe(
+      "folder:changes:src",
+    );
+    // File row keys are the untouched section:path selection keys.
+    const file = staged.find((g): g is Extract<GroupedStatusRow, { type: "file" }> => g.type === "file");
+    expect(file?.row.key).toBe("staged:src/both.ts");
+  });
+
+  it("honours the status sort for files inside a folder", () => {
+    const idx = buildStatusIndex([
+      entry("src/z-added.ts", UNMODIFIED, "added"),
+      entry("src/a-deleted.ts", UNMODIFIED, "deleted"),
+      entry("src/m-modified.ts", UNMODIFIED, "modified"),
+    ]);
+    const grouped = groupRows(idx.bySection.changes, { sort: "status" });
+    expect(summary(grouped)).toEqual([
+      "/src/(3)",
+      "z-added.ts",
+      "a-deleted.ts",
+      "m-modified.ts",
+    ]);
+    // Default (path) sort puts them alphabetical instead.
+    const byPath = groupRows(idx.bySection.changes);
+    expect(summary(byPath)).toEqual([
+      "/src/(3)",
+      "a-deleted.ts",
+      "m-modified.ts",
+      "z-added.ts",
+    ]);
+  });
+
+  it("empty input groups to nothing; root-only files have no folders", () => {
+    expect(groupRows([])).toEqual([]);
+    const idx = buildStatusIndex([entry("only.ts", UNMODIFIED, "modified")]);
+    expect(summary(groupRows(idx.bySection.changes))).toEqual(["only.ts"]);
   });
 });
 
@@ -405,9 +835,13 @@ describe("statusModel performance", () => {
         entry("staged.txt", "added", "unmodified"),
         entry("changes.txt", "unmodified", "modified"),
         entry("both.txt", "modified", "modified"),
+        // Ignored entries never count as changes…
+        entry("ignored.txt", "unmodified", "ignored"),
+        // …but a typechange does, like a modification.
+        entry("link.txt", "typechanged", "unmodified"),
       ],
     };
-    expect(submoduleChangeCounts(st)).toEqual({ staged: 2, changes: 2, total: 4 });
+    expect(submoduleChangeCounts(st)).toEqual({ staged: 3, changes: 2, total: 5 });
   });
 
   it("computes submoduleBranchLabel correctly", () => {
@@ -456,6 +890,65 @@ describe("statusModel performance", () => {
       ),
     ).toBe("not initialized");
   });
+
+  it("fuzzy filter over the 10k index stays within budget (best-of-3 <100ms)", () => {
+    const all = buildStatusIndex(entries10k());
+    filterSections(all, "pk3/md1", { mode: "fuzzy" }); // warm-up
+    let best = Number.POSITIVE_INFINITY;
+    let hits = 0;
+    for (let run = 0; run < 3; run++) {
+      const t0 = performance.now();
+      const sections = filterSections(all, "pk3/md1", { mode: "fuzzy" });
+      best = Math.min(best, performance.now() - t0);
+      hits = sections.reduce((n, s) => n + s.rows.length, 0);
+    }
+    // eslint-disable-next-line no-console -- perf assertion prints the actual
+    console.log(`[perf] fuzzy filter 10k entries: ${best.toFixed(2)}ms (best-of-3)`);
+    expect(hits).toBeGreaterThan(0);
+    expect(best).toBeLessThan(100); // loose CI bound; substring budget is 50ms
+  });
+
+  it("regex + kind-chip filter over the 10k index stays within budget (best-of-3 <100ms)", () => {
+    const all = buildStatusIndex(entries10k());
+    // pkg3 entries are the untracked slice of the fixture cycle.
+    const opts = { mode: "regex" as const, kinds: ["untracked" as const] };
+    filterSections(all, "pkg3/mod_\\d+", opts); // warm-up
+    let best = Number.POSITIVE_INFINITY;
+    let hits = 0;
+    for (let run = 0; run < 3; run++) {
+      const t0 = performance.now();
+      const sections = filterSections(all, "pkg3/mod_\\d+", opts);
+      best = Math.min(best, performance.now() - t0);
+      hits = sections.reduce((n, s) => n + s.rows.length, 0);
+    }
+    // eslint-disable-next-line no-console -- perf assertion prints the actual
+    console.log(`[perf] regex+kind filter 10k entries: ${best.toFixed(2)}ms (best-of-3)`);
+    expect(hits).toBeGreaterThan(0);
+    expect(best).toBeLessThan(100);
+  });
+
+  it("groups the 10k index into a folder tree within budget (best-of-3 <100ms)", () => {
+    const all = buildStatusIndex(entries10k());
+    const staged = all.bySection.staged;
+    groupRows(staged); // warm-up
+    let best = Number.POSITIVE_INFINITY;
+    let files = 0;
+    let folders = 0;
+    for (let run = 0; run < 3; run++) {
+      const t0 = performance.now();
+      const grouped = groupRows(staged);
+      best = Math.min(best, performance.now() - t0);
+      files = grouped.filter((g) => g.type === "file").length;
+      folders = grouped.filter((g) => g.type === "folder").length;
+    }
+    // eslint-disable-next-line no-console -- perf assertion prints the actual
+    console.log(
+      `[perf] groupRows ${staged.length} rows: ${best.toFixed(2)}ms (best-of-3), ${folders} folders`,
+    );
+    expect(files).toBe(staged.length);
+    expect(folders).toBeGreaterThan(0);
+    expect(best).toBeLessThan(100); // loose CI bound; grouping is O(rows log rows)
+  });
 });
 
 describe("diffScopeSides", () => {
@@ -498,6 +991,12 @@ describe("diffScopeForEntry", () => {
   it("opens both-side changes at the unstaged scope (its diff is non-empty)", () => {
     expect(diffScopeForEntry(entry("a.ts", "modified", "modified"))).toBe("unstaged");
   });
+
+  it("opens a staged-only typechange at the staged scope", () => {
+    expect(diffScopeForEntry(entry("a.ts", "typechanged", UNMODIFIED))).toBe(
+      "staged",
+    );
+  });
 });
 
 describe("diffHunkActions", () => {
@@ -536,6 +1035,17 @@ describe("diffHunkActions", () => {
     });
     expect(diffHunkActions(entry("new.ts", "untracked", UNMODIFIED), "unstaged")).toEqual({
       staging: "stage",
+      discard: false,
+    });
+  });
+
+  it("ignored entries get no hunk actions in either scope", () => {
+    expect(diffHunkActions(entry("a.ts", UNMODIFIED, "ignored"), "unstaged")).toEqual({
+      staging: undefined,
+      discard: false,
+    });
+    expect(diffHunkActions(entry("a.ts", UNMODIFIED, "ignored"), "staged")).toEqual({
+      staging: undefined,
       discard: false,
     });
   });

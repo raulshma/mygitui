@@ -21,11 +21,21 @@ export interface TabBadge {
   behind: number;
 }
 
-/** Derives the strip badge inputs from a tab's status (null/undefined-safe). */
+/**
+ * Derives the strip badge inputs from a tab's status (null/undefined-safe).
+ * Ignored-only entries never count (the engine sends them for the Status
+ * panel's opt-in group); a `typechanged` side counts like any real change.
+ */
 export function tabBadge(status: RepoStatus | null | undefined): TabBadge {
   if (status == null) return { changed: 0, ahead: 0, behind: 0 };
+  const isChange = (kind: string): boolean =>
+    kind !== "unmodified" && kind !== "ignored";
   return {
-    changed: new Set(status.entries.map((entry) => entry.path)).size,
+    changed: new Set(
+      status.entries
+        .filter((entry) => isChange(entry.index) || isChange(entry.worktree))
+        .map((entry) => entry.path),
+    ).size,
     ahead: status.ahead,
     behind: status.behind,
   };

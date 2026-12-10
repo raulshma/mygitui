@@ -125,6 +125,9 @@ pub enum ChangeKind {
     Untracked,
     Conflicted,
     Ignored,
+    /// The file's type changed (regular file ↔ symlink, file ↔ submodule
+    /// gitlink): distinct from `Modified` so the UI can badge it `T`.
+    Typechanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -137,6 +140,25 @@ pub struct StatusEntry {
     pub index: ChangeKind,
     /// Worktree (worktree vs index) change kind; `Unmodified` when clean.
     pub worktree: ChangeKind,
+}
+
+/// Per-file line counts for one status path (task 1.1), computed lazily by
+/// `repo_status_counts` for an explicit path list — never folded into
+/// `repo_status` itself (the cheap incremental status scan stays diff-free).
+/// `index_*` is HEAD→index (the Staged side), `worktree_*` is index→workdir
+/// (the Changes side, untracked files included as pure additions). A side
+/// with no delta reports `0`; a binary delta on a side reports `null` for
+/// both counts of that side (the FE renders "bin"). Renames are keyed by the
+/// NEW path (the status row's path); callers asking about a rename should
+/// pass `old_path` alongside it so rename pairing can see both sides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileCounts {
+    pub path: String,
+    pub index_additions: Option<u32>,
+    pub index_deletions: Option<u32>,
+    pub worktree_additions: Option<u32>,
+    pub worktree_deletions: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -220,6 +242,105 @@ pub enum DiffSide {
     Commit(String),
 }
 
+/// Whitespace handling for a diff (task 1.9): supersedes the legacy
+/// `ignore_whitespace: bool` on [`DiffQuery`]/[`StageRequest`] while staying
+/// wire-compatible — when `whitespace` is present it wins; otherwise the
+/// legacy flag maps `true` → [`WhitespaceMode::IgnoreAll`] (`git diff -w`)
+/// and `false` → [`WhitespaceMode::All`]. Each mode maps 1:1 onto a libgit2
+/// `DiffOptions` flag (local engine, see `engine::libgit2::diff_opts`) and a
+/// git CLI flag (remote engine, see `remote::engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum WhitespaceMode {
+    /// Show every change, whitespace included (the default).
+    #[default]
+    All,
+    /// Ignore all whitespace (`git diff -w` / `--ignore-all-space`).
+    IgnoreAll,
+    /// Ignore whitespace changes at end of line
+    /// (`--ignore-space-at-eol`); indentation changes still show.
+    IgnoreAtEol,
+    /// Ignore changes in the amount of whitespace
+    /// (`--ignore-space-change`); leading-whitespace inserts still show.
+    IgnoreSpaceChange,
+    /// Ignore blank-line changes (`--ignore-blank-lines`).
+    IgnoreBlankLines,
+}
+
+impl WhitespaceMode {
+    /// Legacy `ignore_whitespace` bool → mode (`true` is `git diff -w`).
+    pub fn from_legacy_ignore(flag: bool) -> Self {
+        if flag {
+            Self::IgnoreAll
+        } else {
+            Self::All
+        }
+    }
+
+    /// Whether this is the legacy `-w` mode (`IgnoreAll`).
+    pub fn is_ignore_all(self) -> bool {
+        matches!(self, Self::IgnoreAll)
+    }
+
+    /// Apply to libgit2 `DiffOptions` (the local engine's flag per mode).
+    pub fn apply_to(self, opts: &mut git2::DiffOptions) {
+        match self {
+            Self::All => {}
+            Self::IgnoreAll => {
+                opts.ignore_whitespace(true);
+            }
+            Self::IgnoreAtEol => {
+                opts.ignore_whitespace_eol(true);
+            }
+            Self::IgnoreSpaceChange => {
+                opts.ignore_whitespace_change(true);
+            }
+            Self::IgnoreBlankLines => {
+                opts.ignore_blank_lines(true);
+            }
+        }
+    }
+
+    /// git CLI flag fragment for the remote engine (`""` for `All`).
+    pub fn cli_flag(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::IgnoreAll => " --ignore-all-space",
+            Self::IgnoreAtEol => " --ignore-space-at-eol",
+            Self::IgnoreSpaceChange => " --ignore-space-change",
+            Self::IgnoreBlankLines => " --ignore-blank-lines",
+        }
+    }
+}
+
+/// Resolved render-time diff options threaded through the engine trait
+/// (internal, not serialized): the whitespace mode plus the requested hunk
+/// context (task 1.8). `context_lines: None` = libgit2/git default (3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiffRenderOptions {
+    pub whitespace: WhitespaceMode,
+    pub context_lines: Option<u32>,
+}
+
+impl DiffRenderOptions {
+    /// The legacy bool-shaped query (`ignore_ws` = `git diff -w` parity).
+    pub fn from_legacy_ignore_ws(ignore_ws: bool) -> Self {
+        Self {
+            whitespace: WhitespaceMode::from_legacy_ignore(ignore_ws),
+            context_lines: None,
+        }
+    }
+
+    /// Apply both knobs to libgit2 `DiffOptions`.
+    pub fn apply_to(self, opts: &mut git2::DiffOptions) {
+        self.whitespace.apply_to(opts);
+        if let Some(lines) = self.context_lines {
+            opts.context_lines(lines);
+        }
+    }
+}
+
 /// Options for `repo_diff` / `repo_diff_stream` beyond the two sides. The FE
 /// omits the field entirely for defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -228,9 +349,39 @@ pub struct DiffQuery {
     /// Restrict the diff to these paths (prefix-matched); empty = all.
     #[serde(default)]
     pub paths: Vec<String>,
-    /// `git diff -w` parity: skip all-whitespace differences.
+    /// DEPRECATED (task 1.9): legacy `git diff -w` parity flag, kept for
+    /// wire compat. Superseded by `whitespace` — when `whitespace` is
+    /// present it wins; otherwise `true` maps to `IgnoreAll` and `false`
+    /// to `All`. New callers send `whitespace`.
     #[serde(default)]
     pub ignore_whitespace: bool,
+    /// Whitespace mode (task 1.9). Additive optional: absent/`null` falls
+    /// back to the legacy `ignore_whitespace` mapping above.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub whitespace: Option<WhitespaceMode>,
+    /// Hunk context lines (task 1.8): `None` = the libgit2/git default (3);
+    /// `Some(0)` = change lines only (`-U0`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_lines: Option<u32>,
+}
+
+impl DiffQuery {
+    /// The effective whitespace mode: explicit `whitespace` wins, else the
+    /// legacy bool mapping.
+    pub fn whitespace_mode(&self) -> WhitespaceMode {
+        self.whitespace
+            .unwrap_or_else(|| WhitespaceMode::from_legacy_ignore(self.ignore_whitespace))
+    }
+
+    /// The resolved engine-side render options for this query.
+    pub fn render_options(&self) -> DiffRenderOptions {
+        DiffRenderOptions {
+            whitespace: self.whitespace_mode(),
+            context_lines: self.context_lines,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -331,13 +482,17 @@ pub struct LogFilter {
     /// path through its rename history — a multi-path walk has no single
     /// name to shift, and git's own `--follow` is single-path-only too.
     pub follow: bool,
-    /// Pickaxe `-S`: only commits whose patch adds or removes this string.
-    /// (M10; cost is one tree-diff per candidate commit.)
+    /// Pickaxe `-S`: only commits whose patch changes the occurrence COUNT
+    /// of this string (git semantics, task 1.14): occurrences in `+` lines
+    /// vs `-` lines differ. A pure move of a line containing the string
+    /// does not match. (M10; cost is one tree-diff per candidate commit.)
     #[serde(default)]
     #[ts(optional = nullable)]
     pub pickaxe: Option<String>,
-    /// Pickaxe `-G`: only commits whose patch text matches this regex.
-    /// (M12; same per-commit tree-diff cost, regex matched over the patch.)
+    /// Pickaxe `-G`: only commits whose patch has a `+`/`-` line matching
+    /// this regex (per line, task 1.14 — not over the concatenated patch
+    /// buffer, so `^`/`$` bind to line edges).
+    /// (M12; same per-commit tree-diff cost.)
     /// The FE omits the field entirely when unset, so the generated TS type
     /// keeps it an optional property.
     #[serde(default)]
@@ -354,6 +509,79 @@ pub struct LogFilter {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub limit: Option<usize>,
+    // --- History filter parity, batch 1 (task 1.13) -----------------------
+    // All fields below are additive and `Option`-shaped with
+    // `#[serde(default)]`, following the `paths`/`pickaxe_regex` precedent:
+    // payloads that omit them deserialize to `None` = the pre-1.13
+    // behaviour (no filtering), and `#[ts(optional = nullable)]` keeps the
+    // generated TS properties optional so existing FE `LogFilter` literals
+    // keep compiling untouched. (ts-rs only allows `#[ts(optional)]` on
+    // `Option` fields — `IsOption` is unimplemented for `bool`/enums — so
+    // the plan's `bool`/`Vec` sketches become `Option<bool>` /
+    // `Option<Vec<String>>`; `None` and the explicit default value behave
+    // identically in both engines.)
+    /// `--first-parent`: follow only the first-parent chain from each walk
+    /// root (side-branch commits reachable only through a merge's second
+    /// (or later) parent are excluded). This changes the reachable SET, so
+    /// the local engine folds it into the topological-order cache key and
+    /// prunes parent edges while building the DAG — it is not a cheap
+    /// post-cache predicate.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub first_parent: Option<bool>,
+    /// Merge-commit filter (`--merges` / `--no-merges`): a per-commit
+    /// predicate on the parent count, applied after the walk.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub merge_mode: Option<MergeMode>,
+    /// `^ref` exclusions (`git log ..^ref`-style roots): commits reachable
+    /// from any of these refs are hidden from the walk (revwalk `hide`).
+    /// Like `first_parent` this changes the reachable set, so it is part
+    /// of the topo-order cache key. The FE range input (`A..B` /
+    /// `A...B`) is converted into `refs` roots + entries here.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub exclude_refs: Option<Vec<String>>,
+    /// `--invert-grep`: keep commits whose message does NOT match
+    /// `text`/`regex` (a no-op when no text filter is set).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub invert_grep: Option<bool>,
+    /// `--committer`: case-insensitive substring matched against the
+    /// committer's `Name <email>` (mirrors the `author` filter, which git
+    /// also matches case-insensitively).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub committer: Option<String>,
+    /// Date-filter clock: when true, `after_unix`/`before_unix` compare
+    /// against the AUTHOR time instead of the committer time (the default,
+    /// matching git's `--since`/`--until` and the pre-1.13 behaviour).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub author_date: Option<bool>,
+    /// `-i` for the `regex` text search: compile the pattern
+    /// case-insensitively. Only affects regex mode — the substring search
+    /// is already case-insensitive.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub regex_case_insensitive: Option<bool>,
+}
+
+/// Merge-commit predicate for [`LogFilter::merge_mode`] (task 1.13): one
+/// enum instead of the `merges_only`/`no_merges` bool pair the plan sketched,
+/// so the two modes can never be set simultaneously. `All` is the default
+/// and preserves the pre-1.13 behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    /// Every commit passes (the default).
+    #[default]
+    All,
+    /// Only merge commits (two or more parents; `git log --merges`).
+    Merges,
+    /// Only non-merge commits (`git log --no-merges`).
+    NoMerges,
 }
 
 /// Options for `repo_blame` beyond the path. Every field is `#[serde(default)]`
@@ -438,12 +666,30 @@ pub enum StageTarget {
     /// Whole file by path.
     File(String),
     /// One hunk (hunk index within the file's current diff, worktree vs index).
-    Hunk { path: String, hunk: u32 },
-    /// Selected lines within one hunk.
+    ///
+    /// `fingerprint` is the render-time identity of that hunk (see
+    /// `diffcore::hunk_fingerprint` for the canonical spec shared with the
+    /// FE): the backend recomputes it from the freshly-built diff and
+    /// REJECTS the target on mismatch instead of blindly trusting the
+    /// positional index against a possibly-stale rendered diff. Additive
+    /// optional: absent/`null` keeps the legacy index-only behavior for
+    /// callers that cannot supply one.
+    Hunk {
+        path: String,
+        hunk: u32,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        fingerprint: Option<String>,
+    },
+    /// Selected lines within one hunk. `fingerprint` has the same meaning
+    /// (and optionality) as on [`StageTarget::Hunk`].
     Lines {
         path: String,
         hunk: u32,
         ranges: Vec<LineRange>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        fingerprint: Option<String>,
     },
 }
 
@@ -453,6 +699,36 @@ pub struct StageRequest {
     pub targets: Vec<StageTarget>,
     /// true = remove from index (restore from HEAD), false = add to index.
     pub unstage: bool,
+    /// Additive (task 0.14): extra targets applied in the OPPOSITE direction
+    /// to `unstage` in the same call/op-queue slot, after `targets` (with
+    /// `unstage: false` these are unstage targets — the name's intended use;
+    /// mirror the primary direction for the reverse). One mixed
+    /// stage+unstage selection is therefore a single request whose failure
+    /// can report exactly how many targets landed. Absent on the wire =
+    /// empty (backwards compatible). Expressed as `Option<Vec<…>>` with
+    /// `#[serde(default)]` + `#[ts(optional = nullable)]` (the `LogFilter`
+    /// pattern): ts-rs cannot mark a non-`Option` field optional, and a
+    /// required TS property would break every existing `StageRequest`
+    /// literal.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub also_unstage: Option<Vec<StageTarget>>,
+    /// Additive (task 1.9): the whitespace mode the RENDERED diff was built
+    /// with, so `diffcore` recomputes the source diff with the same options
+    /// and hunk indices/fingerprints line up (a fingerprinted target staged
+    /// against a ws-filtered render would otherwise always mismatch).
+    /// Absent/`null` = `All` (the historical behavior for every caller that
+    /// renders without a ws mode).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub whitespace: Option<WhitespaceMode>,
+    /// Additive (task 1.8): the hunk context the rendered diff was built
+    /// with, for the same fingerprint/index integrity as `whitespace`
+    /// (expanded context merges hunks and shifts `old_start`). Absent/`null`
+    /// = the default context (3).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -468,6 +744,16 @@ pub struct CommitOptions {
     /// identity (`git commit -s`). Additive: absent on the wire = false.
     #[serde(default)]
     pub signoff: bool,
+    /// Task 1.2 ("commit checked"): repo-relative paths pre-staged
+    /// (workdir → index) inside this same commit op, before the commit
+    /// itself runs — GitHub Desktop semantics for committing a selection
+    /// that includes unstaged files. Absent/`null`/empty = commit the
+    /// index as-is (the historical behavior). The pre-stage happens BEFORE
+    /// the hooks/signing CLI routing decision, so the CLI lane commits the
+    /// just-staged index with hooks and signing really running.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -868,6 +1154,14 @@ pub struct MergeOptions {
     pub no_commit: bool,
     /// Auto-resolve conflicting hunks in favor of one side (`-X ours/theirs`).
     pub favor: MergeFavor,
+    /// Fail unless the merge can fast-forward (`--ff-only`); checked from the
+    /// pure merge analysis before anything in the worktree/index is touched.
+    #[serde(default)]
+    pub ff_only: bool,
+    /// Caller-supplied merge commit message (the merge dialog's editable
+    /// field); `None`/blank falls back to the generated default message.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

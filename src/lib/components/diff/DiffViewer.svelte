@@ -42,6 +42,7 @@
     rowHeights,
     rowLineText,
     ROW_HEIGHTS,
+    setAllCollapsed,
     type DiffMode,
     type FindSpan,
     type LoadImageFn,
@@ -67,13 +68,18 @@
     type MenuEntry,
   } from "$lib/components/menu/contextMenuStore.svelte";
   import {
+    lineOwnerAtRow,
+    resolveActiveLineRow,
+    rowIndexForLine,
     selectedLineIndices,
     selectedLineTexts,
     selectedSet as toSelectedSet,
     selectionRanges,
+    stepLineRow,
     type LineSelection,
   } from "$lib/components/diff/lineSelection";
   import { selectionSegments, type Segment } from "$lib/components/diff/splitSelection";
+  import { hunkFingerprint } from "$lib/components/diff/hunkFingerprint";
   import {
     createSelectionController,
     type SplitSelection,
@@ -218,6 +224,56 @@
       markdownPreviewPaths: markdownPreviewSet,
     }),
   );
+
+  /**
+   * Task 1.11 picker list: the files actually RENDERED (file-header rows
+   * in model order, so whitespace-dropped entries never appear and
+   * `revealFile` always finds its row). Toggling collapsed files still
+   * renders their header, so the list is collapse-invariant.
+   */
+  const pickerFiles = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: { path: string; additions: number; deletions: number }[] = [];
+    for (const r of model.rows) {
+      if (r.kind === "file-header" && !seen.has(r.file.path)) {
+        seen.add(r.file.path);
+        out.push({
+          path: r.file.path,
+          additions: r.file.additions,
+          deletions: r.file.deletions,
+        });
+      }
+    }
+    return out;
+  });
+  const collapsedCount = $derived(
+    pickerFiles.filter((f) => collapsedSet.has(f.path)).length,
+  );
+
+  /**
+   * Render-time snapshot of the backend-affecting prefs (tasks 1.8/1.9):
+   * the ws mode/context the CURRENT `files` were built with. Hunk/line
+   * stage+discard send these so the backend recomputes its source diff
+   * with identical options and fingerprints/hunk indices resolve against
+   * this render. Read untracked and refreshed only when `files` changes:
+   * between a toolbar flip and the parent's re-stream landing, the old
+   * render is still on screen, so its (old) options must still ride along
+   * — reading the live prefs at click time would guarantee a fingerprint
+   * mismatch for the whole re-stream window.
+   */
+  let renderPrefs = $state({
+    wsMode: diffPrefs.wsMode,
+    contextLines: diffPrefs.contextLines,
+  });
+  $effect(() => {
+    void files;
+    untrack(() => {
+      renderPrefs = {
+        wsMode: diffPrefs.wsMode,
+        contextLines: diffPrefs.contextLines,
+      };
+    });
+  });
 
   // -- wrap: estimated heights + measured corrections --------------------------
 
@@ -658,6 +714,33 @@
     collapsed[path] = !collapsed[path];
   }
 
+  /**
+   * Task 1.11 toolbar jump: expand the target file first (its header row
+   * index is unchanged by expanding — new rows land below it), then
+   * reveal it.
+   */
+  function jumpToFile(path: string): void {
+    if (collapsed[path]) collapsed[path] = false;
+    revealFile(path);
+  }
+
+  /** Task 1.11 expand/collapse all (rowModel.setAllCollapsed). */
+  function setCollapsedPaths(paths: ReadonlySet<string>): void {
+    const next: Record<string, boolean> = {};
+    for (const p of paths) next[p] = true;
+    collapsed = next;
+  }
+
+  function expandAllFiles(): void {
+    setCollapsedPaths(setAllCollapsed(pickerFiles, false));
+    activeRow = null;
+  }
+
+  function collapseAllFiles(): void {
+    setCollapsedPaths(setAllCollapsed(pickerFiles, true));
+    activeRow = null;
+  }
+
   function toggleMarkdownPreview(path: string): void {
     markdownPreview[path] = !markdownPreview[path];
   }
@@ -811,14 +894,39 @@
     }
   });
 
+  /**
+   * Render-time fingerprint of the hunk being acted on (task 0.3): the
+   * backend recomputes it from the current diff and rejects the target on
+   * mismatch, so a stale positional index can never stage/discard the
+   * wrong hunk. Null only when the rendered hunk is somehow gone (the
+   * legacy index-only path).
+   */
+  function fingerprintAt(fileIndex: number, hunkIndex: number): string | null {
+    const hunk = files[fileIndex]?.hunks[hunkIndex];
+    return hunk ? hunkFingerprint(hunk) : null;
+  }
+
   function stageHunk(fileIndex: number, hunkIndex: number): void {
     if (!repoId || !hunkStaging) return;
     const file = files[fileIndex];
     if (!file || !beginMutation()) return;
     const unstage = hunkStaging === "unstage";
     stage(repoId, {
-      targets: [{ hunk: { path: file.path, hunk: hunkIndex } }],
+      targets: [
+        {
+          hunk: {
+            path: file.path,
+            hunk: hunkIndex,
+            fingerprint: fingerprintAt(fileIndex, hunkIndex),
+          },
+        },
+      ],
       unstage,
+      // Render options the displayed diff was built with (tasks 1.8/1.9):
+      // the backend recomputes its source diff with the same ws/context so
+      // the fingerprint + hunk index resolve against this render.
+      whitespace: renderPrefs.wsMode,
+      context_lines: renderPrefs.contextLines,
     })
       .then(() => onMutated?.())
       .catch((err: unknown) => {
@@ -833,13 +941,64 @@
     if (!repoId) return;
     const file = files[fileIndex];
     if (!file || !beginMutation()) return;
-    discard(repoId, [{ hunk: { path: file.path, hunk: hunkIndex } }], {
-      checkpoint: appSettings.checkpointsEnabled,
-    })
+    discard(
+      repoId,
+      [
+        {
+          hunk: {
+            path: file.path,
+            hunk: hunkIndex,
+            fingerprint: fingerprintAt(fileIndex, hunkIndex),
+          },
+        },
+      ],
+      {
+        checkpoint: appSettings.checkpointsEnabled,
+        // Render options (tasks 1.8/1.9), same integrity rule as staging.
+        whitespace: renderPrefs.wsMode,
+        contextLines: renderPrefs.contextLines,
+      },
+    )
       .then(() => onMutated?.())
       .catch((err: unknown) => {
         endMutation();
         toast(`Discard failed: ${describeError(err)}`, { kind: "error" });
+      });
+  }
+
+  /**
+   * Task 1.10 multi-hunk stage: EVERY hunk of one file in ONE `stage`
+   * call (multi-target request, same fingerprints + renderPrefs snapshot
+   * as the per-hunk path). Deliberately NOT a multi-hunk line selection:
+   * `LineSelection` stays single-hunk (the selection controller's
+   * begin/extend is hunk-confined), so multi-hunk value ships as whole-
+   * hunk targets instead of selection-model surgery.
+   */
+  function stageAllHunksInFile(fileIndex: number): void {
+    if (!repoId || !hunkStaging) return;
+    const file = files[fileIndex];
+    if (!file || file.hunks.length === 0 || !beginMutation()) return;
+    const unstage = hunkStaging === "unstage";
+    stage(repoId, {
+      targets: file.hunks.map((_, hunkIndex) => ({
+        hunk: {
+          path: file.path,
+          hunk: hunkIndex,
+          fingerprint: fingerprintAt(fileIndex, hunkIndex),
+        },
+      })),
+      unstage,
+      // Render options (tasks 1.8/1.9), same integrity rule as per-hunk staging.
+      whitespace: renderPrefs.wsMode,
+      context_lines: renderPrefs.contextLines,
+    })
+      .then(() => onMutated?.())
+      .catch((err: unknown) => {
+        endMutation();
+        toast(
+          `${unstage ? "Unstage" : "Stage"} all hunks failed: ${describeError(err)}`,
+          { kind: "error" },
+        );
       });
   }
 
@@ -850,6 +1009,16 @@
   // untouched). Selection is only offered when the viewer can act on it:
   // staging (hunkStaging) and/or discarding (hunkDiscard), mirroring the
   // hunk-level gating props exactly.
+
+  /**
+   * Task 1.10 keyboard-active line (row index into `model.rows`; null =
+   * first line row). Roving tabindex: only this row's designated gutter
+   * is a Tab stop. `pendingActiveFocus` asks the focus effect (below) to
+   * move DOM focus to it after the moving render lands.
+   */
+  let activeRow = $state<number | null>(null);
+  let pendingActiveFocus = $state<number | null>(null);
+  const effActiveRow = $derived(resolveActiveLineRow(model.rows, activeRow));
 
   let selection = $state<LineSelection | null>(null);
   const selSet = $derived(toSelectedSet(selection));
@@ -898,10 +1067,14 @@
             path: file.path,
             hunk: hunkIndex,
             ranges: selectionRanges(selection),
+            fingerprint: fingerprintAt(fileIndex, hunkIndex),
           },
         },
       ],
       unstage,
+      // Render options (tasks 1.8/1.9), same integrity rule as hunk staging.
+      whitespace: renderPrefs.wsMode,
+      context_lines: renderPrefs.contextLines,
     })
       .then(() => {
         selectionCtl.clearLines();
@@ -928,10 +1101,16 @@
             path: file.path,
             hunk: hunkIndex,
             ranges: selectionRanges(selection),
+            fingerprint: fingerprintAt(fileIndex, hunkIndex),
           },
         },
       ],
-      { checkpoint: appSettings.checkpointsEnabled },
+      {
+        checkpoint: appSettings.checkpointsEnabled,
+        // Render options (tasks 1.8/1.9), same integrity rule as staging.
+        whitespace: renderPrefs.wsMode,
+        contextLines: renderPrefs.contextLines,
+      },
     )
       .then(() => {
         selectionCtl.clearLines();
@@ -966,11 +1145,23 @@
     return () => document.removeEventListener("keydown", onKey);
   });
 
-  function clearSelectionOnClick(): void {
+  function clearSelectionOnClick(event: MouseEvent): void {
     // The click fired right after a drag's mouseup belongs to that drag —
     // it must not erase the selection it just made.
     if (selectionCtl.consumeDragClick()) return;
     selectionCtl.clearAll();
+    // Clicking a line makes it the keyboard-active line (task 1.10:
+    // "last interacted"), so j/k continues from where the mouse was.
+    const target =
+      event.target instanceof Element ? event.target : null;
+    const rowEl = target?.closest("[data-row-index]");
+    const rowIndex = rowEl ? Number(rowEl.getAttribute("data-row-index")) : NaN;
+    if (
+      Number.isInteger(rowIndex) &&
+      lineOwnerAtRow(model.rows, rowIndex) !== null
+    ) {
+      activeRow = rowIndex;
+    }
   }
 
   // -- split view: side-confined text selection -------------------------------
@@ -1025,6 +1216,176 @@
     },
     { onLineSelection: (sel) => (selection = sel) },
   );
+
+  // -- task 1.10: keyboard line staging --------------------------------------
+  //
+  // Keys live on the viewport/editable rows (onkeydown below) and are
+  // ignored while the find bar is open, inside inputs/selects, on
+  // non-gutter buttons (native activation stands there), and with
+  // Ctrl/Meta/Alt held:
+  //   ArrowDown / j   move the active line down (crosses hunks/files)
+  //   ArrowUp / k     move it up
+  //   Shift+Arrow/j/k extend the line selection (selectionCtl.gutterClick,
+  //                   the same begin/extend machine shift-click drives;
+  //                   hunk-confined — crossing a hunk re-anchors there)
+  //   Space / s       stage: the selection when it covers the target hunk,
+  //                   else the whole hunk — the SAME stageHunk/
+  //                   stageSelection functions the buttons call, so
+  //                   fingerprints + the renderPrefs snapshot ride along.
+  //                   On a hunk header the target is that hunk; elsewhere
+  //                   the active line's hunk. (Enter on a focused gutter
+  //                   keeps its native button click: begin a selection.)
+  //                   Follow-up: document in ShortcutsOverlay (not this
+  //                   task's file scope).
+
+  /** Gutter click wrapper: same controller, plus active-line tracking. */
+  function handleGutterClick(
+    fileIndex: number,
+    hunkIndex: number,
+    lineIndex: number,
+    extend: boolean,
+  ): void {
+    selectionCtl.gutterClick(fileIndex, hunkIndex, lineIndex, extend);
+    const rowIndex = rowIndexForLine(model.rows, fileIndex, hunkIndex, lineIndex);
+    if (rowIndex !== null) activeRow = rowIndex;
+  }
+
+  /** Scrolls just enough to show `rowIndex` (virtualized rows may be unmounted). */
+  function ensureRowVisible(rowIndex: number): void {
+    if (viewportH > 0) {
+      const top = rowTop(layout, rowIndex);
+      const h = heights[rowIndex] ?? ROW_HEIGHTS.line;
+      if (top < scrollTop || top + h > scrollTop + viewportH) {
+        if (top < scrollTop) {
+          scrollToRow(rowIndex);
+        } else {
+          const target = top + h - viewportH;
+          scrollTop = target;
+          viewportEl?.scrollTo(0, target);
+        }
+        return;
+      }
+      return;
+    }
+    const mounted = slices.some(
+      (s) => rowIndex >= s.firstRow && rowIndex < s.firstRow + s.count,
+    );
+    if (!mounted) scrollToRow(rowIndex);
+  }
+
+  function moveActiveLine(delta: 1 | -1, extend: boolean): void {
+    const rows = model.rows;
+    const current = resolveActiveLineRow(rows, activeRow);
+    const next = stepLineRow(rows, current, delta);
+    if (next === null) {
+      if (current !== null) activeRow = current;
+      return;
+    }
+    if (extend && selectionEnabled) {
+      const curOwner = current !== null ? lineOwnerAtRow(rows, current) : null;
+      const nextOwner = lineOwnerAtRow(rows, next);
+      if (curOwner && nextOwner) {
+        if (
+          !selection ||
+          selection.fileIndex !== curOwner.fileIndex ||
+          selection.hunkIndex !== curOwner.hunkIndex
+        ) {
+          selectionCtl.gutterClick(
+            curOwner.fileIndex,
+            curOwner.hunkIndex,
+            curOwner.lineIndex,
+            false,
+          );
+        }
+        selectionCtl.gutterClick(
+          nextOwner.fileIndex,
+          nextOwner.hunkIndex,
+          nextOwner.lineIndex,
+          true,
+        );
+      }
+    }
+    activeRow = next;
+    ensureRowVisible(next);
+    pendingActiveFocus = next;
+  }
+
+  /** Moves DOM focus to the active row's gutter after the render lands. */
+  $effect(() => {
+    const rowIndex = pendingActiveFocus;
+    if (rowIndex === null) return;
+    pendingActiveFocus = null;
+    const root = viewportEl?.querySelector(`[data-row-index="${rowIndex}"]`);
+    const btn =
+      root?.querySelector<HTMLElement>('button.no[data-gutter-side="new"]') ??
+      root?.querySelector<HTMLElement>("button.no");
+    btn?.focus({ preventScroll: true });
+  });
+
+  function stageFromKeyboard(event: KeyboardEvent): void {
+    let fileIndex: number | undefined;
+    let hunkIndex: number | undefined;
+    const target = event.target instanceof Element ? event.target : null;
+    const header = target?.closest(".hunk-header");
+    if (header) {
+      const rowIndex = Number(header.getAttribute("data-row-index"));
+      const r = model.rows[rowIndex];
+      if (r?.kind === "hunk-header") {
+        fileIndex = r.fileIndex;
+        hunkIndex = r.hunkIndex;
+      }
+    }
+    if (fileIndex === undefined || hunkIndex === undefined) {
+      const owner =
+        effActiveRow !== null ? lineOwnerAtRow(model.rows, effActiveRow) : null;
+      if (!owner) return;
+      fileIndex = owner.fileIndex;
+      hunkIndex = owner.hunkIndex;
+    }
+    if (
+      selection &&
+      selection.fileIndex === fileIndex &&
+      selection.hunkIndex === hunkIndex
+    ) {
+      stageSelection(fileIndex, hunkIndex);
+    } else {
+      stageHunk(fileIndex, hunkIndex);
+    }
+  }
+
+  function onViewerKeydown(event: KeyboardEvent): void {
+    if (findOpen) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+    const btn = target?.closest("button");
+    if (btn && !btn.classList.contains("no")) return;
+    const key = event.key;
+    const lower = key.length === 1 ? key.toLowerCase() : key;
+    if (key === "ArrowDown" || lower === "j") {
+      event.preventDefault();
+      moveActiveLine(1, event.shiftKey);
+    } else if (key === "ArrowUp" || lower === "k") {
+      event.preventDefault();
+      moveActiveLine(-1, event.shiftKey);
+    } else if ((key === " " || key === "Spacebar") && !event.shiftKey) {
+      // preventDefault also cancels the focused gutter button's native
+      // Space activation — Space MEANS stage here, not "click gutter".
+      event.preventDefault();
+      stageFromKeyboard(event);
+    } else if (lower === "s") {
+      event.preventDefault();
+      stageFromKeyboard(event);
+    }
+  }
+
+  function onViewerKeyup(event: KeyboardEvent): void {
+    // Belt-and-braces for the Space-on-gutter case: canceling keyup stops
+    // the button activation click in browsers that ignore keydown cancel.
+    if (event.key !== " " && event.key !== "Spacebar") return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("button.no")) event.preventDefault();
+  }
 
   const segs = $derived.by(() => {
     if (!segSel) return [] as Segment[];
@@ -1201,6 +1562,8 @@
     scrollAnchorFile = current[0];
     if (appended) return; // a streamed page landed — keep the position
     selectionCtl.clearLines();
+    activeRow = null;
+    pendingActiveFocus = null;
     const restoreRow = pendingRestoreRow;
     const restore = pendingRestore;
     if (files.length > 0 && (restoreRow !== null || restore !== null)) {
@@ -1224,6 +1587,10 @@
     void effMode;
     void effWrap;
     selectionCtl.clearSegments();
+    // Row indices are mode-defined; the active line re-resolves to the
+    // first line row of the new model.
+    activeRow = null;
+    pendingActiveFocus = null;
   });
 
   // Viewport size via ResizeObserver (plus an immediate baseline read).
@@ -1299,6 +1666,11 @@
       onWrapChange={setWrap}
       onCopyDiff={copyWholeDiff}
       {onOpenInEditor}
+      files={pickerFiles}
+      onRevealFile={jumpToFile}
+      {collapsedCount}
+      onExpandAll={expandAllFiles}
+      onCollapseAll={collapseAllFiles}
     />
 
     {#if findOpen}
@@ -1360,10 +1732,13 @@
     <!-- tabindex makes the scroller itself keyboard-scrollable (arrow keys);
          region is noninteractive by design — the ignore is deliberate. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="viewport min-h-0 flex-1 overflow-auto outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
       bind:this={viewportEl}
       onscroll={onScroll}
+      onkeydown={onViewerKeydown}
+      onkeyup={onViewerKeyup}
       tabindex="0"
       role="region"
       aria-label="Diff viewer — scrollable diff content"
@@ -1405,7 +1780,12 @@
                   : undefined}
                 onRowMenu={(event) => rowMenu(event, slice.firstRow + i)}
                 selectedAt={selectionEnabled ? selectedAt : undefined}
-                onGutterClick={selectionEnabled ? selectionCtl.gutterClick : undefined}
+                onGutterClick={selectionEnabled ? handleGutterClick : undefined}
+                activeLine={effActiveRow === slice.firstRow + i}
+                onStageAllHunks={repoId && hunkStaging ? stageAllHunksInFile : undefined}
+                stageAllLabel={hunkStaging === "unstage"
+                  ? "Unstage all hunks"
+                  : "Stage all hunks"}
                 selectionCount={row.kind === "hunk-header"
                   ? selectionCountFor(row.fileIndex, row.hunkIndex)
                   : 0}

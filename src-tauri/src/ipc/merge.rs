@@ -370,14 +370,17 @@ pub async fn rebase_continue(
         ))
         .await;
     }
-    let engine = handle.m3();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "rebase",
-        move |_ctx, repo| engine.rebase_continue(repo),
-    ))
+    // Fresh handle on the mutation lane like `rebase_start` (never the
+    // shared `handle.repo.lock()`): the continue loop must poll the op's
+    // cancel token per step and inside `exec` steps instead of blocking
+    // every concurrent read behind a multi-step replay. Generation bump
+    // after the op comes from `enqueue_cli_mutation`, same as start.
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "rebase", move |ctx| {
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        let engine = crate::engine::libgit2::Libgit2Engine::new();
+        engine.rebase_continue_ext(&repo, ctx.cancel_token().as_deref())
+    }))
     .await
 }
 
@@ -398,14 +401,16 @@ pub async fn rebase_skip(
         ))
         .await;
     }
-    let engine = handle.m3();
-    let repo = handle.repo()?;
-    finish_op(enqueue_mutation(
-        &handle,
-        &repo,
-        "rebase",
-        move |_ctx, repo| engine.rebase_skip(repo),
-    ))
+    // Fresh handle on the mutation lane like `rebase_start`/`rebase_continue`:
+    // skip rolls the paused step back and resumes the loop, so it polls the
+    // op's cancel token the same way (generation bump via
+    // `enqueue_cli_mutation`, below the shared repo lock).
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "rebase", move |ctx| {
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        let engine = crate::engine::libgit2::Libgit2Engine::new();
+        engine.rebase_skip_ext(&repo, ctx.cancel_token().as_deref())
+    }))
     .await
 }
 

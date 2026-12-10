@@ -11,9 +11,10 @@
 use git2::Repository;
 
 use super::types::{
-    BlameLine, BlameQuery, BranchInfo, CommitInfo, CommitOptions, DiffSide, ErrCode, FetchOptions,
-    FileDiff, HookInfo, IpcErrorEnvelope, LogFilter, NetStats, PullOptions, PushOptions,
-    RemoteBranchInfo, RemoteInfo, RepoStatus, SigningInfo, StageRequest, StageTarget, TagInfo,
+    BlameLine, BlameQuery, BranchInfo, CommitInfo, CommitOptions, DiffRenderOptions, DiffSide,
+    ErrCode, FetchOptions, FileDiff, HookInfo, IpcErrorEnvelope, LogFilter, NetStats, PullOptions,
+    PushOptions, RemoteBranchInfo, RemoteInfo, RepoStatus, SigningInfo, StageRequest, StageTarget,
+    TagInfo, WhitespaceMode,
 };
 
 pub type EngineResult<T> = Result<T, EngineError>;
@@ -85,7 +86,9 @@ pub trait GitEngine: Send + Sync {
     fn status(&self, repo: &Repository, paths: Option<&[String]>) -> EngineResult<RepoStatus>;
 
     /// Diff two sides, optionally restricted to `paths` (prefix-matched).
-    /// `ignore_ws` is `git diff -w` (all-whitespace differences skipped).
+    /// `ignore_ws` is `git diff -w` (all-whitespace differences skipped) —
+    /// the legacy bool query; prefer [`GitEngine::diff_with_options`] for
+    /// the full whitespace-mode/context surface (tasks 1.8/1.9).
     fn diff(
         &self,
         repo: &Repository,
@@ -94,6 +97,27 @@ pub trait GitEngine: Send + Sync {
         paths: Option<&[String]>,
         ignore_ws: bool,
     ) -> EngineResult<Vec<FileDiff>>;
+
+    /// [`GitEngine::diff`] with resolved render options (whitespace mode +
+    /// hunk context). The default degrades to the legacy bool shape (only
+    /// `IgnoreAll` survives); engines with a real options surface (libgit2)
+    /// override it.
+    fn diff_with_options(
+        &self,
+        repo: &Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        paths: Option<&[String]>,
+        render: DiffRenderOptions,
+    ) -> EngineResult<Vec<FileDiff>> {
+        self.diff(
+            repo,
+            old,
+            new,
+            paths,
+            render.whitespace == WhitespaceMode::IgnoreAll,
+        )
+    }
 
     /// Hand one `FileDiff` at a time to `on_file` while patches build.
     /// `on_file` returns `false` to stop early (client gone). The default
@@ -116,6 +140,25 @@ pub trait GitEngine: Send + Sync {
         Ok(())
     }
 
+    /// [`GitEngine::diff_stream`] with resolved render options. The default
+    /// collects via [`GitEngine::diff_with_options`]; lazy engines override.
+    fn diff_stream_with_options(
+        &self,
+        repo: &Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        paths: Option<&[String]>,
+        render: DiffRenderOptions,
+        on_file: &mut dyn FnMut(FileDiff) -> bool,
+    ) -> EngineResult<()> {
+        for file in self.diff_with_options(repo, old, new, paths, render)? {
+            if !on_file(file) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// One page of history in topological/date order. `after` is the last sha
     /// of the previous page (None = first page). Returns the page plus a
     /// `next_cursor` (None when the walk is exhausted).
@@ -126,6 +169,50 @@ pub trait GitEngine: Send + Sync {
         limit: usize,
         after: Option<&str>,
     ) -> EngineResult<(Vec<CommitInfo>, Option<String>)>;
+
+    /// Cancellation-aware [`GitEngine::log`]: `cancel` (when set) returning
+    /// `true` aborts the page with [`EngineError::Cancelled`] — checked at
+    /// entry and every few dozen examined commits, so a superseded stream
+    /// (filter change, new consumer) stops a long pickaxe scan instead of
+    /// running to completion. The default ignores the token (engines whose
+    /// paging is one round-trip per page gain nothing); the libgit2 engine
+    /// overrides it with in-loop checkpoints.
+    fn log_with_cancel(
+        &self,
+        repo: &Repository,
+        filter: &LogFilter,
+        limit: usize,
+        after: Option<&str>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
+        let _ = cancel;
+        self.log(repo, filter, limit, after)
+    }
+
+    /// Cancellation-aware [`GitEngine::log`] keyed by stream consumer
+    /// (task 2.6): `consumer` names the stream slot paging this walk (the
+    /// IPC stream's consumer id, kind-prefixed by the caller), so engines
+    /// with a resumable-order cache can keep a per-consumer resume cursor
+    /// instead of one shared slot — interleaved streams over the same
+    /// heads (main history + popout) then each resume in O(1) instead of
+    /// degrading to a position scan whenever the other consumer paged in
+    /// between. Empty = the `"default"` consumer. The default ignores the
+    /// key (engines with no shared cursor state gain nothing); the
+    /// libgit2 engine overrides it. Callers that already have a consumer
+    /// identity (the log streams) should prefer this over
+    /// [`GitEngine::log_with_cancel`].
+    fn log_for_consumer(
+        &self,
+        repo: &Repository,
+        filter: &LogFilter,
+        limit: usize,
+        after: Option<&str>,
+        consumer: &str,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
+        let _ = consumer;
+        self.log_with_cancel(repo, filter, limit, after, cancel)
+    }
 
     /// Full commit message of `sha` (on-demand: log pages carry only
     /// `summary`). `None` when `sha` does not resolve to a commit.
@@ -171,6 +258,20 @@ pub trait GitEngine: Send + Sync {
     /// Callers snapshot a checkpoint first.
     fn discard(&self, _repo: &Repository, _targets: &[StageTarget]) -> EngineResult<()> {
         Err(EngineError::Unsupported("discard".into()))
+    }
+
+    /// [`GitEngine::discard`] with the render options (whitespace mode +
+    /// hunk context) the displayed diff was built with, so fingerprinted
+    /// hunk/line targets resolve against the same recomputed diff the user
+    /// saw (task 1.9, the `diffcore` integrity rule). The default ignores
+    /// the options; engines with hunk surgery override it.
+    fn discard_with_options(
+        &self,
+        repo: &Repository,
+        targets: &[StageTarget],
+        _render: DiffRenderOptions,
+    ) -> EngineResult<()> {
+        self.discard(repo, targets)
     }
 
     fn commit(&self, _repo: &Repository, _opts: &CommitOptions) -> EngineResult<String> {

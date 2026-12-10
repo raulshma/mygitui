@@ -1431,6 +1431,9 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         // per macrotask) like the real backend's multi-page streams —
         // CommitDetail/PopoutDiff accumulate them onto one files array.
         // A plain array mock keeps the single-page shape.
+        // `{ errorAfterPages: n, error: "msg" }` additionally REJECTS the
+        // stream after the n-th page lands, modeling a late-file backend
+        // failure mid-stream (task 2.16 partial-stream degradation).
         const pages = Array.isArray((mock as { pages?: unknown })?.pages)
           ? ((mock as { pages: unknown[] }).pages as unknown[])
           : [mock];
@@ -1438,10 +1441,22 @@ function BOOTSTRAP(options: TauriMockOptions): void {
           typeof (mock as { pageGapMs?: unknown })?.pageGapMs === "number"
             ? Math.max(0, (mock as { pageGapMs: number }).pageGapMs)
             : 0;
+        const errorAfterPages =
+          typeof (mock as { errorAfterPages?: unknown })?.errorAfterPages === "number"
+            ? Math.max(0, (mock as { errorAfterPages: number }).errorAfterPages)
+            : -1;
+        const streamError =
+          typeof (mock as { error?: unknown })?.error === "string"
+            ? ((mock as { error: string }).error as string)
+            : "repo_diff_stream failed mid-stream";
         const channel = (args as { on_page?: unknown })?.on_page;
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           const step = (i: number): void => {
             deliverChannel(channel, pages[i]);
+            if (i + 1 === errorAfterPages) {
+              setTimeout(() => reject(streamError), 0);
+              return;
+            }
             if (i === pages.length - 1) {
               setTimeout(() => resolve(null), 0);
               return;

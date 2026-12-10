@@ -47,7 +47,7 @@ fn change_kind(c: char) -> Option<ChangeKind> {
         'R' => ChangeKind::Renamed,
         'C' => ChangeKind::Copied,
         'U' => ChangeKind::Conflicted,
-        'T' => ChangeKind::Modified, // typechange ≈ modified (no dedicated kind)
+        'T' => ChangeKind::Typechanged,
         '?' => ChangeKind::Untracked,
         '!' => ChangeKind::Ignored,
         _ => return None,
@@ -1062,6 +1062,23 @@ u UU UUU 0 0 0 0 0 0 conflicted.txt\u{0}\
         assert_eq!(entries[1].index, ChangeKind::Modified);
         assert_eq!(entries[2].worktree, ChangeKind::Untracked);
         assert_eq!(entries[3].index, ChangeKind::Conflicted);
+    }
+
+    #[test]
+    fn status_typechange_maps_to_typechanged() {
+        // Porcelain `T` (file ↔ symlink/gitlink) is its own kind on either
+        // side, matching the local engine — not folded into Modified.
+        let raw = "1 .T NNNN 120000 100644 100644 hH hI link.ts\u{0}\
+1 T. NNNN 100644 120000 120000 hH hI staged-link.ts\u{0}\
+";
+        let (_header, entries) = parse_status(raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "link.ts");
+        assert_eq!(entries[0].index, ChangeKind::Unmodified);
+        assert_eq!(entries[0].worktree, ChangeKind::Typechanged);
+        assert_eq!(entries[1].path, "staged-link.ts");
+        assert_eq!(entries[1].index, ChangeKind::Typechanged);
+        assert_eq!(entries[1].worktree, ChangeKind::Unmodified);
     }
 
     #[test]

@@ -234,6 +234,150 @@ export function selectedLineIndices(
 }
 
 /**
+ * Keyboard navigation over the flattened row model (task 1.10).
+ *
+ * The viewer keeps ONE "active line" row (roving tabindex: only its gutter
+ * is a Tab stop). Arrow/j/k steps move it along the line-bearing rows of
+ * `rowModel.DiffRow[]`, freely crossing hunk and file boundaries; headers
+ * and placeholder rows are skipped. The helpers here are structural over a
+ * minimal row shape so this module needs no rowModel import (and no cycle):
+ * every `DiffRow` variant is assignable to `NavRow`.
+ */
+export interface NavRow {
+  kind: string;
+  fileIndex?: number;
+  hunkIndex?: number;
+  lineIndex?: number;
+  /** Pair rows: positional index of the left ('-') half (null = padded). */
+  leftIndex?: number | null;
+  /** Pair rows: positional index of the right ('+') half (null = padded). */
+  rightIndex?: number | null;
+}
+
+/** The selection owner (file + hunk + positional line) a nav row maps to. */
+export interface LineOwner {
+  fileIndex: number;
+  hunkIndex: number;
+  /** Positional index in the hunk's lines — pair rows prefer the '+' half. */
+  lineIndex: number;
+}
+
+/** Whether a row can be the active (keyboard-focusable) line. */
+export function isLineNavRow(row: NavRow): boolean {
+  return (
+    row.kind === "line" ||
+    row.kind === "single" ||
+    row.kind === "context" ||
+    row.kind === "pair"
+  );
+}
+
+/**
+ * The owner a nav row acts on: its file/hunk plus the positional line a
+ * gutter click would select. Pair rows prefer the RIGHT ('+', new-side)
+ * half — the side line selection is keyed by — falling back to the left
+ * half for pure-deletion padding. Null for non-line rows and for a pair
+ * row padded on both sides (which the model never emits).
+ */
+export function lineOwnerAtRow(
+  rows: readonly NavRow[],
+  rowIndex: number,
+): LineOwner | null {
+  const row = rows[rowIndex];
+  if (!row || !isLineNavRow(row)) return null;
+  if (row.fileIndex === undefined || row.hunkIndex === undefined) return null;
+  if (row.kind === "pair") {
+    const lineIndex = row.rightIndex ?? row.leftIndex ?? null;
+    if (lineIndex === null) return null;
+    return { fileIndex: row.fileIndex, hunkIndex: row.hunkIndex, lineIndex };
+  }
+  if (row.lineIndex === undefined) return null;
+  return { fileIndex: row.fileIndex, hunkIndex: row.hunkIndex, lineIndex: row.lineIndex };
+}
+
+/** First line-bearing row index, or null when the model has no lines. */
+export function firstLineRowIndex(rows: readonly NavRow[]): number | null {
+  for (let i = 0; i < rows.length; i++) {
+    if (isLineNavRow(rows[i])) return i;
+  }
+  return null;
+}
+
+/** Last line-bearing row index, or null when the model has no lines. */
+export function lastLineRowIndex(rows: readonly NavRow[]): number | null {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (isLineNavRow(rows[i])) return i;
+  }
+  return null;
+}
+
+/**
+ * Steps the active line one line-row in `delta` direction from
+ * `currentRowIndex` (null starts at the first/last line row). Clamps at
+ * both ends — returns null when there is no line row to move to, leaving
+ * the caller to keep the current active row.
+ */
+export function stepLineRow(
+  rows: readonly NavRow[],
+  currentRowIndex: number | null,
+  delta: 1 | -1,
+): number | null {
+  if (currentRowIndex === null) {
+    return delta > 0 ? firstLineRowIndex(rows) : lastLineRowIndex(rows);
+  }
+  for (let i = currentRowIndex + delta; i >= 0 && i < rows.length; i += delta) {
+    if (isLineNavRow(rows[i])) return i;
+  }
+  return null;
+}
+
+/**
+ * The effective active row for a (possibly stale) stored one: the stored
+ * index while it still addresses a line row in this model (mode/collapse/
+ * re-stream changes shift indices), else the first line row, else null.
+ */
+export function resolveActiveLineRow(
+  rows: readonly NavRow[],
+  activeRow: number | null,
+): number | null {
+  if (
+    activeRow !== null &&
+    activeRow >= 0 &&
+    activeRow < rows.length &&
+    isLineNavRow(rows[activeRow])
+  ) {
+    return activeRow;
+  }
+  return firstLineRowIndex(rows);
+}
+
+/**
+ * Row index of the line at (fileIndex, hunkIndex, lineIndex) — used to make
+ * a clicked gutter the active line. Pair rows match on EITHER half's
+ * positional index. Null when the row is not in the model (collapsed file,
+ * whitespace-hidden line, unknown owner).
+ */
+export function rowIndexForLine(
+  rows: readonly NavRow[],
+  fileIndex: number,
+  hunkIndex: number,
+  lineIndex: number,
+): number | null {
+  for (let i = 0; i < rows.length; i++) {
+    const owner = lineOwnerAtRow(rows, i);
+    if (!owner) continue;
+    if (owner.fileIndex !== fileIndex || owner.hunkIndex !== hunkIndex) continue;
+    const row = rows[i];
+    if (row.kind === "pair") {
+      if (row.leftIndex === lineIndex || row.rightIndex === lineIndex) return i;
+    } else if (owner.lineIndex === lineIndex) {
+      return i;
+    }
+  }
+  return null;
+}
+
+/**
  * The selected rows' text, in hunk order, origin-marked like
  * `formatHunkText` renders them ('+', '-', ' ' for context) — the payload
  * the selection-scoped explain feature grounds its answer in (item 57).

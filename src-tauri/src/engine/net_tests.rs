@@ -11,7 +11,7 @@ use git2::{BranchType, IndexAddOption, Repository, RepositoryInitOptions};
 
 use super::git_engine::{EngineError, FetchProgress, GitEngine, GitEngineM3, PushProgress};
 use super::libgit2::Libgit2Engine;
-use super::types::{FetchOptions, PullOptions, PushOptions};
+use super::types::{CommitOptions, FetchOptions, PullOptions, PushOptions};
 
 static ENGINE: Libgit2Engine = Libgit2Engine::new();
 
@@ -1407,5 +1407,71 @@ fn fetch_via_cli_deepens_and_unshallows_a_shallow_clone() {
     assert!(
         !shallow_path.join(".git").join("shallow").exists(),
         "the shallow boundary file is gone"
+    );
+}
+
+/// A failing `pre-commit` hook must block the pull-merge commit (the
+/// libgit2 lane used to commit straight through it): HEAD stays at the
+/// local tip with the merge in progress, and the manual finishing commit
+/// completes the same merge once the hook is gone.
+#[test]
+fn pull_merge_blocked_by_failing_pre_commit_hook() {
+    let f = NetFixture::new("pull-hook-block");
+    commit_file(&f.a, "local.md", "local change\n", "a local");
+    let local_tip = head_sha(&f.a);
+    let remote_tip = {
+        commit_file(&f.b, "remote.md", "remote change\n", "b remote");
+        raw_push(&f.b, "refs/heads/main:refs/heads/main");
+        head_sha(&f.b)
+    };
+
+    let hooks = f.a.commondir().join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho ran >> hook-ran.txt\necho pre-commit blocked the automated commit >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    match ENGINE.pull(&f.a, &pull_opts(), &mut |_| {}) {
+        Err(EngineError::Cli(msg)) => {
+            assert!(msg.contains("blocked the automated commit"), "got: {msg}")
+        }
+        other => panic!("expected EngineError::Cli, got {other:?}"),
+    }
+
+    // Hook ran, no merge commit landed, merge state still recoverable.
+    assert!(f.a.workdir().unwrap().join("hook-ran.txt").exists());
+    assert_eq!(head_sha(&f.a), local_tip, "pull-merge must not commit");
+    assert!(f.a.path().join("MERGE_HEAD").exists(), "merge still live");
+
+    std::fs::remove_file(&hook).unwrap();
+    ENGINE
+        .commit(
+            &f.a,
+            &CommitOptions {
+                message: "Merge branch 'main' of origin".into(),
+                amend: false,
+                no_verify: false,
+                allow_empty: false,
+                author: None,
+                signoff: false,
+                paths: None,
+            },
+        )
+        .expect("manual finishing commit");
+    let commit = f.a.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(commit.parent_count(), 2, "finishing commit is the merge");
+    assert_eq!(commit.parent_id(1).unwrap().to_string(), remote_tip);
+    let status = ENGINE.status(&f.a, None).unwrap();
+    assert!(
+        !status.merging,
+        "merge state consumed by the finishing commit"
     );
 }
