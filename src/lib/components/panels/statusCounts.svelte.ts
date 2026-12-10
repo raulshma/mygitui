@@ -173,21 +173,27 @@ async function runRound(repoId: string): Promise<void> {
   try {
     for (let i = 0; i < queued.length; i += STATUS_COUNTS_BATCH) {
       const batch = queued.slice(i, i + STATUS_COUNTS_BATCH);
-      let rows: FileCounts[];
+      let fetched: FileCounts[];
       try {
-        rows = await repoStatusCounts(repoId, batch);
+        fetched = await repoStatusCounts(repoId, batch);
       } catch {
         // Counts are decorative; a failed batch stays uncached and the
         // next ensure (next status) retries the still-missing paths.
         continue;
       }
+      // Defensive: a null/non-array resolution (e.g. an unmocked command
+      // in e2e fixtures resolves null) degrades to "no counts" instead
+      // of throwing mid-round as an unhandled rejection.
+      const rows = Array.isArray(fetched) ? fetched : [];
       if ((generationByRepo.get(repoId) ?? 0) !== generation) {
         return; // superseded mid-flight — discard, never cache stale rows
       }
       if (rows.length > 0) {
         const next = { ...cache };
         for (const row of rows) {
-          next[cacheKey(repoId, row.path)] = row;
+          if (row && typeof row.path === "string") {
+            next[cacheKey(repoId, row.path)] = row;
+          }
         }
         cache = next;
       }
