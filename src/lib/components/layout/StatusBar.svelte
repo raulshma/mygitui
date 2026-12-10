@@ -68,6 +68,7 @@
   import { formatRelativeTime } from "$lib/git/format";
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { conflictSource, conflictSourceLabel } from "$lib/components/panels/panelModel";
+  import { tabBadge } from "$lib/components/tabBadge";
   import { panelIconData } from "$lib/layout/layoutModel";
   import { toast } from "$lib/toast";
   import { describeError } from "$lib/errors";
@@ -145,10 +146,9 @@
     return status.branch ?? "unknown";
   });
 
-  /** Unique changed paths (the ActivityBar badge's number). */
-  const changeCount = $derived(
-    status === null ? 0 : new Set(status.entries.map((e) => e.path)).size,
-  );
+  /** Unique changed paths (the ActivityBar badge's number). Ignored-only
+   * entries never count; a `typechanged` side counts (`tabBadge` rule). */
+  const changeCount = $derived(tabBadge(status).changed);
 
   /** In-progress git state (merge/rebase/sequencer/bisect), or `null`. */
   const opStateLabel = $derived.by(() => {

@@ -168,6 +168,26 @@ describe("countsFromEntries / groupStatusEntries", () => {
     ).toEqual({ staged: 1, unstaged: 1, untracked: 0, conflicts: 0 });
   });
 
+  it("never counts ignored-only entries and counts typechanged on both sides", () => {
+    const entries = [
+      entry("node_modules/", "unmodified", "ignored"),
+      entry("debug.log", "ignored", "ignored"),
+      entry("staged-link.ts", "typechanged", "unmodified"),
+      entry("link.ts", "unmodified", "typechanged"),
+    ];
+    expect(countsFromEntries(entries)).toEqual({
+      staged: 1,
+      unstaged: 1,
+      untracked: 0,
+      conflicts: 0,
+    });
+    // Ignored entries drop out of every group (no Ignored surface here).
+    const groups = groupStatusEntries(entries);
+    expect(groups.staged.map((e) => e.path)).toEqual(["staged-link.ts"]);
+    expect(groups.changed.map((e) => e.path)).toEqual(["link.ts"]);
+    expect(groups.untracked).toEqual([]);
+  });
+
   it("groups each entry into exactly one section", () => {
     const entries = [
       entry("staged-only.ts", "modified", "unmodified"),
@@ -186,6 +206,7 @@ describe("countsFromEntries / groupStatusEntries", () => {
     expect(kindLetter("added")).toBe("A");
     expect(kindLetter("deleted")).toBe("D");
     expect(kindLetter("renamed")).toBe("R");
+    expect(kindLetter("typechanged")).toBe("T");
     expect(kindLetter("untracked")).toBe("U");
     expect(kindLetter("conflicted")).toBe("!");
     expect(kindLetter("unmodified")).toBe("·");

@@ -384,6 +384,32 @@ describe("push", () => {
     ).toBe(true);
   });
 
+  it("sends a requested force as force-with-lease, never plain force", async () => {
+    const { ops } = makeController();
+    mocks.remotes.mockResolvedValueOnce([
+      { name: "origin", url: "o", push_url: null },
+    ]);
+    mocks.pushRepo.mockResolvedValueOnce({
+      received_bytes: 0,
+      objects: 0,
+      updated_refs: [],
+    });
+
+    await ops.push(branch({ name: "feature" }), false, true);
+
+    expect(mocks.pushRepo).toHaveBeenCalledWith(REPO, {
+      remote: "origin",
+      branch: "feature",
+      force: false,
+      force_with_lease: true,
+      set_upstream: false,
+      refs: [],
+      tags: false,
+      delete: false,
+      atomic: false,
+    });
+  });
+
   it("falls back to the first remote when origin is absent", async () => {
     const ops = branchOpsController(REPO);
     mocks.remotes.mockResolvedValueOnce([

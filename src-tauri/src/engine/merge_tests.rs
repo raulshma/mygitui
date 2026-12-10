@@ -388,6 +388,232 @@ fn merge_no_ff_forces_merge_commit() {
 }
 
 #[test]
+fn merge_ff_only_succeeds_on_fast_forward() {
+    let fx = init_fixture("merge-ff-only-ok");
+    commit_file(&fx.repo, "file.txt", "base\n", "base");
+    ENGINE
+        .branch_create(&fx.repo, "feature", None, true, &mut |_| {})
+        .expect("branch feature");
+    let feature_tip = commit_file(&fx.repo, "file.txt", "feature\n", "feature work");
+    ENGINE
+        .branch_switch(&fx.repo, "main", false, &mut |_| {})
+        .expect("switch back");
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                ff_only: true,
+                ..Default::default()
+            },
+        )
+        .expect("merge --ff-only on a fast-forwardable branch");
+
+    assert!(matches!(result.outcome, MergeOutcome::FastForward));
+    assert_eq!(result.new_head.as_deref(), Some(feature_tip.as_str()));
+    assert_eq!(head_sha(&fx.repo), feature_tip);
+    assert_eq!(workdir_text(&fx.repo, "file.txt"), "feature\n");
+}
+
+/// `--ff-only` on diverged history fails from the pure analysis: no ref
+/// moves, no workdir file lands, the index stays clean, no merge state.
+#[test]
+fn merge_ff_only_rejects_diverged_before_touching_anything() {
+    let (fx, main_tip, feature_tip) = diverged_fixture("merge-ff-only-diverged");
+
+    let err = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                ff_only: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("ff-only merge of diverged branches must fail");
+
+    assert!(
+        matches!(&err, EngineError::Invalid(msg) if msg.contains("not a fast-forward")),
+        "want Invalid naming the fast-forward refusal, got {err:?}"
+    );
+    // Nothing moved or landed.
+    assert_eq!(head_sha(&fx.repo), main_tip);
+    assert_eq!(branch_sha(&fx.repo, "main"), main_tip);
+    assert_eq!(branch_sha(&fx.repo, "feature"), feature_tip);
+    assert!(
+        !fx.repo.workdir().unwrap().join("feature.txt").exists(),
+        "incoming file must not appear in the workdir"
+    );
+    assert_eq!(workdir_text(&fx.repo, "main.txt"), "from main\n");
+    assert_eq!(workdir_text(&fx.repo, "base.txt"), "base\n");
+    // Index untouched (clean status) and no merge state/files left behind.
+    let status = ENGINE.status(&fx.repo, None).expect("status");
+    assert!(
+        status.entries.is_empty(),
+        "index/workdir untouched: {status:?}"
+    );
+    assert!(!status.merging);
+    assert_eq!(fx.repo.state(), RepositoryState::Clean);
+    assert!(!fx.repo.path().join("MERGE_HEAD").exists());
+    assert!(!fx.repo.path().join("MERGE_MSG").exists());
+    assert!(!fx.repo.path().join("SQUASH_MSG").exists());
+}
+
+/// `git merge --ff-only` on an up-to-date branch succeeds as a no-op
+/// ("Already up to date"), it does not error.
+#[test]
+fn merge_ff_only_up_to_date_is_noop() {
+    let fx = init_fixture("merge-ff-only-up-to-date");
+    let base = commit_file(&fx.repo, "file.txt", "base\n", "base");
+    ENGINE
+        .branch_create(&fx.repo, "feature", None, false, &mut |_| {})
+        .expect("branch feature at base");
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                ff_only: true,
+                ..Default::default()
+            },
+        )
+        .expect("ff-only merge when already up to date");
+
+    assert!(matches!(result.outcome, MergeOutcome::UpToDate));
+    assert_eq!(result.new_head.as_deref(), Some(base.as_str()));
+    assert_eq!(head_sha(&fx.repo), base, "HEAD did not move");
+}
+
+/// `--ff-only` wins over `--no-ff` when both are set: a fast-forward
+/// creates no commit, so there is nothing to force.
+#[test]
+fn merge_ff_only_takes_precedence_over_no_ff() {
+    let fx = init_fixture("merge-ff-only-beats-no-ff");
+    commit_file(&fx.repo, "file.txt", "base\n", "base");
+    ENGINE
+        .branch_create(&fx.repo, "feature", None, true, &mut |_| {})
+        .expect("branch feature");
+    let feature_tip = commit_file(&fx.repo, "file.txt", "feature\n", "feature work");
+    ENGINE
+        .branch_switch(&fx.repo, "main", false, &mut |_| {})
+        .expect("switch back");
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                ff_only: true,
+                no_ff: true,
+                ..Default::default()
+            },
+        )
+        .expect("ff-only + no-ff on a fast-forwardable branch");
+
+    assert!(matches!(result.outcome, MergeOutcome::FastForward));
+    assert_eq!(head_sha(&fx.repo), feature_tip);
+}
+
+/// The dialog's edited message becomes the merge commit message verbatim.
+#[test]
+fn merge_custom_message_is_used_for_merge_commit() {
+    let (fx, main_tip, feature_tip) = diverged_fixture("merge-custom-message");
+    let custom = "Merge feature into main\n\nEdited in the merge dialog.";
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                message: Some(custom.into()),
+                ..Default::default()
+            },
+        )
+        .expect("merge with custom message");
+
+    assert!(matches!(result.outcome, MergeOutcome::Merged));
+    let head = fx
+        .repo
+        .head()
+        .expect("head")
+        .peel_to_commit()
+        .expect("commit");
+    assert_eq!(head.parent_count(), 2);
+    assert_eq!(head.parent(0).expect("p0").id().to_string(), main_tip);
+    assert_eq!(head.parent(1).expect("p1").id().to_string(), feature_tip);
+    assert_eq!(head.message().ok(), Some(custom));
+}
+
+/// A blank edited message falls back to the generated default subject.
+#[test]
+fn merge_blank_message_falls_back_to_generated() {
+    let (fx, _main_tip, _feature_tip) = diverged_fixture("merge-blank-message");
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                message: Some("   \n  ".into()),
+                ..Default::default()
+            },
+        )
+        .expect("merge with blank message");
+
+    assert!(matches!(result.outcome, MergeOutcome::Merged));
+    let head = fx
+        .repo
+        .head()
+        .expect("head")
+        .peel_to_commit()
+        .expect("commit");
+    assert_eq!(head.message().ok(), Some("Merge branch 'feature'"));
+}
+
+/// On the deferred paths the edited message is recorded where the finishing
+/// commit reads it: MERGE_MSG for `--no-commit`, SQUASH_MSG for `--squash`.
+#[test]
+fn merge_custom_message_seeds_deferred_commit_files() {
+    let (fx, _main_tip, _feature_tip) = diverged_fixture("merge-message-no-commit");
+    let custom = "Edited merge subject";
+
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                no_commit: true,
+                message: Some(custom.into()),
+                ..Default::default()
+            },
+        )
+        .expect("no-commit merge with custom message");
+    assert!(matches!(result.outcome, MergeOutcome::NoCommit));
+    let merge_msg =
+        std::fs::read_to_string(fx.repo.path().join("MERGE_MSG")).expect("MERGE_MSG written");
+    assert_eq!(merge_msg, custom);
+
+    let (fx, _main_tip, _feature_tip) = diverged_fixture("merge-message-squash");
+    let result = ENGINE
+        .merge_branch(
+            &fx.repo,
+            "feature",
+            &MergeOptions {
+                squash: true,
+                message: Some(custom.into()),
+                ..Default::default()
+            },
+        )
+        .expect("squash merge with custom message");
+    assert!(matches!(result.outcome, MergeOutcome::Squashed));
+    let squash_msg =
+        std::fs::read_to_string(fx.repo.path().join("SQUASH_MSG")).expect("SQUASH_MSG written");
+    assert_eq!(squash_msg, custom);
+}
+
+#[test]
 fn merge_up_to_date_is_noop() {
     let fx = init_fixture("merge-up-to-date");
     let base = commit_file(&fx.repo, "file.txt", "base\n", "base");
@@ -535,6 +761,7 @@ fn merge_squash_stages_result_without_commit_or_state() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("squash finishing commit");
@@ -622,6 +849,7 @@ fn merge_squash_conflict_drops_merge_state_keeps_markers() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("finishing commit");
@@ -668,6 +896,7 @@ fn merge_no_commit_stages_and_awaits_merge_commit() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("finishing commit");
@@ -1207,6 +1436,7 @@ fn commit_after_resolved_pick_clears_sequencer_state() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("commit");
@@ -1249,6 +1479,7 @@ fn commit_after_resolved_merge_takes_merge_head_parent_and_clears_state() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("merge-finishing commit");
@@ -1321,6 +1552,7 @@ fn merge_finishing_commit_allowed_when_resolved_tree_matches_head() {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("commit despite matching tree");
@@ -1352,6 +1584,7 @@ fn amend_during_merge_is_rejected() {
                 allow_empty: true,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect_err("amend during merge");
@@ -1697,4 +1930,248 @@ fn merge_base_of_unrelated_histories_is_none() {
     );
     // An unresolvable side is an error, not None.
     assert_invalid(ENGINE.merge_base(&fx.repo, "main", "nope").unwrap_err());
+}
+
+// ---------------------------------------------------------------------------
+// hooks + signing for automated commits (task 0.5, engine/autocommit.rs)
+// ---------------------------------------------------------------------------
+
+/// Install an executable `pre-commit` hook from `script` (shell body after
+/// the shebang); returns the hook path so tests can remove it again. Hooks
+/// run with the workdir as cwd, so the marker lands at `<workdir>/hook-ran.txt`.
+fn write_pre_commit_hook(repo: &Repository, script: &str) -> PathBuf {
+    let hooks = repo.commondir().join("hooks");
+    std::fs::create_dir_all(&hooks).expect("mkdir hooks");
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hook");
+    }
+    hook
+}
+
+fn hook_marker(repo: &Repository) -> PathBuf {
+    repo.workdir().unwrap().join("hook-ran.txt")
+}
+
+const FAILING_HOOK: &str =
+    "echo ran >> hook-ran.txt\necho pre-commit blocked the automated commit >&2\nexit 1";
+const PASSING_HOOK: &str = "echo ran >> hook-ran.txt\nexit 0";
+
+fn assert_cli_blocked(err: EngineError) {
+    match err {
+        EngineError::Cli(msg) => {
+            assert!(msg.contains("blocked the automated commit"), "got: {msg}")
+        }
+        other => panic!("expected EngineError::Cli, got {other:?}"),
+    }
+}
+
+/// A failing `pre-commit` hook must block the automated merge commit (the
+/// libgit2 lane used to commit straight through it): no merge commit, HEAD
+/// unmoved, merge state still live so the user can finish by hand once the
+/// hook is fixed/removed.
+#[test]
+fn merge_commit_blocked_by_failing_pre_commit_hook() {
+    let (fx, main_tip, feature_tip) = diverged_fixture("merge-hook-blocks");
+    let hook = write_pre_commit_hook(&fx.repo, FAILING_HOOK);
+
+    let err = ENGINE
+        .merge_branch(&fx.repo, "feature", &Default::default())
+        .expect_err("failing hook must block the merge commit");
+    assert_cli_blocked(err);
+
+    // The hook really ran, HEAD never moved, and the merge is recoverable.
+    assert!(hook_marker(&fx.repo).exists(), "pre-commit hook ran");
+    assert_eq!(head_sha(&fx.repo), main_tip, "no merge commit landed");
+    assert!(
+        fx.repo.path().join("MERGE_HEAD").exists(),
+        "merge still live"
+    );
+
+    // Remove the hook: the normal manual finishing commit completes the
+    // merge with both parents.
+    std::fs::remove_file(&hook).expect("remove hook");
+    let sha = ENGINE
+        .commit(
+            &fx.repo,
+            &CommitOptions {
+                message: "Merge branch 'feature'".into(),
+                amend: false,
+                no_verify: false,
+                allow_empty: false,
+                author: None,
+                signoff: false,
+                paths: None,
+            },
+        )
+        .expect("manual finishing commit");
+    let head = fx
+        .repo
+        .find_commit(git2::Oid::from_str(&sha).unwrap())
+        .unwrap();
+    assert_eq!(head.parent_count(), 2, "finishing commit is the merge");
+    assert_eq!(head.parent(1).expect("p1").id().to_string(), feature_tip);
+    assert_eq!(fx.repo.state(), RepositoryState::Clean);
+}
+
+/// `commit.gpgsign=true` must sign the automated merge commit. Uses a real
+/// throwaway SSH key (same fixture pattern as signing.rs's tests, so it
+/// runs offline); probe-and-skips where `ssh-keygen` is unavailable.
+#[test]
+fn merge_commit_signed_when_gpgsign_configured() {
+    if !ssh_keygen_available() {
+        eprintln!("skipping merge_commit_signed_when_gpgsign_configured: ssh-keygen unavailable");
+        return;
+    }
+    let (fx, main_tip, feature_tip) = diverged_fixture("merge-signed");
+    setup_ssh_signing(&fx.repo);
+
+    let result = ENGINE
+        .merge_branch(&fx.repo, "feature", &Default::default())
+        .expect("signed merge");
+    assert!(matches!(result.outcome, MergeOutcome::Merged));
+
+    let head = fx.repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.parent_count(), 2, "merge commit has both parents");
+    assert_eq!(head.parent(0).unwrap().id().to_string(), main_tip);
+    assert_eq!(head.parent(1).unwrap().id().to_string(), feature_tip);
+    let (sig, _signed_data) = fx
+        .repo
+        .extract_signature(&head.id(), None)
+        .expect("merge commit carries a signature");
+    assert!(
+        String::from_utf8_lossy(&sig).contains("SSH SIGNATURE"),
+        "signature is an SSH signature"
+    );
+    assert!(!fx.repo.path().join("MERGE_HEAD").exists());
+    assert_eq!(fx.repo.state(), RepositoryState::Clean);
+}
+
+fn ssh_keygen_available() -> bool {
+    std::process::Command::new("ssh-keygen")
+        .arg("-h")
+        .output()
+        .map(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
+        .unwrap_or(false)
+}
+
+/// Throwaway SSH signing fixture (mirrors signing.rs): key pair under the
+/// untracked `keys/` dir + `gpg.format=ssh` / `commit.gpgsign=true` config.
+fn setup_ssh_signing(repo: &Repository) {
+    let dir = repo.workdir().unwrap().join("keys");
+    std::fs::create_dir_all(&dir).expect("mkdir keys");
+    let key = dir.join("signing-key.merge-signed-key");
+    let pub_key = dir.join("signing-key.merge-signed-key.pub");
+    let mut cmd = std::process::Command::new("ssh-keygen");
+    cmd.arg("-q")
+        .arg("-t")
+        .arg("ed25519")
+        .arg("-N")
+        .arg("")
+        .arg("-C")
+        .arg("merge@test.local")
+        .arg("-f")
+        .arg(&key);
+    crate::cli::apply_sanitized_env(&mut cmd);
+    let out = cmd.output().expect("run ssh-keygen");
+    assert!(out.status.success(), "ssh-keygen failed: {:?}", out.stderr);
+
+    let mut cfg = repo.config().expect("config");
+    cfg.set_str("gpg.format", "ssh").unwrap();
+    // user.signingkey names the PUBLIC key (git finds the private half).
+    cfg.set_str("user.signingkey", pub_key.to_string_lossy().as_ref())
+        .unwrap();
+    cfg.set_bool("commit.gpgsign", true).unwrap();
+}
+
+/// A failing hook blocks an automated cherry-pick the same way: the pick's
+/// changes stay applied-but-uncommitted and HEAD does not move.
+#[test]
+fn cherry_pick_blocked_by_failing_pre_commit_hook() {
+    let fx = init_fixture("cherry-pick-hook-blocks");
+    commit_file(&fx.repo, "base.txt", "base\n", "base");
+    ENGINE
+        .branch_create(&fx.repo, "feature", None, true, &mut |_| {})
+        .expect("branch feature");
+    let x1 = commit_file(&fx.repo, "widget.txt", "widget v1\n", "feat: add widget");
+    ENGINE
+        .branch_switch(&fx.repo, "main", false, &mut |_| {})
+        .expect("switch back");
+    let main_tip = commit_file(&fx.repo, "mainline.txt", "main\n", "mainline work");
+
+    let hook = write_pre_commit_hook(&fx.repo, FAILING_HOOK);
+    let err = ENGINE
+        .cherry_pick(&fx.repo, std::slice::from_ref(&x1))
+        .expect_err("failing hook must block the pick's commit");
+    assert_cli_blocked(err);
+    assert!(hook_marker(&fx.repo).exists(), "pre-commit hook ran");
+    assert_eq!(head_sha(&fx.repo), main_tip, "pick did not commit");
+
+    // Recovery through the manual commit: the applied pick lands and the
+    // sequencer state is cleared.
+    std::fs::remove_file(&hook).expect("remove hook");
+    ENGINE
+        .commit(
+            &fx.repo,
+            &CommitOptions {
+                message: "feat: add widget".into(),
+                amend: false,
+                no_verify: false,
+                allow_empty: false,
+                author: None,
+                signoff: false,
+                paths: None,
+            },
+        )
+        .expect("manual recovery commit");
+    assert_eq!(workdir_text(&fx.repo, "widget.txt"), "widget v1\n");
+    assert!(!fx.repo.path().join("CHERRY_PICK_HEAD").exists());
+}
+
+/// With a passing hook the cherry-pick still goes through the CLI lane and
+/// keeps the original author (name/email) while the committer is the
+/// configured identity.
+#[test]
+fn cherry_pick_preserves_author_through_cli_hook_lane() {
+    let fx = init_fixture("cherry-pick-hook-author");
+    commit_file(&fx.repo, "base.txt", "base\n", "base");
+    ENGINE
+        .branch_create(&fx.repo, "feature", None, true, &mut |_| {})
+        .expect("branch feature");
+    let x1 = commit_file_as(
+        &fx.repo,
+        "widget.txt",
+        "widget v1\n",
+        "feat: add widget\n\nbody line\n",
+        "Cherry Author",
+        "cherry@example.test",
+    );
+    ENGINE
+        .branch_switch(&fx.repo, "main", false, &mut |_| {})
+        .expect("switch back");
+    commit_file(&fx.repo, "mainline.txt", "main\n", "mainline work");
+
+    write_pre_commit_hook(&fx.repo, PASSING_HOOK);
+    let result = ENGINE
+        .cherry_pick(&fx.repo, std::slice::from_ref(&x1))
+        .expect("cherry-pick through the hook lane");
+    assert!(matches!(result.outcome, MergeOutcome::Merged));
+    assert!(hook_marker(&fx.repo).exists(), "pre-commit hook ran");
+
+    let head = fx.repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.author().name().ok(), Some("Cherry Author"));
+    assert_eq!(head.author().email().ok(), Some("cherry@example.test"));
+    assert_eq!(head.committer().name().ok(), Some("Merge Test"));
+    assert!(
+        head.message()
+            .unwrap_or_default()
+            .starts_with("feat: add widget"),
+        "message preserved: {:?}",
+        head.message()
+    );
+    assert_eq!(head.parent_count(), 1);
 }

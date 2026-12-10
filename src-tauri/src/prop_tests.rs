@@ -110,6 +110,7 @@ fn stage_commit(repo: &Repository, message: &str) -> String {
                 allow_empty: false,
                 author: None,
                 signoff: false,
+                paths: None,
             },
         )
         .expect("commit")
@@ -249,7 +250,9 @@ proptest! {
             .iter()
             .find(|f| f.path == path)
             .expect("diff includes the changed file");
-        let selections: Vec<Selection> = (0..fd.hunks.len() as u32).map(Selection::Hunk).collect();
+        let selections: Vec<Selection> = (0..fd.hunks.len() as u32)
+            .map(|hunk| Selection::Hunk(hunk, None))
+            .collect();
         apply_selection(&repo, path, &selections, false).expect("apply all hunks");
 
         let expected = join_lines(&b);

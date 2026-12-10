@@ -6,7 +6,10 @@
 //!   of the target tree + branch ref update; `no_ff` forces the real merge
 //!   instead), `Merged` (2-parent commit, message `Merge branch '<name>'` or
 //!   `Merge remote-tracking branch '<name>'` for refs under `refs/remotes/`),
-//!   or `Conflicted` (libgit2's merge state stays: MERGE_HEAD + 3-stage index
+//!   `ff_only` fails non-fast-forward merges from the pure analysis before
+//!   anything is touched; a non-blank caller `message` replaces the generated
+//!   merge-commit subject (and seeds MERGE_MSG/SQUASH_MSG on the deferred
+//!   paths). `Conflicted` (libgit2's merge state stays: MERGE_HEAD + 3-stage index
 //!   entries + conflict markers in the workdir; the FE drives resolution via
 //!   `conflict_resolve`, then the user commits normally). The finishing
 //!   commit (mutations.rs) takes MERGE_HEAD as its second parent and consumes
@@ -184,6 +187,15 @@ fn merge_message(repo: &Repository, ref_name: &str) -> String {
     } else {
         let short = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
         format!("Merge branch '{short}'")
+    }
+}
+
+/// The merge commit message actually used: the caller's edited message when
+/// non-blank, else the generated default ([`merge_message`]).
+fn effective_merge_message(repo: &Repository, ref_name: &str, custom: Option<&str>) -> String {
+    match custom.map(str::trim) {
+        Some(msg) if !msg.is_empty() => msg.to_owned(),
+        _ => merge_message(repo, ref_name),
     }
 }
 
@@ -429,7 +441,28 @@ fn sequencer_apply(
                 committer.clone(),
             ),
         };
-        let oid = repo.commit(Some("HEAD"), &author, &committer, &message, &tree, &[&head])?;
+        // Hooks/signing lane (autocommit.rs): with gating hooks or
+        // `commit.gpgsign` the pick commits through `git commit` instead
+        // of the bare libgit2 commit below — the cherrypick/revert merge
+        // already staged its result in the index, CHERRY_PICK_HEAD /
+        // REVERT_HEAD (when libgit2 wrote them) are consumed by `git
+        // commit`, and the preserved author rides `--author`/`--date`
+        // (revert's author is the committer, i.e. git config identity,
+        // so it needs no override). The trait lane carries no cancel
+        // token, hence `None`. A hook failure surfaces as `Cli` here and
+        // leaves the applied index uncommitted for manual recovery.
+        let cli_author = match kind {
+            Sequencer::CherryPick => Some(&author),
+            Sequencer::Revert => None,
+        };
+        let oid = super::autocommit::commit_current_index(
+            repo,
+            &message,
+            cli_author,
+            false,
+            None,
+            |repo| Ok(repo.commit(Some("HEAD"), &author, &committer, &message, &tree, &[&head])?),
+        )?;
         created = Some(oid.to_string());
     }
     // The clean run consumed every step; libgit2 leaves its sequencer
@@ -498,10 +531,33 @@ impl Libgit2Engine {
             });
         }
 
+        // `--ff-only`: the pure analysis decides before anything in the
+        // worktree/index/refs is touched (up-to-date already returned above,
+        // matching `git merge --ff-only`, which succeeds with "Already up
+        // to date"). Still above the last-clean-bail-out mutations below.
+        if opts.ff_only && !analysis.is_fast_forward() {
+            return Err(EngineError::Invalid(format!(
+                "not a fast-forward: cannot merge `{ref_name}` with --ff-only \
+                 because HEAD has diverged from it"
+            )));
+        }
+
+        // Effective commit message (edited or generated) + whether the caller
+        // supplied one — a custom message is also recorded into MERGE_MSG on
+        // the conflicted / --no-commit paths, whose finishing commit is made
+        // later through the normal commit flow.
+        let message = effective_merge_message(repo, ref_name, opts.message.as_deref());
+        let has_custom_message = opts
+            .message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+
         // `git merge --squash` of a fast-forwardable branch stages the diff
         // instead of moving the ref — the real-merge path below handles it
-        // (base == ours, so the 3-way result is theirs' tree).
-        if analysis.is_fast_forward() && !opts.no_ff && !opts.squash {
+        // (base == ours, so the 3-way result is theirs' tree). `--ff-only`
+        // wins over `--no-ff`/`--squash` here: a fast-forward creates no
+        // commit to force or squash.
+        if analysis.is_fast_forward() && (opts.ff_only || (!opts.no_ff && !opts.squash)) {
             // Workdir first, ref last (checkout_branch_target convention: a
             // failed checkout leaves the ref untouched).
             let mut checkout = CheckoutBuilder::new();
@@ -535,6 +591,11 @@ impl Libgit2Engine {
                 // finishing commit must be a normal 1-parent commit. Keep the
                 // conflicted index + workdir markers, drop the merge state.
                 repo.cleanup_state()?;
+            } else if has_custom_message {
+                // MERGE_MSG normally carries libgit2's generated subject;
+                // the dialog's edited message replaces it for the finishing
+                // commit (mirrors `git merge -m <msg>` on conflict).
+                std::fs::write(repo.path().join("MERGE_MSG"), &message)?;
             }
             return Ok(MergeResult {
                 outcome: MergeOutcome::Conflicted,
@@ -547,10 +608,7 @@ impl Libgit2Engine {
             // Stage-only result: index holds the merged entries (repo.merge
             // staged them), workdir has the content, HEAD did not move.
             // SQUASH_MSG seeds the commit bar; no merge state remains.
-            std::fs::write(
-                repo.path().join("SQUASH_MSG"),
-                merge_message(repo, ref_name),
-            )?;
+            std::fs::write(repo.path().join("SQUASH_MSG"), &message)?;
             repo.cleanup_state()?;
             return Ok(MergeResult {
                 outcome: MergeOutcome::Squashed,
@@ -562,6 +620,9 @@ impl Libgit2Engine {
         if opts.no_commit {
             // MERGE_HEAD stays live: the FE resolve/commit flow finishes the
             // merge commit through the normal commit path.
+            if has_custom_message {
+                std::fs::write(repo.path().join("MERGE_MSG"), &message)?;
+            }
             return Ok(MergeResult {
                 outcome: MergeOutcome::NoCommit,
                 conflicts: Vec::new(),
@@ -572,18 +633,27 @@ impl Libgit2Engine {
         let tree_oid = index.write_tree()?;
         let tree = repo.find_tree(tree_oid)?;
         let committer = committer_signature(repo)?;
-        let message = merge_message(repo, ref_name);
-        let oid = repo.commit(
-            Some("HEAD"),
-            &committer,
-            &committer,
-            &message,
-            &tree,
-            &[&ours, &theirs],
-        )?;
+        // `message` is the effective (edited-or-generated) merge message.
+        // Hooks/signing lane (autocommit.rs): `repo.merge` wrote MERGE_HEAD
+        // and staged the merged result, so a CLI `git commit` produces the
+        // same 2-parent commit (ours + MERGE_HEAD) with hooks/signing and
+        // consumes the merge state itself. A hook failure aborts before
+        // HEAD moves; the merge stays in progress for manual finishing.
+        let oid =
+            super::autocommit::commit_current_index(repo, &message, None, false, cancel, |repo| {
+                Ok(repo.commit(
+                    Some("HEAD"),
+                    &committer,
+                    &committer,
+                    &message,
+                    &tree,
+                    &[&ours, &theirs],
+                )?)
+            })?;
         // git_merge leaves MERGE_HEAD/MERGE_MSG/MERGE_MODE behind even on the
         // clean path — the merge commit consumes them, exactly like
-        // `git commit` would.
+        // `git commit` would (the CLI lane already dropped them; libgit2's
+        // cleanup_state is a no-op when no state remains).
         repo.cleanup_state()?;
         Ok(MergeResult {
             outcome: MergeOutcome::Merged,

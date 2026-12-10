@@ -97,4 +97,35 @@ describe("TagsSection paging", () => {
     );
     expect(within(list).getAllByRole("listitem")).toHaveLength(201);
   });
+
+  it("pushes tags with force and lease both off (backend never leases tags)", async () => {
+    mocks.tagList.mockResolvedValue(makeTags(1));
+    mocks.remotes.mockResolvedValue([
+      { name: "origin", url: "o", push_url: null },
+    ]);
+    mocks.pushRepo.mockResolvedValue({
+      received_bytes: 0,
+      objects: 1,
+      updated_refs: [["refs/tags/v0", "1111222233334444555566667777888899990000"]],
+    });
+
+    render(TagsSection, { repoId: "r1", targets: ["main"] });
+    await fireEvent.click(screen.getByRole("button", { name: /^Tags/ }));
+    await fireEvent.click(
+      await screen.findByRole("button", { name: "Push tags" }),
+    );
+
+    await waitFor(() => expect(mocks.pushRepo).toHaveBeenCalledTimes(1));
+    expect(mocks.pushRepo).toHaveBeenCalledWith("r1", {
+      remote: "origin",
+      branch: "",
+      force: false,
+      force_with_lease: false,
+      set_upstream: false,
+      refs: [],
+      tags: true,
+      delete: false,
+      atomic: false,
+    });
+  });
 });

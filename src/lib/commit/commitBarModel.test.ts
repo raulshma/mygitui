@@ -6,11 +6,17 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
+import { get } from "svelte/store";
 import type { CommitInfo, LogPage, StatusEntry } from "$lib/ipc/types";
 import {
+  commitSelectedPaths,
+  commitSelectionByRepo,
   fixupMessage,
   hasStagedChanges,
   headCommitInPage,
+  parseStatusRowKey,
+  publishCommitSelection,
+  stagedPaths,
 } from "$lib/commit/commitBarModel";
 import {
   COMMIT_RECENTS_LIMIT,
@@ -53,6 +59,7 @@ describe("hasStagedChanges", () => {
     expect(hasStagedChanges([entry("renamed")])).toBe(true);
     expect(hasStagedChanges([entry("deleted")])).toBe(true);
     expect(hasStagedChanges([entry("copied")])).toBe(true);
+    expect(hasStagedChanges([entry("typechanged")])).toBe(true);
   });
 
   it("ignores worktree-side-only changes", () => {
@@ -96,6 +103,132 @@ describe("fixupMessage", () => {
 
   it("handles an empty summary defensively", () => {
     expect(fixupMessage("")).toBe("fixup! ");
+  });
+});
+
+describe("parseStatusRowKey (task 1.2)", () => {
+  it("parses unprefixed section keys", () => {
+    expect(parseStatusRowKey("changes:src/a.ts")).toEqual({
+      prefix: null,
+      section: "changes",
+      path: "src/a.ts",
+    });
+    expect(parseStatusRowKey("staged:a.txt")).toEqual({
+      prefix: null,
+      section: "staged",
+      path: "a.txt",
+    });
+  });
+
+  it("parses submodule-prefixed keys, keeping colons in the path", () => {
+    expect(parseStatusRowKey("mod/deep:changes:src/a.ts")).toEqual({
+      prefix: "mod/deep",
+      section: "changes",
+      path: "src/a.ts",
+    });
+    expect(parseStatusRowKey("mod:staged:old:name.txt")).toEqual({
+      prefix: "mod",
+      section: "staged",
+      path: "old:name.txt",
+    });
+  });
+
+  it("returns null for keys without a known section", () => {
+    expect(parseStatusRowKey("just-a-path.txt")).toBeNull();
+    expect(parseStatusRowKey("other:a.txt")).toBeNull();
+  });
+});
+
+describe("stagedPaths + commitSelectedPaths (task 1.2)", () => {
+  function mk(
+    path: string,
+    index: StatusEntry["index"],
+    worktree: StatusEntry["worktree"] = "unmodified",
+  ): StatusEntry {
+    return { path, old_path: null, index, worktree };
+  }
+
+  const entries: StatusEntry[] = [
+    mk("staged-only.txt", "modified"),
+    mk("both.txt", "modified", "modified"),
+    mk("unstaged.txt", "unmodified", "modified"),
+    mk("new.txt", "unmodified", "untracked"),
+    mk("gone.txt", "unmodified", "deleted"),
+    mk("conflict.txt", "conflicted", "conflicted"),
+    mk("ignored.txt", "unmodified", "ignored"),
+  ];
+
+  it("stagedPaths lists index-side changes only", () => {
+    expect(stagedPaths(entries)).toEqual(["staged-only.txt", "both.txt"]);
+  });
+
+  it("collects main-scope changes rows in selection order, deduped", () => {
+    expect(
+      commitSelectedPaths(
+        [
+          "changes:unstaged.txt",
+          "staged:staged-only.txt", // staged rows never pre-stage
+          "changes:new.txt",
+          "changes:unstaged.txt", // duplicate collapses
+          "changes:both.txt",
+          "changes:gone.txt",
+        ],
+        "main",
+        entries,
+      ),
+    ).toEqual(["unstaged.txt", "new.txt", "both.txt", "gone.txt"]);
+  });
+
+  it("matches submodule scopes by key prefix (and only that scope)", () => {
+    const keys = ["mod:changes:unstaged.txt", "changes:unstaged.txt"];
+    expect(commitSelectedPaths(keys, "mod", entries)).toEqual(["unstaged.txt"]);
+    expect(commitSelectedPaths(keys, "main", entries)).toEqual(["unstaged.txt"]);
+    expect(commitSelectedPaths(keys, "other-mod", entries)).toEqual([]);
+  });
+
+  it("excludes conflicted, ignored, unknown, and worktree-clean paths", () => {
+    expect(
+      commitSelectedPaths(
+        [
+          "changes:conflict.txt",
+          "changes:ignored.txt",
+          "changes:missing.txt",
+          "changes:staged-only.txt", // exists, but worktree side is clean
+          "garbage",
+        ],
+        "main",
+        entries,
+      ),
+    ).toEqual([]);
+  });
+
+  it("is empty with no selection (the default commit flow)", () => {
+    expect(commitSelectedPaths([], "main", entries)).toEqual([]);
+    expect(commitSelectedPaths(["staged:both.txt"], "main", entries)).toEqual([]);
+  });
+});
+
+describe("publishCommitSelection (task 1.2 bridge)", () => {
+  beforeEach(() => {
+    commitSelectionByRepo.set({});
+  });
+
+  it("stores selections per repo id without clobbering other repos", () => {
+    publishCommitSelection("r1", ["changes:a.txt"]);
+    publishCommitSelection("r2", ["changes:b.txt"]);
+    expect(get(commitSelectionByRepo)).toEqual({
+      r1: ["changes:a.txt"],
+      r2: ["changes:b.txt"],
+    });
+    publishCommitSelection("r1", []);
+    expect(get(commitSelectionByRepo).r2).toEqual(["changes:b.txt"]);
+  });
+
+  it("keeps the same store object when the selection is unchanged", () => {
+    publishCommitSelection("r1", ["changes:a.txt"]);
+    const before = get(commitSelectionByRepo);
+    publishCommitSelection("r1", ["changes:a.txt"]);
+    expect(get(commitSelectionByRepo)).toBe(before);
   });
 });
 

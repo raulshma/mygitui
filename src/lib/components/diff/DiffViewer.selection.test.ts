@@ -218,9 +218,22 @@ describe("DiffViewer line selection", () => {
           repo_id: "r1",
           request: {
             targets: [
-              { lines: { path: "src/a.txt", hunk: 0, ranges: [{ start: 1, end: 3 }] } },
+              {
+                lines: {
+                  path: "src/a.txt",
+                  hunk: 0,
+                  ranges: [{ start: 1, end: 3 }],
+                  // Pinned hunkFingerprint vector for this fixture
+                  // (hunkFingerprint.test.ts / diffcore fingerprint_tests).
+                  fingerprint: "e601e3266c754f02",
+                },
+              },
             ],
             unstage: false,
+            // Render options ride along for fingerprint integrity
+            // (tasks 1.8/1.9; defaults in this fixture).
+            whitespace: "all",
+            context_lines: 3,
           },
         }),
       );
@@ -241,8 +254,18 @@ describe("DiffViewer line selection", () => {
         "discard",
         expect.objectContaining({
           repo_id: "r1",
+          // Render options ride along (tasks 1.8/1.9), same as staging.
+          whitespace: "all",
+          context_lines: 3,
           targets: [
-            { lines: { path: "src/a.txt", hunk: 0, ranges: [{ start: 2, end: 2 }] } },
+            {
+              lines: {
+                path: "src/a.txt",
+                hunk: 0,
+                ranges: [{ start: 2, end: 2 }],
+                fingerprint: "e601e3266c754f02",
+              },
+            },
           ],
         }),
       );

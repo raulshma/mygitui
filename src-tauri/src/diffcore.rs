@@ -42,15 +42,17 @@ use git2::{ApplyLocation, Diff, DiffOptions, Patch, Repository};
 
 use crate::engine::eol;
 use crate::engine::git_engine::{EngineError, EngineResult};
-use crate::engine::types::LineRange;
+use crate::engine::types::{DiffRenderOptions, LineRange, WhitespaceMode};
 
-/// One selection within a file's current diff.
+/// One selection within a file's current diff. The trailing fingerprint is
+/// the render-time hunk identity (see [`hunk_fingerprint`]); `None` keeps
+/// the legacy index-only resolution.
 #[derive(Debug, Clone)]
 pub(crate) enum Selection {
     /// Every line of the hunk with this index (0-based, in diff order).
-    Hunk(u32),
+    Hunk(u32, Option<String>),
     /// Only the selected new-side lines of the hunk with this index.
-    Lines(u32, Vec<LineRange>),
+    Lines(u32, Vec<LineRange>, Option<String>),
 }
 
 /// One raw diff line of a hunk. `content` includes the trailing `\n` when
@@ -85,6 +87,105 @@ struct RenderedHunk {
 struct HunkSubset {
     whole: bool,
     ranges: Vec<LineRange>,
+    /// Expected render-time fingerprint for this hunk, when the caller
+    /// supplied one (merged selections must agree on it).
+    fingerprint: Option<String>,
+}
+
+/// CANONICAL HUNK FINGERPRINT SPEC — byte-exact mirror of the FE helper in
+/// `src/lib/components/diff/hunkFingerprint.ts`. Both sides MUST implement
+/// exactly this:
+///
+/// ```text
+/// canonical = "mygitui-hunk-v1\n"
+///           + "old_start={old_start}\n"
+///           + "new_start={new_start}\n"
+///           + "lines={line_count}\n"
+///           + for each line (in hunk order, origins ' ', '+' and '-' only):
+///             "{origin}\t{normalized_text}\n"
+/// normalized_text = text with ALL trailing '\r'/'\n' characters removed
+///   (Rust `trim_end_matches(['\n', '\r'])`; TS `/[\r\n]+$/`). FE line text
+///   arrives already trimmed by `file_from_delta`; backend raw line bytes
+///   are lossy-UTF-8-decoded first (mirroring that same conversion), then
+///   trimmed — the trim is idempotent, so both adapters agree.
+/// fingerprint = FNV-1a-64 over the canonical string's UTF-8 bytes
+///   (offset basis 0xcbf29ce484222325, prime 0x100000001b3, wrapping),
+///   rendered as 16 lowercase zero-padded hex chars.
+/// ```
+///
+/// All lines (not just the first few) enter the hash: a stale diff must be
+/// detected even when the mutation lands deep inside the hunk.
+pub(crate) fn hunk_fingerprint(old_start: u32, new_start: u32, lines: &[(char, &str)]) -> String {
+    let mut canonical = format!(
+        "mygitui-hunk-v1\nold_start={old_start}\nnew_start={new_start}\nlines={}\n",
+        lines.len()
+    );
+    for (origin, text) in lines {
+        canonical.push_str(&format!(
+            "{origin}\t{}\n",
+            text.trim_end_matches(['\n', '\r'])
+        ));
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// [`hunk_fingerprint`] over a recomputed raw hunk: raw bytes are decoded
+/// lossily exactly like the FE-bound `DiffLine.text` conversion, so the two
+/// sides hash the same strings.
+fn raw_hunk_fingerprint(hunk: &RawHunk) -> String {
+    let lines: Vec<(char, String)> = hunk
+        .lines
+        .iter()
+        .map(|line| {
+            (
+                line.origin,
+                String::from_utf8_lossy(&line.content).into_owned(),
+            )
+        })
+        .collect();
+    let refs: Vec<(char, &str)> = lines
+        .iter()
+        .map(|(origin, text)| (*origin, text.as_str()))
+        .collect();
+    hunk_fingerprint(hunk.old_start, hunk.new_start, &refs)
+}
+
+/// Reject any fingerprinted selection whose hunk is missing from the
+/// recomputed diff or whose recomputed fingerprint differs from the
+/// render-time one. Unfingerprinted selections pass unchecked (legacy
+/// behavior — including the historical silent no-op for out-of-range
+/// indices, which fingerprinted requests deliberately do NOT keep).
+fn verify_fingerprints(
+    path: &str,
+    hunks: &[RawHunk],
+    subsets: &BTreeMap<u32, HunkSubset>,
+) -> EngineResult<()> {
+    for (hunk_idx, subset) in subsets {
+        let Some(expected) = &subset.fingerprint else {
+            continue;
+        };
+        let Some(hunk) = hunks.get(*hunk_idx as usize) else {
+            return Err(EngineError::Invalid(format!(
+                "hunk {hunk_idx} not found in the current diff for `{path}` \
+                 (a fingerprint was supplied — the file changed since the \
+                 diff was rendered; refresh and retry)"
+            )));
+        };
+        let actual = raw_hunk_fingerprint(hunk);
+        if actual != *expected {
+            return Err(EngineError::Invalid(format!(
+                "hunk fingerprint mismatch for `{path}` hunk {hunk_idx}: \
+                 expected {expected}, actual {actual} — the file changed \
+                 since the diff was rendered; refresh and retry"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn ranges_contain(ranges: &[LineRange], no: Option<u32>) -> bool {
@@ -109,11 +210,32 @@ fn validate_ranges(ranges: &[LineRange]) -> EngineResult<()> {
 /// All selections must refer to hunks of the file's CURRENT diff in the
 /// chosen direction; they are merged into one patch and applied in a single
 /// `git apply --cached` so hunk indices stay stable relative to that diff.
+#[allow(dead_code)] // legacy entry; used by tests only
 pub(crate) fn apply_selection(
     repo: &Repository,
     path: &str,
     selections: &[Selection],
     unstage: bool,
+) -> EngineResult<()> {
+    apply_selection_with_options(
+        repo,
+        path,
+        selections,
+        unstage,
+        DiffRenderOptions::default(),
+    )
+}
+
+/// [`apply_selection`] with the render options (whitespace mode + hunk
+/// context, tasks 1.8/1.9) the displayed diff was built with: the recomputed
+/// source diff uses the same options, so hunk indices and fingerprints
+/// resolve against exactly what the user saw.
+pub(crate) fn apply_selection_with_options(
+    repo: &Repository,
+    path: &str,
+    selections: &[Selection],
+    unstage: bool,
+    render: DiffRenderOptions,
 ) -> EngineResult<()> {
     selection_core(
         repo,
@@ -122,6 +244,7 @@ pub(crate) fn apply_selection(
         unstage,
         unstage,
         ApplyLocation::Index,
+        render,
     )
 }
 
@@ -134,10 +257,22 @@ pub(crate) fn apply_selection(
 /// `ApplyLocation::WorkDir` the preimage is the *index*, while the patch we
 /// need to reverse has the *workdir* as its preimage. Line surgery over the
 /// (index→workdir) hunks avoids patch-application entirely.
+#[allow(dead_code)] // legacy entry; used by tests only
 pub(crate) fn discard_selection(
     repo: &Repository,
     path: &str,
     selections: &[Selection],
+) -> EngineResult<()> {
+    discard_selection_with_options(repo, path, selections, DiffRenderOptions::default())
+}
+
+/// [`discard_selection`] with the render options the displayed diff was
+/// built with (see [`apply_selection_with_options`]).
+pub(crate) fn discard_selection_with_options(
+    repo: &Repository,
+    path: &str,
+    selections: &[Selection],
+    render: DiffRenderOptions,
 ) -> EngineResult<()> {
     let subsets = merge_subsets(selections)?;
     if subsets.is_empty() {
@@ -150,7 +285,7 @@ pub(crate) fn discard_selection(
     // a mapped section open (os error 1224). RawHunk owns its line bytes,
     // so dropping the patch before the fs::write below releases the mapping.
     let hunks = {
-        let (diff, delta_idx) = source_diff(repo, path, false)?;
+        let (diff, delta_idx) = source_diff(repo, path, false, render)?;
         let patch = Patch::from_diff(&diff, delta_idx)?;
         let delta = diff.get_delta(delta_idx).expect("chosen delta exists");
         if delta.flags().contains(git2::DiffFlags::BINARY) {
@@ -165,6 +300,9 @@ pub(crate) fn discard_selection(
         if hunks.is_empty() && delta.status() == git2::Delta::Untracked {
             hunks = untracked_hunks(repo, path)?;
         }
+        // Same render-time identity check as staging, before any line is
+        // marked or the workdir file is rewritten.
+        verify_fingerprints(path, &hunks, &subsets)?;
         for (hunk_idx, hunk) in hunks.iter_mut().enumerate() {
             if let Some(subset) = subsets.get(&(hunk_idx as u32)) {
                 mark_kept(hunk, subset);
@@ -252,17 +390,28 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
 fn merge_subsets(selections: &[Selection]) -> EngineResult<BTreeMap<u32, HunkSubset>> {
     let mut subsets: BTreeMap<u32, HunkSubset> = BTreeMap::new();
     for selection in selections {
-        match selection {
-            Selection::Hunk(h) => {
-                subsets.entry(*h).or_default().whole = true;
-            }
-            Selection::Lines(h, ranges) => {
+        let (hunk_idx, fingerprint) = match selection {
+            Selection::Hunk(h, fingerprint) => (*h, fingerprint),
+            Selection::Lines(h, ranges, fingerprint) => {
                 validate_ranges(ranges)?;
-                subsets
-                    .entry(*h)
-                    .or_default()
-                    .ranges
-                    .extend(ranges.iter().cloned());
+                (*h, fingerprint)
+            }
+        };
+        let subset = subsets.entry(hunk_idx).or_default();
+        match (&subset.fingerprint, fingerprint) {
+            (Some(existing), Some(new)) if existing != new => {
+                return Err(EngineError::Invalid(format!(
+                    "conflicting hunk fingerprints for hunk {hunk_idx} \
+                     ({existing} vs {new})"
+                )));
+            }
+            (None, Some(new)) => subset.fingerprint = Some(new.clone()),
+            _ => {}
+        }
+        match selection {
+            Selection::Hunk(_, _) => subset.whole = true,
+            Selection::Lines(_, ranges, _) => {
+                subset.ranges.extend(ranges.iter().cloned());
             }
         }
     }
@@ -279,13 +428,14 @@ fn selection_core(
     source_unstage: bool,
     reverse: bool,
     location: ApplyLocation,
+    render: DiffRenderOptions,
 ) -> EngineResult<()> {
     let subsets = merge_subsets(selections)?;
     if subsets.is_empty() {
         return Ok(());
     }
 
-    let (diff, delta_idx) = source_diff(repo, path, source_unstage)?;
+    let (diff, delta_idx) = source_diff(repo, path, source_unstage, render)?;
     // Generate the patch first: like the M1 read path, this is what
     // populates the delta's BINARY flag (checked right after).
     let patch = Patch::from_diff(&diff, delta_idx)?;
@@ -304,6 +454,23 @@ fn selection_core(
     // all-added hunk from the workdir file.
     if hunks.is_empty() && delta.status() == git2::Delta::Untracked {
         hunks = untracked_hunks(repo, path)?;
+    }
+
+    // Fingerprinted targets resolve against THIS recomputed diff: reject
+    // before marking/applying anything when the rendered hunk ids no
+    // longer match what is actually there.
+    verify_fingerprints(path, &hunks, &subsets)?;
+
+    // Whitespace-filtered forward staging: libgit2 emits ws-equal context
+    // lines with NEW-side bytes (e.g. `"one  "`), but the patch applies to
+    // the index whose line is `"one"` — plain `git apply` would reject the
+    // context. Rewrite context bytes to the preimage (index) lines before
+    // rendering. The reverse (unstage) direction needs no fix: its
+    // preimage IS the source diff's new side, whose bytes the context
+    // already carries. Runs after fingerprint verification so the check
+    // above still hashes the bytes the user saw.
+    if !reverse && render.whitespace != WhitespaceMode::All {
+        normalize_context_to_index(repo, path, &mut hunks)?;
     }
 
     // Mark kept lines per selected hunk, then render each into patch bytes.
@@ -378,9 +545,14 @@ fn source_diff<'r>(
     repo: &'r Repository,
     path: &str,
     unstage: bool,
+    render: DiffRenderOptions,
 ) -> EngineResult<(Diff<'r>, usize)> {
     let mut opts = DiffOptions::new();
     opts.pathspec(path).include_untracked(true);
+    // Same whitespace/context options as the rendered diff (tasks 1.8/1.9):
+    // positional hunk indices and fingerprints must resolve against the
+    // diff the user actually saw, not a default-options recomputation.
+    render.apply_to(&mut opts);
     let diff = if unstage {
         let head_tree = match repo.head() {
             Ok(head) => Some(head.peel_to_tree()?),
@@ -416,6 +588,34 @@ fn source_diff<'r>(
         "no {} changes at `{path}`",
         if unstage { "staged" } else { "unstaged" }
     )))
+}
+
+/// Replace ws-filtered context lines' bytes with the index blob's line at
+/// the same old-side number (see the call site in `selection_core`). A file
+/// absent from the index (new file) has no context lines and is left alone.
+fn normalize_context_to_index(
+    repo: &Repository,
+    path: &str,
+    hunks: &mut [RawHunk],
+) -> EngineResult<()> {
+    let Some(entry) = repo.index()?.get_path(std::path::Path::new(path), 0) else {
+        return Ok(());
+    };
+    let blob = repo.find_blob(entry.id)?;
+    let lines = split_lines(blob.content());
+    for hunk in hunks.iter_mut() {
+        for line in &mut hunk.lines {
+            if line.origin != ' ' {
+                continue;
+            }
+            if let Some(no) = line.old_no {
+                if let Some(bytes) = lines.get(no.saturating_sub(1) as usize) {
+                    line.content = bytes.to_vec();
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn raw_hunks(patch: &Patch<'_>) -> EngineResult<Vec<RawHunk>> {
@@ -681,4 +881,53 @@ fn empty_side_start(hunk: &RawHunk, unstage: bool, side_new: bool) -> u32 {
 /// File mode as an octal-printable u32 (`0o100644` etc.).
 fn side_mode(mode: git2::FileMode) -> u32 {
     i32::from(mode) as u32
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::hunk_fingerprint;
+
+    /// The pinned vectors are shared with the FE suite
+    /// (`hunkFingerprint.test.ts`) — the same literals must appear on both
+    /// sides, or the byte-exact agreement has drifted.
+    #[test]
+    fn known_vectors_match_the_fe_helper() {
+        let fixture: [(char, &str); 5] = [
+            (' ', "keep"),
+            ('-', "old"),
+            ('+', "new"),
+            ('+', "new2"),
+            (' ', "tail"),
+        ];
+        assert_eq!(hunk_fingerprint(1, 1, &fixture), "e601e3266c754f02");
+
+        let added: [(char, &str); 2] = [('+', "first"), ('+', "second")];
+        assert_eq!(hunk_fingerprint(0, 1, &added), "1be522e86d5d2622");
+
+        assert_eq!(hunk_fingerprint(5, 7, &[]), "7a5817fee8ab30f5");
+    }
+
+    #[test]
+    fn trailing_cr_lf_is_normalized_away() {
+        // Backend raw content carries the line terminator; FE text does
+        // not. Both must fingerprint identically.
+        let raw: [(char, &str); 1] = [(' ', "keep\r\n")];
+        let trimmed: [(char, &str); 1] = [(' ', "keep")];
+        assert_eq!(
+            hunk_fingerprint(1, 1, &raw),
+            hunk_fingerprint(1, 1, &trimmed)
+        );
+        assert_eq!(hunk_fingerprint(1, 1, &trimmed), "7fd32183c36819f2");
+    }
+
+    #[test]
+    fn starts_origin_and_text_all_matter() {
+        let base: [(char, &str); 1] = [(' ', "keep")];
+        let fp = hunk_fingerprint(1, 1, &base);
+        assert_ne!(fp, hunk_fingerprint(2, 1, &base), "old_start");
+        assert_ne!(fp, hunk_fingerprint(1, 2, &base), "new_start");
+        assert_ne!(fp, hunk_fingerprint(1, 1, &[('+', "keep")]), "origin");
+        assert_ne!(fp, hunk_fingerprint(1, 1, &[(' ', "keep!")]), "text");
+        assert_ne!(fp, hunk_fingerprint(1, 1, &[]), "line count");
+    }
 }

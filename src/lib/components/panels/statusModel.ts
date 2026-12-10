@@ -10,6 +10,10 @@
  *   - Staged Changes: `index` side is a real change.
  *   - Changes: `worktree` side changed, the path is untracked, or either
  *              status side is conflicted.
+ *   - Ignored: ignored entries only (`ignored` on a status side, no real
+ *              change anywhere). The engine always sends them; the panel
+ *              renders this group only behind its persisted show-toggle,
+ *              and they never count as changes.
  */
 
 import type {
@@ -19,8 +23,9 @@ import type {
   StatusEntry,
   SubmoduleInfo,
 } from "$lib/ipc/types";
+import { compareNames } from "./fileTreeModel";
 
-export type SectionId = "staged" | "changes";
+export type SectionId = "staged" | "changes" | "ignored";
 
 /**
  * Which working-copy comparison a diff pane shows (VSCode semantics):
@@ -76,6 +81,10 @@ export function diffHunkActions(
   if (entry.index === "conflicted" || entry.worktree === "conflicted") {
     return { staging: undefined, discard: false };
   }
+  // Ignored paths have no diff on either side and are never staged.
+  if (entry.index === "ignored" || entry.worktree === "ignored") {
+    return { staging: undefined, discard: false };
+  }
   if (scope === "staged") {
     // HEAD→index hunks pair with the unstage direction. Hunk discard stays
     // off: the backend's discard engine reads index→workdir hunks, which the
@@ -88,22 +97,32 @@ export function diffHunkActions(
   return { staging: "stage", discard: !untracked };
 }
 
-/** VS Code displays the index group above the working tree group. */
-export const SECTION_ORDER: readonly SectionId[] = ["staged", "changes"];
+/** VS Code displays the index group above the working tree group; the
+ *  opt-in Ignored group sits last. */
+export const SECTION_ORDER: readonly SectionId[] = [
+  "staged",
+  "changes",
+  "ignored",
+];
 
 /** VSCode source-control wording. */
 export const SECTION_LABELS: Record<SectionId, string> = {
   staged: "Staged Changes",
   changes: "Changes",
+  ignored: "Ignored",
 };
 
-/** Kinds that count as a change on a status side (drives both groups). */
+/** Kinds that count as a change on a status side (drives both groups).
+ *  `typechanged` (file ↔ symlink/gitlink) is a real change like `modified`;
+ *  `ignored`/`unmodified`/`untracked` never are (untracked is handled
+ *  separately in the classifier). */
 const CHANGE_KINDS: ReadonlySet<ChangeKind> = new Set([
   "added",
   "deleted",
   "modified",
   "renamed",
   "copied",
+  "typechanged",
 ]);
 
 /** One rendered row: an entry placed into one or both status sections. */
@@ -142,7 +161,9 @@ export interface StatusSectionView {
 
 /**
  * Classifies one entry into its sections, in SECTION_ORDER order.
- * `unmodified`/`ignored` sides never produce a section.
+ * `unmodified` sides never produce a section; an `ignored` side lands the
+ * entry in the Ignored group only when nothing else classified it (an
+ * ignored path never carries a real change, so this is just defensive).
  */
 export function classifyEntry(entry: StatusEntry): SectionId[] {
   const sections: SectionId[] = [];
@@ -157,6 +178,12 @@ export function classifyEntry(entry: StatusEntry): SectionId[] {
   ) {
     sections.push("changes");
   }
+  if (
+    sections.length === 0 &&
+    (index === "ignored" || worktree === "ignored")
+  ) {
+    sections.push("ignored");
+  }
   return sections;
 }
 
@@ -167,7 +194,7 @@ export function splitPath(path: string): { dir: string; base: string } {
   return { dir: path.slice(0, cut + 1), base: path.slice(cut + 1) };
 }
 
-/** One-character change-kind letter (A/M/D/R/C/U, `!` for conflicts). */
+/** One-character change-kind letter (A/M/D/R/C/T/U, `!` for conflicts). */
 export function kindLetter(kind: ChangeKind): string {
   switch (kind) {
     case "added":
@@ -180,6 +207,8 @@ export function kindLetter(kind: ChangeKind): string {
       return "R";
     case "copied":
       return "C";
+    case "typechanged":
+      return "T";
     case "untracked":
       return "U";
     case "conflicted":
@@ -200,10 +229,14 @@ export function kindClass(kind: ChangeKind): string {
       return "k-renamed";
     case "copied":
       return "k-renamed";
+    case "typechanged":
+      return "k-modified";
     case "untracked":
       return "k-untracked";
     case "conflicted":
       return "k-conflicted";
+    case "ignored":
+      return "k-ignored";
     default:
       return "k-modified";
   }
@@ -222,10 +255,14 @@ export function kindLabel(kind: ChangeKind): string {
       return "Renamed";
     case "copied":
       return "Copied";
+    case "typechanged":
+      return "Typechanged";
     case "untracked":
       return "Untracked";
     case "conflicted":
       return "Conflicted";
+    case "ignored":
+      return "Ignored";
     default:
       return "Unmodified";
   }
@@ -333,6 +370,7 @@ export function submoduleBranchLabel(
 /** Side kind that represents `entry` inside `section` (letter/color source). */
 function rowKind(entry: StatusEntry, section: SectionId): ChangeKind {
   if (section === "staged") return entry.index;
+  if (section === "ignored") return "ignored";
   if (entry.index === "conflicted" || entry.worktree === "conflicted") {
     return "conflicted";
   }
@@ -354,6 +392,7 @@ export function buildStatusIndex(
   const bySection: Record<SectionId, StatusRow[]> = {
     staged: [],
     changes: [],
+    ignored: [],
   };
   let total = 0;
   for (const entry of entries) {
@@ -387,22 +426,418 @@ export function buildStatusIndex(
  * Filters the index to renderable sections. Case-insensitive substring over
  * the prebuilt lowercase index (path + old_path); an empty needle returns
  * everything. Single pass, no allocations beyond the result rows.
+ *
+ * Extended (tasks 1.3/1.4) with an options bag: a match `mode`
+ * (substring/fuzzy/regex), a set of kind chips filtering by either status
+ * side, and — via {@link filterSectionsDetailed} — the regex error state.
+ * The two-argument behaviour is unchanged: substring, index order, and the
+ * all-rows identity fast path for an empty needle with no kind chips.
  */
 export function filterSections(
   index: StatusIndex,
   needle: string,
+  options?: StatusFilterOptions,
 ): StatusSectionView[] {
-  const q = needle.trim().toLowerCase();
+  return filterSectionsDetailed(index, needle, options).sections;
+}
+
+// ---------------------------------------------------------------------------
+// Richer filtering (task 1.4): match modes + kind chips
+// ---------------------------------------------------------------------------
+
+/** How the filter needle is matched against the prebuilt search text. */
+export type StatusFilterMode = "substring" | "fuzzy" | "regex";
+
+/** Every selectable match mode, in UI order. */
+export const STATUS_FILTER_MODES: readonly StatusFilterMode[] = [
+  "substring",
+  "fuzzy",
+  "regex",
+];
+
+/**
+ * Change-kind chips offered next to the filter. `copied` rides the Renamed
+ * chip and `typechanged` the Modified chip (the same normalization the
+ * Files-panel badges use); `ignored`/`unmodified` have no chip.
+ */
+export type StatusKindFilter =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "untracked"
+  | "conflicted";
+
+/** Every kind chip, in UI / sort order. */
+export const STATUS_KIND_FILTERS: readonly StatusKindFilter[] = [
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+  "untracked",
+  "conflicted",
+];
+
+/** Options for {@link filterSections} / {@link filterSectionsDetailed}. */
+export interface StatusFilterOptions {
+  /** Match mode (default `substring` — the historical behaviour). */
+  mode?: StatusFilterMode;
+  /**
+   * Kind chips to keep (either status side matches). Empty/absent keeps
+   * every kind. Message order is irrelevant.
+   */
+  kinds?: ReadonlySet<StatusKindFilter> | readonly StatusKindFilter[];
+}
+
+/** Filter result plus the inline regex error, when there is one. */
+export interface FilterSectionsResult {
+  sections: StatusSectionView[];
+  /** Non-null only for an uncompilable regex needle; sections is then []. */
+  error: string | null;
+}
+
+const NO_KINDS: ReadonlySet<StatusKindFilter> = new Set();
+
+/** Chip kind for one raw status side, or null when no chip covers it. */
+function kindFilterOf(kind: ChangeKind): StatusKindFilter | null {
+  switch (kind) {
+    case "added":
+      return "added";
+    case "deleted":
+      return "deleted";
+    case "modified":
+    case "typechanged":
+      return "modified";
+    case "renamed":
+    case "copied":
+      return "renamed";
+    case "untracked":
+      return "untracked";
+    case "conflicted":
+      return "conflicted";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether either side of `entry` (index or worktree) carries one of the
+ * selected chip kinds. An empty set matches everything (no chip filter).
+ */
+export function entryMatchesKindFilter(
+  entry: StatusEntry,
+  kinds: ReadonlySet<StatusKindFilter>,
+): boolean {
+  if (kinds.size === 0) return true;
+  const indexKind = kindFilterOf(entry.index);
+  if (indexKind !== null && kinds.has(indexKind)) return true;
+  const worktreeKind = kindFilterOf(entry.worktree);
+  return worktreeKind !== null && kinds.has(worktreeKind);
+}
+
+const FUZZY_BOUNDARY_CHARS: ReadonlySet<string> = new Set([
+  "/",
+  "\\",
+  "-",
+  "_",
+  ".",
+  " ",
+]);
+
+/**
+ * Fuzzy subsequence score of `needle` against `search` (both expected
+ * lowercase — `StatusRow.search` is prebuilt lowercase and callers
+ * lowercase the needle once). `null` when `needle` is not a subsequence.
+ * Scoring: +10 per matched char, +15 at a word boundary (start of string
+ * or after `/ - _ .` / space), +12 for a consecutive match, −1 per skipped
+ * char (capped at 10 per gap), +50 when the needle occurs verbatim. Small
+ * and allocation-free so a 10k-row scan stays inside the frame budget.
+ */
+export function fuzzyScore(search: string, needle: string): number | null {
+  if (needle === "") return 0;
+  let score = 0;
+  let cursor = 0;
+  let prev = -2;
+  for (let n = 0; n < needle.length; n++) {
+    const idx = search.indexOf(needle[n]!, cursor);
+    if (idx === -1) return null;
+    score += 10;
+    if (idx === 0 || FUZZY_BOUNDARY_CHARS.has(search[idx - 1]!)) score += 15;
+    if (idx === prev + 1) score += 12;
+    if (prev >= 0) score -= Math.min(10, idx - prev - 1);
+    prev = idx;
+    cursor = idx + 1;
+  }
+  if (search.indexOf(needle) !== -1) score += 50;
+  return score;
+}
+
+/** Codepoint comparison (git's byte order for ASCII paths). */
+function cmpStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Filters the index to renderable sections with the match modes and kind
+ * chips of {@link StatusFilterOptions}.
+ *
+ * - substring: the historical prebuilt-index scan, order preserved.
+ * - fuzzy: subsequence gate via {@link fuzzyScore}; rows are ranked by
+ *   score (descending), ties broken by path, so the best match leads.
+ * - regex: `new RegExp(needle, "i")` over the search text, compiled once.
+ *   An invalid pattern yields `error` (message for the inline hint) and no
+ *   sections — never a throw.
+ * - kinds: either-side chip test on the entry (see
+ *   {@link entryMatchesKindFilter}); applies in every mode, needle or not.
+ *
+ * With no needle and no kinds this is the identity (the index's own row
+ * arrays, no copy) in every mode.
+ */
+export function filterSectionsDetailed(
+  index: StatusIndex,
+  needle: string,
+  options?: StatusFilterOptions,
+): FilterSectionsResult {
+  const mode = options?.mode ?? "substring";
+  const kinds = options?.kinds ? new Set(options.kinds) : NO_KINDS;
+  const raw = needle.trim();
+  const q = raw.toLowerCase();
+  let regex: RegExp | null = null;
+  if (mode === "regex" && raw !== "") {
+    try {
+      regex = new RegExp(raw, "i");
+    } catch (err) {
+      return {
+        sections: [],
+        error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
   const out: StatusSectionView[] = [];
   for (const id of SECTION_ORDER) {
     const all = index.bySection[id];
     if (all.length === 0) continue;
-    const rows =
-      q === ""
-        ? all
-        : all.filter((row) => row.search.indexOf(q) !== -1);
+    let rows: StatusRow[];
+    if (kinds.size === 0 && q === "") {
+      rows = all;
+    } else if (mode === "fuzzy" && q !== "") {
+      const scored: Array<{ row: StatusRow; score: number }> = [];
+      for (const row of all) {
+        if (kinds.size > 0 && !entryMatchesKindFilter(row.entry, kinds)) {
+          continue;
+        }
+        const score = fuzzyScore(row.search, q);
+        if (score !== null) scored.push({ row, score });
+      }
+      scored.sort(
+        (a, b) =>
+          b.score - a.score || cmpStr(a.row.entry.path, b.row.entry.path),
+      );
+      rows = scored.map((s) => s.row);
+    } else {
+      rows = all.filter((row) => {
+        if (kinds.size > 0 && !entryMatchesKindFilter(row.entry, kinds)) {
+          return false;
+        }
+        if (q === "") return true;
+        return regex !== null
+          ? regex.test(row.search)
+          : row.search.indexOf(q) !== -1;
+      });
+    }
     if (rows.length === 0) continue;
     out.push({ id, label: SECTION_LABELS[id], rows });
   }
+  return { sections: out, error: null };
+}
+
+// ---------------------------------------------------------------------------
+// Sorting (task 1.3)
+// ---------------------------------------------------------------------------
+
+/** Row ordering offered by the Status header sort select. */
+export type StatusSortMode = "path" | "status" | "name";
+
+/** Every selectable sort mode, in UI order. */
+export const STATUS_SORT_MODES: readonly StatusSortMode[] = [
+  "path",
+  "status",
+  "name",
+];
+
+/**
+ * Rank of a row kind under the `status` sort: added, deleted, modified
+ * (typechanged with it), renamed (copied with it), untracked, conflicted,
+ * then anything else (ignored/unmodified). Task order, verbatim.
+ */
+const KIND_RANKS: Partial<Record<ChangeKind, number>> = {
+  added: 0,
+  deleted: 1,
+  modified: 2,
+  typechanged: 2,
+  renamed: 3,
+  copied: 3,
+  untracked: 4,
+  conflicted: 5,
+};
+
+/** Sort rank of a raw change kind under the `status` sort (see KIND_RANKS). */
+export function statusKindRank(kind: ChangeKind): number {
+  return KIND_RANKS[kind] ?? 6;
+}
+
+/**
+ * Returns a sorted copy of `rows` (input order untouched; sort is stable).
+ * `path` is the full repo path in codepoint order (git's own order — the
+ * order snapshots already arrive in); `name` is the basename in the Files
+ * panel's natural case-insensitive order, ties by full path; `status`
+ * groups by {@link statusKindRank} of the row's section-side kind, ties by
+ * path.
+ */
+export function sortStatusRows(
+  rows: readonly StatusRow[],
+  mode: StatusSortMode,
+): StatusRow[] {
+  const out = [...rows];
+  if (mode === "path") {
+    out.sort(
+      (a, b) =>
+        cmpStr(a.entry.path, b.entry.path) ||
+        cmpStr(a.entry.old_path ?? "", b.entry.old_path ?? ""),
+    );
+  } else if (mode === "name") {
+    out.sort(
+      (a, b) =>
+        compareNames(a.base, b.base) || cmpStr(a.entry.path, b.entry.path),
+    );
+  } else {
+    out.sort(
+      (a, b) =>
+        statusKindRank(a.kind) - statusKindRank(b.kind) ||
+        cmpStr(a.entry.path, b.entry.path),
+    );
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Folder-tree grouping (task 1.3)
+// ---------------------------------------------------------------------------
+
+/** One file inside a grouped section (rendered, selectable, focusable). */
+export interface GroupedFileRow {
+  type: "file";
+  row: StatusRow;
+  depth: number;
+}
+
+/**
+ * One folder header inside a grouped section. Not selectable and never in
+ * the keyboard navigation list; `key`/`path` are unique within the section
+ * view the rows were grouped from.
+ */
+export interface GroupedFolderRow {
+  type: "folder";
+  /** `folder:<section>:<dir path>` — the render-list key (never a row key). */
+  key: string;
+  /** Last dir segment (display name). */
+  name: string;
+  /** Dir path without trailing separator (`src/lib`), the collapse key. */
+  path: string;
+  depth: number;
+  /** Descendant file count (all levels). */
+  fileCount: number;
+  section: SectionId;
+}
+
+/** One display row of a tree-grouped section. */
+export type GroupedStatusRow = GroupedFileRow | GroupedFolderRow;
+
+interface FolderNode {
+  name: string;
+  path: string;
+  folders: Map<string, FolderNode>;
+  files: StatusRow[];
+  fileCount: number;
+}
+
+/**
+ * Groups one section's rows into a folder tree (VS Code tree view):
+ * nested folders by `dir` segment, folders before files at every level,
+ * folder names in natural alphabetical order, files ordered by `sort`
+ * within their folder. `collapsed(dirPath)` hides a folder's subtree
+ * (the folder row itself still renders, with its descendant count).
+ *
+ * Precondition: `rows` all belong to one section (Staged, Changes and
+ * Ignored group independently) — the panel groups per section view.
+ * File rows pass through untouched, so `section:path` keys, selection and
+ * remap machinery are unaffected.
+ */
+export function groupRows(
+  rows: readonly StatusRow[],
+  options?: {
+    collapsed?: (dirPath: string) => boolean;
+    sort?: StatusSortMode;
+  },
+): GroupedStatusRow[] {
+  if (rows.length === 0) return [];
+  const sort = options?.sort ?? "path";
+  const section = rows[0]!.section;
+  const root: FolderNode = {
+    name: "",
+    path: "",
+    folders: new Map(),
+    files: [],
+    fileCount: 0,
+  };
+  for (const row of rows) {
+    const segments = row.dir
+      ? row.dir.split(/[\\/]+/).filter((s) => s !== "")
+      : [];
+    let node = root;
+    node.fileCount += 1;
+    let path = "";
+    for (const segment of segments) {
+      path = path === "" ? segment : `${path}/${segment}`;
+      let child = node.folders.get(segment);
+      if (!child) {
+        child = {
+          name: segment,
+          path,
+          folders: new Map(),
+          files: [],
+          fileCount: 0,
+        };
+        node.folders.set(segment, child);
+      }
+      child.fileCount += 1;
+      node = child;
+    }
+    node.files.push(row);
+  }
+  const out: GroupedStatusRow[] = [];
+  const walk = (node: FolderNode, depth: number): void => {
+    const folders = [...node.folders.values()].sort((a, b) =>
+      compareNames(a.name, b.name),
+    );
+    for (const folder of folders) {
+      out.push({
+        type: "folder",
+        key: `folder:${section}:${folder.path}`,
+        name: folder.name,
+        path: folder.path,
+        depth,
+        fileCount: folder.fileCount,
+        section,
+      });
+      if (!(options?.collapsed?.(folder.path) ?? false)) {
+        walk(folder, depth + 1);
+      }
+    }
+    for (const row of sortStatusRows(node.files, sort)) {
+      out.push({ type: "file", row, depth });
+    }
+  };
+  walk(root, 0);
   return out;
 }

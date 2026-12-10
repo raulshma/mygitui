@@ -68,9 +68,12 @@ pub async fn repo_log_stream(
 ) -> Result<(), String> {
     let handle = get_handle(&state, &repo_id)?;
     let token = handle.begin_stream(StreamKind::Log, consumer_id.as_deref());
-    tauri::async_runtime::spawn_blocking(move || stream_log(handle, filter, on_page, token))
-        .await
-        .map_err(|e| format!("log stream task failed: {e}"))?
+    let consumer = log_cursor_consumer(StreamKind::Log, consumer_id.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        stream_log(handle, filter, on_page, token, consumer)
+    })
+    .await
+    .map_err(|e| format!("log stream task failed: {e}"))?
 }
 
 /// Stream one file's history (follows renames) as [`LogPage`]s over
@@ -90,9 +93,12 @@ pub async fn repo_file_history(
         ..LogFilter::default()
     };
     let token = handle.begin_stream(StreamKind::FileHistory, consumer_id.as_deref());
-    tauri::async_runtime::spawn_blocking(move || stream_log(handle, filter, on_page, token))
-        .await
-        .map_err(|e| format!("history stream task failed: {e}"))?
+    let consumer = log_cursor_consumer(StreamKind::FileHistory, consumer_id.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        stream_log(handle, filter, on_page, token, consumer)
+    })
+    .await
+    .map_err(|e| format!("history stream task failed: {e}"))?
 }
 
 /// Full commit message of one commit (on-demand: log pages carry only
@@ -138,11 +144,25 @@ pub async fn repo_commit_message(
 /// log, and the significant `repo-changed` event (head_moved/full)
 /// restarts the stream for freshness. Pages carry their snapshot
 /// `generation` for the client's stale-page gate.
+/// Cursor-map key for one stream (task 2.6): the stream kind prefix
+/// mirrors the per-kind slot maps in `RepoHandle::begin_stream` (a
+/// file-history stream never shares a slot — or a resume cursor — with a
+/// plain log stream that happens to reuse the consumer id), and the
+/// consumer part mirrors `begin_stream`'s defaulting (absent/empty →
+/// `"default"`). Threaded into `GitEngine::log_for_consumer` so
+/// interleaved streams over the same heads each keep their own O(1)
+/// resume cursor in the engine's order cache.
+fn log_cursor_consumer(kind: StreamKind, consumer_id: Option<&str>) -> String {
+    let consumer = consumer_id.filter(|id| !id.is_empty()).unwrap_or("default");
+    format!("{}:{consumer}", kind.as_str())
+}
+
 fn stream_log(
     handle: Arc<RepoHandle>,
     filter: LogFilter,
     on_page: Channel<LogPage>,
     token: Arc<StreamHandle>,
+    consumer: String,
 ) -> Result<(), String> {
     if let Some(remote) = handle.remote() {
         return stream_log_remote(&handle, remote.clone(), filter, on_page, token);
@@ -165,8 +185,26 @@ fn stream_log(
         let page = {
             let engine = handle.engine();
             let repo = repo.lock();
-            match engine.log(&repo, &filter, LOG_PAGE_SIZE, cursor.as_deref()) {
+            // Thread the stream token into the engine page: the between-page
+            // check above cannot stop a page already scanning (pickaxe over
+            // a huge history, topo build), so `log_for_consumer` polls it
+            // inside the walk and answers `Cancelled` instead. The consumer
+            // key (task 2.6) lets the engine resume this stream from its
+            // own cursor slot even when another consumer paged the same
+            // order in between.
+            let cancel = || token.is_cancelled();
+            match engine.log_for_consumer(
+                &repo,
+                &filter,
+                LOG_PAGE_SIZE,
+                cursor.as_deref(),
+                &consumer,
+                Some(&cancel),
+            ) {
                 Ok(page) => page,
+                // Superseded/cancelled mid-page: end silently like the
+                // between-page check — the client re-requests on its own.
+                Err(EngineError::Cancelled) => return Ok(()),
                 Err(err) => {
                     tracing::warn!(
                         repo = %handle.id.0,
@@ -342,7 +380,14 @@ mod tests {
             Ok(())
         });
         let token = handle.begin_stream(StreamKind::Log, None);
-        stream_log(handle.clone(), LogFilter::default(), channel, token).unwrap();
+        stream_log(
+            handle.clone(),
+            LogFilter::default(),
+            channel,
+            token,
+            log_cursor_consumer(StreamKind::Log, None),
+        )
+        .unwrap();
 
         let pages = pages.lock();
         assert!(
@@ -358,6 +403,33 @@ mod tests {
         assert_eq!(total, LOG_PAGE_SIZE + 1);
         manager.close(&info.repo_id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cursor key mirrors the stream-slot keying: kind-prefixed (log
+    /// and file-history streams never share a cursor, even for the same
+    /// consumer id) with `begin_stream`'s `"default"` fallback (task 2.6).
+    #[test]
+    fn cursor_consumer_key_is_kind_prefixed_with_default_fallback() {
+        assert_eq!(
+            log_cursor_consumer(StreamKind::Log, None),
+            "log:default"
+        );
+        assert_eq!(
+            log_cursor_consumer(StreamKind::Log, Some("")),
+            "log:default"
+        );
+        assert_eq!(
+            log_cursor_consumer(StreamKind::Log, Some("popout-history")),
+            "log:popout-history"
+        );
+        assert_eq!(
+            log_cursor_consumer(StreamKind::FileHistory, Some("file-history")),
+            "file_history:file-history"
+        );
+        assert_ne!(
+            log_cursor_consumer(StreamKind::Log, Some("shared")),
+            log_cursor_consumer(StreamKind::FileHistory, Some("shared"))
+        );
     }
 }
 

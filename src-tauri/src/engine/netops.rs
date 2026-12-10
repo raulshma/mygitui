@@ -410,14 +410,21 @@ impl Libgit2Engine {
         let head_commit = repo.head()?.peel_to_commit()?;
         let fetched_commit = repo.find_commit(fetched_oid)?;
         let message = format!("Merge branch '{branch}' of {}", opts.remote);
-        repo.commit(
-            Some("HEAD"),
-            &sig,
-            &sig,
-            &message,
-            &tree,
-            &[&head_commit, &fetched_commit],
-        )?;
+        // Hooks/signing lane (autocommit.rs): the pull merge staged its
+        // result and wrote MERGE_HEAD, so the CLI lane commits it as the
+        // same 2-parent merge with hooks/signing (and consumes the merge
+        // state); a hook failure leaves HEAD unmoved with the merge in
+        // progress for manual finishing.
+        super::autocommit::commit_current_index(repo, &message, None, false, cancel, |repo| {
+            Ok(repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &message,
+                &tree,
+                &[&head_commit, &fetched_commit],
+            )?)
+        })?;
         // The merge commit exists — drop MERGE_HEAD/MERGE_MSG like `git commit`.
         repo.cleanup_state()?;
         Ok(stats)
@@ -628,8 +635,9 @@ impl Libgit2Engine {
                     )?);
                 }
                 // Same as above: no `+` for leased refs (the lease flag
-                // carries the force authorization).
-                let force = opts.force;
+                // carries the force authorization). Lease wins when both
+                // flags arrive: a `+` refspec would silently cancel it.
+                let force = opts.force && !opts.force_with_lease;
                 refspecs.push(format!(
                     "{}refs/heads/{name}:refs/heads/{name}",
                     if force { "+" } else { "" }
@@ -667,6 +675,7 @@ impl Libgit2Engine {
                 &leases,
                 &new_values,
                 progress,
+                cancel,
             )?;
             if let (Some(name), true) = (branch_name.as_deref(), opts.set_upstream) {
                 let mut local = repo.find_branch(name, BranchType::Local)?;
@@ -791,6 +800,14 @@ impl Libgit2Engine {
 /// Progress is a single final tick (the CLI exposes no per-object
 /// callbacks); `updated_refs` is parsed from git's output, falling back to
 /// the local source targets when the format surprises us.
+///
+/// Cancellation: `cancel` is the op's token (the same `&AtomicBool` the
+/// libgit2 fetch/push phases poll). It is threaded into
+/// [`crate::cli::git_stream`]'s token-polled wait — the child is killed on
+/// `op_cancel` instead of running out a slow credential helper / transfer
+/// on a blocking `output()` wait — and the shared sentinel is mapped back
+/// to [`EngineError::Cancelled`] so the op queue classifies the outcome as
+/// cancelled (same shape as the pre-push-hook CLI lane in `ipc::net`).
 fn cli_push_with_leases(
     repo: &Repository,
     remote: &str,
@@ -798,7 +815,12 @@ fn cli_push_with_leases(
     leases: &[(String, String)],
     new_values: &std::collections::HashMap<String, String>,
     progress: &mut dyn FnMut(PushProgress),
+    cancel: Option<&AtomicBool>,
 ) -> EngineResult<NetStats> {
+    // A cancel that raced the refspec-resolution phase must not spawn git.
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(cancelled_err());
+    }
     let workdir = repo.workdir().unwrap_or_else(|| repo.path());
     let mut args: Vec<String> = Vec::with_capacity(2 + leases.len() + refspecs.len());
     args.push("push".to_owned());
@@ -807,16 +829,19 @@ fn cli_push_with_leases(
     }
     args.push(remote.to_owned());
     args.extend(refspecs.iter().cloned());
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match crate::maintenance::git_run(workdir, &arg_refs) {
-        Ok(report) => {
+    // Token-polled streaming runner (one cancel-aware wait for every CLI
+    // lane); both streams feed the push-report parser — git writes the ref
+    // report to stderr, progress/hooks to either.
+    match crate::cli::git_stream(workdir, &args, &mut |_| {}, cancel) {
+        Ok(output) => {
             (progress)(PushProgress {
                 current: 0,
                 total: 0,
                 bytes: 0,
                 message: "done".to_owned(),
             });
-            let updated = parse_push_report(&report);
+            let report = format!("{}\n{}", output.stdout, output.stderr);
+            let updated = normalize_lease_updated_refs(parse_push_report(&report), new_values);
             Ok(NetStats {
                 received_bytes: 0,
                 objects: updated.len() as u32,
@@ -830,9 +855,12 @@ fn cli_push_with_leases(
                 },
             })
         }
-        // `git push failed: <git's own message>`.
+        // `git push failed: <git's own message>`, or the bare cancellation
+        // sentinel from the token-polled wait.
         Err(detail) => {
-            if detail.to_lowercase().contains("stale info") {
+            if detail == crate::ops::CANCELLED_ERR {
+                Err(cancelled_err())
+            } else if detail.to_lowercase().contains("stale info") {
                 Err(EngineError::Invalid(
                     "force-with-lease refused: stale tracking info: fetch first".to_owned(),
                 ))
@@ -842,6 +870,34 @@ fn cli_push_with_leases(
             }
         }
     }
+}
+
+/// Map parsed `git push` refs onto the lane's full-ref/full-sha shape.
+///
+/// Git prints short dsts with abbreviated shas (`abc1234..def5678  main ->
+/// main`); the libgit2 lane (and this lane's pre-streaming fallback)
+/// reports `refs/heads/main` -> full local oid. When a parsed dst resolves
+/// to a key of `new_values` (bare name -> `refs/heads/<dst>` /
+/// `refs/tags/<dst>`), prefer that full pair — the parsed row still decides
+/// WHICH refs updated. Unresolvable rows pass through verbatim.
+fn normalize_lease_updated_refs(
+    parsed: Vec<(String, String)>,
+    new_values: &std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    parsed
+        .into_iter()
+        .map(|(dst, value)| {
+            if let Some(full_value) = new_values.get(&dst) {
+                return (dst, full_value.clone());
+            }
+            for candidate in [format!("refs/heads/{dst}"), format!("refs/tags/{dst}")] {
+                if let Some(full_value) = new_values.get(&candidate) {
+                    return (candidate, full_value.clone());
+                }
+            }
+            (dst, value)
+        })
+        .collect()
 }
 
 /// Best-effort parse of `git push`'s output, one line per ref:
@@ -911,7 +967,7 @@ mod tests {
     use super::super::git_engine::{EngineError, GitEngine};
     use super::super::libgit2::Libgit2Engine;
     use super::super::types::{FetchOptions, PushOptions};
-    use super::parse_push_report;
+    use super::{cli_push_with_leases, parse_push_report};
 
     static ENGINE: Libgit2Engine = Libgit2Engine::new();
 
@@ -1121,6 +1177,37 @@ mod tests {
         assert_eq!(remote_main_sha(&f.origin), head_sha(&b));
     }
 
+    /// Both flags on the default-branch lane: the lease must still guard —
+    /// a `+` refspec would silently cancel it (regression: the lane used to
+    /// copy `opts.force` verbatim despite the no-`+` comment).
+    #[test]
+    fn lease_push_with_both_flags_fails_when_stale() {
+        let f = LeaseFixture::new("stale-both");
+        let base = head_sha(&f.a);
+
+        let (_b_dir, b) = advance_remote(&f, "stale-both-b");
+
+        rewrite_local(&f, &base);
+
+        let opts = PushOptions {
+            force: true,
+            ..LeaseFixture::lease_opts()
+        };
+        let err = ENGINE
+            .push(&f.a, &opts, &mut |_| {})
+            .expect_err("stale lease must be refused even with force also set");
+        match err {
+            EngineError::Invalid(msg) => {
+                assert!(
+                    msg.contains("stale tracking info") && msg.contains("fetch first"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        assert_eq!(remote_main_sha(&f.origin), head_sha(&b));
+    }
+
     /// After a fetch the tracking ref matches the remote: the lease holds and
     /// the (non-fast-forward) push forces through.
     #[test]
@@ -1215,6 +1302,89 @@ mod tests {
             EngineError::Cancelled => {}
             other => panic!("expected EngineError::Cancelled, got {other:?}"),
         }
+    }
+
+    /// Mid-flight cancel: a lease push hanging in its `pre-push` hook is
+    /// killed by the token-polled CLI wait and surfaces as
+    /// `EngineError::Cancelled` (the 0.6 lane used to block in `output()`
+    /// until the hook exited on its own). Calls the lease lane directly:
+    /// `push_impl_ext` would route a hook-bearing push to `Unsupported`
+    /// before ever reaching it. Same fixture shape as cli.rs's hung-hook
+    /// commit test; the hook runs through git's bundled sh on every
+    /// platform, so no exec bit is needed off unix.
+    #[test]
+    fn lease_push_cancel_kills_a_hanging_pre_push_hook() {
+        let f = LeaseFixture::new("cancel-hook");
+        let base = head_sha(&f.a);
+        let rewritten = rewrite_local(&f, &base);
+
+        let hooks = f.a.commondir().join("hooks");
+        std::fs::create_dir_all(&hooks).expect("hooks dir");
+        let hook = hooks.join("pre-push");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let token = std::sync::Arc::new(AtomicBool::new(false));
+        let thread_token = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            thread_token.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let new_values =
+            std::collections::HashMap::from([("refs/heads/main".to_owned(), rewritten.clone())]);
+        let started = std::time::Instant::now();
+        let err = cli_push_with_leases(
+            &f.a,
+            "origin",
+            &["refs/heads/main:refs/heads/main".to_owned()],
+            &[("refs/heads/main".to_owned(), base.clone())],
+            &new_values,
+            &mut |_| {},
+            Some(&token),
+        )
+        .expect_err("cancelled lease push must fail");
+        match err {
+            EngineError::Cancelled => {}
+            other => panic!("expected EngineError::Cancelled, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "cancel must not wait out the 30 s hook (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            remote_main_sha(&f.origin),
+            base,
+            "cancelled push must not land on the remote"
+        );
+    }
+
+    /// Parsed git rows use short dsts + abbreviated shas; the lease lane
+    /// reports the full ref + full local oid for refs it knows about.
+    #[test]
+    fn lease_updated_refs_normalize_short_git_rows() {
+        let new_values = std::collections::HashMap::from([
+            ("refs/heads/main".to_owned(), "full-main-sha".to_owned()),
+            ("refs/tags/v1".to_owned(), "full-tag-sha".to_owned()),
+        ]);
+        let parsed = vec![
+            ("main".to_owned(), "abc1234".to_owned()),
+            ("v1".to_owned(), "(new)".to_owned()),
+            ("mystery".to_owned(), "def5678".to_owned()),
+        ];
+        assert_eq!(
+            super::normalize_lease_updated_refs(parsed, &new_values),
+            vec![
+                ("refs/heads/main".to_owned(), "full-main-sha".to_owned()),
+                ("refs/tags/v1".to_owned(), "full-tag-sha".to_owned()),
+                ("mystery".to_owned(), "def5678".to_owned()),
+            ]
+        );
     }
 
     /// Canary for the git2 `https` feature: git2 0.19+ ships `default = []`,

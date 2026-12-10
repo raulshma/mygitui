@@ -215,6 +215,7 @@ fn discard_hunks_re_smudge_restored_lines_to_crlf() {
             &[StageTarget::Hunk {
                 path: "a.txt".to_string(),
                 hunk: 0,
+                fingerprint: None,
             }],
         )
         .expect("discard hunk");
@@ -247,8 +248,12 @@ fn hunk_stage_of_untracked_crlf_file_stores_lf_blob() {
                 targets: vec![StageTarget::Hunk {
                     path: "new.txt".to_string(),
                     hunk: 0,
+                    fingerprint: None,
                 }],
                 unstage: false,
+                also_unstage: None,
+                whitespace: None,
+                context_lines: None,
             },
         )
         .expect("stage hunk");
@@ -285,8 +290,12 @@ fn hunk_stage_of_tracked_crlf_file_stores_lf_blob() {
                 targets: vec![StageTarget::Hunk {
                     path: "a.txt".to_string(),
                     hunk: 0,
+                    fingerprint: None,
                 }],
                 unstage: false,
+                also_unstage: None,
+                whitespace: None,
+                context_lines: None,
             },
         )
         .expect("stage hunk");

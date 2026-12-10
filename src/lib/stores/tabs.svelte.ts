@@ -671,7 +671,11 @@ export class TabStore {
     this.tabs.splice(index, 1);
     if (this.activeId === id) {
       const neighbor = this.tabs[Math.max(0, index - 1)];
-      this.activeId = neighbor ? neighbor.id : null;
+      // Through setActive (after the splice): the neighbor gets the same
+      // status refresh + Overview exit as a user click, instead of a bare
+      // activeId assignment leaving stale status / a showing Overview.
+      if (neighbor) this.setActive(neighbor.id);
+      else this.activeId = null;
     }
     this.#persistSession();
   }
@@ -685,14 +689,24 @@ export class TabStore {
    * burst of activations shares one fetch), and skipped while an op is
    * busy for the repo — the op completion refreshes status itself (the
    * same rule App.svelte's focus refresh applies).
+   *
+   * Re-activating the already-active tab is a no-op — no persist write, no
+   * refresh — EXCEPT while the Overview/recents home is showing over the
+   * tabs: clicking the active tab must still leave the Overview.
    */
   setActive(id: RepoId): void {
-    if (this.tabs.some((tab) => tab.id === id)) {
-      this.activeId = id;
-      this.#leaveOverview();
-      this.#persistSession();
-      if (!opStore.busy(id)) void this.refreshStatus(id);
+    if (!this.tabs.some((tab) => tab.id === id)) return;
+    if (
+      this.activeId === id &&
+      !this.recentsOpen &&
+      !overviewStore.enabled
+    ) {
+      return;
     }
+    this.activeId = id;
+    this.#leaveOverview();
+    this.#persistSession();
+    if (!opStore.busy(id)) void this.refreshStatus(id);
   }
 
   /**
@@ -936,6 +950,9 @@ export function startTabEvents(): void {
     handle: (change) => {
       const tab = tabStore.tabs.find((t) => t.id === change.repo_id);
       if (!tab) return;
+      // The repo changed under us: bump the watcher generation on arrival
+      // (hidden-window batches count too — they still landed).
+      tab.generation += 1;
       // Incremental only for path-scoped batches; head moves and full
       // resyncs rebuild the whole status (refs + working copy).
       const paths = change.kind === "paths" ? change.paths : undefined;

@@ -10,7 +10,9 @@
    * finish time and an outcome chip in `ActionRunView`'s visual language
    * (primary=succeeded, destructive=failed, muted=cancelled), with the
    * terminal error kept on failed rows — the 9 s toast is long gone by the
-   * time a user reviews "what ran and what failed" here.
+   * time a user reviews "what ran and what failed" here. Running rows
+   * carry the StatusBar's cancel affordance (`cancelOp`, swapping to a
+   * "Cancelling…" status once requested).
    *
    * Anchored overlay idiom shared with the branch switcher: the `floating`
    * action portals the panel to `<body>` (preferred side ABOVE the anchor —
@@ -20,6 +22,7 @@
    * focus; this component only reports `onClose`.
    */
   import {
+    cancelOp,
     kindLabel,
     opHistoryFor,
     opsFor,
@@ -49,6 +52,7 @@
   const iconDone = $derived(appIcon("check-circle")!);
   const iconAlert = $derived(appIcon("triangle-alert")!);
   const iconBan = $derived(appIcon("block")!);
+  const iconClose = $derived(appIcon("close")!);
 
   const entries = $derived(opHistoryFor(repoId));
   /** The repo's in-flight ops, listed above the completed ring. */
@@ -159,6 +163,26 @@
           >
             running
           </span>
+          {#if op.cancelling}
+            <span
+              class="flex-none text-muted-foreground"
+              role="status"
+            >
+              Cancelling…
+            </span>
+          {:else}
+            <!-- The StatusBar's cancel affordance, popover-sized: same
+                 `cancelOp` path, 24px hit target, `close` glyph. -->
+            <button
+              type="button"
+              class="inline-flex size-6 flex-none items-center justify-center rounded text-muted-foreground transition-colors duration-[120ms] hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary [&_svg:not([class*='size-'])]:size-3"
+              aria-label={`Cancel ${kindLabel(op.kind)}`}
+              title={`Cancel ${kindLabel(op.kind)}`}
+              onclick={() => void cancelOp(op.op_id)}
+            >
+              <Icon icon={iconClose} size={12} />
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>

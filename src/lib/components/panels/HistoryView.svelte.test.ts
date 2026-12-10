@@ -188,3 +188,241 @@ describe("HistoryView row actions & scroll coalescing", () => {
     expect(container.querySelectorAll(".row-actions")).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Task 1.15: visible "Go to commit" field + disjoint (Ctrl/Cmd-click) select
+// ---------------------------------------------------------------------------
+
+describe("HistoryView go-to-commit + disjoint multi-select (task 1.15)", () => {
+  async function renderLoaded(count: number, extraProps: Record<string, unknown> = {}) {
+    const rendered = render(HistoryView, {
+      props: { repoId: "repo-jump", variant: "sidebar", ...extraProps },
+    });
+    await tick();
+    const scroller = rendered.container.querySelector<HTMLElement>(".scroller")!;
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+    logStreams[0]?.onmessage(makePage(count));
+    await tick();
+    return { ...rendered, scroller };
+  }
+
+  function jumpInput(container: HTMLElement): HTMLInputElement {
+    return container.querySelector<HTMLInputElement>('input[aria-label="Go to commit"]')!;
+  }
+
+  function actionCount(onActionsChange: ReturnType<typeof vi.fn>): number {
+    const last = onActionsChange.mock.calls.at(-1)?.[0] as { count: number } | undefined;
+    return last?.count ?? -1;
+  }
+
+  it("shows the Go to commit field in the header without any palette event, and Enter on a full sha selects the row", async () => {
+    const { container } = await renderLoaded(5);
+    const input = jumpInput(container);
+    expect(input).toBeTruthy();
+    expect(input.placeholder).toContain("Go to commit");
+    expect(container.querySelector('button[aria-label="Go to commit"]')).toBeTruthy();
+
+    input.value = makeCommit(2).sha;
+    await fireEvent.keyDown(input, { key: "Enter" });
+    await tick();
+
+    expect(container.querySelector("#commit-row-2")?.classList.contains("selected")).toBe(true);
+    expect(container.querySelector(".jump-error")).toBeNull();
+  });
+
+  it("resolves a branch name through repo_refs", async () => {
+    setTransport(((command: string, args?: Record<string, unknown>) => {
+      if (command === "repo_log_stream") {
+        const ch = args?.on_page as { onmessage: (page: LogPage) => void } | undefined;
+        if (ch) logStreams.push(ch);
+        return Promise.resolve();
+      }
+      if (command === "repo_refs") {
+        return Promise.resolve([["refs/heads/feature", makeCommit(1).sha]]);
+      }
+      if (command === "branch_list") return Promise.resolve([]);
+      return Promise.resolve(null);
+    }) as Transport);
+
+    const { container } = await renderLoaded(5);
+    const input = jumpInput(container);
+    input.value = "feature";
+    await fireEvent.click(container.querySelector('button[aria-label="Go to commit"]')!);
+    await vi.waitFor(() => {
+      expect(container.querySelector("#commit-row-1")?.classList.contains("selected")).toBe(true);
+    });
+  });
+
+  it("surfaces unresolvable refs and empty input inline (never only a toast)", async () => {
+    const { container } = await renderLoaded(5);
+    const input = jumpInput(container);
+
+    input.value = "no-such-branch";
+    await fireEvent.click(container.querySelector('button[aria-label="Go to commit"]')!);
+    await vi.waitFor(() => {
+      expect(container.querySelector(".jump-error")?.textContent).toContain(
+        "No commit, branch, or tag matches “no-such-branch”",
+      );
+    });
+
+    input.value = "";
+    await fireEvent.click(container.querySelector('button[aria-label="Go to commit"]')!);
+    await vi.waitFor(() => {
+      expect(container.querySelector(".jump-error")?.textContent).toContain(
+        "Enter a sha, branch, or tag",
+      );
+    });
+  });
+
+  it("Ctrl/Cmd-click toggles disjoint commits into the effective selection (action count follows)", async () => {
+    const onActionsChange = vi.fn();
+    const { container } = await renderLoaded(5, { onActionsChange });
+    const rows = container.querySelectorAll<HTMLElement>(".row");
+    expect(rows).toHaveLength(5);
+
+    await fireEvent.click(rows[0]!);
+    expect(actionCount(onActionsChange)).toBe(1);
+
+    // Ctrl-click a scattered row: both commits are in the pick set.
+    await fireEvent.click(rows[2]!, { ctrlKey: true });
+    expect(actionCount(onActionsChange)).toBe(2);
+    expect(rows[0]!.getAttribute("aria-selected")).toBe("true");
+    expect(rows[0]!.classList.contains("multisel")).toBe(true);
+
+    // Ctrl-clicking it again toggles it back out.
+    await fireEvent.click(rows[2]!, { ctrlKey: true });
+    expect(actionCount(onActionsChange)).toBe(1);
+
+    // And the plain-clicked row0 toggles off too (leaving an empty pick set).
+    await fireEvent.click(rows[0]!, { metaKey: true });
+    expect(actionCount(onActionsChange)).toBe(0);
+    expect(rows[0]!.classList.contains("multisel")).toBe(false);
+  });
+
+  it("shift-click range REPLACES the disjoint toggled set", async () => {
+    const onActionsChange = vi.fn();
+    const { container } = await renderLoaded(5, { onActionsChange });
+    const rows = container.querySelectorAll<HTMLElement>(".row");
+
+    await fireEvent.click(rows[0]!); // anchor + single
+    await fireEvent.click(rows[4]!, { ctrlKey: true }); // disjoint far row
+    expect(actionCount(onActionsChange)).toBe(2);
+    expect(rows[4]!.getAttribute("aria-selected")).toBe("true");
+
+    // Shift-click near the anchor: range 0..1 only — row 4 drops out.
+    await fireEvent.click(rows[1]!, { shiftKey: true });
+    expect(actionCount(onActionsChange)).toBe(2);
+    expect(rows[4]!.getAttribute("aria-selected")).toBe("false");
+    expect(rows[1]!.classList.contains("selected")).toBe(true);
+  });
+
+  it("Ctrl+ArrowDown moves and toggles the landed row; Ctrl+Space toggles in place", async () => {
+    const onActionsChange = vi.fn();
+    const { container, scroller } = await renderLoaded(5, { onActionsChange });
+    const rows = container.querySelectorAll<HTMLElement>(".row");
+
+    await fireEvent.click(rows[0]!);
+    expect(actionCount(onActionsChange)).toBe(1);
+
+    await fireEvent.keyDown(scroller, { key: "ArrowDown", ctrlKey: true });
+    await tick();
+    expect(actionCount(onActionsChange)).toBe(2);
+    expect(rows[1]!.classList.contains("selected")).toBe(true);
+
+    await fireEvent.keyDown(scroller, { key: " ", ctrlKey: true });
+    await tick();
+    expect(actionCount(onActionsChange)).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 1.13: batch-1 filter popover fields + inline regex/range validation
+// ---------------------------------------------------------------------------
+
+describe("HistoryView batch-1 filter popover (task 1.13)", () => {
+  async function renderWithFiltersOpen() {
+    // The shared mock answers `branch_list`, but the client command is
+    // `branches` — opening the popover evaluates the scope derived from it,
+    // so answer `branches` with [] here (the default null would crash it).
+    setTransport(((command: string, args?: Record<string, unknown>) => {
+      if (command === "repo_log_stream") {
+        const ch = args?.on_page as { onmessage: (page: LogPage) => void } | undefined;
+        if (ch) logStreams.push(ch);
+        return Promise.resolve();
+      }
+      if (command === "branches") return Promise.resolve([]);
+      if (command === "repo_refs") return Promise.resolve([]);
+      return Promise.resolve(null);
+    }) as Transport);
+    const rendered = render(HistoryView, {
+      props: { repoId: "repo-filters", variant: "sidebar" },
+    });
+    await tick();
+    const scroller = rendered.container.querySelector<HTMLElement>(".scroller")!;
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+    logStreams[0]?.onmessage(makePage(3));
+    await tick();
+    const toggle = rendered.container.querySelector<HTMLElement>(
+      'button[aria-label^="Filters"]',
+    )!;
+    await fireEvent.click(toggle);
+    await tick();
+    return rendered;
+  }
+
+  it("renders the batch-1 fields and counts them in the filter badge", async () => {
+    const { container } = await renderWithFiltersOpen();
+
+    expect(document.querySelector('input[aria-label="Filter by committer"]')).toBeTruthy();
+    expect(
+      document.querySelector('input[aria-label="Commit range A..B or A...B (Enter applies)"]'),
+    ).toBeTruthy();
+    expect(document.querySelector('input[aria-label="Excluded refs (comma separated)"]')).toBeTruthy();
+    expect(document.querySelector('select[aria-label="Merge commits"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="First-parent only"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="Invert the search match"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="Compare filter dates against author dates"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="Regex search ignores case"]')).toBeTruthy();
+
+    // Toggling first-parent lights the badge (batch-1 fields count as active).
+    await fireEvent.click(document.querySelector('[aria-label="First-parent only"]')!);
+    await tick();
+    expect(
+      document.querySelector('button[aria-label="Filters — 1 active"]'),
+    ).toBeTruthy();
+  });
+
+  it("shows an inline error for an invalid search regex before any stream error", async () => {
+    const { container } = await renderWithFiltersOpen();
+    const regexToggle = document.querySelector('[aria-label="Treat the search text as a regular expression"]')!;
+    await fireEvent.click(regexToggle);
+    await tick();
+
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search commit text"]')!;
+    await fireEvent.input(search, { target: { value: "(bad" } });
+    await tick();
+    expect(document.querySelector(".regex-error")?.textContent).toContain("Invalid regex");
+  });
+
+  it("validates the range input on submit and reports a missing merge base inline", async () => {
+    const { container } = await renderWithFiltersOpen();
+    const range = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Commit range A..B or A...B (Enter applies)"]',
+    )!;
+
+    await fireEvent.input(range, { target: { value: "not-a-range" } });
+    await fireEvent.keyDown(range, { key: "Enter" });
+    await tick();
+    expect(document.querySelector(".range-error")?.textContent).toContain("A..B");
+
+    // Symmetric range: the mocked repo_merge_base resolves null (transport
+    // default), so submission surfaces the no-merge-base inline error.
+    await fireEvent.input(range, { target: { value: "main...feature" } });
+    await fireEvent.keyDown(range, { key: "Enter" });
+    await vi.waitFor(() => {
+      expect(document.querySelector(".range-error")?.textContent).toContain(
+        "No merge base between main and feature",
+      );
+    });
+  });
+});

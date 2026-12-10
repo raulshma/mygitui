@@ -20,14 +20,29 @@ export interface ToastItem {
   kind: ToastKind;
   /** Repeat count for a coalesced message (1 for a first occurrence). */
   count: number;
-  /** Optional inline action button (rendered by the Toaster). */
+  /** Optional inline action button (rendered by the Toaster). Kept as
+   * the first of {@link ToastItem.actions} for existing consumers. */
   action: ToastAction | null;
+  /** All inline action buttons (rendered by the Toaster); mirrors
+   * `action` when only the singular field was supplied. */
+  actions: ToastAction[];
 }
 
 export interface ToastOptions {
   kind?: ToastKind;
   /** Inline action button (click runs it and dismisses the toast). */
   action?: ToastAction;
+  /** Several inline action buttons (e.g. diverged-recovery choices).
+   * Takes precedence over the singular `action` when non-empty. */
+  actions?: ToastAction[];
+}
+
+/** Normalizes singular/plural action options into the stored list. */
+function toastActions(opts?: ToastOptions): ToastAction[] {
+  if (opts?.actions !== undefined && opts.actions.length > 0) {
+    return opts.actions;
+  }
+  return opts?.action !== undefined ? [opts.action] : [];
 }
 
 const AUTO_DISMISS_MS = 4_000;
@@ -95,7 +110,9 @@ export function toast(message: string, opts?: ToastOptions): void {
   const delay = kind === "error" ? ERROR_AUTO_DISMISS_MS : AUTO_DISMISS_MS;
   const now = Date.now();
 
-  const existing = toasts.find((item) => item.message === message && item.kind === kind);
+  const existing = toasts.find(
+    (item) => item.message === message && item.kind === kind,
+  );
   if (existing !== undefined) {
     // Echo window: identical message+kind within ECHO_WINDOW_MS of the
     // last arrival is one failure echoed by two surfaces — do not count it.
@@ -103,8 +120,14 @@ export function toast(message: string, opts?: ToastOptions): void {
       existing.count += 1;
     }
     arrivals.set(existing.id, now);
-    // Keep the freshest action; a repeat usually re-fires with the same one.
-    existing.action = opts?.action ?? existing.action;
+    // Keep the freshest actions; a repeat usually re-fires with the same
+    // ones, and a plain echo (no actions) must not clear a recovery
+    // action an earlier surface attached to the identical message.
+    const freshActions = toastActions(opts);
+    if (freshActions.length > 0) {
+      existing.actions = freshActions;
+      existing.action = freshActions[0] ?? null;
+    }
     if (timers.has(existing.id)) {
       clearTimeout(timers.get(existing.id)!);
       timers.delete(existing.id);
@@ -117,9 +140,10 @@ export function toast(message: string, opts?: ToastOptions): void {
   }
 
   const id = nextId++;
+  const actions = toastActions(opts);
   toasts = [
     ...toasts,
-    { id, message, kind, count: 1, action: opts?.action ?? null },
+    { id, message, kind, count: 1, action: actions[0] ?? null, actions },
   ];
   arrivals.set(id, now);
   schedule(id, delay);

@@ -108,6 +108,17 @@
     onExplainHunk = undefined,
     /** A hunk mutation is in flight — positional targets may be stale. */
     actionBusy = false,
+    /**
+     * Task 1.10 roving tabindex: this row is the keyboard-active line, so
+     * its designated (new-side) gutter is the ONE gutter Tab stop in the
+     * whole viewer; every other gutter stays tabindex=-1 (clickable and
+     * programmatically focusable, never a Tab stop).
+     */
+    activeLine = false,
+    /** Task 1.10: stage/unstage EVERY hunk of this file in one IPC call. */
+    onStageAllHunks = undefined,
+    /** File-header stage-all button label ("Unstage all hunks" mirrors hunkStaging). */
+    stageAllLabel = "Stage all hunks",
   }: {
     row: DiffRow;
     wrap?: boolean;
@@ -143,6 +154,9 @@
     onDiscardSelection?: ((fileIndex: number, hunkIndex: number) => void) | undefined;
     onExplainHunk?: ((fileIndex: number, hunkIndex: number) => void) | undefined;
     actionBusy?: boolean;
+    activeLine?: boolean;
+    onStageAllHunks?: ((fileIndex: number) => void) | undefined;
+    stageAllLabel?: string;
   } = $props();
 
   /**
@@ -157,6 +171,15 @@
     if (filePath === null) return null;
     return cachedTokens(line.text, filePath);
   }
+
+  /** Task 1.10: roving tab stop — only the active row's designated gutter. */
+  function gutterTabIndex(designated: boolean): number {
+    return designated && activeLine ? 0 : -1;
+  }
+
+  /** Focus ring for the active gutter even without a click handler (read-only viewers). */
+  const activeFocusCls =
+    "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary";
 
   /** M12: gutter click → selection start/extend (rows carry their owner). */
   function gutter(fileIndex: number, hunkIndex: number, lineIndex: number, event: MouseEvent): void {
@@ -344,6 +367,15 @@
         >Preview</button>
       </div>
     {/if}
+    {#if onStageAllHunks && row.file.hunks.length > 0}
+      <button
+        type="button"
+        class="stage-all-hunks shrink-0 cursor-pointer rounded-lg border border-border bg-background px-2 py-px font-sans text-ui-meta text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        disabled={actionBusy}
+        aria-label={`${stageAllLabel} in ${row.file.path}`}
+        onclick={() => onStageAllHunks?.(row.fileIndex)}
+      >{stageAllLabel}</button>
+    {/if}
     <span class="counts flex shrink-0 gap-ui-3 font-mono text-ui-micro tabular-nums">
       <span class="adds rounded-[3px] px-1 text-[var(--app-added)] bg-[var(--app-added-bg)]">+{row.file.additions}</span>
       <span class="dels rounded-[3px] px-1 text-[var(--app-deleted)] bg-[var(--app-deleted-bg)]">−{row.file.deletions}</span>
@@ -357,6 +389,7 @@
   <div
     class="row hunk-header group/hh flex w-full box-border items-center gap-2 border-b border-[var(--diff-divider)] bg-[var(--diff-hunk-bg)] px-3 shadow-[inset_2px_0_var(--diff-hunk-accent)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
     class:has-selection={selectionCount > 0}
+    data-row-index={rowIndex}
     style:height={`${rowHeight(row)}px`}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
     tabindex="0"
@@ -374,6 +407,7 @@
           type="button"
           class="sel cursor-pointer rounded-lg border border-primary bg-background px-2 py-px font-sans text-ui-meta font-semibold text-primary-ink disabled:cursor-not-allowed disabled:opacity-50"
           disabled={actionBusy}
+          aria-keyshortcuts="S"
           onclick={(e) => {
             e.stopPropagation();
             onStageSelection?.(row.fileIndex, row.hunkIndex);
@@ -396,6 +430,7 @@
           type="button"
           class="cursor-pointer rounded-lg border border-border bg-background px-2 py-px font-sans text-ui-meta text-foreground disabled:cursor-not-allowed disabled:opacity-50"
           disabled={actionBusy}
+          aria-keyshortcuts="S"
           onclick={() => onStageHunk?.(row.fileIndex, row.hunkIndex)}
         >{stageLabel}</button>
       {/if}
@@ -449,8 +484,9 @@
         type="button"
         style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
           ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-          : ""}"
-        tabindex="-1"
+          : ""} {activeLine ? activeFocusCls : ""}"
+        tabindex={gutterTabIndex(false)}
+        data-gutter-side="old"
         aria-label="Select line {row.line.old_no ?? ""}"
         onclick={(e) => {
           e.stopPropagation();
@@ -468,8 +504,9 @@
         type="button"
         style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
           ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-          : ""}"
-        tabindex="-1"
+          : ""} {activeLine ? activeFocusCls : ""}"
+        tabindex={gutterTabIndex(true)}
+        data-gutter-side="new"
         aria-label="Select line {row.line.new_no ?? ""}"
         onclick={(e) => {
           e.stopPropagation();
@@ -503,8 +540,9 @@
           type="button"
           style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
             ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-            : ""}"
-          tabindex="-1"
+            : ""} {activeLine ? activeFocusCls : ""}"
+          tabindex={gutterTabIndex(row.right === null)}
+          data-gutter-side="old"
           aria-label="Select line {row.left.old_no ?? ""}"
           onclick={(e) => {
             e.stopPropagation();
@@ -526,8 +564,9 @@
           type="button"
           style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
             ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-            : ""}"
-          tabindex="-1"
+            : ""} {activeLine ? activeFocusCls : ""}"
+          tabindex={gutterTabIndex(true)}
+          data-gutter-side="new"
           aria-label="Select line {row.right.new_no ?? ""}"
           onclick={(e) => {
             e.stopPropagation();
@@ -558,8 +597,9 @@
       type="button"
       style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
         ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-        : ""}"
-      tabindex="-1"
+        : ""} {activeLine ? activeFocusCls : ""}"
+      tabindex={gutterTabIndex(true)}
+      data-gutter-side={row.side}
       aria-label="Select line {lineNo ?? ""}"
       onclick={(e) => {
         e.stopPropagation();
@@ -587,8 +627,9 @@
       type="button"
       style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
         ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-        : ""}"
-      tabindex="-1"
+        : ""} {activeLine ? activeFocusCls : ""}"
+      tabindex={gutterTabIndex(false)}
+      data-gutter-side="old"
       aria-label="Select line {row.line.old_no ?? ""}"
       onclick={(e) => {
         e.stopPropagation();
@@ -599,8 +640,9 @@
       type="button"
       style={noStyle} class="no m-0 shrink-0 select-none overflow-hidden border-0 bg-transparent p-0 text-right font-mono text-[11px] leading-[20px] text-clip whitespace-pre [tab-size:8] text-muted-foreground {onGutterClick !== undefined
         ? "click cursor-pointer hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
-        : ""}"
-      tabindex="-1"
+        : ""} {activeLine ? activeFocusCls : ""}"
+      tabindex={gutterTabIndex(true)}
+      data-gutter-side="new"
       aria-label="Select line {row.line.new_no ?? ""}"
       onclick={(e) => {
         e.stopPropagation();

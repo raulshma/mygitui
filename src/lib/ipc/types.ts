@@ -34,8 +34,12 @@ export type { RepoSummaryCommit } from "./gen/RepoSummaryCommit";
 export type { RepoId } from "./gen/RepoId";
 export type { ChangeKind } from "./gen/ChangeKind";
 export type { StatusEntry } from "./gen/StatusEntry";
+/** Per-file +/- counts for one status path (task 1.1, `repo_status_counts`). */
+export type { FileCounts } from "./gen/FileCounts";
 export type { RepoStatus } from "./gen/RepoStatus";
 export type { DiffSide } from "./gen/DiffSide";
+/** Whitespace handling mode for diff queries/stage requests (task 1.9). */
+export type { WhitespaceMode } from "./gen/WhitespaceMode";
 export type { DiffLine } from "./gen/DiffLine";
 export type { DiffHunk } from "./gen/DiffHunk";
 export type { FileDiff } from "./gen/FileDiff";

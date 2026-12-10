@@ -3,8 +3,10 @@
    * Source-control sidebar — VSCode-style working-copy list.
    *
    * Sections come from the pure model in `statusModel.ts` (Staged Changes /
-   * Changes). One path can appear in both groups when it has staged and
-   * unstaged edits. The right-side status letter identifies added, modified,
+   * Changes, plus the opt-in Ignored group behind the persisted
+   * show-ignored toggle — default hidden, collapsed when shown). One path
+   * can appear in both groups when it has staged and unstaged edits. The
+   * right-side status letter identifies added, modified, typechanged,
    * deleted, untracked, or conflicted files.
    *
    * Interaction is 1-1 with the VS Code source-control view. A row's
@@ -74,7 +76,8 @@
   import { openTab, parseSshUri, refreshStatus, tabStore } from "$lib/stores/tabs.svelte";
   import { normalizeRepoPath } from "$lib/stores/switcher.svelte";
   import CommitBar, { type CommitScope } from "$lib/components/panels/CommitBar.svelte";
-  import { onUiEvent } from "$lib/palette/events";
+  import { emitUiEvent, onUiEvent } from "$lib/palette/events";
+  import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
   import { shortcutsHintPrefs } from "./shortcutsHintPrefs.svelte";
   import DialogShell from "$lib/components/safety/DialogShell.svelte";
   import { toast } from "$lib/toast";
@@ -102,18 +105,26 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   import {
     buildStatusIndex,
     diffScopeForSection,
-    filterSections,
+    filterSectionsDetailed,
+    fuzzyScore,
+    groupRows,
     kindLabel,
     kindLetter,
+    sortStatusRows,
     splitPath,
+    STATUS_KIND_FILTERS,
     submoduleBranchLabel,
     submoduleDisplay,
     submoduleNeedsAttention,
     type DiffScope,
+    type GroupedStatusRow,
     type SectionId,
+    type StatusFilterMode,
     type StatusIndex,
+    type StatusKindFilter,
     type StatusRow,
     type StatusSectionView,
+    type StatusSortMode,
   } from "./statusModel";
   import {
     actionRows,
@@ -125,6 +136,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     selectionActions,
     toggleSelection,
   } from "./statusSelection";
+  import { countsFor as statusCountsFor, formatSideCounts } from "./statusCounts.svelte";
   import {
     STATUS_ROW_DRAG_TYPE,
     dropAction,
@@ -132,7 +144,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     sectionSide,
     type DragOrigin,
   } from "./statusDnd";
-  import { statusTreePrefs } from "./statusTreePrefs.svelte";
+  import {
+    statusIgnoredPrefs,
+    statusTreePrefs,
+    statusViewPrefs,
+  } from "./statusTreePrefs.svelte";
 
   let {
     status,
@@ -199,6 +215,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   const iconBehind = $derived(appIcon("arrow-downward")!);
   const iconPalette = $derived(appIcon("palette")!);
   const iconInfo = $derived(appIcon("info")!);
+  const iconTree = $derived(appIcon("account-tree")!);
+  const iconFolder = $derived(appIcon("folder")!);
+  const iconFolderOpen = $derived(appIcon("folder-open")!);
 
   type DisplaySection = StatusSectionView & { modules: SubmoduleInfo[] };
 
@@ -212,11 +231,27 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   // null, not undefined: bound via bind:ref on ui Input, whose ref prop has
   // a fallback (`$bindable(null)`).
   let filterInputEl: HTMLInputElement | null = $state(null);
+  /**
+   * Persisted view prefs (tasks 1.3/1.4, `statusViewPrefs`): folder-tree
+   * grouping on/off, row sort, filter match mode. Absent prefs default to
+   * list/path/substring — byte-identical to the pre-1.3 panel.
+   */
+  const viewMode = $derived(statusViewPrefs.view);
+  const treeMode = $derived(viewMode === "tree");
+  const sortMode = $derived(statusViewPrefs.sort);
+  const filterMode = $derived(statusViewPrefs.filterMode);
+  /**
+   * Kind chips (task 1.4): session-only narrowing state — deliberately not
+   * persisted with the view prefs (see statusTreePrefs.svelte.ts). Empty
+   * = all kinds; closing the filter box clears it with the query.
+   */
+  let filterKinds = $state<StatusKindFilter[]>([]);
   /** The panel root (Ctrl+F routing: only the focused panel reacts). */
   let panelEl: HTMLElement | undefined = $state(undefined);
   let collapsed = $state<Record<SectionId, boolean>>({
     staged: false,
     changes: false,
+    ignored: true,
   });
   /**
    * Dismiss state of the keyboard-shortcuts hint row, persisted
@@ -337,18 +372,85 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   const extraModules = $derived.by(() => {
     if (hasSubmodules || !status) return [] as SubmoduleInfo[];
     const needle = query.toLowerCase();
+    // The placeholder module rows follow the same match mode as file rows
+    // (an invalid regex hides them, mirroring the empty sections). The
+    // kind chips do not apply: these rows have no file-kind sides.
+    let regex: RegExp | null = null;
+    if (filterMode === "regex" && query !== "") {
+      try {
+        regex = new RegExp(query, "i");
+      } catch {
+        return [] as SubmoduleInfo[];
+      }
+    }
+    const matches = (path: string): boolean => {
+      if (needle === "") return true;
+      if (regex !== null) return regex.test(path);
+      if (filterMode === "fuzzy")
+        return fuzzyScore(path.toLowerCase(), needle) !== null;
+      return path.toLowerCase().includes(needle);
+    };
     return moduleList
       .filter((info) => !statusPaths.has(info.path))
       .filter((info) => submoduleNeedsAttention(info))
-      .filter(
-        (info) => needle === "" || info.path.toLowerCase().includes(needle),
-      )
+      .filter((info) => matches(info.path))
       .sort((a, b) => a.path.localeCompare(b.path));
   });
 
+  /** Persisted show-ignored toggle (task 1.7): the Ignored group renders
+   *  only while on. Live read so flipping the overflow checkbox (or the
+   *  hidden-count hint below) re-renders without a status refetch — the
+   *  engine always sends ignored entries. */
+  const showIgnored = $derived(statusIgnoredPrefs.show);
+  /** Rows that count as changes (Ignored rows never do). */
+  const mainChangeCount = $derived(
+    (index?.bySection.staged.length ?? 0) +
+      (index?.bySection.changes.length ?? 0),
+  );
+  /** Ignored rows in the main repository (hint-bar count). */
+  const ignoredCount = $derived(index?.bySection.ignored.length ?? 0);
+  /** The Ignored group would render (toggle on + rows present). */
+  const hasVisibleIgnored = $derived(showIgnored && ignoredCount > 0);
+
+  /**
+   * Row order after filtering (task 1.3 sort select). `path` keeps the
+   * filtered order untouched: snapshots arrive path-sorted from the
+   * backend (libgit2 status / porcelain), so that IS the path sort, and
+   * keeping it preserves both the byte-identical flat default and the
+   * fuzzy ranking. An explicit status/name sort reorders after matching.
+   */
+  function orderedRows(rows: StatusRow[]): StatusRow[] {
+    return sortMode === "path" ? rows : sortStatusRows(rows, sortMode);
+  }
+
+  /**
+   * Main-repo sections after the needle/mode/kind filter, plus its regex
+   * error (the inline hint under the filter box). One scan: the detailed
+   * result feeds both `sections` and the error text.
+   */
+  const mainFiltered = $derived.by(() => {
+    if (!index) {
+      return { sections: [] as StatusSectionView[], error: null as string | null };
+    }
+    const result = filterSectionsDetailed(index, filterText, {
+      mode: filterMode,
+      kinds: filterKinds,
+    });
+    return {
+      sections: result.sections.map((s) => ({
+        ...s,
+        rows: orderedRows(s.rows),
+      })),
+      error: result.error,
+    };
+  });
+  const filterError = $derived(mainFiltered.error);
+
   /** Status sections with exceptional submodules folded into Changes. */
   const sections = $derived.by<DisplaySection[]>(() => {
-    const filtered = index ? filterSections(index, filterText) : [];
+    const filtered = mainFiltered.sections.filter(
+      (s) => s.id !== "ignored" || showIgnored,
+    );
     const withModules = filtered.map((section) => ({
       ...section,
       modules: section.id === "changes" ? extraModules : [],
@@ -388,7 +490,14 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     for (const info of moduleList) {
       if (!info.initialized) continue;
       const sub = submodulesMap[info.path];
-      if (!sub?.repoId || !sub.index || sub.index.total === 0) continue;
+      if (
+        !sub?.repoId ||
+        !sub.index ||
+        sub.index.bySection.staged.length +
+          sub.index.bySection.changes.length ===
+          0
+      )
+        continue;
       dirtySubmodules.push({
         id: info.path,
         label: splitPath(info.path).base,
@@ -429,26 +538,40 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   let mainRepoCollapsed = $state(false);
   let submoduleCollapsed = $state<Record<string, boolean>>({});
   let subSectionCollapsed = $state<Record<string, boolean>>({});
+  /**
+   * Tree-mode folder collapse (task 1.3), keyed
+   * `<context>:<section>:<dir path>` (context `""` for the main repo,
+   * `sub:<path>` inside a submodule) and persisted per repo through the
+   * same `statusTreePrefs` map as the submodule accordions
+   * (`folder:<key>`).
+   */
+  let folderCollapsed = $state<Record<string, boolean>>({});
 
   // Repo switch = rehydrate that repo's persisted collapse state, so the
   // groups reopen the way they were left (also across app restarts). Keys:
-  // `section:<id>`, `repo`, `mod:<path>`, `sub:<path>:<section>`.
+  // `section:<id>`, `repo`, `mod:<path>`, `sub:<path>:<section>`,
+  // `folder:<context>:<section>:<dir path>`.
   $effect(() => {
     if (!root) return;
     const saved = statusTreePrefs.snapshot(root);
     const modules: Record<string, boolean> = {};
     const subSections: Record<string, boolean> = {};
+    const folders: Record<string, boolean> = {};
     for (const [key, value] of Object.entries(saved)) {
       if (key.startsWith("mod:")) modules[key.slice(4)] = value;
       else if (key.startsWith("sub:")) subSections[key.slice(4)] = value;
+      else if (key.startsWith("folder:")) folders[key.slice(7)] = value;
     }
     collapsed = {
       staged: saved["section:staged"] ?? false,
       changes: saved["section:changes"] ?? false,
+      // Ignored group starts collapsed whenever it is shown (task 1.7).
+      ignored: saved["section:ignored"] ?? true,
     };
     mainRepoCollapsed = saved["repo"] ?? false;
     submoduleCollapsed = modules;
     subSectionCollapsed = subSections;
+    folderCollapsed = folders;
   });
 
   /** Persists one collapse flag for the current repo (no-op without a root). */
@@ -457,7 +580,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   }
 
   function isSubSectionCollapsed(subPath: string, sectionId: SectionId): boolean {
-    return subSectionCollapsed[`${subPath}:${sectionId}`] ?? false;
+    // Ignored sections (like the main one) default to collapsed.
+    return subSectionCollapsed[`${subPath}:${sectionId}`] ?? sectionId === "ignored";
   }
 
   function toggleSubSection(subPath: string, sectionId: SectionId): void {
@@ -474,6 +598,56 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   function toggleMainRepo(): void {
     mainRepoCollapsed = !mainRepoCollapsed;
     saveCollapsed("repo", mainRepoCollapsed);
+  }
+
+  function folderCollapseKey(
+    context: string,
+    sectionId: SectionId,
+    dirPath: string,
+  ): string {
+    return `${context}:${sectionId}:${dirPath}`;
+  }
+
+  /**
+   * Whether a tree folder is collapsed. While the filter narrows the list
+   * (needle or kind chips) folders present as expanded — every visible
+   * folder contains a match — without touching the persisted flags
+   * (the Files-panel filter precedent).
+   */
+  function isFolderCollapsed(
+    context: string,
+    sectionId: SectionId,
+    dirPath: string,
+  ): boolean {
+    if (query !== "" || filterKinds.length > 0) return false;
+    return folderCollapsed[folderCollapseKey(context, sectionId, dirPath)] ?? false;
+  }
+
+  function toggleFolder(
+    context: string,
+    sectionId: SectionId,
+    dirPath: string,
+  ): void {
+    const key = folderCollapseKey(context, sectionId, dirPath);
+    folderCollapsed[key] = !(folderCollapsed[key] ?? false);
+    saveCollapsed(`folder:${key}`, folderCollapsed[key]);
+  }
+
+  /**
+   * Display items for one section view (task 1.3): file items in flat
+   * mode (today's rows, in order), grouped folder/file items in tree
+   * mode. Grouping is per section — Staged/Changes/Ignored never mix.
+   */
+  function displayItemsFor(
+    rows: StatusRow[],
+    context: string,
+    sectionId: SectionId,
+  ): GroupedStatusRow[] {
+    if (!treeMode) return rows.map((row) => ({ type: "file" as const, row, depth: 0 }));
+    return groupRows(rows, {
+      sort: sortMode,
+      collapsed: (dirPath) => isFolderCollapsed(context, sectionId, dirPath),
+    });
   }
 
   function mainBranchLabel(s: RepoStatus): string {
@@ -500,28 +674,69 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     const map = new Map<string, StatusSectionView[]>();
     for (const [subPath, sub] of Object.entries(submodulesMap)) {
       if (sub.index) {
-        map.set(subPath, filterSections(sub.index, filterText));
+        map.set(
+          subPath,
+          filterSectionsDetailed(sub.index, filterText, {
+            mode: filterMode,
+            kinds: filterKinds,
+          })
+            .sections.map((s) => ({ ...s, rows: orderedRows(s.rows) }))
+            .filter((s) => s.id !== "ignored" || showIgnored),
+        );
       }
     }
     return map;
   });
 
-  /** Rows actually on screen (collapsed sections excluded) for key nav. */
+  /** Tree/flat display items per main section id (windowing + keyboard). */
+  const mainDisplayBySection = $derived.by(() => {
+    const map = new Map<SectionId, GroupedStatusRow[]>();
+    for (const s of sections) {
+      map.set(s.id, displayItemsFor(s.rows, "", s.id));
+    }
+    return map;
+  });
+
+  /**
+   * Display items per submodule section, keyed `sub:<path>:<section>` —
+   * the same bounds-key shape the windowing walk uses for submodules.
+   */
+  const subDisplayByKey = $derived.by(() => {
+    const map = new Map<string, GroupedStatusRow[]>();
+    for (const [subPath, subFiltered] of subSectionsByPath) {
+      for (const s of subFiltered) {
+        map.set(
+          `sub:${subPath}:${s.id}`,
+          displayItemsFor(s.rows, `sub:${subPath}`, s.id),
+        );
+      }
+    }
+    return map;
+  });
+
+  /**
+   * File rows actually on screen for key nav / selection ranges:
+   * collapsed sections (and collapsed tree folders) excluded, folder
+   * header rows never included — keyboard navigation skips them because
+   * they simply are not in this list.
+   */
   const visibleRows = $derived.by<StatusRow[]>(() => {
     const rows: StatusRow[] = [];
+    const pushItems = (items: GroupedStatusRow[] | undefined): void => {
+      if (!items) return;
+      for (const item of items) {
+        if (item.type === "file") rows.push(item.row);
+      }
+    };
     if (!hasSubmodules) {
       for (const s of sections) {
-        if (!collapsed[s.id]) {
-          rows.push(...s.rows);
-        }
+        if (!collapsed[s.id]) pushItems(mainDisplayBySection.get(s.id));
       }
       return rows;
     }
     if (!mainRepoCollapsed) {
       for (const s of sections) {
-        if (!collapsed[s.id]) {
-          rows.push(...s.rows);
-        }
+        if (!collapsed[s.id]) pushItems(mainDisplayBySection.get(s.id));
       }
     }
     for (const info of moduleList) {
@@ -530,7 +745,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         if (subFiltered) {
           for (const s of subFiltered) {
             if (!isSubSectionCollapsed(info.path, s.id)) {
-              rows.push(...s.rows);
+              pushItems(subDisplayByKey.get(`sub:${info.path}:${s.id}`));
             }
           }
         }
@@ -570,10 +785,18 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     return { first, last };
   }
 
+  /**
+   * Walks every section's DISPLAY items (file rows plus, in tree mode,
+   * folder header rows). Every item occupies exactly STATUS_ROW_HEIGHT:
+   * folder rows render at the file-row box (h-6), so the fixed-height
+   * spacer arithmetic and the O(1) visibleRange stay exact — using the
+   * 26px section-header constant for folders would drift 2px per folder.
+   * The section headers/accordions keep their own constants.
+   */
   function walkTreeSections<R = void>(
     visit: (
       boundsKey: string,
-      rows: StatusRow[],
+      items: GroupedStatusRow[],
       rowsTop: number,
       isCollapsed: boolean,
     ) => R | undefined,
@@ -583,13 +806,14 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       for (const section of sections) {
         const isCollapsed = collapsed[section.id];
         const rowsTop = offset + STATUS_SECTION_HEIGHT;
-        const hit = visit(section.id, section.rows, rowsTop, isCollapsed);
+        const items = mainDisplayBySection.get(section.id) ?? [];
+        const hit = visit(section.id, items, rowsTop, isCollapsed);
         if (hit !== undefined) return hit;
         offset =
           rowsTop +
           (isCollapsed
             ? 0
-            : (section.rows.length + section.modules.length) * STATUS_ROW_HEIGHT);
+            : (items.length + section.modules.length) * STATUS_ROW_HEIGHT);
       }
       return undefined;
     }
@@ -598,11 +822,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       for (const section of sections) {
         const isCollapsed = collapsed[section.id];
         const rowsTop = offset + STATUS_SECTION_HEIGHT;
-        const hit = visit(section.id, section.rows, rowsTop, isCollapsed);
+        const items = mainDisplayBySection.get(section.id) ?? [];
+        const hit = visit(section.id, items, rowsTop, isCollapsed);
         if (hit !== undefined) return hit;
         offset =
-          rowsTop +
-          (isCollapsed ? 0 : section.rows.length * STATUS_ROW_HEIGHT);
+          rowsTop + (isCollapsed ? 0 : items.length * STATUS_ROW_HEIGHT);
       }
     }
     for (const info of moduleList) {
@@ -613,16 +837,17 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       for (const subSection of subSections) {
         const isCollapsed = isSubSectionCollapsed(info.path, subSection.id);
         const rowsTop = offset + STATUS_SECTION_HEIGHT;
+        const items =
+          subDisplayByKey.get(`sub:${info.path}:${subSection.id}`) ?? [];
         const hit = visit(
           `sub:${info.path}:${subSection.id}`,
-          subSection.rows,
+          items,
           rowsTop,
           isCollapsed,
         );
         if (hit !== undefined) return hit;
         offset =
-          rowsTop +
-          (isCollapsed ? 0 : subSection.rows.length * STATUS_ROW_HEIGHT);
+          rowsTop + (isCollapsed ? 0 : items.length * STATUS_ROW_HEIGHT);
       }
     }
     return undefined;
@@ -630,11 +855,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
   function syncTreeWindows(): void {
     const next = new Map<string, { first: number; last: number }>();
-    walkTreeSections((boundsKey, rows, rowsTop, isCollapsed) => {
+    walkTreeSections((boundsKey, items, rowsTop, isCollapsed) => {
       next.set(
         boundsKey,
         computeSectionBounds(
-          rows.length,
+          items.length,
           rowsTop,
           treeScrollTop,
           treeViewportHeight,
@@ -667,38 +892,46 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     Object.values(submoduleCollapsed);
     void subSectionsByPath;
     Object.values(subSectionCollapsed);
+    // Tree-mode item lists change with the grouping/sort/folder state
+    // even when `sections` itself is untouched (a folder toggle).
+    void mainDisplayBySection;
+    void subDisplayByKey;
+    Object.values(folderCollapsed);
     untrack(() => syncTreeWindows());
   });
 
-  function sliceSectionWindow<T extends { rows: StatusRow[] }>(
-    section: T,
+  /** Slices one section's display items to its measured window. */
+  function sliceDisplayWindow(
+    items: GroupedStatusRow[],
     boundsKey: string,
     isCollapsed: boolean,
-  ): { section: T; first: number; last: number; rows: StatusRow[] } {
+  ): { first: number; last: number; total: number; items: GroupedStatusRow[] } {
     if (isCollapsed) {
-      return { section, first: 0, last: 0, rows: [] };
+      return { first: 0, last: 0, total: items.length, items: [] };
     }
     const bounds = windowBounds.get(boundsKey);
-    const first = bounds ? Math.min(section.rows.length, bounds.first) : 0;
+    const first = bounds ? Math.min(items.length, bounds.first) : 0;
     const last = bounds
-      ? Math.max(first, Math.min(section.rows.length, bounds.last))
-      : section.rows.length;
+      ? Math.max(first, Math.min(items.length, bounds.last))
+      : items.length;
     return {
-      section,
       first,
       last,
-      rows:
-        first === 0 && last === section.rows.length
-          ? section.rows
-          : section.rows.slice(first, last),
+      total: items.length,
+      items: first === 0 && last === items.length ? items : items.slice(first, last),
     };
   }
 
   /** Keep the full status model, but mount only the viewport for large lists. */
   const sectionWindows = $derived(
-    sections.map((section) =>
-      sliceSectionWindow(section, section.id, collapsed[section.id]),
-    ),
+    sections.map((section) => ({
+      section,
+      ...sliceDisplayWindow(
+        mainDisplayBySection.get(section.id) ?? [],
+        section.id,
+        collapsed[section.id],
+      ),
+    })),
   );
   /** The single tab-reachable row (falls back to the first visible row when
    *  the focused one is filtered out or collapsed away). */
@@ -1034,9 +1267,12 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     if (!element) return;
 
     const rowTop = walkTreeSections<number>(
-      (_boundsKey, rows, rowsTop, isCollapsed) => {
+      (_boundsKey, items, rowsTop, isCollapsed) => {
         if (isCollapsed) return undefined;
-        const idx = rows.findIndex((row) => row.key === key);
+        // Item index (folder rows count) — heights are uniform.
+        const idx = items.findIndex(
+          (item) => item.type === "file" && item.row.key === key,
+        );
         return idx !== -1 ? rowsTop + idx * STATUS_ROW_HEIGHT : undefined;
       },
     );
@@ -1108,6 +1344,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     modified: "text-[color:var(--app-modified)]",
     renamed: "text-[color:var(--app-renamed)]",
     copied: "text-[color:var(--app-renamed)]",
+    typechanged: "text-[color:var(--app-modified)]",
+    ignored: "text-muted-foreground",
     untracked: "text-[color:var(--app-untracked)]",
     conflicted: "text-[color:var(--app-conflicted)]",
   };
@@ -1144,7 +1382,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     const lines = [row.entry.path, kindLabel(row.kind)];
     if (row.entry.old_path) lines.push(`from ${row.entry.old_path}`);
     if (info) lines.push(`Submodule: ${submoduleDisplay(info).detail}`);
-    if (row.section === "staged") lines.push("S unstage");
+    if (row.section === "ignored") lines.push("Ignored by .gitignore");
+    else if (row.section === "staged") lines.push("S unstage · D discard");
     else if (row.kind !== "conflicted") lines.push("S stage · D discard");
     return lines.join("\n");
   }
@@ -1223,6 +1462,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    * are resolved against the submodule repo.
    */
   function openRow(row: StatusRow): void {
+    // Ignored rows have no diff — opening one goes to the file itself.
+    if (row.section === "ignored") {
+      openFileRow(row);
+      return;
+    }
     const scope = diffScopeForSection(row.section);
     if (row.submodulePath) {
       const sub = submodulesMap[row.submodulePath];
@@ -1285,13 +1529,15 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    */
   function stageAction(row: StatusRow, event?: MouseEvent): void {
     event?.stopPropagation();
-    if (row.kind === "conflicted") return;
+    if (row.kind === "conflicted" || row.section === "ignored") return;
     const targetRepoId = row.submodulePath
       ? submodulesMap[row.submodulePath]?.repoId
       : repoId;
     if (!targetRepoId || mutating) return;
 
-    const targets = actionRows(row, selected, visibleRows);
+    const targets = actionRows(row, selected, visibleRows).filter(
+      (t) => t.section !== "ignored",
+    );
     const byRepo = new Map<string | undefined, StatusRow[]>();
     for (const t of targets) {
       const key = t.submodulePath;
@@ -1317,23 +1563,17 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       const hasModule = !subPath && paths.some((path) => moduleByPath.has(path));
       // "Stage" covers both directions: the backend enqueues unstage as the
       // same "stage" op kind, so the op store's toast says "Stage failed".
+      // One request carries both directions (`also_unstage` = the unstages,
+      // applied opposite to the primary stage) so a failure reports exactly
+      // how many targets landed instead of racing two concurrent calls.
       void mutate(
         "Stage",
         () =>
-          Promise.all([
-            actions.unstage.length > 0
-              ? stage(rid, {
-                  targets: actions.unstage.map((file) => ({ file })),
-                  unstage: true,
-                })
-              : Promise.resolve(),
-            actions.stage.length > 0
-              ? stage(rid, {
-                  targets: actions.stage.map((file) => ({ file })),
-                  unstage: false,
-                })
-              : Promise.resolve(),
-          ]).then(() => undefined),
+          stage(rid, {
+            targets: actions.stage.map((file) => ({ file })),
+            unstage: false,
+            also_unstage: actions.unstage.map((file) => ({ file })),
+          }),
       ).then((ok) => {
         settleRemaps(remaps, ok);
         if (ok) {
@@ -1408,6 +1648,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     event: MouseEvent,
   ): void {
     event.stopPropagation();
+    if (sectionId === "ignored") return;
     const sub = submodulesMap[subPath];
     if (!sub || !sub.repoId) return;
     const unstage = sectionId === "staged";
@@ -1444,7 +1685,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   /** Section-header action: stage Changes or unstage Staged Changes. */
   function stageSection(section: StatusSectionView, event: MouseEvent): void {
     event.stopPropagation();
-    if (!repoId) return;
+    if (section.id === "ignored" || !repoId) return;
     const unstage = section.id === "staged";
     const rows = section.rows.filter((row) => row.kind !== "conflicted");
     if (rows.length === 0) return;
@@ -1552,14 +1793,22 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     filterInputEl?.focus();
   }
 
-  /** PanelHeader filter toggle: off also drops the query. */
+  /** PanelHeader filter toggle: off also drops the query and kind chips. */
   async function toggleFilter(next: boolean): Promise<void> {
     filterOn = next;
     if (!next) {
       filterText = "";
+      filterKinds = [];
       return;
     }
     await openFilter();
+  }
+
+  /** Toggles one kind chip (task 1.4; session-only, see `filterKinds`). */
+  function toggleKindFilter(kind: StatusKindFilter): void {
+    filterKinds = filterKinds.includes(kind)
+      ? filterKinds.filter((k) => k !== kind)
+      : [...filterKinds, kind];
   }
 
   // Ctrl+F follows focus (the keybinds engine owns the combo globally —
@@ -1609,12 +1858,75 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     };
   }
 
+  /**
+   * Open File (task 1.6): main-repo rows ride the typed UI bus the Files
+   * workspace already listens to (`files-open-path` → RepoView's
+   * `openWorkdirFile`), so no new prop/channel is needed. Submodule rows
+   * belong to another tab's workspace (their handler would no-op unless
+   * that tab is mounted), so they fall back to the OS opener on the
+   * absolute path.
+   */
+  function openFileRow(row: StatusRow): void {
+    if (!row.submodulePath && repoId) {
+      emitUiEvent("files-open-path", { repoId, path: row.entry.path });
+      return;
+    }
+    const paths = copyPathsFor(row);
+    void openPath(paths.abs).catch((err) =>
+      toast(`Open failed: ${describeError(err)}`, { kind: "error" }),
+    );
+  }
+
+  /** Reveal in Explorer (task 1.6): self-contained plugin-opener call on
+   *  the row's absolute path (the TabStrip pattern). */
+  async function revealRow(row: StatusRow): Promise<void> {
+    const paths = copyPathsFor(row);
+    try {
+      await revealItemInDir(paths.abs);
+    } catch (err) {
+      toast(`Reveal failed: ${describeError(err)}`, { kind: "error" });
+    }
+  }
+
   function rowMenuEntries(row: StatusRow): MenuEntry[] {
     const rid = row.submodulePath
       ? submodulesMap[row.submodulePath]?.repoId
       : repoId;
     if (!rid) return [];
-    const targets = actionRows(row, selected, visibleRows);
+
+    // Ignored rows have no stage/discard/stash actions — the menu is just
+    // the file affordances (task 1.7).
+    if (row.section === "ignored") {
+      const paths = copyPathsFor(row);
+      return [
+        {
+          id: "open-file",
+          label: "Open File",
+          run: () => openFileRow(row),
+        },
+        {
+          id: "reveal",
+          label: "Reveal in Explorer",
+          run: () => void revealRow(row),
+        },
+        { separator: true },
+        {
+          id: "copy-path",
+          label: "Copy Path",
+          run: () => void copyText(paths.rel),
+        },
+        {
+          id: "copy-absolute-path",
+          label: "Copy Absolute Path",
+          run: () => void copyText(paths.abs),
+        },
+      ];
+    }
+    // Ignored rows never take part in stage/unstage/discard/stash actions,
+    // even when an expanded Ignored group put them in the selection.
+    const targets = actionRows(row, selected, visibleRows).filter(
+      (t) => t.section !== "ignored",
+    );
     const actions = selectionActions(targets);
     const entries: MenuEntry[] = [];
 
@@ -1635,11 +1947,25 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
     const discardable = discardableRows(targets);
     if (discardable.length > 0) {
+      // One backend discard serves all three shapes (task 1.6): untracked
+      // targets are deleted, staged targets reset index + worktree, the
+      // rest discard working-tree changes. The label (and the confirm
+      // dialog copy) names the shape the selection actually is.
+      const allUntracked = discardable.every((r) => r.kind === "untracked");
+      const allStaged = discardable.every((r) => r.section === "staged");
       entries.push({
-        id: "discard",
-        label: discardable.length > 1
-          ? `Discard changes in ${discardable.length} files…`
-          : "Discard changes…",
+        id: allUntracked ? "delete" : "discard",
+        label: allUntracked
+          ? discardable.length > 1
+            ? `Delete ${discardable.length} untracked files…`
+            : "Delete file…"
+          : allStaged
+            ? discardable.length > 1
+              ? `Discard staged changes in ${discardable.length} files…`
+              : "Discard staged changes…"
+            : discardable.length > 1
+              ? `Discard changes in ${discardable.length} files…`
+              : "Discard changes…",
         danger: true,
         run: () => {
           discardCandidates = discardable;
@@ -1725,6 +2051,21 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           }
         }
         entries.push(
+          {
+            id: "open-file",
+            label: "Open File",
+            run: () => openFileRow(single),
+          },
+          // A deleted worktree file has nothing to reveal.
+          ...(single.kind !== "deleted"
+            ? [
+                {
+                  id: "reveal",
+                  label: "Reveal in Explorer",
+                  run: () => void revealRow(single),
+                } as MenuEntry,
+              ]
+            : []),
           {
             id: "history",
             label: "File history",
@@ -1830,22 +2171,32 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   let checkpointsEnabled = $derived(appSettings.checkpointsEnabled);
 
   /**
-   * Working-tree rows a discard may target: staged rows (index-side only),
-   * conflicted rows (resolution is an explicit edit) and superproject
-   * gitlinks (they manage the submodule checkout, not a working-tree
-   * diff) never discard — one filter shared by the row, menu, `d`-key and
-   * section-header paths.
+   * Rows a discard may target: conflicted rows (resolution is an explicit
+   * edit), ignored rows (nothing to discard — they are not changes) and
+   * superproject gitlinks (they manage the submodule checkout, not a
+   * working-tree diff) never discard — one filter shared by the row, menu,
+   * `d`-key and section-header paths. Staged rows DO discard (task 1.6):
+   * the backend resets index and worktree both, which the confirm dialog
+   * copy calls out.
    */
   function isDiscardableRow(row: StatusRow): boolean {
     return (
-      row.section !== "staged" &&
+      row.section !== "ignored" &&
       row.kind !== "conflicted" &&
       (row.submodulePath ? true : !moduleByPath.has(row.entry.path))
     );
   }
 
   function discardableRows(rows: StatusRow[]): StatusRow[] {
-    return rows.filter(isDiscardableRow);
+    // A path selected in both Staged Changes and Changes discards once.
+    const seen = new Set<string>();
+    return rows.filter((row) => {
+      if (!isDiscardableRow(row)) return false;
+      const key = `${row.submodulePath ?? ""}:${row.entry.path}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   function hasDiscardableRows(rows: StatusRow[]): boolean {
@@ -1862,6 +2213,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   function stashablePaths(rows: StatusRow[]): string[] {
     const out: string[] = [];
     for (const row of rows) {
+      if (row.section === "ignored") continue;
       if (row.kind === "conflicted" || row.submodulePath) continue;
       if (moduleByPath.has(row.entry.path)) continue;
       if (!out.includes(row.entry.path)) out.push(row.entry.path);
@@ -1907,8 +2259,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   }
 
   /**
-   * Section-header action (Changes groups): discard every discardable
-   * working-tree change in the section at once. Fills the same confirm
+   * Section-header action (Changes and Staged groups): discard every
+   * discardable change in the section at once. Fills the same confirm
    * dialog — and honors the same confirm-skip setting — as the per-row
    * path; `onDiscardConfirmed` routes each row to its own repository.
    */
@@ -1926,14 +2278,14 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
   /**
    * Hover button / `d`: discard the selection when the target row is part
-   * of it, otherwise just the row. Staged, conflicted and submodule rows
-   * never discard (conflict resolution is an explicit edit). When the
-   * "confirm before discard" setting is off, discards run immediately
-   * instead of opening the confirm dialog.
+   * of it, otherwise just the row. Staged rows discard too (the backend
+   * resets both sides — task 1.6); conflicted, ignored and submodule
+   * gitlink rows never do. When the "confirm before discard" setting is
+   * off, discards run immediately instead of opening the confirm dialog.
    */
   function requestDiscard(row: StatusRow, event?: MouseEvent): void {
     event?.stopPropagation();
-    if (row.section === "staged" || row.kind === "conflicted") {
+    if (row.section === "ignored" || row.kind === "conflicted") {
       return;
     }
     if (!row.submodulePath && moduleByPath.has(row.entry.path)) return;
@@ -2088,11 +2440,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         stageAction(row);
       }
     } else if (event.key === "d" || event.key === "D") {
-      if (
-        row.section !== "staged" &&
-        row.kind !== "conflicted" &&
-        (row.submodulePath ? true : !moduleByPath.has(row.entry.path))
-      ) {
+      if (isDiscardableRow(row)) {
         event.preventDefault();
         requestDiscard(row);
       }
@@ -2163,6 +2511,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   /** Drop: stage/unstage per the section pair; same-side drops do nothing. */
   function onSectionDrop(event: DragEvent, key: string, sectionId: string): void {
     if (dragRow === null || !isStatusRowDrag(event)) return;
+    // Ignored rows are never a drop target for staging.
+    if (sectionId === "ignored") {
+      clearDrag();
+      return;
+    }
     event.preventDefault();
     // In-flight state is primary; the payload key is the fallback should the
     // state ever be lost mid-drag (the TabStrip shape).
@@ -2208,7 +2561,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
          as the FILES panel). -->
     <PanelHeader
       title="Source control"
-      count={query !== "" ? visibleRows.length : undefined}
+      count={query !== "" || filterKinds.length > 0
+        ? visibleRows.length
+        : undefined}
       filterOn={filterOn}
       onFilterToggle={(next) => void toggleFilter(next)}
       class="bg-card"
@@ -2237,6 +2592,38 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         {/if}
       {/snippet}
       {#snippet trailing()}
+        <Hint label={treeMode ? "Flat list view" : "Group by folder tree"}>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              class={`relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5 ${treeMode ? "bg-primary/10 text-primary-ink" : ""}`}
+              variant="ghost"
+              size="icon-xs"
+              type="button"
+              aria-pressed={treeMode}
+              aria-label="Toggle folder tree grouping"
+              title="Group by folder tree"
+              onclick={() =>
+                statusViewPrefs.setView(treeMode ? "list" : "tree")}
+            >
+              <Icon icon={iconTree} size={16} />
+            </Button>
+          {/snippet}
+        </Hint>
+        <select
+          class="h-6 max-w-24 rounded-md border border-input bg-background px-1 text-ui-micro text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
+          aria-label="Sort changed files"
+          title="Sort changed files"
+          value={sortMode}
+          onchange={(event) =>
+            statusViewPrefs.setSort(
+              (event.currentTarget as HTMLSelectElement).value as StatusSortMode,
+            )}
+        >
+          <option value="path">Path</option>
+          <option value="status">Status</option>
+          <option value="name">Name</option>
+        </select>
         {#if status && (status.ahead > 0 || status.behind > 0)}
           <Hint label={status.behind > 0 ? (status.ahead > 0 ? `Sync: ${status.behind} to pull, ${status.ahead} to push` : `Pull ${status.behind} commit${status.behind === 1 ? "" : "s"}`) : `Push ${status.ahead} commit${status.ahead === 1 ? "" : "s"}`}>
             {#snippet child({ props })}
@@ -2316,6 +2703,36 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
               </span>
               Ignore templates…
             </DropdownMenu.Item>
+            <DropdownMenu.CheckboxItem
+              class="cursor-pointer"
+              checked={showIgnored}
+              onCheckedChange={(next) => statusIgnoredPrefs.setShow(next)}
+            >
+              Show ignored files
+            </DropdownMenu.CheckboxItem>
+            <DropdownMenu.CheckboxItem
+              class="cursor-pointer"
+              checked={treeMode}
+              onCheckedChange={(next) =>
+                statusViewPrefs.setView(next ? "tree" : "list")}
+            >
+              Group by folder tree
+            </DropdownMenu.CheckboxItem>
+            <DropdownMenu.RadioGroup
+              value={sortMode}
+              onValueChange={(value) =>
+                statusViewPrefs.setSort(value as StatusSortMode)}
+            >
+              <DropdownMenu.RadioItem class="cursor-pointer" value="path">
+                Sort by path
+              </DropdownMenu.RadioItem>
+              <DropdownMenu.RadioItem class="cursor-pointer" value="status">
+                Sort by status
+              </DropdownMenu.RadioItem>
+              <DropdownMenu.RadioItem class="cursor-pointer" value="name">
+                Sort by name
+              </DropdownMenu.RadioItem>
+            </DropdownMenu.RadioGroup>
             <DropdownMenu.Item
               class="cursor-pointer gap-ui-3"
               onclick={() => shortcutsHintPrefs.reopen()}
@@ -2339,6 +2756,56 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         </OverflowMenu>
       {/snippet}
     </PanelHeader>
+
+    {#if filterOn}
+      <!-- Filter tools (task 1.4): match mode + kind chips + the inline
+           regex error, on one slim row at header density. Shown while the
+           filter box is open so the mode can be picked before typing and
+           the chips can filter on their own; the mode persists with the
+           view prefs, the chips are session-only. -->
+      <div
+        class="filter-tools flex flex-wrap items-center gap-1 border-b border-border bg-card px-2 py-1"
+      >
+        <select
+          class="h-5 rounded-md border border-input bg-background px-1 text-ui-micro text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary"
+          aria-label="Filter match mode"
+          title="Filter match mode"
+          value={filterMode}
+          onchange={(event) =>
+            statusViewPrefs.setFilterMode(
+              (event.currentTarget as HTMLSelectElement).value as StatusFilterMode,
+            )}
+        >
+          <option value="substring">Contains</option>
+          <option value="fuzzy">Fuzzy</option>
+          <option value="regex">Regex</option>
+        </select>
+        <span
+          class="flex flex-wrap items-center gap-1"
+          role="group"
+          aria-label="Filter by change kind"
+        >
+          {#each STATUS_KIND_FILTERS as kind (kind)}
+            <button
+              type="button"
+              class={`cursor-pointer rounded-full border px-1.5 py-px text-ui-micro transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${filterKinds.includes(kind) ? "border-primary/40 bg-primary/10 font-medium text-primary-ink" : "border-border text-muted-foreground hover:bg-accent hover:text-accent-foreground"}`}
+              aria-pressed={filterKinds.includes(kind)}
+              aria-label={`Filter by ${kindLabel(kind)} changes`}
+              onclick={() => toggleKindFilter(kind)}
+            >
+              {kindLabel(kind)}
+            </button>
+          {/each}
+        </span>
+        {#if filterError}
+          <span
+            role="alert"
+            class="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-ui-micro text-destructive"
+            title={filterError}>{filterError}</span
+          >
+        {/if}
+      </div>
+    {/if}
 
     {#if !shortcutsHintDismissed}
       <!-- Dismissible hint banner (same pattern as ReflogPanel's hint);
@@ -2456,23 +2923,28 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       targetRepoId: string | null,
       targetRoot: string,
       subPath?: string,
+      depth = 0,
     )}
       {@const info = !subPath ? moduleByPath.get(row.entry.path) : undefined}
       {@const display = info ? submoduleDisplay(info) : null}
+      {@const countsText = formatSideCounts(
+        targetRepoId ? statusCountsFor(targetRepoId, row.entry.path) : undefined,
+        row.section === "staged" ? "index" : row.section === "changes" ? "worktree" : "ignored",
+      )}
       <Hint label={rowTitle(row, info)}>
         {#snippet child({ props })}
           <div
             {...props}
             class="row file-row group/row relative flex items-center gap-ui-4 min-w-0 h-6 min-h-6 box-border pl-2 pr-2 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_1.5rem] hover:bg-[color:var(--app-hover)] focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 [&.selected]:bg-[color:var(--app-active)] [&.selected]:shadow-[inset_2px_0_0_var(--primary)]"
+            style:padding-left={treeMode ? `${8 + depth * 12}px` : undefined}
             class:selected={isSelected(row.key)}
             role="treeitem"
             aria-selected={isSelected(row.key)}
             aria-label={rowAriaLabel(row, info)}
-            aria-keyshortcuts={row.section === "staged"
-              ? "S"
-              : row.kind === "conflicted"
-                ? undefined
-                : "S D"}
+            aria-keyshortcuts={row.section === "ignored" ||
+            row.kind === "conflicted"
+              ? undefined
+              : "S D"}
             tabindex={row.key === tabIndexKey ? 0 : -1}
             data-row-key={row.key}
             data-kind={row.kind}
@@ -2509,11 +2981,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 {#snippet child({ props })}
                   <span
                     {...props}
-                    class="base min-w-8 overflow-hidden text-ellipsis whitespace-nowrap text-foreground font-normal group-data-[kind=added]/row:text-[color:var(--app-added)] group-data-[kind=untracked]/row:text-[color:var(--app-untracked)] group-data-[kind=modified]/row:text-[color:var(--app-modified)] group-data-[kind=renamed]/row:text-[color:var(--app-renamed)] group-data-[kind=copied]/row:text-[color:var(--app-renamed)] group-data-[kind=conflicted]/row:text-[color:var(--app-conflicted)] group-data-[kind=deleted]/row:text-[color:var(--app-deleted)] group-data-[kind=deleted]/row:line-through group-data-[kind=deleted]/row:decoration-1"
+                    class="base min-w-8 overflow-hidden text-ellipsis whitespace-nowrap text-foreground font-normal group-data-[kind=added]/row:text-[color:var(--app-added)] group-data-[kind=untracked]/row:text-[color:var(--app-untracked)] group-data-[kind=modified]/row:text-[color:var(--app-modified)] group-data-[kind=typechanged]/row:text-[color:var(--app-modified)] group-data-[kind=ignored]/row:text-muted-foreground group-data-[kind=renamed]/row:text-[color:var(--app-renamed)] group-data-[kind=copied]/row:text-[color:var(--app-renamed)] group-data-[kind=conflicted]/row:text-[color:var(--app-conflicted)] group-data-[kind=deleted]/row:text-[color:var(--app-deleted)] group-data-[kind=deleted]/row:line-through group-data-[kind=deleted]/row:decoration-1"
                   >{row.base}</span>
                 {/snippet}
               </Hint>
-              {#if row.dir}
+              {#if row.dir && !treeMode}
                 <Hint label={dirText(row.dir)}>
                   {#snippet child({ props })}
                     <span
@@ -2547,6 +3019,17 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 </span>
               {/snippet}
             </Hint>
+            <!-- Task 1.1: lazy per-file +/- counts (index side in Staged,
+                 worktree side in Changes; "bin" for binary). Loaded by the
+                 CommitBar-driven statusCounts store, keyed by repo+path. -->
+            {#if countsText !== null}
+              <span
+                class="counts shrink-0 font-mono text-ui-micro tabular-nums text-muted-foreground"
+                aria-hidden="true"
+              >
+                {countsText}
+              </span>
+            {/if}
             <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100">
               <span
                 aria-hidden="true"
@@ -2568,6 +3051,24 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 >
                   <Icon icon={iconUnstage} size={16} />
                 </Button>
+                {#if !info}
+                  <Button
+                    class="relative text-destructive after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive [&_svg:not([class*='size-'])]:size-4"
+                    variant="ghost"
+                    size="icon-xs"
+                    type="button"
+                    aria-label={`Discard changes to ${row.entry.path}`}
+                    title="Discard staged changes to this file (D)"
+                    tabindex={-1}
+                    disabled={!targetRepoId || mutating}
+                    onclick={(event) => requestDiscard(row, event)}
+                  >
+                    <Icon icon={iconDiscard} size={16} />
+                  </Button>
+                {/if}
+              {:else if row.section === "ignored"}
+                <!-- Ignored rows: no hover actions (the kebab menu carries
+                     Open File / Reveal / Copy path). -->
               {:else if row.kind !== "conflicted"}
                 <Button
                   class="relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-4"
@@ -2588,8 +3089,12 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                     variant="ghost"
                     size="icon-xs"
                     type="button"
-                    aria-label={`Discard changes to ${row.entry.path}`}
-                    title="Discard changes to this file (D)"
+                    aria-label={row.kind === "untracked"
+                      ? `Delete ${row.entry.path}`
+                      : `Discard changes to ${row.entry.path}`}
+                    title={row.kind === "untracked"
+                      ? "Delete this file (D)"
+                      : "Discard changes to this file (D)"}
                     tabindex={-1}
                     disabled={!targetRepoId || mutating}
                     onclick={(event) => requestDiscard(row, event)}
@@ -2701,6 +3206,42 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       </Hint>
     {/snippet}
 
+    {#snippet renderFolderRow(
+      item: Extract<GroupedStatusRow, { type: "folder" }>,
+      context: string,
+      sectionId: SectionId,
+    )}
+      {@const folderCollapsedNow = isFolderCollapsed(context, sectionId, item.path)}
+      <button
+        type="button"
+        class="folder-row flex w-full items-center gap-ui-2 box-border h-6 min-h-6 px-2 cursor-pointer border-0 bg-transparent text-left text-muted-foreground hover:bg-[color:var(--app-hover)] hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2"
+        style:padding-left={`${8 + item.depth * 12}px`}
+        aria-expanded={!folderCollapsedNow}
+        aria-label={`${item.path} (${item.fileCount} file${item.fileCount === 1 ? "" : "s"}), ${folderCollapsedNow ? "expand" : "collapse"}`}
+        data-folder-path={item.path}
+        data-section={sectionId}
+        onclick={() => toggleFolder(context, sectionId, item.path)}
+      >
+        <span
+          class="inline-flex items-center justify-center w-4 shrink-0 opacity-80 transition-transform {folderCollapsedNow
+            ? 'rotate-0'
+            : 'rotate-90'}"
+        >
+          <Icon icon={iconChevron} size={14} />
+        </span>
+        <span class="shrink-0 inline-flex text-muted-foreground opacity-90">
+          <Icon icon={folderCollapsedNow ? iconFolder : iconFolderOpen} size={14} />
+        </span>
+        <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-xs"
+          title={item.path}>{item.name}</span
+        >
+        <span
+          class="shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums"
+          >{item.fileCount}</span
+        >
+      </button>
+    {/snippet}
+
     {#if hasSubmodules}
       <div class="relative flex-1 min-h-0 flex flex-col">
       <div
@@ -2742,8 +3283,8 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                   {/snippet}
                 </Hint>
               {/if}
-              {#if index && index.total > 0}
-                <span class="count-pill shrink-0 min-w-4 px-ui-35 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums">{index.total}</span>
+              {#if index && mainChangeCount > 0}
+                <span class="count-pill shrink-0 min-w-4 px-ui-35 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums">{mainChangeCount}</span>
               {/if}
             </button>
             <div class="header-actions flex items-center gap-ui-1 shrink-0 opacity-0 transition-opacity group-hover/acc:opacity-100 group-focus-within/acc:opacity-100">
@@ -2775,7 +3316,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           </div>
 
           {#if !mainRepoCollapsed}
-            {#if index && index.total === 0}
+            {#if index && mainChangeCount === 0 && !hasVisibleIgnored}
               <div class="sub-clean-hint px-3 py-2 text-ui-meta text-muted-foreground italic">No changes in main repository</div>
             {:else if sections.length === 0 && filterText}
               <div class="sub-clean-hint px-3 py-2 text-ui-meta text-muted-foreground italic">No matching changes in main repository</div>
@@ -2808,7 +3349,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       <span class="section-name min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-[1.2]">{section.label}</span>
                       <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{section.rows.length}</span>
                     </button>
-                    {#if canMutate && (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
+                    {#if canMutate && section.id !== "ignored" && (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
                       <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                         <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
                           {#snippet child({ props })}
@@ -2825,7 +3366,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                             </Button>
                           {/snippet}
                         </Hint>
-                        {#if section.id === "changes" && hasDiscardableRows(section.rows)}
+                        {#if hasDiscardableRows(section.rows)}
                           <Hint label={`Discard all changes in ${section.label}`}>
                             {#snippet child({ props })}
                               <Button
@@ -2846,7 +3387,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                     {/if}
                   </div>
                   {#if !collapsed[section.id]}
-                    {@const mainWindow = sliceSectionWindow(section, section.id, collapsed[section.id])}
+                    {@const mainWindow = sliceDisplayWindow(
+                      mainDisplayBySection.get(section.id) ?? [],
+                      section.id,
+                      collapsed[section.id],
+                    )}
                     {#if mainWindow.first > 0}
                       <div
                         class="row-spacer"
@@ -2854,14 +3399,18 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                         style:height={`${mainWindow.first * STATUS_ROW_HEIGHT}px`}
                       ></div>
                     {/if}
-                    {#each mainWindow.rows as row (row.key)}
-                      {@render renderRow(row, repoId, root)}
+                    {#each mainWindow.items as item (item.type === "file" ? item.row.key : item.key)}
+                      {#if item.type === "folder"}
+                        {@render renderFolderRow(item, "", section.id)}
+                      {:else}
+                        {@render renderRow(item.row, repoId, root, undefined, item.depth)}
+                      {/if}
                     {/each}
-                    {#if mainWindow.last < section.rows.length}
+                    {#if mainWindow.last < mainWindow.total}
                       <div
                         class="row-spacer"
                         aria-hidden="true"
-                        style:height={`${(section.rows.length - mainWindow.last) * STATUS_ROW_HEIGHT}px`}
+                        style:height={`${(mainWindow.total - mainWindow.last) * STATUS_ROW_HEIGHT}px`}
                       ></div>
                     {/if}
                   {/if}
@@ -3040,7 +3589,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 </Hint>
               {:else if sub?.status}
                 {@const subFilteredSections = subSectionsByPath.get(info.path) ?? []}
-                {#if counts.total === 0}
+                {#if counts.total === 0 && !(showIgnored && (sub?.index?.bySection.ignored.length ?? 0) > 0)}
                   <div class="sub-clean-hint px-3 py-2 text-ui-meta text-muted-foreground italic">No changes in submodule</div>
                 {:else if subFilteredSections.length === 0 && filterText}
                   <div class="sub-clean-hint px-3 py-2 text-ui-meta text-muted-foreground italic">No matching changes in submodule</div>
@@ -3074,7 +3623,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                           <span class="section-name min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-[1.2]">{subSection.label}</span>
                           <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{subSection.rows.length}</span>
                         </button>
-                        {#if sub.repoId && (subSection.id === "staged" || subSection.rows.some((row) => row.kind !== "conflicted"))}
+                        {#if sub.repoId && subSection.id !== "ignored" && (subSection.id === "staged" || subSection.rows.some((row) => row.kind !== "conflicted"))}
                           <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                             <Button
                               class="relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-4"
@@ -3088,7 +3637,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                             >
                               <Icon icon={subSection.id === "staged" ? iconUnstage : iconStage} size={16} />
                             </Button>
-                            {#if subSection.id === "changes" && hasDiscardableRows(subSection.rows)}
+                            {#if hasDiscardableRows(subSection.rows)}
                               <Button
                                 class="relative text-destructive after:absolute after:-inset-1 after:content-[''] hover:bg-destructive/10 hover:text-destructive [&_svg:not([class*='size-'])]:size-4"
                                 variant="ghost"
@@ -3106,7 +3655,11 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                         {/if}
                       </div>
                       {#if !subSecCollapsed}
-                        {@const subWindow = sliceSectionWindow(subSection, `sub:${info.path}:${subSection.id}`, subSecCollapsed)}
+                        {@const subWindow = sliceDisplayWindow(
+                          subDisplayByKey.get(`sub:${info.path}:${subSection.id}`) ?? [],
+                          `sub:${info.path}:${subSection.id}`,
+                          subSecCollapsed,
+                        )}
                         {#if subWindow.first > 0}
                           <div
                             class="row-spacer"
@@ -3114,14 +3667,18 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                             style:height={`${subWindow.first * STATUS_ROW_HEIGHT}px`}
                           ></div>
                         {/if}
-                        {#each subWindow.rows as row (row.key)}
-                          {@render renderRow(row, sub.repoId, sub.root, info.path)}
+                        {#each subWindow.items as item (item.type === "file" ? item.row.key : item.key)}
+                          {#if item.type === "folder"}
+                            {@render renderFolderRow(item, `sub:${info.path}`, subSection.id)}
+                          {:else}
+                            {@render renderRow(item.row, sub.repoId, sub.root, info.path, item.depth)}
+                          {/if}
                         {/each}
-                        {#if subWindow.last < subSection.rows.length}
+                        {#if subWindow.last < subWindow.total}
                           <div
                             class="row-spacer"
                             aria-hidden="true"
-                            style:height={`${(subSection.rows.length - subWindow.last) * STATUS_ROW_HEIGHT}px`}
+                            style:height={`${(subWindow.total - subWindow.last) * STATUS_ROW_HEIGHT}px`}
                           ></div>
                         {/if}
                       {/if}
@@ -3135,7 +3692,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       </div>
       <OverlayScrollbar viewport={treeElement} />
       </div>
-    {:else if index !== null && index.total === 0 && extraModules.length === 0}
+    {:else if index !== null && mainChangeCount === 0 && !hasVisibleIgnored && extraModules.length === 0}
       <EmptyState icon={iconCheck} title="No changes" hint="Your working tree is clean." />
     {:else if sections.length === 0 && extraModules.length === 0}
       <EmptyState title="No matching changes" hint={`Nothing matches “${filterText}”.`} />
@@ -3179,7 +3736,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 <span class="section-name min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-[1.2]">{section.label}</span>
                 <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{section.rows.length + section.modules.length}</span>
               </button>
-              {#if canMutate &&
+              {#if canMutate && section.id !== "ignored" &&
                 (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
                 <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                   <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
@@ -3197,7 +3754,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       </Button>
                     {/snippet}
                   </Hint>
-                  {#if section.id === "changes" && hasDiscardableRows(section.rows)}
+                  {#if hasDiscardableRows(section.rows)}
                     <Hint label={`Discard all changes in ${section.label}`}>
                       {#snippet child({ props })}
                         <Button
@@ -3225,14 +3782,18 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                   style:height={`${window.first * STATUS_ROW_HEIGHT}px`}
                 ></div>
               {/if}
-              {#each window.rows as row (row.key)}
-                {@render renderRow(row, repoId, root)}
+              {#each window.items as item (item.type === "file" ? item.row.key : item.key)}
+                {#if item.type === "folder"}
+                  {@render renderFolderRow(item, "", section.id)}
+                {:else}
+                  {@render renderRow(item.row, repoId, root, undefined, item.depth)}
+                {/if}
               {/each}
-              {#if window.last < section.rows.length}
+              {#if window.last < window.total}
                 <div
                   class="row-spacer"
                   aria-hidden="true"
-                  style:height={`${(section.rows.length - window.last) * STATUS_ROW_HEIGHT}px`}
+                  style:height={`${(window.total - window.last) * STATUS_ROW_HEIGHT}px`}
                 ></div>
               {/if}
 
@@ -3384,6 +3945,23 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     </div>
   {/if}
 
+  {#if !showIgnored && ignoredCount > 0}
+    <!-- Ignored entries exist but the group is toggled off (task 1.7):
+         one quiet hint row so the toggle is discoverable. -->
+    <div class="flex shrink-0 items-center gap-1 border-t border-border px-2 py-1 text-ui-micro text-muted-foreground">
+      <span class="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
+        {ignoredCount} ignored file{ignoredCount === 1 ? "" : "s"} hidden
+      </span>
+      <button
+        type="button"
+        class="shrink-0 cursor-pointer border-0 bg-transparent p-0 font-medium text-primary-ink hover:underline"
+        onclick={() => statusIgnoredPrefs.setShow(true)}
+      >
+        Show
+      </button>
+    </div>
+  {/if}
+
   {#if repoId}
     <!-- The ONE sticky composer (plan §6.1): docked to the panel's bottom
          edge while the changes list scrolls above; its scope chips
@@ -3401,20 +3979,37 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       if (!v) discardCandidates = [];
     }
   }
-  title={discardCandidates.length > 1
-    ? `Discard changes to ${discardCandidates.length} files?`
-    : discardCandidates[0]
-      ? `Discard changes to ${discardCandidates[0].submodulePath ? `${discardCandidates[0].submodulePath}/${discardCandidates[0].entry.path}` : discardCandidates[0].entry.path}?`
-      : ""}
+  title={discardCandidates.length > 0 &&
+  discardCandidates.every((c) => c.kind === "untracked")
+    ? discardCandidates.length > 1
+      ? `Delete ${discardCandidates.length} untracked files?`
+      : `Delete ${discardCandidates[0]!.submodulePath ? `${discardCandidates[0]!.submodulePath}/${discardCandidates[0]!.entry.path}` : discardCandidates[0]!.entry.path}?`
+    : discardCandidates.length > 1
+      ? `Discard changes to ${discardCandidates.length} files?`
+      : discardCandidates[0]
+        ? `Discard changes to ${discardCandidates[0].submodulePath ? `${discardCandidates[0].submodulePath}/${discardCandidates[0].entry.path}` : discardCandidates[0].entry.path}?`
+        : ""}
   message={
-    (discardCandidates.length > 1
-      ? `Unstaged changes to these ${discardCandidates.length} files are discarded from the working copy. Discarding a file resets it to HEAD as a whole, so staged changes on the same file are discarded too (untracked files are deleted).`
-      : "Unstaged changes to this file are discarded from the working copy. Discarding a file resets it to HEAD as a whole, so staged changes on the same file are discarded too (untracked files are deleted).") +
+    (discardCandidates.length > 0 &&
+    discardCandidates.every((c) => c.kind === "untracked")
+      ? discardCandidates.length > 1
+        ? `These ${discardCandidates.length} untracked files are deleted from the working copy.`
+        : "This untracked file is deleted from the working copy."
+      : discardCandidates.some((c) => c.section === "staged")
+        ? discardCandidates.length > 1
+          ? `Changes to these ${discardCandidates.length} files — including staged changes — are discarded: each file resets to HEAD as a whole, index included (untracked files are deleted).`
+          : "Changes to this file — including staged changes — are discarded: the file resets to HEAD as a whole, index included (untracked files are deleted)."
+        : discardCandidates.length > 1
+          ? `Unstaged changes to these ${discardCandidates.length} files are discarded from the working copy. Discarding a file resets it to HEAD as a whole, so staged changes on the same file are discarded too (untracked files are deleted).`
+          : "Unstaged changes to this file are discarded from the working copy. Discarding a file resets it to HEAD as a whole, so staged changes on the same file are discarded too (untracked files are deleted).") +
     (checkpointsEnabled
       ? " A checkpoint is created first — restorable from the Undo panel."
       : " No checkpoint is created (checkpoints are disabled in Settings).")
   }
-  confirmLabel="Discard changes"
+  confirmLabel={discardCandidates.length > 0 &&
+  discardCandidates.every((c) => c.kind === "untracked")
+    ? "Delete file"
+    : "Discard changes"}
   danger
   onConfirm={() => void onDiscardConfirmed()}
 />

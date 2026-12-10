@@ -35,11 +35,11 @@ use crate::engine::stats::{Contributor, DayCount};
 use crate::engine::types::{
     BisectLogEntry, BisectMark, BisectState, BlameLine, BlameQuery, BranchInfo, BranchTrashEntry,
     CheckpointInfo, CommitInfo, CommitOptions, CommitSignature, ConflictFile, ConflictResolution,
-    DiffHunk, DiffLine, DiffSide, FetchOptions, FileDiff, HookInfo, LfsLock, LfsStatus, LogFilter,
-    MergeFavor, MergeOptions, MergeOutcome, MergeResult, NetStats, NoteInfo, PreviewFile,
-    PreviewInfo, PullOptions, PushOptions, RebaseState, RebaseStep, ReflogEntry, RemoteBranchInfo,
-    RemoteInfo, RepoHealth, RepoStatus, ResetKind, SigningInfo, SparseInfo, StageRequest,
-    StageTarget, StashInfo, SubmoduleInfo, TagInfo, WorktreeInfo,
+    DiffHunk, DiffLine, DiffRenderOptions, DiffSide, FetchOptions, FileDiff, HookInfo, LfsLock,
+    LfsStatus, LogFilter, MergeFavor, MergeMode, MergeOptions, MergeOutcome, MergeResult, NetStats,
+    NoteInfo, PreviewFile, PreviewInfo, PullOptions, PushOptions, RebaseState, RebaseStep,
+    ReflogEntry, RemoteBranchInfo, RemoteInfo, RepoHealth, RepoStatus, ResetKind, SigningInfo,
+    SparseInfo, StageRequest, StageTarget, StashInfo, SubmoduleInfo, TagInfo, WorktreeInfo,
 };
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
 
@@ -350,9 +350,32 @@ impl RemoteGitEngine {
         }
         let limit = stream_cap.map_or(limit, |cap| limit.min(cap));
         let capped = stream_cap.is_some();
-        let args = log_args(filter, if capped { limit } else { limit + 1 }, after);
-        let raw = self.git_out(&args)?;
-        let mut commits = parse_log_records(&raw);
+        // `author_date` (task 1.13): git's `--since`/`--until` filter on the
+        // COMMITTER clock, so `log_args` omits them in that mode and the
+        // date bounds are applied here against the author time instead
+        // (`CommitInfo` carries both clocks from the log format). One batch
+        // may therefore yield a short page, so over-fetch in doubling
+        // batches (refetching this page's window with a larger `-n`) until
+        // the page fills or the window is exhausted; bounded so a
+        // pathological author/committer skew cannot loop the device.
+        let author_date_active = filter.author_date.unwrap_or(false)
+            && (filter.after_unix.is_some() || filter.before_unix.is_some());
+        let mut fetch = if capped { limit } else { limit + 1 };
+        let mut commits: Vec<CommitInfo>;
+        loop {
+            let args = log_args(filter, fetch, after);
+            let raw = self.git_out(&args)?;
+            let scanned = parse_log_records(&raw);
+            let exhausted = scanned.len() < fetch;
+            commits = scanned
+                .into_iter()
+                .filter(|c| !author_date_active || author_date_matches(c, filter))
+                .collect();
+            if !author_date_active || exhausted || commits.len() > limit || fetch >= 10_000 {
+                break;
+            }
+            fetch = (fetch * 4).min(10_000);
+        }
         let next_cursor = if commits.len() > limit {
             commits.truncate(limit);
             commits.last().map(|c| c.sha.clone())
@@ -462,21 +485,25 @@ impl RemoteGitEngine {
         old: &DiffSide,
         new: &DiffSide,
         paths: Option<&[String]>,
-        ignore_ws: bool,
+        render: DiffRenderOptions,
     ) -> Result<Vec<FileDiff>, String> {
         let range = diff_range(old, new)?;
         let pathspec = path_spec(paths);
-        // `-w` mirrors the local engine's ignore-whitespace option.
-        let ws = if ignore_ws { " -w" } else { "" };
+        // Whitespace mode (task 1.9) + hunk context (task 1.8) mirror the
+        // local engine's DiffOptions: `None` context = git's default `-U3`.
+        let ws = render.whitespace.cli_flag();
+        let context = diff_context_flag(render.context_lines);
         // 1) stats via numstat (authoritative counts + renames + binary).
-        let stats_raw = self.git_out(&format!("diff{ws} --numstat -z {range}{pathspec}"))?;
+        let stats_raw = self.git_out(&format!(
+            "diff{ws} --find-renames --find-copies --numstat -z {range}{pathspec}"
+        ))?;
         let rows = parse_numstat(&stats_raw);
         // 2) hunks via unified patch. Standard a/ b/ prefixes are kept:
         // split_patch keys patches by their b-side, and `git apply` strips
         // the prefix when staging hunks. quotePath=false keeps non-ASCII
         // paths byte-identical to the numstat/status paths.
         let patch_raw = self.git_out(&format!(
-            "-c core.quotePath=false diff{ws} --no-color --no-ext-diff -U3 {range}{pathspec}"
+            "-c core.quotePath=false diff{ws} --find-renames --find-copies --no-color --no-ext-diff {context} {range}{pathspec}"
         ))?;
         let patches = split_patch(&patch_raw);
         let patch_by_path: HashMap<&str, _> =
@@ -570,15 +597,46 @@ impl RemoteGitEngine {
     // ---------- staging / discard / commit ----------
 
     pub fn stage(&self, request: &StageRequest) -> Result<(), String> {
+        // Render options the displayed diff was built with (tasks 1.8/1.9):
+        // hunk recomputation below must use the same ws/context so indices
+        // line up with the render, like the local `diffcore` path.
+        let render = DiffRenderOptions {
+            whitespace: request.whitespace.unwrap_or_default(),
+            context_lines: request.context_lines,
+        };
+        self.stage_targets(&request.targets, request.unstage, render)?;
+        let also_unstage: &[StageTarget] = request.also_unstage.as_deref().unwrap_or(&[]);
+        if !also_unstage.is_empty() {
+            // Opposite-direction phase (task 0.14), mirroring the local
+            // engine: a failure here leaves the primary targets applied, so
+            // say how many landed before it.
+            let total = request.targets.len() + also_unstage.len();
+            self.stage_targets(also_unstage, !request.unstage, render)
+                .map_err(|e| {
+                    format!(
+                        "applied {} of {total} targets; failed: {e}",
+                        request.targets.len()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    fn stage_targets(
+        &self,
+        targets: &[StageTarget],
+        unstage: bool,
+        render: DiffRenderOptions,
+    ) -> Result<(), String> {
         // Whole-file targets go through add/reset; hunk/line targets via
         // patch surgery on the index (`git apply --cached`).
         let mut add_paths = Vec::new();
         let mut reset_paths = Vec::new();
         let mut hunks: Vec<&StageTarget> = Vec::new();
-        for target in &request.targets {
+        for target in targets {
             match target {
                 StageTarget::File(path) => {
-                    if request.unstage {
+                    if unstage {
                         reset_paths.push(path.clone());
                     } else {
                         add_paths.push(path.clone());
@@ -599,7 +657,7 @@ impl RemoteGitEngine {
             )?;
         }
         for group in group_hunks_by_path(&hunks) {
-            self.apply_hunk_patch(&group.0, &group.1, request.unstage, true)?;
+            self.apply_hunk_patch(&group.0, &group.1, unstage, true, render)?;
         }
         Ok(())
     }
@@ -612,11 +670,16 @@ impl RemoteGitEngine {
         indices: &[HunkSelection],
         reverse: bool,
         cached: bool,
+        render: DiffRenderOptions,
     ) -> Result<(), String> {
         // indices: (hunk index within the file's unstaged diff, optional
-        // new-side line ranges).
+        // new-side line ranges). The recomputation carries the RENDER's
+        // ws/context options (tasks 1.8/1.9) so the indices address the
+        // same hunks the user saw.
+        let ws = render.whitespace.cli_flag();
+        let context = diff_context_flag(render.context_lines);
         let patch_raw = self.git_out(&format!(
-            "-c core.quotePath=false diff --no-color --no-ext-diff -U3 -- {}",
+            "-c core.quotePath=false diff{ws} --no-color --no-ext-diff {context} -- {}",
             literal_spec(path)
         ))?;
         let files = split_patch(&patch_raw);
@@ -638,7 +701,16 @@ impl RemoteGitEngine {
         if body.trim().is_empty() {
             return Ok(());
         }
-        let mut args = String::from("apply --whitespace=nofix --unidiff-zero");
+        // With a whitespace mode active the recomputed patch's context
+        // lines carry new-side whitespace; `--ignore-whitespace` lets the
+        // device's git match them against the index (mirrors the local
+        // engine's context normalization in `diffcore`).
+        let ws_apply = if render.whitespace == crate::engine::types::WhitespaceMode::All {
+            ""
+        } else {
+            " --ignore-whitespace"
+        };
+        let mut args = format!("apply --whitespace=nofix --unidiff-zero{ws_apply}");
         if reverse {
             args.push_str(" --reverse");
         }
@@ -649,7 +721,11 @@ impl RemoteGitEngine {
         Ok(())
     }
 
-    pub fn discard(&self, targets: &[StageTarget]) -> Result<(), String> {
+    pub fn discard(
+        &self,
+        targets: &[StageTarget],
+        render: DiffRenderOptions,
+    ) -> Result<(), String> {
         let mut paths = Vec::new();
         let mut hunks: Vec<&StageTarget> = Vec::new();
         for target in targets {
@@ -662,7 +738,7 @@ impl RemoteGitEngine {
             self.discard_files(&paths)?;
         }
         for group in group_hunks_by_path(&hunks) {
-            self.apply_hunk_patch(&group.0, &group.1, true, false)?;
+            self.apply_hunk_patch(&group.0, &group.1, true, false, render)?;
         }
         Ok(())
     }
@@ -1290,7 +1366,7 @@ impl RemoteGitEngine {
             &DiffSide::Commit(format!("{stash}^")),
             &DiffSide::Commit(stash),
             None,
-            false,
+            DiffRenderOptions::default(),
         )
     }
 
@@ -1339,11 +1415,31 @@ impl RemoteGitEngine {
         if opts.no_commit {
             args.push_str(" --no-commit");
         }
+        // `--ff-only` after `--no-ff`: git's last flag wins, so ff-only
+        // takes precedence when both are set (mirrors the local engine).
+        // The flag itself refuses diverged history before touching the
+        // worktree/index; its error surfaces via `checked` below.
+        if opts.ff_only {
+            args.push_str(" --ff-only");
+        }
         args.push_str(match opts.favor {
             MergeFavor::Ours => " -X ours",
             MergeFavor::Theirs => " -X theirs",
             MergeFavor::None => "",
         });
+        // Caller-supplied merge message (blank = git's generated default,
+        // mirroring the local engine's trim). `-m` seeds the merge commit
+        // and, under `--no-commit`, MERGE_MSG; git ignores it for
+        // fast-forward/squash results, so passing it uniformly is harmless.
+        if let Some(message) = opts
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            args.push_str(" -m ");
+            args.push_str(&shell_quote(message));
+        }
         args.push(' ');
         args.push_str(&shell_quote(ref_name));
         // Up-to-date probe BEFORE merging: `merge-base --is-ancestor` is
@@ -1364,7 +1460,7 @@ impl RemoteGitEngine {
                 new_head: before.clone(),
             });
         }
-        self.git_raw(&args, DEFAULT_EXEC_TIMEOUT)?;
+        let output = self.git_raw(&args, DEFAULT_EXEC_TIMEOUT)?;
         let conflicts = self.conflict_files()?;
         if !conflicts.is_empty() {
             return Ok(MergeResult {
@@ -1373,6 +1469,11 @@ impl RemoteGitEngine {
                 new_head: self.head_sha()?,
             });
         }
+        // A conflict-free non-zero exit is a real refusal (notably
+        // `--ff-only` on diverged history, which git rejects before
+        // touching anything): surface git's error instead of inferring
+        // UpToDate/FastForward from the unchanged HEAD below.
+        output.checked("merge")?;
         let after = self.head_sha()?;
         if opts.squash {
             return Ok(MergeResult {
@@ -2757,6 +2858,13 @@ fn header_oid(header: &StatusHeader) -> Option<String> {
     }
 }
 
+/// `-U<n>` context flag for a requested context (task 1.8); `None` keeps
+/// git's default by spelling it out (`-U3`), matching the local engine's
+/// libgit2 default.
+fn diff_context_flag(context_lines: Option<u32>) -> String {
+    format!("-U{}", context_lines.unwrap_or(3))
+}
+
 /// ` -- 'a' 'b'` pathspec suffix (empty when no paths).
 fn path_spec(paths: Option<&[String]>) -> String {
     match paths {
@@ -3149,6 +3257,25 @@ fn parse_contributor_stats(raw: &str) -> Vec<Contributor> {
     out
 }
 
+/// The `author_date` bounds (task 1.13) checked against a parsed commit's
+/// AUTHOR time — the remote twin of the local engine's date predicate.
+/// (`log_args` cannot express this: git's `--since`/`--until` always use
+/// the committer clock, so in `author_date` mode they are omitted there
+/// and applied client-side in [`RemoteGit::log`].)
+pub fn author_date_matches(commit: &CommitInfo, filter: &LogFilter) -> bool {
+    if let Some(after_unix) = filter.after_unix {
+        if commit.author.time < after_unix {
+            return false;
+        }
+    }
+    if let Some(before_unix) = filter.before_unix {
+        if commit.author.time > before_unix {
+            return false;
+        }
+    }
+    true
+}
+
 /// Log args: format + filters + pagination (`limit` = page size; `after` =
 /// last sha of the previous page).
 pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String {
@@ -3160,17 +3287,42 @@ pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String
     } else {
         args.push_str(" -F");
     }
+    // `-i` (task 1.13 `regex_case_insensitive`): case-insensitive grep.
+    // Only meaningful with a grep pattern; mirrors the local engine, where
+    // the flag affects the regex text search only.
+    if filter.regex_case_insensitive.unwrap_or(false) && filter.text.is_some() {
+        args.push_str(" -i");
+    }
     if let Some(text) = &filter.text {
         args.push_str(&format!(" --grep={}", shell_quote(text)));
+    }
+    if filter.invert_grep.unwrap_or(false) && filter.text.is_some() {
+        args.push_str(" --invert-grep");
     }
     if let Some(author) = &filter.author {
         args.push_str(&format!(" --author={}", shell_quote(author)));
     }
-    if let Some(after_unix) = filter.after_unix {
-        args.push_str(&format!(" --since=@{after_unix}"));
+    if let Some(committer) = &filter.committer {
+        args.push_str(&format!(" --committer={}", shell_quote(committer)));
     }
-    if let Some(before_unix) = filter.before_unix {
-        args.push_str(&format!(" --until=@{before_unix}"));
+    // `--since`/`--until` are committer-clock in git; in `author_date`
+    // mode they are omitted here and post-filtered on the author time in
+    // `RemoteGit::log` (see `author_date_matches`).
+    if !filter.author_date.unwrap_or(false) {
+        if let Some(after_unix) = filter.after_unix {
+            args.push_str(&format!(" --since=@{after_unix}"));
+        }
+        if let Some(before_unix) = filter.before_unix {
+            args.push_str(&format!(" --until=@{before_unix}"));
+        }
+    }
+    if filter.first_parent.unwrap_or(false) {
+        args.push_str(" --first-parent");
+    }
+    match filter.merge_mode.unwrap_or_default() {
+        MergeMode::All => {}
+        MergeMode::Merges => args.push_str(" --merges"),
+        MergeMode::NoMerges => args.push_str(" --no-merges"),
     }
     if let Some(p) = &filter.pickaxe {
         args.push_str(&format!(" -S{}", shell_quote(p)));
@@ -3186,6 +3338,15 @@ pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String
     } else {
         args.push_str(&internal_ref_exclude_args());
         args.push_str(" --branches --tags --remotes");
+    }
+    // `^ref` exclusions (task 1.13 `exclude_refs`): hide everything
+    // reachable from each listed root (the FE range input's `A..B` /
+    // `A...B` conversions land here too).
+    for excluded in filter.exclude_refs.as_deref().unwrap_or(&[]) {
+        let excluded = excluded.trim();
+        if !excluded.is_empty() {
+            args.push_str(&format!(" ^{}", shell_quote(excluded)));
+        }
     }
     if let Some(cursor) = after {
         args.push_str(&format!(" ^{}", shell_quote(cursor)));
@@ -3339,11 +3500,16 @@ fn group_hunks_by_path<'a>(targets: &'a [&'a StageTarget]) -> Vec<(String, Vec<H
     let mut out: Vec<(String, Vec<HunkSelection>)> = Vec::new();
     for t in targets {
         match t {
-            StageTarget::Hunk { path, hunk } => match out.iter_mut().find(|(p, _)| p == path) {
+            // NOTE: the render-time `fingerprint` is not verified on the
+            // remote lane (its patch is rebuilt from CLI `git diff` text);
+            // the field is accepted and ignored here.
+            StageTarget::Hunk { path, hunk, .. } => match out.iter_mut().find(|(p, _)| p == path) {
                 Some((_, list)) => list.push((*hunk, None)),
                 None => out.push((path.clone(), vec![(*hunk, None)])),
             },
-            StageTarget::Lines { path, hunk, ranges } => {
+            StageTarget::Lines {
+                path, hunk, ranges, ..
+            } => {
                 let ranges: Vec<(u32, u32)> = ranges.iter().map(|r| (r.start, r.end)).collect();
                 match out.iter_mut().find(|(p, _)| p == path) {
                     Some((_, list)) => list.push((*hunk, Some(ranges))),
@@ -3797,6 +3963,90 @@ mod tests {
         let args = log_args(&lone, 100, None);
         assert!(args.contains(" --follow"), "{args}");
         assert!(args.contains(" -- 'f.txt'"), "{args}");
+    }
+
+    // -- history filter parity batch 1 (task 1.13) ---------------------------
+
+    #[test]
+    fn log_args_translate_batch1_filters() {
+        let filter = LogFilter {
+            refs: vec!["main".into()],
+            first_parent: Some(true),
+            merge_mode: Some(MergeMode::Merges),
+            exclude_refs: Some(vec!["feature".into(), "old".into()]),
+            text: Some("fix".into()),
+            invert_grep: Some(true),
+            committer: Some("carol@test".into()),
+            regex_case_insensitive: Some(true),
+            ..Default::default()
+        };
+        let args = log_args(&filter, 100, None);
+        assert!(args.contains(" --first-parent"), "{args}");
+        assert!(args.contains(" --merges"), "{args}");
+        assert!(args.contains(" ^'feature'"), "{args}");
+        assert!(args.contains(" ^'old'"), "{args}");
+        assert!(args.contains(" --invert-grep"), "{args}");
+        assert!(args.contains(" --committer='carol@test'"), "{args}");
+        assert!(args.contains(" -i"), "{args}");
+
+        let no_merges = LogFilter {
+            merge_mode: Some(MergeMode::NoMerges),
+            ..Default::default()
+        };
+        let args = log_args(&no_merges, 100, None);
+        assert!(args.contains(" --no-merges"), "{args}");
+        assert!(!args.contains(" --merges"), "{args}");
+    }
+
+    /// `author_date`: the CLI `--since`/`--until` (committer clock) are
+    /// omitted and the bounds move to the client-side author-time check.
+    #[test]
+    fn log_args_author_date_omits_since_until_and_postfilter_matches() {
+        let filter = LogFilter {
+            after_unix: Some(1_650_000_000),
+            before_unix: Some(1_800_000_000),
+            author_date: Some(true),
+            ..Default::default()
+        };
+        let args = log_args(&filter, 100, None);
+        assert!(!args.contains("--since"), "{args}");
+        assert!(!args.contains("--until"), "{args}");
+
+        let mut commit = CommitInfo {
+            sha: "abc".into(),
+            parents: vec![],
+            author: crate::engine::types::GitSignature {
+                name: "Alice".into(),
+                email: "alice@test.local".into(),
+                time: 1_600_000_000, // before the after-bound (author clock)
+                offset_minutes: 0,
+            },
+            committer: crate::engine::types::GitSignature {
+                name: "Alice".into(),
+                email: "alice@test.local".into(),
+                time: 1_700_000_000, // inside the bounds (committer clock)
+                offset_minutes: 0,
+            },
+            summary: "divergent".into(),
+            refs: vec![],
+        };
+        assert!(
+            !author_date_matches(&commit, &filter),
+            "author clock rejects"
+        );
+        commit.author.time = 1_700_000_000;
+        assert!(
+            author_date_matches(&commit, &filter),
+            "author clock accepts"
+        );
+
+        // Default (committer clock): bounds stay on the CLI.
+        let plain = LogFilter {
+            after_unix: Some(1_650_000_000),
+            ..Default::default()
+        };
+        let args = log_args(&plain, 100, None);
+        assert!(args.contains("--since=@1650000000"), "{args}");
     }
 
     #[test]

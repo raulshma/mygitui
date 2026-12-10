@@ -1,3 +1,4 @@
+pub mod autocommit;
 pub mod bisect;
 pub mod branches;
 pub mod eol;

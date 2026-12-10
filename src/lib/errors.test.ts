@@ -1,6 +1,53 @@
 import { describe, expect, it } from "vitest";
 
-import { describeError, describeGitError } from "./errors";
+import {
+  describeError,
+  describeGitError,
+  isDivergedPullError,
+  isDivergedPushError,
+} from "./errors";
+
+describe("diverged sync classification", () => {
+  it("recognizes the backend's diverged-pull refusal, on strings and Errors", () => {
+    const raw = "pull was not a fast-forward: the branches have diverged";
+    expect(isDivergedPullError(raw)).toBe(true);
+    expect(isDivergedPullError(new Error(raw))).toBe(true);
+    expect(isDivergedPullError("Pull failed: " + raw)).toBe(true);
+    expect(isDivergedPushError(raw)).toBe(false);
+  });
+
+  it("recognizes non-fast-forward push rejections (libgit2 and CLI phrasings)", () => {
+    expect(
+      isDivergedPushError(
+        "push of `refs/heads/main` rejected: non-fast-forward",
+      ),
+    ).toBe(true);
+    expect(
+      isDivergedPushError("! [rejected] main -> main (non-fast-forward)"),
+    ).toBe(true);
+    expect(
+      isDivergedPushError(
+        "Updates were rejected because the remote contains work that you do not have locally",
+      ),
+    ).toBe(true);
+    expect(
+      isDivergedPullError("! [rejected] main -> main (non-fast-forward)"),
+    ).toBe(false);
+  });
+
+  it("does not offer recovery for unrelated refusals", () => {
+    // Protected-branch and hook refusals must never read as diverged:
+    // a lease push would be wrong (and dangerous) there.
+    expect(
+      isDivergedPushError(
+        "git CLI failed: ! [remote rejected] main -> main (protected branch)",
+      ),
+    ).toBe(false);
+    expect(isDivergedPushError("pre-receive hook declined")).toBe(false);
+    expect(isDivergedPullError("authentication failed")).toBe(false);
+    expect(isDivergedPushError(new Error("boom"))).toBe(false);
+  });
+});
 
 describe("describeError", () => {
   it("unwraps Error.message", () => {
@@ -94,6 +141,24 @@ describe("describeGitError", () => {
     ).toBe(
       "This branch has commits that would be lost — a force delete is needed (the app offers one after a preview).",
     );
+  });
+
+  it("maps diverged pull/push refusals ahead of the generic buckets", () => {
+    // engine/netops.rs pull_impl ff-only refusal, verbatim.
+    const pullRaw = "pull was not a fast-forward: the branches have diverged";
+    expect(describeGitError(pullRaw)).toBe(
+      "Your branch and the remote have diverged — pull with rebase or merge to reconcile them (fast-forward isn't possible).",
+    );
+    // libgit2 push lane wraps the remote reason (netops.rs
+    // push_update_reference); the CLI lane prints git's [rejected] line.
+    expect(
+      describeGitError("push of `refs/heads/main` rejected: non-fast-forward"),
+    ).toBe(
+      "The remote has commits you don't have locally, so the push was rejected as non-fast-forward — pull first, or push with lease to overwrite.",
+    );
+    expect(
+      describeGitError("! [rejected] main -> main (non-fast-forward)"),
+    ).toContain("non-fast-forward");
   });
 
   it("passes unknown text through verbatim", () => {

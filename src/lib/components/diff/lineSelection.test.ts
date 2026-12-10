@@ -10,15 +10,23 @@ import {
   beginSelection,
   clearSelection,
   extendSelection,
+  firstLineRowIndex,
   hunkNewSides,
   isLineSelected,
+  lastLineRowIndex,
+  lineOwnerAtRow,
   mergeRanges,
+  resolveActiveLineRow,
+  rowIndexForLine,
   selectableAnchor,
   selectedLineTexts,
   selectionKey,
   selectionRanges,
   selectedSet,
+  stepLineRow,
 } from "$lib/components/diff/lineSelection";
+import { buildRowModel } from "$lib/components/diff/rowModel";
+import type { FileDiff } from "$lib/ipc/types";
 
 function line(
   origin: DiffLine["origin"],
@@ -264,5 +272,141 @@ describe("selectedLineTexts (selection-scoped explain payload, item 57)", () => 
     const hunk = [line("=", "ctx", 1, 1)];
     expect(selectedLineTexts(hunk, selectedSet(beginSelection(0, 0, 1)))).toEqual([" ctx"]);
     expect(selectedLineTexts(hunk, new Set())).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Keyboard navigation over the row model (task 1.10): the active line steps
+// line-bearing rows only, crossing hunk/file boundaries, clamped at ends.
+// ---------------------------------------------------------------------------
+
+function navFile(path: string, hunks: FileDiff["hunks"]): FileDiff {
+  return { path, old_path: null, binary: false, is_image: false, additions: 0, deletions: 0, hunks };
+}
+
+/**
+ * Unified rows:
+ *   0 file-header A | 1 hunk-header | 2 ctx | 3 - | 4 + | 5 ctx
+ *   6 hunk-header   | 7 + | 8 +     | 9 file-header B | 10 hunk-header | 11 ctx | 12 +
+ */
+function navModel() {
+  const files: FileDiff[] = [
+    navFile("a.txt", [
+      {
+        old_start: 1,
+        new_start: 1,
+        lines: [line(" ", "keep", 1, 1), line("-", "old", 2, null), line("+", "new", null, 2), line(" ", "tail", 3, 3)],
+      },
+      {
+        old_start: 10,
+        new_start: 10,
+        lines: [line("+", "h2a", null, 10), line("+", "h2b", null, 11)],
+      },
+    ]),
+    navFile("b.txt", [
+      {
+        old_start: 1,
+        new_start: 1,
+        lines: [line(" ", "bkeep", 1, 1), line("+", "bx", null, 2)],
+      },
+    ]),
+  ];
+  return buildRowModel(files, "unified", new Set()).rows;
+}
+
+describe("keyboard active-line navigation (task 1.10)", () => {
+  it("steps across hunk and file boundaries, skipping headers", () => {
+    const rows = navModel();
+    expect(stepLineRow(rows, 5, 1)).toBe(7); // last line of hunk 0 -> first of hunk 1
+    expect(stepLineRow(rows, 8, 1)).toBe(11); // last line of file A -> first of file B
+    expect(stepLineRow(rows, 11, -1)).toBe(8);
+    expect(stepLineRow(rows, 2, 1)).toBe(3);
+  });
+
+  it("clamps at both ends instead of wrapping", () => {
+    const rows = navModel();
+    expect(stepLineRow(rows, 12, 1)).toBeNull();
+    expect(stepLineRow(rows, 2, -1)).toBeNull();
+  });
+
+  it("starts at the first/last line row from null", () => {
+    const rows = navModel();
+    expect(stepLineRow(rows, null, 1)).toBe(2);
+    expect(stepLineRow(rows, null, -1)).toBe(12);
+    expect(firstLineRowIndex(rows)).toBe(2);
+    expect(lastLineRowIndex(rows)).toBe(12);
+    expect(firstLineRowIndex([])).toBeNull();
+    expect(stepLineRow([], null, 1)).toBeNull();
+  });
+
+  it("resolves a stale active row back to the first line row", () => {
+    const rows = navModel();
+    expect(resolveActiveLineRow(rows, 4)).toBe(4); // still a line row
+    expect(resolveActiveLineRow(rows, 6)).toBe(2); // stale: hunk header index
+    expect(resolveActiveLineRow(rows, 999)).toBe(2);
+    expect(resolveActiveLineRow(rows, null)).toBe(2);
+    expect(resolveActiveLineRow([], 3)).toBeNull();
+  });
+
+  it("maps rows to selection owners and lines back to rows", () => {
+    const rows = navModel();
+    expect(lineOwnerAtRow(rows, 7)).toEqual({ fileIndex: 0, hunkIndex: 1, lineIndex: 0 });
+    expect(lineOwnerAtRow(rows, 12)).toEqual({ fileIndex: 1, hunkIndex: 0, lineIndex: 1 });
+    expect(lineOwnerAtRow(rows, 1)).toBeNull(); // hunk header
+    expect(lineOwnerAtRow(rows, 0)).toBeNull(); // file header
+    expect(rowIndexForLine(rows, 0, 1, 1)).toBe(8);
+    expect(rowIndexForLine(rows, 1, 0, 0)).toBe(11);
+    expect(rowIndexForLine(rows, 9, 9, 9)).toBeNull();
+  });
+
+  it("pair rows prefer the '+' half and match either half's index", () => {
+    const model = buildRowModel(
+      [
+        navFile("s.txt", [
+          {
+            old_start: 1,
+            new_start: 1,
+            lines: [
+              line(" ", "keep", 1, 1),
+              line("-", "d1", 2, null),
+              line("-", "d2", 3, null),
+              line("+", "a1", null, 2),
+              line("+", "a2", null, 3),
+              line(" ", "tail", 4, 4),
+            ],
+          },
+        ]),
+      ],
+      "split",
+      new Set(),
+    );
+    // rows: 0 header, 1 hunk-header, 2 context, 3 pair(d1|a1), 4 pair(d2|a2), 5 context
+    expect(lineOwnerAtRow(model.rows, 3)).toEqual({ fileIndex: 0, hunkIndex: 0, lineIndex: 3 });
+    expect(rowIndexForLine(model.rows, 0, 0, 1)).toBe(3); // left ('-') half of pair 1
+    expect(rowIndexForLine(model.rows, 0, 0, 3)).toBe(3); // right ('+') half of pair 1
+    expect(rowIndexForLine(model.rows, 0, 0, 2)).toBe(4); // left ('-') half of pair 2
+    expect(stepLineRow(model.rows, 2, 1)).toBe(3);
+  });
+
+  it("a pure-deletion pair row (padded right) owns its left index", () => {
+    const model = buildRowModel(
+      [
+        navFile("d.txt", [
+          {
+            old_start: 1,
+            new_start: 1,
+            lines: [line(" ", "keep", 1, 1), line("-", "gone", 2, null), line(" ", "tail", 3, 3)],
+          },
+        ]),
+      ],
+      "split",
+      new Set(),
+    );
+    const pairIndex = model.rows.findIndex((r) => r.kind === "pair");
+    expect(lineOwnerAtRow(model.rows, pairIndex)).toEqual({
+      fileIndex: 0,
+      hunkIndex: 0,
+      lineIndex: 1,
+    });
   });
 });

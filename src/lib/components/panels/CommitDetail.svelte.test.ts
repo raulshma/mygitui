@@ -15,6 +15,7 @@ import { resetTransport, setTransport } from "$lib/ipc/client";
 import type { DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
 import CommitDetail from "./CommitDetail.svelte";
 import type { CommitInfo } from "$lib/ipc/types";
+import { setContextLines, setWsMode } from "$lib/diff/diffPrefs.svelte";
 
 // Keep the (lazy) Shiki pipeline out of the test entirely.
 vi.mock("$lib/diff/highlight", () => ({
@@ -27,6 +28,9 @@ vi.mock("$lib/diff/highlight", () => ({
 
 const PARENT = "1111111111111111111111111111111111111111";
 const SHA = "2222222222222222222222222222222222222222";
+const PARENT2 = "3333333333333333333333333333333333333333";
+/** Well-known empty-tree oid a root commit diffs against. */
+const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 function info(): CommitInfo {
 	return {
@@ -71,9 +75,12 @@ function files(): FileDiff[] {
 const FULL_MESSAGE = "the summary line\n\nBody prose.\n\nSigned-off-by: A U Thor <a@t.co>\nT3-Head-Moved-At: 2026-01-01T00:00:00Z\n";
 
 const streams: Array<{ onmessage: (files: FileDiff[]) => void }> = [];
+/** `repo_diff_stream` call args, in call order (old/new sides under test). */
+const streamCalls: Array<Record<string, unknown>> = [];
 
 beforeEach(() => {
 	streams.length = 0;
+	streamCalls.length = 0;
 	if (typeof Element.prototype.scrollTo !== "function") {
 		Element.prototype.scrollTo = () => {};
 	}
@@ -81,6 +88,7 @@ beforeEach(() => {
 		if (command === "repo_diff_stream") {
 			const channel = args?.on_page as { onmessage: (files: FileDiff[]) => void };
 			streams.push(channel);
+			streamCalls.push(args ?? {});
 			return Promise.resolve();
 		}
 		if (command === "repo_commit_message") return Promise.resolve(FULL_MESSAGE);
@@ -95,6 +103,9 @@ beforeEach(() => {
 afterEach(() => {
 	cleanup();
 	resetTransport();
+	// The shared diff prefs module state must not leak between tests.
+	setWsMode("all");
+	setContextLines(3);
 });
 
 interface MountProps {
@@ -188,6 +199,82 @@ describe("CommitDetail Details popover", () => {
 		expect(screen.getByText("T3-Head-Moved-At")).toBeTruthy();
 		expect(screen.getByText("A U Thor <a@t.co>")).toBeTruthy();
 		expect(content.textContent).not.toContain("T3-Head-Moved-At: 2026");
+	});
+});
+
+describe("CommitDetail root + merge diff sides", () => {
+	it("diffs a root commit against the empty tree and renders its files", async () => {
+		mountDetail({ info: { ...info(), parents: [] } });
+
+		// Streamed with the empty tree as the old side — no dead end.
+		expect(streamCalls).toHaveLength(1);
+		expect(streamCalls[0]?.old).toEqual({ commit: EMPTY_TREE_OID });
+		expect(streamCalls[0]?.new).toEqual({ commit: SHA });
+		// No parent selector for a root commit.
+		expect(screen.queryByRole("button", { name: /vs parent/ })).toBeNull();
+
+		streams[0]?.onmessage(files());
+		await tick();
+
+		expect(document.querySelector(".dstate")?.textContent ?? "").not.toContain(
+			"nothing to diff against",
+		);
+		const list = document.querySelector(".filelist")!;
+		expect(list.querySelector(".fpath")?.textContent).toBe("src/changed.ts");
+	});
+
+	it("names the empty tree when a root commit's diff is empty", async () => {
+		mountDetail({ info: { ...info(), parents: [] } });
+		await tick();
+		await tick();
+
+		expect(document.querySelector(".dstate")?.textContent).toContain(
+			"No changes against the empty tree.",
+		);
+	});
+
+	it("merge selector switches the streamed side to the chosen parent", async () => {
+		mountDetail({ info: { ...info(), parents: [PARENT, PARENT2] } });
+
+		// Default: first parent (the pre-selector behaviour).
+		expect(streamCalls).toHaveLength(1);
+		expect(streamCalls[0]?.old).toEqual({ commit: PARENT });
+		const vsParent1 = screen.getByRole("button", { name: /vs parent 1/ });
+		const vsParent2 = screen.getByRole("button", { name: /vs parent 2/ });
+		expect(vsParent1.getAttribute("aria-pressed")).toBe("true");
+		expect(vsParent2.getAttribute("aria-pressed")).toBe("false");
+
+		await fireEvent.click(vsParent2);
+		await tick();
+		await tick();
+
+		// Re-streamed against parent 2, pressed state follows.
+		expect(streamCalls).toHaveLength(2);
+		expect(streamCalls[1]?.old).toEqual({ commit: PARENT2 });
+		expect(streamCalls[1]?.new).toEqual({ commit: SHA });
+		expect(screen.getByRole("button", { name: /vs parent 1/ }).getAttribute("aria-pressed")).toBe(
+			"false",
+		);
+		expect(screen.getByRole("button", { name: /vs parent 2/ }).getAttribute("aria-pressed")).toBe(
+			"true",
+		);
+		// The empty-diff copy names the selected parent.
+		expect(document.querySelector(".dstate")?.textContent).toContain(
+			"No changes against parent 2.",
+		);
+
+		// The new stream's pages render in the file list.
+		streams[1]?.onmessage(files());
+		await tick();
+		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+	});
+
+	it("single-parent commits render no parent selector", async () => {
+		mountDetail();
+		await tick();
+
+		expect(screen.queryByRole("button", { name: /vs parent/ })).toBeNull();
+		expect(streamCalls[0]?.old).toEqual({ commit: PARENT });
 	});
 });
 
@@ -333,3 +420,128 @@ describe("CommitDetail file rows", () => {
 			}
 		});
 	});
+
+describe("CommitDetail partial diff stream (task 2.16)", () => {
+	/** Transport whose FIRST `repo_diff_stream` stays pending until the test rejects it; later streams resolve. */
+	function installFailingFirstStream(): { rejectFirst: (err: unknown) => void } {
+		let rejectFirst: (err: unknown) => void = () => {};
+		setTransport(((command: string, args?: Record<string, unknown>) => {
+			if (command === "repo_diff_stream") {
+				const channel = args?.on_page as { onmessage: (files: FileDiff[]) => void };
+				streams.push(channel);
+				streamCalls.push(args ?? {});
+				if (streams.length === 1) {
+					return new Promise((_resolve, reject) => {
+						rejectFirst = reject;
+					});
+				}
+				return Promise.resolve();
+			}
+			if (command === "repo_commit_message") return Promise.resolve(FULL_MESSAGE);
+			if (command === "repo_commit_notes") return Promise.resolve([]);
+			if (command === "repo_commit_signature") {
+				return Promise.resolve({ signed: false, valid: null, kind: null, detail: null });
+			}
+			return Promise.resolve(null);
+		}) as unknown as Transport);
+		return { rejectFirst: (err) => rejectFirst(err) };
+	}
+
+	function secondFile(): FileDiff {
+		return {
+			path: "src/second.ts",
+			old_path: null,
+			binary: false,
+			is_image: false,
+			additions: 2,
+			deletions: 0,
+			hunks: [],
+		};
+	}
+
+	it("keeps landed (and rAF-buffered) pages on a late stream error, with a retry notice", async () => {
+		const { rejectFirst } = installFailingFirstStream();
+		mountDetail();
+
+		// Page 1 paints immediately; page 2 sits in the rAF buffer.
+		streams[0]?.onmessage(files());
+		streams[0]?.onmessage([secondFile()]);
+		await tick();
+		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+
+		// The stream dies late: rendered files must NOT blank.
+		rejectFirst(new Error("late file exploded"));
+		await tick();
+		await tick();
+
+		const listText = document.querySelector(".filelist")?.textContent ?? "";
+		expect(listText).toContain("src/changed.ts");
+		expect(listText).toContain("src/second.ts"); // buffered page flushed, not dropped
+		expect(screen.getByText(/Stream incomplete — showing 2 files loaded so far/)).toBeTruthy();
+		expect(screen.getByText(/late file exploded/)).toBeTruthy();
+		// No full-surface error state while files are on screen.
+		expect(document.body.textContent).not.toContain("Diff failed:");
+
+		// Retry re-runs the stream and clears the notice.
+		await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+		await tick();
+		await tick();
+		expect(streamCalls).toHaveLength(2);
+		expect(screen.queryByText(/Stream incomplete/)).toBeNull();
+
+		streams[1]?.onmessage(files());
+		await tick();
+		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+	});
+
+	it("keeps the full error state when the stream fails before any page lands", async () => {
+		const { rejectFirst } = installFailingFirstStream();
+		mountDetail();
+		await tick();
+
+		rejectFirst(new Error("boom zero pages"));
+		await tick();
+		await tick();
+
+		expect(document.querySelector(".dstate")?.textContent).toContain(
+			"Diff failed: boom zero pages",
+		);
+		expect(screen.queryByText(/Stream incomplete/)).toBeNull();
+		expect(document.querySelector(".filelist")).toBeNull();
+	});
+});
+
+describe("CommitDetail diff prefs (tasks 1.8/1.9)", () => {
+	it("threads ws mode + context into the stream and re-streams on pref flips", async () => {
+		setWsMode("all");
+		setContextLines(3);
+		mountDetail();
+		await tick();
+		expect(streamCalls).toHaveLength(1);
+		expect(streamCalls[0]?.query).toEqual({
+			paths: [],
+			ignore_whitespace: false,
+			whitespace: "all",
+			context_lines: 3,
+		});
+
+		// Flipping the shared prefs re-runs the streaming effect with the new
+		// backend options (no bus hop needed on this surface).
+		setWsMode("ignore_at_eol");
+		await tick();
+		expect(streamCalls).toHaveLength(2);
+		expect(streamCalls[1]?.query).toEqual({
+			paths: [],
+			ignore_whitespace: false,
+			whitespace: "ignore_at_eol",
+			context_lines: 3,
+		});
+
+		setContextLines(5);
+		await tick();
+		expect(streamCalls).toHaveLength(3);
+		expect(streamCalls[2]?.query).toEqual(
+			expect.objectContaining({ whitespace: "ignore_at_eol", context_lines: 5 }),
+		);
+	});
+});

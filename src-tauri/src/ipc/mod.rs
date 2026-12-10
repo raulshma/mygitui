@@ -397,6 +397,9 @@ mod m2_tests {
         let request = StageRequest {
             targets: Vec::new(),
             unstage: false,
+            also_unstage: None,
+            whitespace: None,
+            context_lines: None,
         };
         let rx = {
             let engine = handle.engine();

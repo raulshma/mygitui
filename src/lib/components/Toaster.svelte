@@ -55,20 +55,20 @@
         <Icon icon={glyph(item.kind)} size={13} />
       </span>
       <span class="message min-w-0 flex-1 text-ui-base [overflow-wrap:anywhere]">{item.message}</span>
-      {#if item.action}
+      {#each item.actions.length > 0 ? item.actions : item.action ? [item.action] : [] as toastAction (toastAction.label)}
         <Button
           class="action flex-none font-medium text-primary-ink hover:text-primary-ink focus-visible:text-primary-ink"
           variant="ghost"
           size="sm"
           type="button"
           onclick={() => {
-            item.action?.run();
+            toastAction.run();
             dismissToast(item.id);
           }}
         >
-          {item.action.label}
+          {toastAction.label}
         </Button>
-      {/if}
+      {/each}
       {#if item.count > 1}
         <span
           class="repeat flex-none rounded-full bg-muted px-1.5 py-0.5 text-ui-micro font-semibold leading-none text-muted-foreground tabular-nums"

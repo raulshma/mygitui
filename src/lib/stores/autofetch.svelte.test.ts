@@ -74,11 +74,10 @@ function errorToasts(): number {
   return getToasts().filter((t) => t.kind === "error").length;
 }
 
-/** Flushes pending microtasks (remote resolution inside start/restart). */
+/** Flushes pending microtasks (remote resolution inside start/restart,
+ * and the catch-up tick chain a (re)start now fires — task 2.17). */
 async function flush(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
 beforeEach(() => {
@@ -104,11 +103,11 @@ describe("AutofetchStore", () => {
 
     expect(store.getInterval(ROOT)).toBe(5);
     await store.start(REPO_ID, ROOT);
+    await flush();
 
     expect(mockRemotes).toHaveBeenCalledWith(REPO_ID);
-    expect(mockFetchRepo).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    // Task 2.17: the first start promotes the lane — one immediate
+    // catch-up fetch fires instead of waiting a full interval.
     expect(mockFetchRepo).toHaveBeenCalledTimes(1);
     expect(mockFetchRepo).toHaveBeenCalledWith(REPO_ID, {
       remote: "origin",
@@ -119,6 +118,9 @@ describe("AutofetchStore", () => {
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(mockFetchRepo).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(3);
 
     store.stopAll();
   });
@@ -139,10 +141,10 @@ describe("AutofetchStore", () => {
       "mygitui.autofetch": JSON.stringify({ [ROOT]: 1 }),
     });
     const store = new AutofetchStore(storage);
-    await store.start(REPO_ID, ROOT);
-
+    // Queued before start so the catch-up fetch (task 2.17) consumes it.
     mockFetchRepo.mockResolvedValueOnce(STATS_UPDATED);
-    await vi.advanceTimersByTimeAsync(60_000);
+    await store.start(REPO_ID, ROOT);
+    await flush();
     expect(
       getToasts().some((t) => t.message === "origin updated: 2 refs"),
     ).toBe(true);
@@ -204,6 +206,9 @@ describe("AutofetchStore", () => {
     });
     const store = new AutofetchStore(storage);
     await store.start(REPO_ID, ROOT);
+    await flush(); // the catch-up fetch (task 2.17) settles
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    mockFetchRepo.mockClear();
     expect(store.isRunning(REPO_ID)).toBe(true);
 
     store.stop(REPO_ID);
@@ -213,6 +218,8 @@ describe("AutofetchStore", () => {
     expect(mockFetchRepo).not.toHaveBeenCalled();
 
     await store.start(REPO_ID, ROOT);
+    await flush(); // stale by > interval/2: catch-up fires again
+    mockFetchRepo.mockClear();
     store.setInterval(ROOT, 0); // disables while running
     expect(store.isRunning(REPO_ID)).toBe(false);
     expect(store.getInterval(ROOT)).toBe(0);
@@ -232,9 +239,13 @@ describe("AutofetchStore", () => {
     });
 
     await store.start(REPO_ID, ROOT);
+    await flush(); // the catch-up fetch of the 5-minute lane settles
+    mockFetchRepo.mockClear();
     store.setInterval(ROOT, 1); // restart while running
     await flush(); // the internal restart resolves the remote asynchronously
     expect(store.isRunning(REPO_ID)).toBe(true);
+    // Restarted within the freshness window: no catch-up double-fire.
+    expect(mockFetchRepo).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(mockFetchRepo).toHaveBeenCalledTimes(1);
@@ -294,9 +305,12 @@ describe("AutofetchStore global default cadence", () => {
     expect(store.getInterval(ROOT)).toBe(5);
     await store.start(REPO_ID, ROOT);
     expect(store.isRunning(REPO_ID)).toBe(true);
+    await flush();
+    // Catch-up on first start (task 2.17), then the default cadence.
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
     expect(mockFetchRepo).toHaveBeenCalledWith(REPO_ID, {
       remote: "origin",
       prune: true,
@@ -315,12 +329,15 @@ describe("AutofetchStore global default cadence", () => {
 
     expect(store.getInterval(ROOT)).toBe(10);
     await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1); // catch-up, on the override lane
 
-    // The 2-minute default must not fire; the 10-minute override does.
+    // The 2-minute default must not produce interval ticks; the
+    // 10-minute override does.
     await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(mockFetchRepo).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(8 * 60_000);
     expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(8 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
 
     store.stopAll();
   });
@@ -332,12 +349,16 @@ describe("AutofetchStore global default cadence", () => {
     });
     const store = new AutofetchStore(storage);
     await store.start(REPO_ID, ROOT);
+    await flush(); // catch-up fetch of the override lane settles
+    mockFetchRepo.mockClear();
     expect(store.isRunning(REPO_ID)).toBe(true);
 
     store.setInterval(ROOT, 0); // override cleared — the global default applies
     await flush(); // the internal restart resolves the remote asynchronously
     expect(store.getInterval(ROOT)).toBe(3);
     expect(store.isRunning(REPO_ID)).toBe(true);
+    // Restarted inside the freshness window: no catch-up double-fire.
+    expect(mockFetchRepo).not.toHaveBeenCalled();
     // The default is not persisted per repo — the override just stays cleared.
     expect(JSON.parse(storage.dump()["mygitui.autofetch"]!)).toEqual({});
 
@@ -352,6 +373,8 @@ describe("AutofetchStore global default cadence", () => {
       "mygitui.autofetch": JSON.stringify({ [ROOT]: 10 }),
     }));
     await store.start(REPO_ID, ROOT);
+    await flush(); // catch-up fetch settles before counting silences
+    mockFetchRepo.mockClear();
     expect(store.isRunning(REPO_ID)).toBe(true);
 
     store.setInterval(ROOT, 0);
@@ -560,8 +583,11 @@ describe("AutofetchStore start/stop races", () => {
     await Promise.all([first, second]);
 
     expect(store.isRunning(REPO_ID)).toBe(true);
-    await vi.advanceTimersByTimeAsync(60_000);
+    await flush();
+    // Exactly one registration served the race: its catch-up fired once.
     expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
     store.stopAll();
   });
 
@@ -581,6 +607,136 @@ describe("AutofetchStore start/stop races", () => {
     await flush();
 
     expect(getToasts().length).toBe(before);
+    store.stopAll();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 2.17: catch-up fetch on lane promotion (start)
+// ---------------------------------------------------------------------------
+
+describe("AutofetchStore catch-up on (re)start (2.17)", () => {
+  /** Storage with the given cadence (minutes) for ROOT. */
+  function armed(minutes: number): AutofetchStore {
+    return new AutofetchStore(memStorage({
+      "mygitui.autofetch": JSON.stringify({ [ROOT]: minutes }),
+    }));
+  }
+
+  it("fires one immediate catch-up on first start, then keeps the cadence", async () => {
+    const store = armed(10);
+    await store.start(REPO_ID, ROOT);
+    await flush();
+
+    // Never fetched → immediate catch-up (not a full interval of silence).
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    expect(mockFetchRepo).toHaveBeenCalledWith(REPO_ID, {
+      remote: "origin",
+      prune: true,
+      refs: [],
+      depth: null,
+    });
+
+    // The cadence restarts from the catch-up: next tick one interval out.
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
+
+    store.stopAll();
+  });
+
+  it("does not catch up when re-started within half an interval of the last fetch", async () => {
+    const store = armed(10);
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+
+    store.stop(REPO_ID); // tab switch-away stops the lane
+    await vi.advanceTimersByTimeAsync(4 * 60_000); // < interval/2 (5 min)
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1); // still fresh: no catch-up
+
+    // The re-registered cadence still ticks one interval after re-start.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
+
+    store.stopAll();
+  });
+
+  it("catches up exactly once when re-started after more than half an interval", async () => {
+    const store = armed(10);
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+
+    store.stop(REPO_ID);
+    await vi.advanceTimersByTimeAsync(6 * 60_000); // > interval/2 (5 min)
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2); // one immediate catch-up
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2); // …and only one
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(3);
+
+    store.stopAll();
+  });
+
+  it("stop/start cycles never duplicate the lane timer", async () => {
+    const store = armed(1);
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+
+    // Rapid tab-switch churn at the same instant: each re-start is inside
+    // the freshness window, so no catch-ups — and each stop must retire
+    // the previous registration's timer.
+    for (let i = 0; i < 3; i++) {
+      store.stop(REPO_ID);
+      await store.start(REPO_ID, ROOT);
+      await flush();
+    }
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    expect(store.isRunning(REPO_ID)).toBe(true);
+
+    // Exactly one fetch per interval afterwards (a leaked duplicate timer
+    // would show up as extra calls here).
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(3);
+
+    store.stopAll();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(3); // no orphaned timer
+  });
+
+  it("a failed catch-up toasts once and does not re-fire on a rapid restart", async () => {
+    const store = armed(1);
+    // Unique message: the toast store dedupes identical messages still
+    // showing from earlier tests, which would hide this one's toast.
+    mockFetchRepo.mockRejectedValueOnce(new Error("catch-up network down") as never);
+    const before = errorToasts();
+
+    // `start` itself must not reject or block on the catch-up failure.
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    expect(errorToasts()).toBe(before + 1);
+
+    // The failed tick still counts as "just ran": an immediate re-start
+    // (freshness window) fires no second catch-up into the same failure.
+    store.stop(REPO_ID);
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(2);
+
     store.stopAll();
   });
 });

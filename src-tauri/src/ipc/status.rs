@@ -9,7 +9,10 @@ use std::path::Path;
 
 use tauri::{Manager, State};
 
-use crate::engine::types::{RepoId, RepoInfo, RepoStatus, RepoSummary, RepoSummaryCommit};
+use crate::engine::types::{
+    DiffRenderOptions, DiffSide, FileCounts, RepoId, RepoInfo, RepoStatus, RepoSummary,
+    RepoSummaryCommit,
+};
 use crate::repo::{default_engine, normalize_root, RepoManager};
 
 use super::{engine_err, enqueue_read, enqueue_remote_read, finish_op, get_handle};
@@ -81,6 +84,135 @@ pub async fn repo_status(
     .await
 }
 
+/// Per-file line counts for exactly `paths` (task 1.1): the lazy companion
+/// to `repo_status` — status stays diff-free, and the Status panel asks for
+/// counts only for the paths it renders (batched, keyed by status
+/// generation FE-side). Locally this is two pathspec-restricted diffs in
+/// the libgit2 engine (`status_counts_impl`, capped at 500 paths/call);
+/// remotely it composes the existing numstat diffs (HEAD→index and
+/// index→workdir) over the same path list. Read lane, like `repo_status`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_status_counts(
+    repo_id: RepoId,
+    paths: Vec<String>,
+    state: State<'_, RepoManager>,
+) -> Result<Vec<FileCounts>, String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_read(
+            &handle,
+            remote,
+            "status",
+            move |git, _ws| remote_status_counts(git, &paths),
+        ))
+        .await;
+    }
+    let engine = crate::engine::libgit2::Libgit2Engine::new();
+    let repo = handle.repo()?;
+    finish_op(enqueue_read(&handle, &repo, "status", move |_ctx, repo| {
+        engine.status_counts_impl(repo, &paths)
+    }))
+    .await
+}
+
+/// Remote counts (task 1.1): merge the two numstat diffs the remote engine
+/// already knows how to run. Binary files carry `null` counts (their
+/// `FileDiff.additions`/`deletions` are 0-by-convention there); every
+/// requested path comes back, zeros when clean — mirroring the local
+/// engine's contract. Paths come back in request order; a rename pairs
+/// under its NEW path exactly like the local side.
+fn remote_status_counts(
+    git: &crate::remote::engine::RemoteGitEngine,
+    paths: &[String],
+) -> Result<Vec<FileCounts>, String> {
+    use std::collections::HashMap;
+
+    // Same cap as the local engine (500) so one call stays one pair of
+    // SSH diffs, not an unbounded numstat sweep.
+    let mut requested: Vec<String> = Vec::new();
+    for path in paths {
+        let path = path.trim_end_matches(['/', '\\']);
+        if !path.is_empty() && !requested.iter().any(|seen| seen == path) {
+            requested.push(path.to_string());
+        }
+    }
+    if requested.len() > crate::engine::libgit2::STATUS_COUNTS_MAX_PATHS {
+        return Err(format!(
+            "repo_status_counts accepts at most {} paths (got {}); batch the request",
+            crate::engine::libgit2::STATUS_COUNTS_MAX_PATHS,
+            requested.len()
+        ));
+    }
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let render = DiffRenderOptions::default();
+    let staged = git.diff(&DiffSide::Head, &DiffSide::Index, Some(&requested), render)?;
+    let worktree = git.diff(
+        &DiffSide::Index,
+        &DiffSide::Worktree,
+        Some(&requested),
+        render,
+    )?;
+    #[derive(Default)]
+    struct SideCounts {
+        index: Option<(u32, u32)>,
+        worktree: Option<(u32, u32)>,
+    }
+    let mut by_path: HashMap<String, SideCounts> = HashMap::new();
+    for file in &staged {
+        let entry = by_path.entry(file.path.clone()).or_default();
+        entry.index = (!file.binary).then_some((file.additions, file.deletions));
+    }
+    // Binary sides are tracked apart (`None` above also means "no delta"):
+    // `side()` below nulls a side iff its path is in the binary set.
+    let staged_binary: std::collections::HashSet<&str> = staged
+        .iter()
+        .filter(|f| f.binary)
+        .map(|f| f.path.as_str())
+        .collect();
+    let worktree_binary: std::collections::HashSet<&str> = worktree
+        .iter()
+        .filter(|f| f.binary)
+        .map(|f| f.path.as_str())
+        .collect();
+    for file in &worktree {
+        let entry = by_path.entry(file.path.clone()).or_default();
+        entry.worktree = (!file.binary).then_some((file.additions, file.deletions));
+    }
+    Ok(requested
+        .into_iter()
+        .map(|path| {
+            let acc = by_path.get(&path);
+            let side = |pair: Option<(u32, u32)>, binary: bool| {
+                if binary {
+                    (None, None)
+                } else {
+                    match pair {
+                        Some((a, d)) => (Some(a), Some(d)),
+                        None => (Some(0), Some(0)),
+                    }
+                }
+            };
+            let (index_additions, index_deletions) = side(
+                acc.and_then(|a| a.index),
+                staged_binary.contains(path.as_str()),
+            );
+            let (worktree_additions, worktree_deletions) = side(
+                acc.and_then(|a| a.worktree),
+                worktree_binary.contains(path.as_str()),
+            );
+            FileCounts {
+                path,
+                index_additions,
+                index_deletions,
+                worktree_additions,
+                worktree_deletions,
+            }
+        })
+        .collect())
+}
+
 /// Local + remote branches and tags: `(ref name, target sha)` pairs.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn repo_refs(
@@ -136,11 +268,22 @@ fn summarize(path: &Path) -> Result<RepoSummary, String> {
     let status = default_engine()
         .status(&repo, None)
         .map_err(|e| e.to_string())?;
+    // The engine status carries ignored entries (kind `Ignored`) for the
+    // Status panel's opt-in Ignored group; the Overview never shows them, so
+    // drop them here — both the counts and the entry list follow this set.
+    let entries: Vec<crate::engine::types::StatusEntry> = status
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            !(entry.index == crate::engine::types::ChangeKind::Unmodified
+                && entry.worktree == crate::engine::types::ChangeKind::Ignored)
+        })
+        .collect();
     let mut conflicts = 0u32;
     let mut staged = 0u32;
     let mut unstaged = 0u32;
     let mut untracked = 0u32;
-    for entry in &status.entries {
+    for entry in &entries {
         if entry.index == crate::engine::types::ChangeKind::Conflicted {
             conflicts += 1;
             continue;
@@ -201,7 +344,7 @@ fn summarize(path: &Path) -> Result<RepoSummary, String> {
         staged,
         unstaged,
         untracked,
-        entries: status.entries,
+        entries,
         last_commit,
         remote_url,
         has_remote,

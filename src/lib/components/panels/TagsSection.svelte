@@ -185,6 +185,9 @@
         toast("No remote configured — cannot push tags", { kind: "error" });
         return;
       }
+      // No force/lease on the tags lane: the backend never leases tags or
+      // deletes (netops.rs push_impl_ext — "deletes and tags never lease";
+      // the `--tags` refspecs are pushed plainly), so both flags stay off.
       const stats = await pushRepo(repoId, {
         remote: remote.name,
         branch: "",

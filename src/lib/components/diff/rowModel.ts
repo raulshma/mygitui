@@ -570,6 +570,21 @@ export function buildRowModel(
   };
 }
 
+/**
+ * Expand/collapse-all state (task 1.11): the `collapsedPaths` set with
+ * EVERY given file collapsed (`true`) or none (`false`). Pure over the
+ * path list; the viewer converts the set to its `Record<path, boolean>`
+ * state. Duplicate paths collapse into one entry (paths are unique in a
+ * diff, but the set makes that free).
+ */
+export function setAllCollapsed(
+  files: readonly { path: string }[],
+  collapsed: boolean,
+): Set<string> {
+  if (!collapsed) return new Set();
+  return new Set(files.map((f) => f.path));
+}
+
 /** Shared all-false hidden marker for the no-filter path. */
 const EMPTY_HIDDEN: readonly boolean[] = [];
 

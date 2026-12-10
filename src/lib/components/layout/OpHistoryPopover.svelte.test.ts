@@ -2,7 +2,9 @@
  * OpHistoryPopover tests: the in-flight section lists running ops (kind,
  * message, percent, "running" chip) in a distinct list above the completed
  * history ring, the idle path renders the completed list exactly as
- * before, and Escape / outside press report `onClose` to the owner.
+ * before, Escape / outside press report `onClose` to the owner, and
+ * running rows carry the StatusBar's cancel affordance (`opCancel` via
+ * the op store), swapping to "Cancelling…" while a cancel is in flight.
  */
 
 import {
@@ -68,8 +70,11 @@ vi.mock("$lib/toast", () => ({
   getToasts: vi.fn(() => []),
 }));
 
+import { opCancel } from "$lib/ipc/client";
 import { opStore, type ActiveOp, type OpHistoryEntry } from "$lib/stores/ops.svelte";
 import OpHistoryPopover from "./OpHistoryPopover.svelte";
+
+const mockOpCancel = vi.mocked(opCancel);
 
 /** An in-flight (never-done) op object, for direct store seeding. */
 function activeOp(patch: Partial<ActiveOp> & { op_id: string }): ActiveOp {
@@ -182,6 +187,54 @@ describe("OpHistoryPopover", () => {
     expect(
       screen.queryByRole("list", { name: "Recent operations list" }),
     ).toBeNull();
+  });
+
+  it("shows a Cancel button on running rows that cancels through the op store", async () => {
+    mockOpCancel.mockResolvedValue(true);
+    opStore.ops = {
+      r1: [
+        activeOp({ op_id: "op-1", kind: "push", message: "pushing to origin", pct: 40 }),
+        activeOp({ op_id: "op-2", kind: "fetch", message: "fetching origin" }),
+      ],
+    };
+    render(OpHistoryPopover, { props: { repoId: "r1", anchor: undefined, onClose: vi.fn() } });
+
+    const running = within(popover()).getByRole("list", {
+      name: "Running operations",
+    });
+    const cancelPush = within(running).getByRole("button", { name: "Cancel Push" });
+    expect(within(running).getByRole("button", { name: "Cancel Fetch" })).not.toBeNull();
+
+    // The same cancel path StatusBar uses: opStore.cancel → opCancel IPC,
+    // with the op flagged cancelling synchronously.
+    await fireEvent.click(cancelPush);
+    expect(mockOpCancel).toHaveBeenCalledWith("r1", "op-1");
+    expect(opStore.opsFor("r1").find((op) => op.op_id === "op-1")?.cancelling).toBe(true);
+
+    // The button swaps to the "Cancelling…" status (no dead button left).
+    expect(await within(running).findByText("Cancelling…")).not.toBeNull();
+    expect(
+      within(running).queryByRole("button", { name: "Cancel Push" }),
+    ).toBeNull();
+  });
+
+  it("shows no cancel affordance for cancelling ops or completed rows", () => {
+    opStore.ops = {
+      r1: [
+        activeOp({
+          op_id: "op-1",
+          kind: "push",
+          message: "pushing to origin",
+          cancelling: true,
+        }),
+      ],
+    };
+    opStore.history = { r1: [historyEntry({ op_id: "op-2" })] };
+    render(OpHistoryPopover, { props: { repoId: "r1", anchor: undefined, onClose: vi.fn() } });
+
+    expect(screen.queryByRole("button", { name: /Cancel/ })).toBeNull();
+    expect(within(popover()).getByText("Cancelling…")).not.toBeNull();
+    expect(mockOpCancel).not.toHaveBeenCalled();
   });
 
   it("Escape and outside press report onClose", () => {

@@ -4,7 +4,9 @@
    * list↔detail split and the `?panel=commitdetail` popout window.
    *
    * Owns everything selection-independent about one commit's detail: the
-   * parent0→sha diff stream (token-guarded, per-consumer stream slot),
+   * selected-parent→sha diff stream (token-guarded, per-consumer stream
+   * slot; the empty tree→sha for a root commit, parents[i]→sha for a
+   * merge commit's chosen parent),
    * `git describe`, the full-message fetch, and the blame tab. Everything
    * that needs the surrounding view — closing, parent navigation, cherry-
    * pick/revert/rebase/checkout, popping out — arrives as optional
@@ -70,6 +72,7 @@
   import { budgetedDiffText, statSummaryText } from "$lib/ai/diffBudget";
   import { aiResultMeta } from "$lib/ai/usage";
   import { emitUiEvent } from "$lib/palette/events";
+  import { diffPrefs } from "$lib/diff/diffPrefs.svelte";
   import AuthorAvatar from "$lib/components/panels/AuthorAvatar.svelte";
 
   const iconClose = $derived(appIcon("close")!);
@@ -135,6 +138,13 @@
   let detailFiles = $state.raw<FileDiff[] | null>(null);
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
+  /**
+   * Partial-stream failure (task 2.16): pages had already landed when the
+   * stream died, so they stay rendered and this carries the failure for
+   * the inline "stream incomplete" notice. Mutually exclusive with
+   * `detailError` (the zero-pages full error state) per stream run.
+   */
+  let detailIncomplete = $state<string | null>(null);
   let diffToken = 0;
   /** Bumped by the error state's Retry to re-run the streaming effect. */
   let diffReload = $state(0);
@@ -153,22 +163,77 @@
       : detailFiles,
   );
 
+  /**
+   * Well-known oid of git's empty tree. A root commit has no parent to
+   * diff against, so its diff streams empty-tree→sha (every file added)
+   * instead of a dead end; the backend materializes the empty-tree
+   * object when the repo's odb does not carry it yet (`side_tree` in
+   * `engine/libgit2.rs`).
+   */
+  const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+  /**
+   * Merge-commit parent choice, keyed by sha: the selection applies only
+   * to the commit it was made on, so showing another commit falls back
+   * to its first parent (derived below) without mutating state inside
+   * the streaming effect.
+   */
+  let parentSelection = $state<{ sha: string; index: number } | null>(null);
+  const effectiveParentIndex = $derived.by(() => {
+    if (!info || info.parents.length === 0) return 0;
+    const chosen =
+      parentSelection && parentSelection.sha === info.sha ? parentSelection.index : 0;
+    return Math.min(chosen, info.parents.length - 1);
+  });
+  /** The diff's old side: the chosen parent, first parent by default, the empty tree for a root. */
+  const diffOldCommit = $derived(
+    info ? (info.parents[effectiveParentIndex] ?? EMPTY_TREE_OID) : EMPTY_TREE_OID,
+  );
+  /** Names the compared-against side for the empty-diff state. */
+  const emptyDiffMessage = $derived(
+    !info
+      ? "Diff unavailable."
+      : info.parents.length === 0
+        ? "No changes against the empty tree."
+        : effectiveParentIndex === 0
+          ? "No changes against first parent."
+          : `No changes against parent ${effectiveParentIndex + 1}.`,
+  );
+
+  function selectParent(index: number): void {
+    const sha = info?.sha;
+    if (!sha) return;
+    parentSelection = { sha, index };
+  }
+
   $effect(() => {
     const current = info;
     void repoId; // reload on repo switch
     void diffReload; // the error state's Retry re-runs the stream
+    // Whitespace mode + hunk context (tasks 1.8/1.9): reading the shared
+    // prefs here re-streams with the new backend options when the toolbar
+    // flips them (previously this surface only FE-filtered whitespace).
+    const wsMode = diffPrefs.wsMode;
+    const contextLines = diffPrefs.contextLines;
     blameTarget = null;
     fileShowAll = false;
     const token = ++diffToken;
-    if (!current || current.parents.length === 0) {
+    if (!current) {
       detailFiles = null;
       detailLoading = false;
       detailError = null;
+      detailIncomplete = null;
       return;
     }
+    // Root commits diff against the empty tree (`diffOldCommit`); merge
+    // commits against the chosen parent. Reading the derived makes the
+    // effect re-stream (token-guarded, scroll back to the top via the
+    // fresh empty list) when the parent selector switches.
+    const oldCommit = diffOldCommit;
     detailLoading = true;
     detailFiles = [];
     detailError = null;
+    detailIncomplete = null;
     // Streamed like every other large diff (RepoView/PopoutDiff): pages of
     // ~50 files accumulate, so huge merge commits render incrementally
     // instead of waiting on one multi-megabyte response. Page 1 flushes
@@ -195,7 +260,7 @@
     };
     streamDiff(
       repoId,
-      { commit: current.parents[0] as string },
+      { commit: oldCommit },
       { commit: current.sha },
       (page) => {
         if (token !== diffToken) return;
@@ -212,6 +277,8 @@
       },
       undefined,
       diffConsumerId,
+      wsMode !== "all",
+      { contextLines, whitespace: wsMode },
     )
       .then(() => {
         if (token !== diffToken) return;
@@ -222,10 +289,22 @@
       .catch((err: unknown) => {
         if (token !== diffToken) return;
         cancelDiffFlush();
-        pending = [];
+        const message = describeError(err);
+        if ((detailFiles?.length ?? 0) > 0 || pending.length > 0) {
+          // Partial stream (task 2.16): pages that already landed stay
+          // rendered (flush the rAF-buffered ones too) and the failure
+          // degrades to the inline "stream incomplete" notice instead of
+          // blanking the surface. (The backend aborts the whole stream on
+          // a per-file error — per-file isolation there is a separate
+          // follow-up; FE degradation is the fix here.)
+          flush();
+          detailIncomplete = message;
+        } else {
+          pending = [];
+          detailFiles = [];
+          detailError = message;
+        }
         detailLoading = false;
-        detailFiles = [];
-        detailError = describeError(err);
       });
     return () => {
       diffToken++;
@@ -236,24 +315,25 @@
 
   /**
    * Image-diff URL loaders for both hosts in this pane, keyed by what
-   * feeds the diff: the streamed commit reads parent0→sha (the same sides
-   * the stream uses), the compare reads base→target (base may carry the
-   * range's `^` parent marker, which `DiffSide::Commit` resolves).
-   * `$derived` keeps the identity stable across stream pages (a fresh
-   * closure per render would reload every image on each page).
+   * feeds the diff: the streamed commit reads the same old→sha sides the
+   * stream uses (chosen parent, or the empty tree for a root), the
+   * compare reads base→target (base may carry the range's `^` parent
+   * marker, which `DiffSide::Commit` resolves). `$derived` keeps the
+   * identity stable across stream pages (a fresh closure per render
+   * would reload every image on each page).
    */
   const detailImageLoader = $derived(
-    info && info.parents.length > 0
+    info
       ? createImageLoader(repoId, {
-          old: { commit: info.parents[0] },
+          old: { commit: diffOldCommit },
           new: { commit: info.sha },
         })
       : undefined,
   );
   const detailTextLoader = $derived(
-    info && info.parents.length > 0
+    info
       ? createTextLoader(repoId, {
-          old: { commit: info.parents[0] },
+          old: { commit: diffOldCommit },
           new: { commit: info.sha },
         })
       : undefined,
@@ -469,7 +549,7 @@
 
   // -- M13: AI explain (commit) / release notes (compare range) -----------------
 
-  /** explain-commit: the loaded commit + its parent0 diff, budgeted. */
+  /** explain-commit: the loaded commit + its diff (chosen parent, or the empty tree for a root), budgeted. */
   async function runExplainCommit(opts?: AiRunOptions) {
     const current = info;
     const files = detailFiles;
@@ -714,9 +794,30 @@
           Revert{actionCount > 1 ? ` (${actionCount})` : ""}
         </Button>
       {/if}
+      {#if info.parents.length > 1}
+        <!-- Merge commit: pick which parent this diff is against (first
+             parent by default = the pre-selector behaviour). Switching
+             re-streams token-guarded against parents[i]. -->
+        <div class="flex flex-none items-center gap-1" role="group" aria-label="Diff against parent">
+          {#each info.parents as parentSha, i (parentSha)}
+            <Button
+              class="h-auto rounded-full px-2.5 py-0.5 text-ui-meta font-normal {i === effectiveParentIndex
+                ? 'border-primary bg-primary/10 text-primary-ink'
+                : 'border-border bg-transparent text-muted-foreground'}"
+              variant="outline"
+              type="button"
+              aria-pressed={i === effectiveParentIndex}
+              aria-label={`vs parent ${i + 1} (${parentSha.slice(0, 7)})`}
+              onclick={() => selectParent(i)}
+            >
+              vs parent {i + 1}
+            </Button>
+          {/each}
+        </div>
+      {/if}
       <!-- M13: AI explain (sparkle stays visible — plan §7.2; disabled
-           until the parent0 diff is loaded, the root commit has nothing to
-           diff against). -->
+           until the diff is loaded — a root commit's empty-tree diff
+           loads like any other, so it explains too). -->
       <AiFeatureButton
         {repoId}
         kind="explain-commit"
@@ -727,7 +828,7 @@
         errorPrefix="AI explain failed"
         gateVisibility={false}
         icon
-        disabled={info.parents.length === 0 || detailFiles === null || detailFiles.length === 0}
+        disabled={detailFiles === null || detailFiles.length === 0}
         run={runExplainCommit}
         onResult={onExplainCommit}
       />
@@ -952,6 +1053,24 @@
          nothing to scroll, and the virtualizer mounts every row, which is
          the whole-app lag when a large commit is opened). -->
     <div class="dfiles flex min-h-0 min-w-0 flex-1 flex-col">
+      {#if detailIncomplete !== null && !blameTarget && !compare}
+        <!-- Partial-stream notice (task 2.16): landed pages stay rendered
+             above; Retry re-runs the whole stream via the reload tick. -->
+        <div
+          class="dincomplete flex flex-none items-center gap-2 border-b border-border bg-muted px-3 py-1 text-ui-meta text-muted-foreground"
+          role="alert"
+        >
+          <span class="min-w-0 flex-1 truncate" title={detailIncomplete}>
+            Stream incomplete — showing {detailFiles?.length ?? 0}
+            {(detailFiles?.length ?? 0) === 1 ? "file" : "files"} loaded so far. {detailIncomplete}
+          </span>
+          <Button
+            class="h-auto flex-none rounded-full px-2.5 py-0.5 text-ui-meta font-normal"
+            variant="outline"
+            onclick={() => (diffReload += 1)}
+          >Retry</Button>
+        </div>
+      {/if}
       {#if blameTarget}
         <div class="dtab flex flex-none items-center gap-2 border-b border-border bg-muted py-0.5 pr-2 pl-3 text-ui-meta text-foreground">
           <span class="min-w-0 flex-1 truncate font-mono">Blame: {blameTarget.path}</span>
@@ -1005,12 +1124,10 @@
         </div>
       {:else if detailLoading && (detailFiles === null || detailFiles.length === 0)}
         <p class="dstate m-auto text-ui-base text-muted-foreground" role="status">Loading diff…</p>
-      {:else if !info || info.parents.length === 0}
-        <p class="dstate m-auto text-ui-base text-muted-foreground">Root commit — nothing to diff against.</p>
       {:else if detailFiles === null}
         <p class="dstate m-auto text-ui-base text-muted-foreground">Diff unavailable.</p>
       {:else if detailFiles.length === 0}
-        <p class="dstate m-auto text-ui-base text-muted-foreground">No changes against first parent.</p>
+        <p class="dstate m-auto text-ui-base text-muted-foreground">{emptyDiffMessage}</p>
       {:else if panel.narrow}
         <!-- Narrow container (plan §7.5): the file list collapses into a
              horizontal chip strip above the diff instead of a side column.

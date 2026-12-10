@@ -8,12 +8,16 @@ import { describe, expect, it } from "vitest";
 import type { RepoStatus, StatusEntry } from "$lib/ipc/types";
 import { checkoutRefusal, dirtyChangeCount } from "./checkoutGuard";
 
-function entry(path: string): StatusEntry {
+function entry(
+  path: string,
+  index: StatusEntry["index"] = "modified",
+  worktree: StatusEntry["worktree"] = "unmodified",
+): StatusEntry {
   return {
     path,
     old_path: null,
-    index: "modified",
-    worktree: "unmodified",
+    index,
+    worktree,
   };
 }
 
@@ -48,6 +52,28 @@ describe("checkoutRefusal", () => {
     expect(checkoutRefusal(status({ entries: [entry("a.txt")] }))).toContain(
       "1 uncommitted change",
     );
+  });
+
+  it("ignores ignored-only entries but still refuses on untracked/typechanged", () => {
+    // Ignored-only tree is clean for checkout purposes (ignored ≠ untracked).
+    const ignoredOnly = status({
+      entries: [
+        entry("node_modules/", "unmodified", "ignored"),
+        entry("debug.log", "ignored", "ignored"),
+      ],
+    });
+    expect(checkoutRefusal(ignoredOnly)).toBeNull();
+    expect(dirtyChangeCount(ignoredOnly)).toBe(0);
+
+    const mixed = status({
+      entries: [
+        entry("node_modules/", "unmodified", "ignored"),
+        entry("link.ts", "unmodified", "typechanged"),
+        entry("new.ts", "unmodified", "untracked"),
+      ],
+    });
+    expect(checkoutRefusal(mixed)).toContain("2 uncommitted changes");
+    expect(dirtyChangeCount(mixed)).toBe(2);
   });
 
   it("refuses on in-progress operations", () => {

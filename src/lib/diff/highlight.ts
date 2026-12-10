@@ -15,6 +15,16 @@
  * (no WASM, unsupported grammar) degrade to plain text permanently — never
  * throw into the render path.
  *
+ * Language detection (task 2.15): extension first, then well-known
+ * filenames (`Dockerfile*`, `Makefile`/`GNUmakefile`, `CMakeLists.txt`,
+ * `.editorconfig`), then — for paths with no detected language — a
+ * per-line shebang heuristic (`#!/usr/bin/env python3`). The request API
+ * receives line texts without indices or file contents, so shebang
+ * detection fires on any line starting with `#!` (in practice only a
+ * file's first line): that line highlights in the interpreter's language
+ * while the rest of an extensionless script stays plain. Shiki has no
+ * ignore-file grammar, so `.gitignore`/`.gitattributes` stay plain.
+ *
  * Color scheme: `setScheme("light" | "dark")` selects the theme (a no-op
  * when unchanged); tokens are re-requested by the owner on scheme change
  * (cache is theme-keyed only via a full reset — diffs re-request what is
@@ -50,9 +60,11 @@ let schemeGeneration = 0;
 export type TokenSpan = { text: string; color: string | null };
 
 /**
- * Explicit dynamic loaders for the 25 supported languages. Keeping this map
- * closed lets Vite bundle only these grammars instead of shiki's full ~300
- * grammar registry.
+ * Explicit lazy loaders for the supported languages, one dynamic
+ * `import("shiki/langs/…")` per grammar: Vite emits a chunk per language,
+ * fetched only on first use, so adding a language here costs nothing until
+ * a shown diff needs it. Keeping this map closed lets Vite bundle only
+ * these grammars instead of shiki's full ~300 grammar registry.
  */
 const LANG_LOADERS = {
   typescript: () => import("shiki/langs/typescript.mjs"),
@@ -80,6 +92,15 @@ const LANG_LOADERS = {
   shellscript: () => import("shiki/langs/shellscript.mjs"),
   sql: () => import("shiki/langs/sql.mjs"),
   xml: () => import("shiki/langs/xml.mjs"),
+  svelte: () => import("shiki/langs/svelte.mjs"),
+  vue: () => import("shiki/langs/vue.mjs"),
+  astro: () => import("shiki/langs/astro.mjs"),
+  mdx: () => import("shiki/langs/mdx.mjs"),
+  docker: () => import("shiki/langs/docker.mjs"),
+  make: () => import("shiki/langs/make.mjs"),
+  cmake: () => import("shiki/langs/cmake.mjs"),
+  ini: () => import("shiki/langs/ini.mjs"),
+  perl: () => import("shiki/langs/perl.mjs"),
 } satisfies Record<string, () => Promise<{ default: LanguageRegistration[] }>>;
 
 type SupportedLang = keyof typeof LANG_LOADERS;
@@ -118,6 +139,16 @@ const LANG_BY_EXT: Record<string, SupportedLang> = {
   bash: "shellscript",
   sql: "sql",
   xml: "xml",
+  svelte: "svelte",
+  vue: "vue",
+  astro: "astro",
+  mdx: "mdx",
+  mk: "make",
+  cmake: "cmake",
+  ini: "ini",
+  dockerfile: "docker",
+  pl: "perl",
+  pm: "perl",
 };
 
 /** Lines longer than this are not highlighted (grammar cost guard). */
@@ -143,17 +174,52 @@ export function evictOldest<K>(map: Map<K, unknown>, count: number): void {
 
 const langCache = new Map<string, SupportedLang | null>();
 
+/**
+ * Well-known basenames with no (or a misleading) extension. Case-insensitive;
+ * `Dockerfile.dev` / `Makefile.am` style suffixes count too. `.gitignore`
+ * and `.gitattributes` deliberately return null: Shiki ships no
+ * ignore-pattern grammar, so they degrade to plain text like before.
+ * (`docker-compose*.yml` needs no entry — the `yml` extension maps to
+ * yaml above.)
+ */
+function languageForBasename(base: string): SupportedLang | null {
+  const lower = base.toLowerCase();
+  if (
+    lower === "dockerfile" ||
+    lower === "containerfile" ||
+    lower.startsWith("dockerfile.") ||
+    lower.startsWith("containerfile.") ||
+    lower.endsWith(".dockerfile")
+  ) {
+    return "docker";
+  }
+  if (
+    lower === "makefile" ||
+    lower === "gnumakefile" ||
+    lower === "bsdmakefile" ||
+    lower.startsWith("makefile.") ||
+    lower.startsWith("gnumakefile.")
+  ) {
+    return "make";
+  }
+  if (lower === "cmakelists.txt") return "cmake";
+  if (lower === ".editorconfig") return "ini";
+  return null;
+}
+
 export function languageFor(path: string): SupportedLang | null {
   const cached = langCache.get(path);
   if (cached !== undefined) return cached;
 
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   const baseStart = slash + 1;
-  const dot = path.lastIndexOf(".");
-  let lang: SupportedLang | null = null;
-  if (dot > baseStart) {
-    const ext = path.slice(dot + 1).toLowerCase();
-    lang = Object.hasOwn(LANG_BY_EXT, ext) ? LANG_BY_EXT[ext]! : null;
+  let lang: SupportedLang | null = languageForBasename(path.slice(baseStart));
+  if (lang === null) {
+    const dot = path.lastIndexOf(".");
+    if (dot > baseStart) {
+      const ext = path.slice(dot + 1).toLowerCase();
+      lang = Object.hasOwn(LANG_BY_EXT, ext) ? LANG_BY_EXT[ext]! : null;
+    }
   }
 
   if (langCache.size >= LANG_CACHE_CAP) {
@@ -161,6 +227,93 @@ export function languageFor(path: string): SupportedLang | null {
   }
   langCache.set(path, lang);
   return lang;
+}
+
+/** Basename of a path/command token across POSIX and Windows separators. */
+function baseNameOf(token: string): string {
+  const slash = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+  return slash >= 0 ? token.slice(slash + 1) : token;
+}
+
+/** Maps an interpreter executable name (`python3.11`, `node`, `zsh`) to a language. */
+function languageForInterpreter(raw: string): SupportedLang | null {
+  // Strip a Windows `.exe` suffix, then trailing version numbers/dots
+  // (`python3.11` → `python`, `perl5` → `perl`, `php8` → `php`).
+  const name = raw
+    .toLowerCase()
+    .replace(/\.exe$/, "")
+    .replace(/\d+(\.\d+)*$/, "");
+  switch (name) {
+    case "node":
+    case "nodejs":
+      return "javascript";
+    case "deno":
+    case "bun":
+    case "ts-node":
+      return "typescript";
+    case "sh":
+    case "bash":
+    case "zsh":
+    case "ksh":
+    case "mksh":
+    case "dash":
+    case "ash":
+    case "fish":
+      return "shellscript";
+    case "python":
+    case "pythonw":
+    case "pypy":
+      return "python";
+    case "ruby":
+    case "jruby":
+      return "ruby";
+    case "perl":
+      return "perl";
+    case "php":
+      return "php";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Language implied by a `#!` shebang line, or null. Handles direct paths
+ * (`#!/usr/bin/python3 -u`) and `env` indirection
+ * (`#!/usr/bin/env -S python3 -u`, `#!/usr/bin/env FOO=1 ruby`).
+ *
+ * Limitation: this sees one line of text, not the file — callers apply it
+ * only when the path itself detected no language, so an extensionless
+ * script gets its shebang line highlighted and the remaining lines stay
+ * plain (see the module doc).
+ */
+export function shebangLanguage(line: string): SupportedLang | null {
+  if (!line.startsWith("#!")) return null;
+  const parts = line.slice(2).trim().split(/\s+/).filter((p) => p.length > 0);
+  if (parts.length === 0) return null;
+  let interpreter = baseNameOf(parts[0]!);
+  if (interpreter.toLowerCase().replace(/\.exe$/, "") === "env") {
+    // `env [options] [VAR=value…] command…` — also `-S cmd args…` (the split
+    // string arrives pre-split here) and `-u NAME` (skips its value too).
+    interpreter = "";
+    for (let i = 1; i < parts.length; i++) {
+      const arg = parts[i]!;
+      if (arg === "-u" || arg === "--unset") {
+        i++; // skip the variable name env would unset
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
+      interpreter = baseNameOf(arg);
+      break;
+    }
+    if (interpreter === "") return null;
+  }
+  return languageForInterpreter(interpreter);
+}
+
+/** Path language wins; shebang is only a fallback for undetected paths. */
+function languageForLine(text: string, path: string): SupportedLang | null {
+  return languageFor(path) ?? shebangLanguage(text);
 }
 
 // -- highlighter lifecycle ----------------------------------------------------
@@ -232,65 +385,76 @@ function cacheKey(lang: string, text: string, scheme = currentScheme): string {
 
 /** Synchronous render-path lookup: tokens only when already parsed. */
 export function cachedTokens(text: string, path: string): TokenSpan[] | null {
-  const lang = languageFor(path);
+  const lang = languageForLine(text, path);
   if (lang === null || text.length > MAX_LINE_CHARS) return null;
   return cache.get(cacheKey(lang, text)) ?? null;
 }
 
 /** Schedules a background parse for the visible lines (best effort). */
 export function requestTokens(path: string, texts: string[]): void {
-  const lang = languageFor(path);
-  if (lang === null) return;
   const scheme = currentScheme;
   const generation = schemeGeneration;
-  const pending: Array<{ text: string; key: string }> = [];
+  // Group by language: a detected path language covers every line, but for
+  // an undetected path only `#!` lines resolve (to the interpreter's
+  // language) — normally one group, two only in exotic mixes.
+  const byLang = new Map<SupportedLang, Array<{ text: string; key: string }>>();
+  const allPending: Array<{ text: string; key: string }> = [];
   for (const text of texts) {
     if (text.length === 0 || text.length > MAX_LINE_CHARS) continue;
+    const lang = languageForLine(text, path);
+    if (lang === null) continue;
     const key = cacheKey(lang, text, scheme);
     if (cache.has(key) || inFlight.has(key)) continue;
     inFlight.add(key);
-    pending.push({ text, key });
+    const item = { text, key };
+    allPending.push(item);
+    const group = byLang.get(lang);
+    if (group) group.push(item);
+    else byLang.set(lang, [item]);
   }
-  if (pending.length === 0) return;
+  if (allPending.length === 0) return;
   void (async () => {
     try {
-      const highlighter = await getHighlighter(lang);
-      if (highlighter === null || generation !== schemeGeneration) return;
-      const theme = scheme === "dark" ? "github-dark" : "github-light";
       let landed = false;
-      for (let i = 0; i < pending.length; i++) {
+      for (const [lang, pending] of byLang) {
         if (generation !== schemeGeneration) return; // theme changed mid-parse
-        const { text, key } = pending[i];
-        if (cache.has(key)) continue;
-        try {
-          // codeToTokens over one line: newline-free input yields one token line.
-          const result = highlighter.codeToTokens(text, {
-            lang,
-            theme,
-          });
-          const line = result.tokens[0] ?? [];
-          const spans: TokenSpan[] = line.map((token) => ({
-            text: token.content,
-            color: token.color ?? null,
-          }));
-          if (cache.size >= CACHE_CAP) {
-            // Drop the oldest ~10% (insertion order) without allocating a full key array.
-            evictOldest(cache, Math.floor(CACHE_CAP / 10));
+        const highlighter = await getHighlighter(lang);
+        if (highlighter === null || generation !== schemeGeneration) continue;
+        const theme = scheme === "dark" ? "github-dark" : "github-light";
+        for (let i = 0; i < pending.length; i++) {
+          if (generation !== schemeGeneration) return; // theme changed mid-parse
+          const { text, key } = pending[i];
+          if (cache.has(key)) continue;
+          try {
+            // codeToTokens over one line: newline-free input yields one token line.
+            const result = highlighter.codeToTokens(text, {
+              lang,
+              theme,
+            });
+            const line = result.tokens[0] ?? [];
+            const spans: TokenSpan[] = line.map((token) => ({
+              text: token.content,
+              color: token.color ?? null,
+            }));
+            if (cache.size >= CACHE_CAP) {
+              // Drop the oldest ~10% (insertion order) without allocating a full key array.
+              evictOldest(cache, Math.floor(CACHE_CAP / 10));
+            }
+            cache.set(key, spans);
+            landed = true;
+          } catch {
+            cache.set(key, [{ text, color: null }]); // never retry failures
           }
-          cache.set(key, spans);
-          landed = true;
-        } catch {
-          cache.set(key, [{ text, color: null }]); // never retry failures
-        }
-        if ((i + 1) % YIELD_EVERY === 0) {
-          // Shiki parses synchronously per line; hand the frame back so a
-          // large diff never freezes scrolling/input while it catches up.
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          if ((i + 1) % YIELD_EVERY === 0) {
+            // Shiki parses synchronously per line; hand the frame back so a
+            // large diff never freezes scrolling/input while it catches up.
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          }
         }
       }
       if (landed) notifyTokensLanded();
     } finally {
-      for (const item of pending) inFlight.delete(item.key);
+      for (const item of allPending) inFlight.delete(item.key);
     }
   })();
 }

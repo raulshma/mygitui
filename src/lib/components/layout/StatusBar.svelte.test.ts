@@ -132,8 +132,12 @@ function status(patch: Partial<RepoStatus> = {}): RepoStatus {
   };
 }
 
-function entry(path: string): StatusEntry {
-  return { path, old_path: null, index: "unmodified", worktree: "modified" };
+function entry(
+  path: string,
+  index: StatusEntry["index"] = "unmodified",
+  worktree: StatusEntry["worktree"] = "modified",
+): StatusEntry {
+  return { path, old_path: null, index, worktree };
 }
 
 function tab(patch: Partial<Tab>): Tab {
@@ -238,6 +242,27 @@ describe("StatusBar", () => {
     expect(screen.getByText("2 changes")).not.toBeNull(); // unique paths
     expect(screen.getByText("1")).not.toBeNull(); // behind
     expect(screen.getByText("2")).not.toBeNull(); // ahead
+  });
+
+  it("never counts ignored-only entries; typechanged counts as a change", () => {
+    tabStore.tabs = [
+      tab({
+        status: status({
+          entries: [
+            entry("node_modules/", "unmodified", "ignored"),
+            entry("debug.log", "ignored", "ignored"),
+            entry("link.ts", "unmodified", "typechanged"),
+            entry("staged-link.ts", "typechanged", "unmodified"),
+          ],
+        }),
+      }),
+    ];
+    tabStore.activeId = "r1";
+    render(StatusBar);
+
+    // Only the two typechanged paths count — ignored-only never does.
+    expect(screen.getByText("2 changes")).not.toBeNull();
+    expect(screen.queryByText("4 changes")).toBeNull();
   });
 
   it("shows both ahead and behind counts consistently even when one is zero", () => {

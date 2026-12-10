@@ -1,0 +1,196 @@
+/**
+ * Task 1.1: the lazy status-counts store — batching, debounce,
+ * generation (status-object identity) invalidation, and the pure
+ * formatting/summing helpers the Status rows and CommitBar totals use.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FileCounts, RepoStatus, StatusEntry } from "$lib/ipc/types";
+
+const mocks = vi.hoisted(() => ({
+  repoStatusCounts: vi.fn(),
+}));
+
+vi.mock("$lib/ipc/client", () => ({ repoStatusCounts: mocks.repoStatusCounts }));
+
+import {
+  STATUS_COUNTS_BATCH,
+  STATUS_COUNTS_DEBOUNCE_MS,
+  countsFor,
+  ensure,
+  formatSideCounts,
+  isCountableEntry,
+  pathsForEntries,
+  resetStatusCountsCache,
+  sumSideCounts,
+} from "./statusCounts.svelte";
+
+function entry(
+  path: string,
+  index: StatusEntry["index"] = "unmodified",
+  worktree: StatusEntry["worktree"] = "modified",
+  old_path: string | null = null,
+): StatusEntry {
+  return { path, old_path, index, worktree };
+}
+
+function status(entries: StatusEntry[]): RepoStatus {
+  return {
+    branch: "main",
+    head: "abc123",
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    merging: false,
+    rebasing: false,
+    sequencer: false,
+    bisecting: false,
+    entries,
+  };
+}
+
+function row(path: string): FileCounts {
+  if (path === "bin.dat") {
+    return {
+      path,
+      index_additions: null,
+      index_deletions: null,
+      worktree_additions: null,
+      worktree_deletions: null,
+    };
+  }
+  return {
+    path,
+    index_additions: 1,
+    index_deletions: 0,
+    worktree_additions: 2,
+    worktree_deletions: 1,
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  resetStatusCountsCache();
+  mocks.repoStatusCounts.mockReset();
+  mocks.repoStatusCounts.mockImplementation((_repoId: string, paths: string[]) =>
+    Promise.resolve(paths.map(row)),
+  );
+});
+
+afterEach(() => {
+  resetStatusCountsCache();
+  vi.useRealTimers();
+});
+
+describe("counts helpers (pure)", () => {
+  it("isCountableEntry skips ignored-only and conflicted entries", () => {
+    expect(isCountableEntry(entry("a.txt"))).toBe(true);
+    expect(isCountableEntry(entry("a.txt", "modified", "unmodified"))).toBe(true);
+    expect(isCountableEntry(entry("a.txt", "unmodified", "untracked"))).toBe(true);
+    expect(isCountableEntry(entry("a.txt", "unmodified", "ignored"))).toBe(false);
+    expect(isCountableEntry(entry("a.txt", "ignored", "ignored"))).toBe(false);
+    expect(isCountableEntry(entry("a.txt", "conflicted", "conflicted"))).toBe(false);
+    expect(isCountableEntry(entry("a.txt", "unmodified", "unmodified"))).toBe(false);
+  });
+
+  it("pathsForEntries includes rename old_path and dedupes", () => {
+    const entries = [
+      entry("new.txt", "renamed", "unmodified", "old.txt"),
+      entry("a.txt"),
+      entry("b.txt", "unmodified", "ignored"),
+    ];
+    expect(pathsForEntries(entries)).toEqual(["new.txt", "old.txt", "a.txt"]);
+  });
+
+  it("formatSideCounts renders +A −D, bin, and null while unloaded", () => {
+    const text = row("a.txt");
+    const bin = row("bin.dat");
+    expect(formatSideCounts(text, "index")).toBe("+1 −0");
+    expect(formatSideCounts(text, "worktree")).toBe("+2 −1");
+    expect(formatSideCounts(bin, "worktree")).toBe("bin");
+    expect(formatSideCounts(undefined, "worktree")).toBeNull();
+    expect(formatSideCounts(text, "ignored")).toBeNull();
+  });
+
+  it("sumSideCounts sums loaded sides and counts binaries apart", () => {
+    const sum = sumSideCounts(
+      [row("a.txt"), row("bin.dat"), undefined, { ...row("c.txt"), index_additions: 3 }],
+      "index",
+    );
+    expect(sum).toEqual({ additions: 4, deletions: 0, binaries: 1, loaded: 3 });
+  });
+});
+
+describe("ensure (fetch scheduling)", () => {
+  it("debounces, then fetches and caches counts by repo+path", async () => {
+    ensure("r1", status([entry("a.txt"), entry("bin.dat")]));
+    expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS - 1);
+    expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledWith("r1", ["a.txt", "bin.dat"]);
+    expect(countsFor("r1", "a.txt")?.worktree_additions).toBe(2);
+    expect(countsFor("r1", "bin.dat")?.worktree_additions).toBeNull();
+    // Other repos never see r1's cache.
+    expect(countsFor("r2", "a.txt")).toBeUndefined();
+  });
+
+  it("batches at STATUS_COUNTS_BATCH paths per call", async () => {
+    const entries = Array.from({ length: STATUS_COUNTS_BATCH + 5 }, (_, i) =>
+      entry(`f${i}.txt`),
+    );
+    ensure("r1", status(entries));
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(2);
+    expect(mocks.repoStatusCounts.mock.calls[0][1]).toHaveLength(STATUS_COUNTS_BATCH);
+    expect(mocks.repoStatusCounts.mock.calls[1][1]).toHaveLength(5);
+    expect(countsFor("r1", `f${STATUS_COUNTS_BATCH + 4}.txt`)).toBeDefined();
+  });
+
+  it("a new status object (new generation) invalidates and refetches", async () => {
+    const entries = [entry("a.txt")];
+    ensure("r1", status(entries));
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+
+    // Same entries, NEW snapshot object: generation moved, cache dropped now.
+    ensure("r1", status(entries));
+    expect(countsFor("r1", "a.txt")).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(2);
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+  });
+
+  it("re-ensuring the same snapshot with a warm cache fetches nothing", async () => {
+    const snap = status([entry("a.txt")]);
+    ensure("r1", snap);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    ensure("r1", snap);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS * 2);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed batch is swallowed and retried on the next ensure", async () => {
+    mocks.repoStatusCounts.mockRejectedValueOnce(new Error("boom"));
+    const snap = status([entry("a.txt")]);
+    ensure("r1", snap);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "a.txt")).toBeUndefined();
+
+    // Next status snapshot (new generation) retries the fetch.
+    ensure("r1", status([entry("a.txt")]));
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(2);
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+  });
+
+  it("ignores null status and repos without countable entries", async () => {
+    ensure("r1", null);
+    ensure("", status([entry("a.txt")]));
+    ensure("r1", status([entry("x.log", "unmodified", "ignored")]));
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS * 2);
+    expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
+  });
+});

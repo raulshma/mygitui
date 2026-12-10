@@ -63,9 +63,20 @@ export interface UiEventMap {
   /**
    * The ignore-whitespace diff query preference flipped: `{ ignore }`.
    * Emitted by the diff toolbar toggle; streaming parents re-run their
-   * diff fetches so the backend strips ws-only deltas.
+   * diff fetches so the backend strips ws-only deltas. Kept for compat;
+   * the generalized `diff-prefs-changed` (tasks 1.8/1.9) supersedes it for
+   * the whitespace-mode and context-lines prefs.
    */
   "diff-ignore-ws-changed": { ignore: boolean };
+  /**
+   * A backend-affecting diff preference changed (whitespace mode or hunk
+   * context lines, tasks 1.8/1.9): `{ wsMode, contextLines }`. Emitted by
+   * the diff toolbar controls; streaming parents (RepoView) re-run their
+   * diff query so the backend rebuilds hunks with the new options.
+   * CommitDetail/PopoutDiff instead read `diffPrefs` reactively in their
+   * streaming effects and need no bus hop.
+   */
+  "diff-prefs-changed": { wsMode: string; contextLines: number };
   /**
    * Open the history panel's jump-to-SHA input (SHA / short SHA / branch
    * / tag); every mounted HistoryView shows its own inline input.

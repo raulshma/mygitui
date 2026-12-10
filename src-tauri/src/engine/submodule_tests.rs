@@ -230,6 +230,9 @@ fn stage_updates_submodule_gitlink() {
             &StageRequest {
                 targets: vec![StageTarget::File("sub".into())],
                 unstage: false,
+                also_unstage: None,
+                whitespace: None,
+                context_lines: None,
             },
         )
         .expect("stage the gitlink");

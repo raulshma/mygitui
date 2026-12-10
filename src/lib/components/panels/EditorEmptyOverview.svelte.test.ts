@@ -149,6 +149,39 @@ describe("EditorEmptyOverview", () => {
     expect(screen.getByText("↓ 1 to pull")).toBeTruthy();
   });
 
+  it("reads an ignored-only tree as clean and counts typechanged as a change", () => {
+    render(EditorEmptyOverview, {
+      props: {
+        repoId: "repo-1",
+        status: makeStatus({
+          entries: [
+            { path: "node_modules/", old_path: null, index: "unmodified", worktree: "ignored" },
+            { path: "debug.log", old_path: null, index: "ignored", worktree: "ignored" },
+          ],
+        }),
+      },
+    });
+
+    expect(screen.getByText("Clean working tree")).toBeTruthy();
+    cleanup();
+
+    render(EditorEmptyOverview, {
+      props: {
+        repoId: "repo-1",
+        status: makeStatus({
+          entries: [
+            { path: "node_modules/", old_path: null, index: "unmodified", worktree: "ignored" },
+            { path: "link.ts", old_path: null, index: "unmodified", worktree: "typechanged" },
+          ],
+        }),
+      },
+    });
+
+    // Only the typechanged file counts (not the ignored directory).
+    expect(screen.getByText("1 file:")).toBeTruthy();
+    expect(screen.queryByText("2 files:")).toBeNull();
+  });
+
   it("renders detached HEAD correctly", () => {
     render(EditorEmptyOverview, {
       props: {

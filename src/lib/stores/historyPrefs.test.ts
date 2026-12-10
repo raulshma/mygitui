@@ -50,10 +50,64 @@ describe("parseHistoryPrefs", () => {
         pickaxe: "-S needle",
         pickaxeRegex: "",
         scopeRef: "",
+        // Task 1.13 batch-1 fields default when absent from older prefs.
+        firstParent: false,
+        mergeMode: "all",
+        excludeRefs: "",
+        range: "",
+        rangeBaseSha: "",
+        invertGrep: false,
+        committer: "",
+        authorDate: false,
+        regexCaseInsensitive: false,
       },
       selectedSha: "abcdef1234567890",
       detailOpen: true,
     });
+  });
+
+  it("keeps well-formed batch-1 fields and drops malformed ones (task 1.13)", () => {
+    const prefs = parseHistoryPrefs(
+      JSON.stringify({
+        filter: {
+          firstParent: true,
+          mergeMode: "no_merges",
+          excludeRefs: "^old, main",
+          range: "main...feature",
+          rangeBaseSha: "abc123def456",
+          invertGrep: true,
+          committer: "carol@test",
+          authorDate: true,
+          regexCaseInsensitive: true,
+        },
+      }),
+    );
+    expect(prefs!.filter.firstParent).toBe(true);
+    expect(prefs!.filter.mergeMode).toBe("no_merges");
+    expect(prefs!.filter.excludeRefs).toBe("^old, main");
+    expect(prefs!.filter.range).toBe("main...feature");
+    expect(prefs!.filter.rangeBaseSha).toBe("abc123def456");
+    expect(prefs!.filter.invertGrep).toBe(true);
+    expect(prefs!.filter.committer).toBe("carol@test");
+    expect(prefs!.filter.authorDate).toBe(true);
+    expect(prefs!.filter.regexCaseInsensitive).toBe(true);
+
+    const bad = parseHistoryPrefs(
+      JSON.stringify({
+        filter: {
+          firstParent: "yes",
+          mergeMode: "sometimes",
+          rangeBaseSha: "DROP TABLE",
+          invertGrep: 1,
+          committer: 42,
+        },
+      }),
+    );
+    expect(bad!.filter.firstParent).toBe(false);
+    expect(bad!.filter.mergeMode).toBe("all");
+    expect(bad!.filter.rangeBaseSha).toBe("");
+    expect(bad!.filter.invertGrep).toBe(false);
+    expect(bad!.filter.committer).toBe("");
   });
 
   it("drops a non-sha selection and detailOpen without a selection", () => {

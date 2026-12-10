@@ -12,6 +12,7 @@
    */
   import type { BranchInfo, CommitInfo, RepoStatus } from "$lib/ipc/types";
   import { countsFromEntries } from "$lib/overview/overviewModel";
+  import { tabBadge } from "$lib/components/tabBadge";
   import {
     conflictSource,
     conflictSourceLabel,
@@ -78,9 +79,9 @@
       : "",
   );
 
-  const changeCount = $derived(
-    status ? new Set(status.entries.map((e) => e.path)).size : 0,
-  );
+  // Ignored-only entries never count; a `typechanged` side counts
+  // (`tabBadge` rule) — an ignored-only tree reads clean here.
+  const changeCount = $derived(tabBadge(status).changed);
 
   const counts = $derived(
     status

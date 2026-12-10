@@ -10,6 +10,10 @@ jobs:
   nightly-benches:
     name: Perf benches (baseline comparison)
     runs-on: ubuntu-latest
+    # Full bench suite incl. the 250k warm fixture generation and the
+    # 100k cold-topo fixture (--full fast-import) below; bound it so a
+    # pathological runner cannot hold the nightly slot forever.
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: src-tauri
@@ -68,8 +72,23 @@ jobs:
             mv "$dir" "$(dirname "$dir")/prev"
           done
 
+      # Cold-history gate (task 2.7): the 250k bench is warm-cache only
+      # (topo order built once, reused), so nightly also generates the
+      # 100k-commit fixture here and points the cold bench at it — a
+      # fresh engine per iteration pays the full topo-order build +
+      # first page, and the estimate lands in the same criterion
+      # baseline/artifact + >15% regression gate as every other bench.
+      # Without MYGITUI_BENCH_COLD_REPO the bench generates its own 100k
+      # history in-process (local runs); the env var just avoids paying
+      # for one generation twice.
+      - name: Generate 100k fixture for cold topo bench
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/make-fixtures.sh --full
+
       - name: Run benches
         run: cargo bench --bench perf -- --save-baseline nightly
+        env:
+          MYGITUI_BENCH_COLD_REPO: ${{ github.workspace }}/fixtures/commits-100k
 
       # Cross-run artifact plumbing (download + rename + re-save) is kept
       # deliberately simple; if it ever proves fragile (action-download-

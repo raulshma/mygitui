@@ -413,6 +413,31 @@ impl RepoHandle {
         token
     }
 
+    /// Cancel and remove the stream slot for `(kind, consumer)`, signalling
+    /// the running stream thread via its [`StreamHandle`] token. Other
+    /// consumers and other kinds are unaffected. `consumer_id` absent →
+    /// "default" (same defaulting as [`Self::begin_stream`]). Returns
+    /// `true` when a slot existed and was cancelled.
+    pub fn cancel_stream(&self, kind: StreamKind, consumer_id: Option<&str>) -> bool {
+        let consumer = consumer_id.unwrap_or(DEFAULT_CONSUMER);
+        let mut streams = self.streams.lock();
+        let Some(slots) = streams.get_mut(kind.as_str()) else {
+            return false;
+        };
+        let Some(pos) = slots.iter().position(|(id, _)| id == consumer) else {
+            return false;
+        };
+        let (_, token) = slots.remove(pos);
+        tracing::debug!(
+            kind = kind.as_str(),
+            consumer = %consumer,
+            owner_thread = ?token.owner_thread_id,
+            "cancel_stream: cancelled the consumer's stream"
+        );
+        token.cancel();
+        true
+    }
+
     /// Status with path-gated incremental merge (contracts.md
     /// `repo_status`): with `Some(paths)` on a usable cache, only the
     /// touched pathspecs are rescanned and the fresh entries are spliced
@@ -422,19 +447,42 @@ impl RepoHandle {
     /// ([`StatusDirty::Paths`], see [`RepoHandle::note_watcher_batch`]) —
     /// in which case the scan covers the caller's paths UNIONED with the
     /// dirty set, so a caller that only saw part of the changes still
-    /// rescans all of them. Every other case — no paths (a full scan is
-    /// always served fresh), stale or absent cache, git-dir paths (index
-    /// churn can restage everything), or a touched set over the size
-    /// budget — falls back to a full rescan, which repopulates the cache.
-    /// The returned [`RepoStatus`] has the same shape and path-sorted
-    /// entries either way. The cache is keyed by the repo generation: any
-    /// watcher batch or mutation bump invalidates it.
+    /// rescans all of them. A no-paths request (task 2.1: tab activation)
+    /// is served straight from the cached snapshot — zero scans — when
+    /// the dirty tracker is [`StatusDirty::Clean`] AND the snapshot sits
+    /// at the current generation: `Clean` means the watcher chain saw
+    /// nothing change since that snapshot, and every mutation bumps the
+    /// generation, which the snapshot check catches. Every other case —
+    /// a no-paths request with a `Paths`/`Full` tracker or a stale or
+    /// absent snapshot, git-dir paths (index churn can restage
+    /// everything), or a touched set over the size budget — falls back
+    /// to a full rescan, which repopulates the cache. The returned
+    /// [`RepoStatus`] has the same shape and path-sorted entries either
+    /// way. The cache is keyed by the repo generation: any watcher batch
+    /// or mutation bump invalidates it.
     pub fn status(
         &self,
         repo: &git2::Repository,
         paths: Option<&[String]>,
     ) -> EngineResult<RepoStatus> {
         let generation = self.generation();
+        // Cached full serve (task 2.1): no-paths + Clean tracker + a
+        // snapshot at the current generation returns the snapshot clone
+        // without scanning (neither probe counter moves). Lock order:
+        // `status_dirty` before `status_cache`; the generation is
+        // re-checked under the locks so a bump racing this call misses
+        // the cache instead of serving a snapshot the bump just staled.
+        if paths.is_none_or(|p| p.is_empty()) {
+            let dirty = self.status_dirty.lock();
+            if matches!(&*dirty, StatusDirty::Clean) && self.generation() == generation {
+                let cache = self.status_cache.lock();
+                if let Some(snapshot) = cache.as_ref() {
+                    if snapshot.generation == generation {
+                        return Ok(snapshot.status.clone());
+                    }
+                }
+            }
+        }
         // Incremental eligibility (cheap checks first; conservative
         // fallbacks): a non-empty touched set within the size budget, no
         // git-dir paths (index churn can restage everything), and a cache
@@ -1734,6 +1782,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ===== task 2.1: cached status on tab activation =====
+
+    /// A no-paths (`None`, or the empty-slice spelling of the same full
+    /// request) status call on a `Clean` tracker with a snapshot at the
+    /// current generation returns the cached snapshot with ZERO scans
+    /// (neither probe counter moves) — this is what makes tab activation
+    /// of an untouched repo free. A watcher batch that moves the tracker
+    /// to `Paths` (or `Full` via `head_moved`) forces the next no-paths
+    /// call to scan fully and see the edit; the rescan re-arms the serve.
+    #[test]
+    fn no_paths_status_serves_the_clean_cache_without_scanning() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-cached-full-serve");
+        let repo = handle.repo().unwrap();
+
+        // First-ever call: no snapshot exists yet, so it scans (the
+        // tracker starts `Clean`, but there is nothing to serve).
+        let first = handle.status(&repo.lock(), None).unwrap();
+        assert!(first.entries.is_empty(), "clean baseline");
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        // Warm cache + Clean + current generation: served, no scan.
+        let cached = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 1),
+            "a clean no-paths call must return the cached snapshot, not rescan"
+        );
+        assert_eq!(cached.entries, first.entries);
+        // `Some(&[])` is the same full request and serves the same way.
+        let empty = handle.status(&repo.lock(), Some(&[])).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 1));
+        assert_eq!(empty.entries, first.entries);
+
+        // A watcher batch moves the tracker to `Paths`: the next
+        // no-paths call must NOT serve the (now stale) snapshot — it
+        // rescans fully (full +1, no incremental) and sees the edit.
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        deliver_batch(&handle, &["a.txt"], false, false, false);
+        let after_batch = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "a Paths-dirty no-paths call must fall back to a full rescan"
+        );
+        assert_eq!(after_batch.entries.len(), 1);
+        assert_eq!(after_batch.entries[0].path, "a.txt");
+        assert_eq!(after_batch.entries[0].worktree, ChangeKind::Modified);
+
+        // The rescan repopulated the cache and reset the tracker to
+        // Clean at the new generation: served again, still no scans.
+        let served = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 2));
+        assert_eq!(served.entries, after_batch.entries);
+
+        // A `head_moved` batch degrades the tracker to `Full`: again the
+        // no-paths call scans instead of serving.
+        std::fs::write(dir.join("b.txt"), "two\nthree\n").unwrap();
+        deliver_batch(&handle, &["b.txt"], true, false, false);
+        let after_head = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 3),
+            "a Full-dirty no-paths call must fall back to a full rescan"
+        );
+        assert_eq!(after_head.entries.len(), 2);
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare generation bump (mutation-style: no watcher batch, tracker
+    /// untouched and still `Clean`) invalidates the cached snapshot by
+    /// the generation check alone: the next no-paths call scans fully
+    /// and sees the change, then serves from the repopulated cache.
+    #[test]
+    fn generation_bump_invalidates_the_cached_full_snapshot() {
+        use crate::engine::types::ChangeKind;
+
+        let (dir, mgr, info, handle) = committed_two_file_repo("r1-cached-gen-bump");
+        let repo = handle.repo().unwrap();
+
+        handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 1));
+        // Warm + Clean: the activation-style call is served for free.
+        handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 1));
+
+        std::fs::write(dir.join("b.txt"), "two\nthree\n").unwrap();
+        handle.generation_shared().fetch_add(1, Ordering::Relaxed);
+        let after = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(
+            handle.status_path_counts(),
+            (0, 2),
+            "a generation bump must force a scan even though the tracker is still Clean"
+        );
+        assert_eq!(after.entries.len(), 1);
+        assert_eq!(after.entries[0].path, "b.txt");
+        assert_eq!(after.entries[0].worktree, ChangeKind::Modified);
+
+        // Repopulated at the new generation: the next call serves again.
+        let served = handle.status(&repo.lock(), None).unwrap();
+        assert_eq!(handle.status_path_counts(), (0, 2));
+        assert_eq!(served.entries, after.entries);
+
+        mgr.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ===== perf: R14 =====
 
     #[test]
@@ -1812,9 +1970,18 @@ mod tests {
             (0, 2),
             ".gitignore edits must force a full rescan"
         );
-        assert!(
-            after.entries.iter().all(|e| e.path != "build.log"),
-            "ignored file must vanish after full rescan: {:?}",
+        // Since 1.7 the engine surfaces ignored entries (dir-collapsed) in
+        // their own kind instead of dropping them: after the forced full
+        // rescan `build.log` must be present as Ignored, not Untracked.
+        let build_log = after
+            .entries
+            .iter()
+            .find(|e| e.path == "build.log")
+            .unwrap_or_else(|| panic!("build.log missing after full rescan: {:?}", after.entries));
+        assert_eq!(
+            build_log.worktree,
+            crate::engine::types::ChangeKind::Ignored,
+            "ignored file must report Ignored after full rescan: {:?}",
             after.entries
         );
         assert!(after.entries.iter().any(|e| e.path == ".gitignore"));

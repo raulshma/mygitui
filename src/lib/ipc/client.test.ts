@@ -13,6 +13,9 @@ import {
   branchRename,
   branchSwitch,
   branches,
+  cancelDiffStream,
+  cloneBlobless,
+  cloneCancel,
   cloneRepo,
   closeRepo,
   commit,
@@ -470,6 +473,28 @@ describe("ipc client streaming wrappers", () => {
       consumer_id: "repo-diff",
       query: { paths: ["src/a.ts"], ignore_whitespace: true },
     });
+
+    // Tasks 1.8/1.9: the explicit mode + context ride the query; the legacy
+    // bool derives from the mode (`ignore_at_eol` is not `-w`).
+    await streamDiff("repo-1", "head", "worktree", () => {}, ["src/a.ts"], "repo-diff", true, {
+      contextLines: 5,
+      whitespace: "ignore_at_eol",
+    });
+    expect(calls[3]?.args).toMatchObject({
+      query: {
+        paths: ["src/a.ts"],
+        ignore_whitespace: false,
+        whitespace: "ignore_at_eol",
+        context_lines: 5,
+      },
+    });
+
+    // Null options mean backend defaults: neither field is sent.
+    await streamDiff("repo-1", "head", "worktree", () => {}, ["src/a.ts"], undefined, undefined, {
+      contextLines: null,
+      whitespace: null,
+    });
+    expect(calls[4]?.args.query).toEqual({ paths: ["src/a.ts"], ignore_whitespace: false });
   });
 
   it("streamFileHistory sends the path and forwards log pages", async () => {
@@ -506,6 +531,22 @@ describe("ipc client streaming wrappers", () => {
     expect(calls[1]?.args.consumer_id).toBe("file-history");
     expect(calls[2]?.command).toBe("repo_diff_stream");
     expect(calls[2]?.args.consumer_id).toBe("repo-diff");
+  });
+
+  it("cancelDiffStream sends repo_diff_stream_cancel for the named consumer slot", async () => {
+    const { transport, calls } = mockTransport(() => true);
+    setTransport(transport);
+
+    await expect(cancelDiffStream("repo-1", "repo-diff")).resolves.toBe(true);
+    expect(calls[0]?.command).toBe("repo_diff_stream_cancel");
+    expect(calls[0]?.args).toEqual({ repo_id: "repo-1", consumer_id: "repo-diff" });
+
+    // Omitted consumer: the arg stays off the invoke (backend defaults
+    // the slot to "default", matching streamDiff).
+    await cancelDiffStream("repo-1");
+    expect(calls[1]?.command).toBe("repo_diff_stream_cancel");
+    expect(calls[1]?.args).toEqual({ repo_id: "repo-1" });
+    expect(calls[1]?.args).not.toHaveProperty("consumer_id");
   });
 
   it("streaming uses an injected channel factory when provided", async () => {
@@ -695,6 +736,19 @@ describe("ipc client non-Tauri behavior", () => {
     expect(diffPages).toEqual([[]]);
   });
 
+  it("cancelDiffStream resolves false outside Tauri (fire-and-forget safe)", async () => {
+    // No transport injected and no Tauri runtime: must resolve (false =
+    // nothing cancelled) rather than reject, so component cleanup paths
+    // that fire it never throw in tests/plain-web.
+    await expect(cancelDiffStream("repo-1", "repo-diff")).resolves.toBe(false);
+  });
+
+  it("cloneCancel resolves false outside Tauri (fire-and-forget safe)", async () => {
+    // Same no-op contract as cancelDiffStream: no transport + no Tauri
+    // runtime resolves false (nothing signalled) instead of rejecting.
+    await expect(cloneCancel("clone-run-1")).resolves.toBe(false);
+  });
+
   it("non-stream commands reject with IpcError outside Tauri", async () => {
     const err = await openRepo("C:/repos/mygitui").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(IpcError);
@@ -753,6 +807,50 @@ describe("ipc client clone + dialog wrappers", () => {
     expect(err).toBeInstanceOf(IpcError);
     expect((err as IpcError).command).toBe("repo_clone");
     expect((err as IpcError).message).toBe("destination exists and is not empty");
+  });
+
+  it("cloneBlobless sends url/destination and forwards depth + run_id when given", async () => {
+    const { transport, calls } = mockTransport(() => "C:/repos/cloned");
+    setTransport(transport);
+
+    await expect(
+      cloneBlobless("https://host/x.git", "C:/repos/cloned"),
+    ).resolves.toBe("C:/repos/cloned");
+    await cloneBlobless("https://host/x.git", "C:/repos/cloned", 1, "clone-run-1");
+
+    expect(calls[0]).toEqual({
+      command: "clone_blobless",
+      args: { url: "https://host/x.git", destination: "C:/repos/cloned" },
+    });
+    expect(calls[0]?.args).not.toHaveProperty("run_id");
+    expect(calls[1]).toEqual({
+      command: "clone_blobless",
+      args: {
+        url: "https://host/x.git",
+        destination: "C:/repos/cloned",
+        depth: 1,
+        run_id: "clone-run-1",
+      },
+    });
+  });
+
+  it("cloneCancel forwards run_id and resolves the backend boolean verbatim", async () => {
+    const { transport, calls } = mockTransport((call) =>
+      call.args.run_id === "clone-run-1" ? true : false,
+    );
+    setTransport(transport);
+
+    await expect(cloneCancel("clone-run-1")).resolves.toBe(true);
+    await expect(cloneCancel("clone-run-gone")).resolves.toBe(false);
+
+    expect(calls[0]).toEqual({
+      command: "clone_cancel",
+      args: { run_id: "clone-run-1" },
+    });
+    expect(calls[1]).toEqual({
+      command: "clone_cancel",
+      args: { run_id: "clone-run-gone" },
+    });
   });
 
   it("onCloneProgress resolves with a no-op unlisten outside Tauri", async () => {
@@ -1117,6 +1215,27 @@ describe("ipc client checkpoint-flag wrappers", () => {
     expect(calls[1]).toEqual({
       command: "discard",
       args: { repo_id: "repo-1", targets: TARGETS, checkpoint: false },
+    });
+  });
+
+  it("discard forwards the render ws mode + context when given (tasks 1.8/1.9)", async () => {
+    const { transport, calls } = mockTransport(() => null);
+    setTransport(transport);
+
+    await discard("repo-1", TARGETS, {
+      checkpoint: true,
+      contextLines: 5,
+      whitespace: "ignore_blank_lines",
+    });
+    expect(calls[0]).toEqual({
+      command: "discard",
+      args: {
+        repo_id: "repo-1",
+        targets: TARGETS,
+        checkpoint: true,
+        whitespace: "ignore_blank_lines",
+        context_lines: 5,
+      },
     });
   });
 

@@ -14,7 +14,9 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::engine::git_engine::{EngineError, GitEngine};
-use crate::engine::types::{BlameLine, BlameQuery, DiffQuery, DiffSide, FileDiff, RepoId};
+use crate::engine::types::{
+    BlameLine, BlameQuery, DiffQuery, DiffRenderOptions, DiffSide, FileDiff, RepoId,
+};
 use crate::repo::{RepoHandle, RepoManager, StreamHandle, StreamKind};
 
 use super::{engine_err, enqueue_read, enqueue_remote_read, finish_op, get_handle};
@@ -74,37 +76,42 @@ pub async fn repo_diff(
     state: State<'_, RepoManager>,
 ) -> Result<Vec<FileDiff>, String> {
     let handle = get_handle(&state, &repo_id)?;
-    let (paths, ignore_ws) = diff_query_parts(query);
+    let (paths, render) = diff_query_parts(query);
     if let Some(remote) = handle.remote() {
         return finish_op(enqueue_remote_read(
             &handle,
             remote,
             "diff",
-            move |git, _ws| git.diff(&old, &new, paths.as_deref(), ignore_ws),
+            move |git, _ws| git.diff(&old, &new, paths.as_deref(), render),
         ))
         .await;
     }
     let engine = handle.engine();
     let repo = handle.repo()?;
     finish_op(enqueue_read(&handle, &repo, "diff", move |_ctx, repo| {
-        engine.diff(repo, &old, &new, paths.as_deref(), ignore_ws)
+        engine.diff_with_options(repo, &old, &new, paths.as_deref(), render)
     }))
     .await
 }
 
 /// Split a diff query into the engine-shaped parts: `None`/empty paths is
-/// "all paths", and the whitespace flag defaults to false.
-fn diff_query_parts(query: Option<DiffQuery>) -> (Option<Vec<String>>, bool) {
+/// "all paths", and the render options resolve the whitespace mode (explicit
+/// `whitespace` wins over the legacy bool, tasks 1.8/1.9) plus the hunk
+/// context (`None` = engine default).
+fn diff_query_parts(query: Option<DiffQuery>) -> (Option<Vec<String>>, DiffRenderOptions) {
     match query {
-        Some(q) => (
-            if q.paths.is_empty() {
-                None
-            } else {
-                Some(q.paths)
-            },
-            q.ignore_whitespace,
-        ),
-        None => (None, false),
+        Some(q) => {
+            let render = q.render_options();
+            (
+                if q.paths.is_empty() {
+                    None
+                } else {
+                    Some(q.paths)
+                },
+                render,
+            )
+        }
+        None => (None, DiffRenderOptions::default()),
     }
 }
 
@@ -123,7 +130,7 @@ pub async fn repo_diff_stream(
     state: State<'_, RepoManager>,
 ) -> Result<(), String> {
     let handle = get_handle(&state, &repo_id)?;
-    let (paths, ignore_ws) = diff_query_parts(query);
+    let (paths, render) = diff_query_parts(query);
     let token = handle.begin_stream(StreamKind::Diff, consumer_id.as_deref());
     if let Some(remote) = handle.remote() {
         // The remote engine returns the complete diff in one shot: one
@@ -132,7 +139,7 @@ pub async fn repo_diff_stream(
             &handle,
             remote,
             "diff",
-            move |git, _ws| git.diff(&old, &new, paths.as_deref(), ignore_ws),
+            move |git, _ws| git.diff(&old, &new, paths.as_deref(), render),
         ))
         .await?;
         for page in chunk_vec(diffs, DIFF_PAGE_SIZE) {
@@ -155,7 +162,7 @@ pub async fn repo_diff_stream(
             &old,
             &new,
             paths.as_deref(),
-            ignore_ws,
+            render,
             on_page,
             &token,
         )
@@ -163,6 +170,24 @@ pub async fn repo_diff_stream(
     .await
     .map_err(|e| format!("diff task failed: {e}"))??;
     Ok(())
+}
+
+/// Explicitly cancel the in-flight diff stream for one consumer slot
+/// (`repo+diff+consumer_id`; omitted consumer → "default", matching
+/// [`repo_diff_stream`]). The stream thread checks its token per page and
+/// stops building patches promptly; a client that simply navigates away
+/// (without starting a replacement stream) relies on this to free the
+/// backend work. Best-effort: cheap (one slot-map lock + an atomic store),
+/// so it runs inline off the repo mutex. Returns `true` when a stream slot
+/// existed and was cancelled.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_diff_stream_cancel(
+    repo_id: RepoId,
+    consumer_id: Option<String>,
+    state: State<'_, RepoManager>,
+) -> Result<bool, String> {
+    let handle = get_handle(&state, &repo_id)?;
+    Ok(handle.cancel_stream(StreamKind::Diff, consumer_id.as_deref()))
 }
 
 /// Local diff-stream body on a dedicated read-only `git2::Repository` opened
@@ -176,7 +201,7 @@ fn stream_diff_local(
     old: &DiffSide,
     new: &DiffSide,
     paths: Option<&[String]>,
-    ignore_ws: bool,
+    render: DiffRenderOptions,
     on_page: Channel<Vec<FileDiff>>,
     token: &Arc<StreamHandle>,
 ) -> Result<(), String> {
@@ -193,7 +218,7 @@ fn stream_diff_local(
     let mut page: Vec<FileDiff> = Vec::with_capacity(DIFF_PAGE_SIZE);
     let mut cancelled = false;
     engine
-        .diff_stream(&repo, old, new, paths, ignore_ws, &mut |file| {
+        .diff_stream_with_options(&repo, old, new, paths, render, &mut |file| {
             // Per-page cancel check (same rule as the log walk): a
             // superseded/closed stream stops building patches.
             if token.is_cancelled() || handle.is_closed() {
@@ -459,7 +484,7 @@ mod tests {
             &DiffSide::Index,
             &DiffSide::Worktree,
             None,
-            false,
+            DiffRenderOptions::default(),
             channel,
             &token,
         )
@@ -490,7 +515,7 @@ mod tests {
             &DiffSide::Index,
             &DiffSide::Worktree,
             None,
-            false,
+            DiffRenderOptions::default(),
             channel2,
             &cancelled_token,
         )
@@ -498,6 +523,94 @@ mod tests {
         assert!(pages2.lock().is_empty());
 
         drop(_held);
+        manager.close(&info.repo_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_stream_cancel_cancels_only_the_named_consumer_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-diff-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        {
+            let sig = git2::Signature::now("t", "t@example.test").unwrap();
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        drop(repo);
+
+        let manager = RepoManager::new();
+        let info = manager.open_unwatched(&dir).unwrap();
+        let handle = manager.get(&info.repo_id).unwrap();
+
+        let workspace = handle.begin_stream(StreamKind::Diff, Some("repo-diff"));
+        let popout = handle.begin_stream(StreamKind::Diff, Some("popout-diff"));
+        let default = handle.begin_stream(StreamKind::Diff, None);
+
+        // Cancelling one consumer leaves the other consumers (and the
+        // "default" slot) running.
+        assert!(handle.cancel_stream(StreamKind::Diff, Some("repo-diff")));
+        assert!(workspace.is_cancelled());
+        assert!(!popout.is_cancelled());
+        assert!(!default.is_cancelled());
+
+        // The slot is gone: a second cancel reports nothing cancelled.
+        assert!(!handle.cancel_stream(StreamKind::Diff, Some("repo-diff")));
+
+        // Kinds are independent maps: no log stream exists for this consumer.
+        assert!(!handle.cancel_stream(StreamKind::Log, Some("popout-diff")));
+        assert!(!popout.is_cancelled());
+
+        // Omitted consumer targets the "default" slot (same defaulting as
+        // `begin_stream` / `repo_diff_stream`).
+        assert!(handle.cancel_stream(StreamKind::Diff, None));
+        assert!(default.is_cancelled());
+        assert!(!popout.is_cancelled());
+
+        // Explicit cancel stops patch building: a stream whose token was
+        // cancelled via the slot emits no pages and exits cleanly.
+        let engine = handle.engine();
+        let pages: Arc<parking_lot::Mutex<Vec<Vec<FileDiff>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = pages.clone();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let page: Vec<FileDiff> = serde_json::from_str(&json).unwrap();
+                sink.lock().push(page);
+            }
+            Ok(())
+        });
+        let token = handle.begin_stream(StreamKind::Diff, Some("repo-diff"));
+        assert!(handle.cancel_stream(StreamKind::Diff, Some("repo-diff")));
+        assert!(token.is_cancelled());
+        stream_diff_local(
+            &handle,
+            &*engine,
+            &handle.git_dir,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            DiffRenderOptions::default(),
+            channel,
+            &token,
+        )
+        .expect("explicitly cancelled stream exits cleanly");
+        assert!(pages.lock().is_empty());
+
         manager.close(&info.repo_id);
         let _ = std::fs::remove_dir_all(&dir);
     }

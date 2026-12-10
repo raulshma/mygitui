@@ -16,6 +16,11 @@
  * plus the default remote (`origin`, else the first configured remote) and
  * fetches with prune on that cadence. Toasts fire only on error or when the
  * fetch actually updated refs — a silent up-to-date fetch stays silent.
+ * On (re)start — lane promotion when a tab becomes active, task 2.17 — one
+ * immediate catch-up fetch fires (async via the scheduler's `refresh`, never
+ * blocking `start`) unless the last fetch finished within half an interval
+ * ago or one is already in flight; the lane's cadence then runs from that
+ * catch-up's completion, exactly like a manual refresh.
  * `stop(repoId)` clears the timer on tab close. The scheduler API stays
  * repo-id keyed because timers belong to open tabs, not disk paths.
  *
@@ -158,6 +163,13 @@ export class AutofetchStore {
   #startToken = new Map<RepoId, number>();
   /** M12: last cycle's branch → behind counts, per repo (dedupe baseline). */
   #lastBehind = new Map<RepoId, Map<string, number>>();
+  /**
+   * When the repo's last fetch tick finished (`Date.now()` ms), per repo —
+   * the catch-up freshness baseline (task 2.17). Deliberately NOT cleared
+   * by `stop()`: a tab switch stops the lane, and switching back must still
+   * know the previous fetch is fresh (a just-fetched repo needs no catch-up).
+   */
+  #lastRunAt = new Map<RepoId, number>();
 
   constructor(
     storage: StorageLike | null = defaultStorage(),
@@ -241,6 +253,14 @@ export class AutofetchStore {
    * The default remote is `origin`, else the first configured remote, else
    * the literal fallback "origin" (the fetch will error-toast if the repo
    * has none).
+   *
+   * Registration alone would leave the first tick a full interval out, so
+   * (task 2.17) a lane promoted by (re)starting fires ONE immediate catch-up
+   * fetch — mirroring the forge lanes' refresh-on-promote — unless the last
+   * fetch finished within half an interval (`#lastRunAt`) or a fetch is
+   * already in flight for the repo. The catch-up rides the scheduler's
+   * `refresh` (never blocking `start`, in-flight-deduped by the lane), and
+   * the cadence restarts from its completion.
    */
   async start(repoId: RepoId, rootHint?: string): Promise<void> {
     if (this.#running.has(repoId)) return;
@@ -278,6 +298,10 @@ export class AutofetchStore {
         // Re-throw so the scheduler lane backs off after repeated failures.
         throw err;
       } finally {
+        // Every settled tick (success, failure, stopped mid-flight) counts
+        // as "just ran" for the catch-up freshness check — re-promoting a
+        // lane right after one must not double-fire.
+        this.#lastRunAt.set(repoId, Date.now());
         this.#endFetch(repoId);
       }
     };
@@ -287,6 +311,26 @@ export class AutofetchStore {
       work: tick,
     });
     this.#running.set(repoId, { remote, root });
+
+    // Task 2.17 catch-up: this (re)start promoted the lane (tab opened or
+    // re-activated — RepoView stops the lane on switch-away). Fire one
+    // immediate tick when the repo has never been fetched or its last fetch
+    // finished more than half an interval ago; within the freshness window
+    // the registered cadence already covers the repo. `refresh` is
+    // fire-and-forget here (start must not block, and its failure path is
+    // the lane's backoff, not this call's) and no-ops while the lane runs;
+    // the `isFetching` check additionally covers a fetch still in flight
+    // from the previous registration, which a new lane's `refresh` cannot
+    // see. Background (non-active) tabs keep their plain cadence: they are
+    // never stopped, so they never re-promote through here.
+    const intervalMs = minutes * 60_000;
+    const lastRunAt = this.#lastRunAt.get(repoId);
+    if (
+      !this.isFetching(repoId) &&
+      (lastRunAt === undefined || Date.now() - lastRunAt > intervalMs / 2)
+    ) {
+      void this.#scheduler.refresh(autofetchLaneKey(repoId));
+    }
   }
 
   /** Stops the background fetch for a repo (tab close). No-op when off. */
@@ -298,6 +342,8 @@ export class AutofetchStore {
     if (!running) return;
     this.#running.delete(repoId);
     this.#lastBehind.delete(repoId);
+    // `#lastRunAt` survives on purpose (see its field doc): switch-back
+    // catch-up needs to know when the previous fetch finished.
     this.#scheduler.unregister(autofetchLaneKey(repoId));
   }
 

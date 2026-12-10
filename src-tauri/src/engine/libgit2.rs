@@ -22,9 +22,9 @@ use super::git_engine::{
 use super::paths::validate_workdir_path;
 use super::types::{
     BlameLine, BlameQuery, BranchInfo, ChangeKind, CommitInfo, CommitOptions, DiffHunk, DiffLine,
-    DiffSide, FetchOptions, FileDiff, GitSignature, HookInfo, LogFilter, NetStats, PullOptions,
-    PushOptions, RemoteBranchInfo, RemoteInfo, RepoStatus, SigningInfo, StageRequest, StageTarget,
-    StatusEntry, TagInfo,
+    DiffRenderOptions, DiffSide, FetchOptions, FileCounts, FileDiff, GitSignature, HookInfo,
+    LogFilter, MergeMode, NetStats, PullOptions, PushOptions, RemoteBranchInfo, RemoteInfo,
+    RepoStatus, SigningInfo, StageRequest, StageTarget, StatusEntry, TagInfo,
 };
 // Shared IPC read cap (`repo_read_file`): blame materializes the same file.
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
@@ -36,6 +36,21 @@ const WORD_DIFF_MAX_BYTES: usize = 1000;
 /// Safety cap on how many commits `log` will scan past while looking for the
 /// `after` pagination cursor before giving up.
 const LOG_CURSOR_SCAN_LIMIT: usize = 100_000;
+
+/// `log_with_cancel` checkpoint cadence: the cancel closure is consulted at
+/// entry, then every this many examined commits in the filter/pickaxe scan
+/// (and every 1024 walked commits while building the topological order), so
+/// a superseded page aborts promptly without a closure call per commit.
+const LOG_CANCEL_EVERY_COMMITS: usize = 64;
+const LOG_CANCEL_EVERY_WALKED: usize = 1024;
+/// Inside one commit's pickaxe patch scan, checkpoints every this many
+/// deltas (a single huge commit must not outrun a cancel either).
+const LOG_CANCEL_EVERY_DELTAS: usize = 32;
+
+/// True when a `log_with_cancel` token (if any) reports cancellation.
+fn log_cancelled(cancel: Option<&dyn Fn() -> bool>) -> bool {
+    cancel.is_some_and(|is_cancelled| is_cancelled())
+}
 
 /// Largest topological order kept for cursor paging. Streaming walks the DAG
 /// once per head set instead of rebuilding it on every 500-commit page; the
@@ -138,16 +153,82 @@ fn blame_ignore_set(repo: &Repository) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// A topological order for one exact set of walk heads. The order is derived
+/// Consumer id for callers that do not name a stream slot (`log()` /
+/// `log_with_cancel()`); also the normalization target for an empty id.
+const DEFAULT_LOG_CONSUMER: &str = "default";
+
+/// Per-consumer resume cursors kept on one cached order (task 2.6). The
+/// cap bounds dead stream slots on long-lived engines; the least recently
+/// paged consumer is evicted first (its next page falls back to the
+/// position scan in `resume_index`, still correct). Entries die with
+/// their cached order, so an LRU order eviction clears its cursors too.
+const LOG_CURSOR_MAX_CONSUMERS: usize = 8;
+
+/// Normalize a caller-supplied consumer id: empty names `"default"`.
+fn normalize_log_consumer(consumer: &str) -> &str {
+    if consumer.is_empty() {
+        DEFAULT_LOG_CONSUMER
+    } else {
+        consumer
+    }
+}
+
+/// Bounded LRU map from consumer id to its last returned `(oid, index)`
+/// on one cached order. Insertion order is recency order (oldest first);
+/// `put` refreshes an existing key to most-recent. A plain `Vec` — the
+/// bound is 8, so linear scans beat a hash map's setup here.
+#[derive(Debug, Default)]
+struct ConsumerCursors {
+    entries: Vec<(String, (Oid, usize))>,
+}
+
+impl ConsumerCursors {
+    fn get(&self, consumer: &str) -> Option<(Oid, usize)> {
+        let consumer = normalize_log_consumer(consumer);
+        self.entries
+            .iter()
+            .find(|(id, _)| id == consumer)
+            .map(|(_, cursor)| *cursor)
+    }
+
+    fn put(&mut self, consumer: &str, cursor: (Oid, usize)) {
+        let consumer = normalize_log_consumer(consumer);
+        if let Some(pos) = self.entries.iter().position(|(id, _)| id == consumer) {
+            self.entries.remove(pos);
+        }
+        self.entries.push((consumer.to_owned(), cursor));
+        while self.entries.len() > LOG_CURSOR_MAX_CONSUMERS {
+            self.entries.remove(0); // least recently paged
+        }
+    }
+}
+
+/// A topological order for one exact walk shape. The order is derived
 /// only from the reachable commits, so it stays valid until a head moves
-/// (commits are immutable). `last_cursor` lets the next page resume in O(1)
-/// instead of re-scanning from the newest commit.
+/// (commits are immutable). `cursors` lets each consumer's next page
+/// resume in O(1) instead of re-scanning from the newest commit.
+///
+/// The identity is `(heads, excludes, first_parent)`, NOT heads alone
+/// (task 1.13): `exclude_refs` hides a whole reachable subtree and
+/// `first_parent` prunes every non-first parent edge, so both change the
+/// reachable SET the order is built over. Keying on heads alone would
+/// serve a plain walk's order to an excluding/first-parent page (and vice
+/// versa). Per-commit predicates (`merge_mode`, `committer`, …) stay out
+/// of the key on purpose: they filter the cached order, they do not
+/// reshape it. `excludes` is stored sorted + deduped so equivalent
+/// exclusion sets share one entry regardless of FE ordering.
 struct CachedLogOrder {
     repo_path: PathBuf,
-    /// Heads in emission order (also the identity of this order).
+    /// Heads in emission order (part of the identity of this order).
     heads: Vec<Oid>,
+    /// Sorted/deduped hidden roots (`^ref` exclusions).
+    excludes: Vec<Oid>,
+    /// Whether the order follows only first-parent edges.
+    first_parent: bool,
     order: Arc<Vec<Oid>>,
-    last_cursor: Option<(Oid, usize)>,
+    /// Per-consumer resume cursors (task 2.6), keyed by the stream
+    /// consumer id the IPC layer threaded through `log_for_consumer`.
+    cursors: ConsumerCursors,
 }
 
 struct LogOrderCache {
@@ -158,7 +239,13 @@ struct LogOrderCache {
 }
 
 /// Orders kept across concurrent log views. Beyond this, streams re-walk
-/// the DAG per page (still correct, just slower).
+/// the DAG per page (still correct, just slower). Scope note (task 2.7):
+/// the cache lives on the per-repo engine instance (`RepoHandle` builds
+/// one `Libgit2Engine` per open repo), so the bound is per repo in
+/// practice, not global across tabs; each retained order is additionally
+/// capped at [`LOG_ORDER_CACHE_MAX_COMMITS`] commits (~40 MB at the cap),
+/// which is what keeps 4 entries a conscious bound rather than a memory
+/// risk on huge histories.
 const LOG_ORDER_MAX_ENTRIES: usize = 4;
 
 /// Snapshot of a cache hit: the order clone (cheap, `Arc`) plus the cursor to
@@ -187,53 +274,82 @@ impl Libgit2Engine {
         }
     }
 
-    /// Cached order for `repo_path` + `heads`, when still valid. A hit
-    /// bumps the entry to the most-recently-used slot.
-    fn cached_log_order(&self, repo_path: &Path, heads: &[Oid]) -> Option<LogOrderHit> {
+    /// Cached order for `repo_path` + walk shape (`heads`, `excludes`,
+    /// `first_parent`), when still valid. A hit bumps the entry to the
+    /// most-recently-used slot and resolves the resume cursor for
+    /// `consumer` (task 2.6): that consumer's own last page on this
+    /// order, so interleaved streams resume O(1) independently. A
+    /// consumer with no recorded cursor (new, or evicted past
+    /// [`LOG_CURSOR_MAX_CONSUMERS`]) gets `None` and its page falls back
+    /// to the `resume_index` position scan.
+    fn cached_log_order(
+        &self,
+        repo_path: &Path,
+        heads: &[Oid],
+        excludes: &[Oid],
+        first_parent: bool,
+        consumer: &str,
+    ) -> Option<LogOrderHit> {
         let mut cache = self.log_order.lock();
-        let index = cache
-            .entries
-            .iter()
-            .position(|e| e.repo_path == repo_path && e.heads == heads)?;
+        let index = cache.entries.iter().position(|e| {
+            e.repo_path == repo_path
+                && e.heads == heads
+                && e.excludes == excludes
+                && e.first_parent == first_parent
+        })?;
         let entry = cache.entries.remove(index);
         let hit = LogOrderHit {
             order: entry.order.clone(),
-            last_cursor: entry.last_cursor,
+            last_cursor: entry.cursors.get(consumer),
         };
         cache.entries.push(entry);
         Some(hit)
     }
 
     /// Remember an order for subsequent pages of the same walk.
-    fn store_log_order(&self, repo_path: &Path, heads: &[Oid], order: Arc<Vec<Oid>>) {
+    fn store_log_order(
+        &self,
+        repo_path: &Path,
+        heads: &[Oid],
+        excludes: &[Oid],
+        first_parent: bool,
+        order: Arc<Vec<Oid>>,
+    ) {
         if order.len() > LOG_ORDER_CACHE_MAX_COMMITS {
             return;
         }
         let mut cache = self.log_order.lock();
-        cache
-            .entries
-            .retain(|e| e.repo_path != repo_path || e.heads != heads);
+        cache.entries.retain(|e| {
+            e.repo_path != repo_path
+                || e.heads != heads
+                || e.excludes != excludes
+                || e.first_parent != first_parent
+        });
         if cache.entries.len() >= LOG_ORDER_MAX_ENTRIES {
             cache.entries.remove(0); // least recently used
         }
         cache.entries.push(CachedLogOrder {
             repo_path: repo_path.to_path_buf(),
             heads: heads.to_vec(),
+            excludes: excludes.to_vec(),
+            first_parent,
             order,
-            last_cursor: None,
+            cursors: ConsumerCursors::default(),
         });
     }
 
-    /// Record the last returned cursor on the still-current order (a
-    /// concurrent walk may have replaced it; then this is simply skipped).
-    fn remember_log_cursor(&self, order: &Arc<Vec<Oid>>, oid: Oid, index: usize) {
+    /// Record `consumer`'s last returned cursor on the still-current
+    /// order (a concurrent walk may have replaced it; then this is
+    /// simply skipped). Other consumers' cursors on the same order are
+    /// untouched (task 2.6).
+    fn remember_log_cursor(&self, order: &Arc<Vec<Oid>>, consumer: &str, oid: Oid, index: usize) {
         let mut cache = self.log_order.lock();
         if let Some(entry) = cache
             .entries
             .iter_mut()
             .find(|e| Arc::ptr_eq(&e.order, order))
         {
-            entry.last_cursor = Some((oid, index));
+            entry.cursors.put(consumer, (oid, index));
         }
     }
 }
@@ -257,7 +373,8 @@ fn kind_from_status(delta_status: git2::Delta) -> ChangeKind {
         Delta::Copied => ChangeKind::Copied,
         Delta::Untracked => ChangeKind::Untracked,
         Delta::Conflicted => ChangeKind::Conflicted,
-        Delta::Typechange => ChangeKind::Modified,
+        Delta::Ignored => ChangeKind::Ignored,
+        Delta::Typechange => ChangeKind::Typechanged,
         _ => ChangeKind::Modified,
     }
 }
@@ -442,6 +559,11 @@ fn resolve_commit<'r>(repo: &'r Repository, spec: &str) -> EngineResult<Commit<'
         .map_err(|e| EngineError::Invalid(format!("`{spec}` is not a commit: {e}")))
 }
 
+/// Well-known oid of git's empty tree (the tree with no entries). Commit
+/// detail diffs a root commit against it; it is a *tree* object, not a
+/// commit, and may not exist in a given repo's object database yet.
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /// Resolve a diff side to a tree. `None` means "empty tree" (unborn HEAD).
 fn side_tree<'r>(repo: &'r Repository, side: &DiffSide) -> EngineResult<Option<git2::Tree<'r>>> {
     match side {
@@ -451,6 +573,16 @@ fn side_tree<'r>(repo: &'r Repository, side: &DiffSide) -> EngineResult<Option<g
             Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         },
+        DiffSide::Commit(spec) if spec.eq_ignore_ascii_case(EMPTY_TREE_OID) => {
+            // The empty-tree oid does not peel to a commit (so
+            // `resolve_commit` would reject it) and the object may be
+            // absent from this repo's odb. Materialize it instead:
+            // `treebuilder(None)` with no entries writes the well-known
+            // empty tree (a no-op write when it already exists), then
+            // load it back — the same pattern as `checkpoints::head_tree`.
+            let oid = repo.treebuilder(None)?.write()?;
+            Ok(Some(repo.find_tree(oid)?))
+        }
         DiffSide::Commit(spec) => {
             let commit = resolve_commit(repo, spec)?;
             let tree = commit
@@ -859,15 +991,14 @@ fn highlight_hunk(lines: &mut [DiffLine], scratch: &mut WordScratch) {
 // ---------------------------------------------------------------------------
 
 /// Shared `DiffOptions` for [`build_diff`]: worktree diffs show untracked
-/// files as additions (GUI parity) and `ignore_ws` is `git diff -w`.
-fn diff_opts(new: &DiffSide, ignore_ws: bool) -> DiffOptions {
+/// files as additions (GUI parity); `render` carries the whitespace mode
+/// (task 1.9) and hunk context (task 1.8) resolved from the diff query.
+fn diff_opts(new: &DiffSide, render: DiffRenderOptions) -> DiffOptions {
     let mut opts = DiffOptions::new();
     if matches!(new, DiffSide::Worktree) {
         opts.include_untracked(true).recurse_untracked_dirs(true);
     }
-    if ignore_ws {
-        opts.ignore_whitespace(true);
-    }
+    render.apply_to(&mut opts);
     opts
 }
 
@@ -909,7 +1040,7 @@ fn build_diff<'r>(
     repo: &'r Repository,
     old: &DiffSide,
     new: &DiffSide,
-    ignore_ws: bool,
+    render: DiffRenderOptions,
     paths: Option<&[String]>,
 ) -> EngineResult<Diff<'r>> {
     // Single-path fast path: a pathspec-restricted diff (literal strings —
@@ -928,7 +1059,7 @@ fn build_diff<'r>(
             .filter(|p| !p.is_empty())
             .collect();
         if !literal.is_empty() {
-            let mut opts = diff_opts(new, ignore_ws);
+            let mut opts = diff_opts(new, render);
             opts.disable_pathspec_match(true);
             for path in &literal {
                 opts.pathspec(path);
@@ -945,12 +1076,15 @@ fn build_diff<'r>(
             // through to the full diff + rename detection below.
         }
     }
-    let mut opts = diff_opts(new, ignore_ws);
+    let mut opts = diff_opts(new, render);
     let mut diff = diff_raw(repo, old, new, &mut opts)?;
     // Rename detection (`git diff --find-renames` behavior); libgit2 does
     // not run it implicitly.
     let mut find = DiffFindOptions::new();
-    find.renames(true).copies(false);
+    find.renames(true)
+        .copies(true)
+        .rename_threshold(50)
+        .copy_threshold(50);
     diff.find_similar(Some(&mut find))?;
     Ok(diff)
 }
@@ -1012,12 +1146,30 @@ impl Libgit2Engine {
         new: &DiffSide,
         ignore_ws: bool,
     ) -> EngineResult<Option<Diff<'r>>> {
-        self.diff_build_paths(repo, old, new, ignore_ws, None)
+        self.diff_build_with_options(
+            repo,
+            old,
+            new,
+            DiffRenderOptions::from_legacy_ignore_ws(ignore_ws),
+        )
+    }
+
+    /// [`diff_build`] with resolved render options (whitespace mode + hunk
+    /// context, tasks 1.8/1.9).
+    pub(crate) fn diff_build_with_options<'r>(
+        &self,
+        repo: &'r Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        render: DiffRenderOptions,
+    ) -> EngineResult<Option<Diff<'r>>> {
+        self.diff_build_paths_with_options(repo, old, new, render, None)
     }
 
     /// [`diff_build`] restricted to `paths` when the caller asked for a
     /// subset: the restriction reaches `build_diff` so a single-file request
     /// avoids the whole-repo scan and rename pass (see the fast path there).
+    #[allow(dead_code)] // legacy bool-shaped entry; used by tests only
     pub(crate) fn diff_build_paths<'r>(
         &self,
         repo: &'r Repository,
@@ -1026,11 +1178,29 @@ impl Libgit2Engine {
         ignore_ws: bool,
         paths: Option<&[String]>,
     ) -> EngineResult<Option<Diff<'r>>> {
+        self.diff_build_paths_with_options(
+            repo,
+            old,
+            new,
+            DiffRenderOptions::from_legacy_ignore_ws(ignore_ws),
+            paths,
+        )
+    }
+
+    /// [`diff_build_paths`] with resolved render options.
+    pub(crate) fn diff_build_paths_with_options<'r>(
+        &self,
+        repo: &'r Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        render: DiffRenderOptions,
+        paths: Option<&[String]>,
+    ) -> EngineResult<Option<Diff<'r>>> {
         match (old, new) {
             (DiffSide::Worktree, _) | (DiffSide::Index, DiffSide::Index) => return Ok(None),
             _ => {}
         }
-        build_diff(repo, old, new, ignore_ws, paths).map(Some)
+        build_diff(repo, old, new, render, paths).map(Some)
     }
 }
 
@@ -1149,9 +1319,11 @@ pub(crate) fn file_from_delta(
 /// Start index (exclusive) for an `after` cursor over `order`.
 ///
 /// Frontend cursors are full lowercase SHAs, so the normal path is a direct
-/// `Oid` comparison (and, for the immediately preceding page, an O(1) hit on
-/// `last_cursor`). Abbreviated/opaque cursors keep the historical
-/// first-prefix-match semantics, including the scan budget.
+/// `Oid` comparison (and, for this consumer's immediately preceding page, an
+/// O(1) hit on its per-consumer `last_cursor` — task 2.6; interleaved
+/// consumers no longer evict each other into the position scan below).
+/// Abbreviated/opaque cursors keep the historical first-prefix-match
+/// semantics, including the scan budget.
 fn resume_index(
     order: &[Oid],
     after: &str,
@@ -1225,6 +1397,8 @@ struct LogPredicates {
     text_regex: Option<regex::Regex>,
     /// Lowercased needle (git matches `--author` case-insensitively).
     author: Option<String>,
+    /// Lowercased needle (git matches `--committer` case-insensitively).
+    committer: Option<String>,
     pickaxe_regex: Option<regex::Regex>,
     /// `core.ignorecase`: path filters may only take the tree-lookup
     /// short-circuit when pathspec matching is case-sensitive (the git
@@ -1234,15 +1408,18 @@ struct LogPredicates {
 
 impl LogPredicates {
     fn new(repo: &Repository, filter: &LogFilter) -> EngineResult<Self> {
-        // Regex mode: compile once, case-sensitive (git `--grep` semantics);
-        // invalid patterns fail fast with a friendly message.
+        // Regex mode: compile once (task 1.13: `-i` =
+        // `regex_case_insensitive`; case-sensitive otherwise, git `--grep`
+        // semantics); invalid patterns fail fast with a friendly message.
         let text_regex = if filter.regex {
             filter
                 .text
                 .as_deref()
                 .filter(|t| !t.is_empty())
                 .map(|t| {
-                    regex::Regex::new(t)
+                    regex::RegexBuilder::new(t)
+                        .case_insensitive(filter.regex_case_insensitive.unwrap_or(false))
+                        .build()
                         .map_err(|e| EngineError::Invalid(format!("invalid regex `{t}`: {e}")))
                 })
                 .transpose()?
@@ -1276,6 +1453,11 @@ impl LogPredicates {
                 .as_deref()
                 .filter(|a| !a.is_empty())
                 .map(str::to_lowercase),
+            committer: filter
+                .committer
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .map(str::to_lowercase),
             pickaxe_regex,
             ignorecase,
         })
@@ -1298,7 +1480,7 @@ impl LogPredicates {
         effective_paths: &[String],
         pickaxe_examined: &mut usize,
         author_scratch: &mut String,
-        pickaxe_scratch: &mut String,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> EngineResult<LogMatch> {
         let touched = match follow_path {
             Some(current) => commit_follows_path(repo, commit, current),
@@ -1311,15 +1493,36 @@ impl LogPredicates {
             return Ok(LogMatch::Skip);
         }
 
+        // Date bounds: committer time by default (git `--since`/`--until`);
+        // `author_date` (task 1.13) switches the compared clock to the
+        // author time — the two diverge on cherry-picks/rebases/amends.
+        let date_when = if filter.author_date.unwrap_or(false) {
+            commit.author().when().seconds()
+        } else {
+            commit.committer().when().seconds()
+        };
         if let Some(after_unix) = filter.after_unix {
-            if commit.committer().when().seconds() < after_unix {
+            if date_when < after_unix {
                 return Ok(LogMatch::Skip);
             }
         }
         if let Some(before_unix) = filter.before_unix {
-            if commit.committer().when().seconds() > before_unix {
+            if date_when > before_unix {
                 return Ok(LogMatch::Skip);
             }
+        }
+
+        // Merge predicate (task 1.13): parent count only — O(1), no walk
+        // reshaping, so it runs post-cache like the other metadata filters.
+        match filter.merge_mode.unwrap_or_default() {
+            MergeMode::All => {}
+            MergeMode::Merges if commit.parent_count() < 2 => {
+                return Ok(LogMatch::Skip);
+            }
+            MergeMode::NoMerges if commit.parent_count() >= 2 => {
+                return Ok(LogMatch::Skip);
+            }
+            _ => {}
         }
 
         if let Some(author_filter) = &self.author {
@@ -1337,23 +1540,46 @@ impl LogPredicates {
             }
         }
 
-        if let Some(re) = &self.text_regex {
+        if let Some(committer_filter) = &self.committer {
+            // Same reused haystack buffer as the author check above (the
+            // two filters run sequentially, never nested).
+            let sig = commit.committer();
+            author_scratch.clear();
+            author_scratch.push_str(sig.name().unwrap_or_default());
+            author_scratch.push_str(" <");
+            author_scratch.push_str(sig.email().unwrap_or_default());
+            author_scratch.push('>');
+            let haystack = author_scratch.to_lowercase();
+            if !haystack.contains(committer_filter.as_str()) {
+                return Ok(LogMatch::Skip);
+            }
+        }
+
+        // Text/regex search, then `--invert-grep` (task 1.13) flips the
+        // outcome. No text filter in effect => nothing to invert.
+        let text_hit: Option<bool> = if let Some(re) = &self.text_regex {
             // Summary first: it is the message's first line and the common
             // match, so the full message is only scanned on a miss.
             let summary = commit.summary().ok().flatten().unwrap_or_default();
-            if !re.is_match(summary) {
-                let message = commit.message().unwrap_or_default();
-                if !re.is_match(message) {
-                    return Ok(LogMatch::Skip);
-                }
-            }
+            Some(re.is_match(summary) || re.is_match(commit.message().unwrap_or_default()))
         } else if let Some(text_filter) = &self.text {
             let summary = commit.summary().ok().flatten().unwrap_or_default();
-            if !summary.to_lowercase().contains(text_filter.as_str()) {
-                let message = commit.message().unwrap_or_default().to_lowercase();
-                if !message.contains(text_filter.as_str()) {
-                    return Ok(LogMatch::Skip);
-                }
+            Some(
+                summary.to_lowercase().contains(text_filter.as_str())
+                    || commit
+                        .message()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains(text_filter.as_str()),
+            )
+        } else {
+            None
+        };
+        if let Some(hit) = text_hit {
+            // `hit == invert_grep` covers both directions: a plain miss
+            // (false == false) and an inverted hit (true == true) skip.
+            if hit == filter.invert_grep.unwrap_or(false) {
+                return Ok(LogMatch::Skip);
             }
         }
 
@@ -1373,7 +1599,7 @@ impl LogPredicates {
                 commit,
                 pickaxe_s,
                 self.pickaxe_regex.as_ref(),
-                pickaxe_scratch,
+                cancel,
             )? {
                 return Ok(LogMatch::Skip);
             }
@@ -1469,22 +1695,49 @@ fn commit_touches_paths_merkle(
     Some(false)
 }
 
-/// Unified pickaxe test for one commit: `-S` (needle added or removed) and
-/// `-G` (regex over the added+removed text) in a single tree-diff + patch
-/// walk. Like git's pickaxe this applies no rename detection — the +/- line
-/// content is identical either way, while `find_similar` adds an
-/// O(files × candidates) pass per commit. The diff carries no context lines
-/// (only '+'/'-' lines are scanned, so context would be discarded anyway)
-/// and the patch text accumulates in a reused buffer. Like git's `-G`,
-/// regex matching is line-oriented: use `(?m)` anchors to bind to line
-/// boundaries (diff line content already carries its trailing newline; a
-/// missing one is added so lines stay separated).
+/// Count non-overlapping occurrences of `needle` in `haystack` (the unit
+/// git's `-S` occurrence-count comparison sums over; empty needle = 0).
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Unified pickaxe test for one commit (task 1.14, git semantics):
+/// - `-S`: the needle's occurrence COUNT must change. Occurrences are
+///   counted (non-overlapping) in every `+` line and every `-` line of the
+///   commit's patch; the commit matches when the two totals differ. A pure
+///   move of a line containing the needle removes and re-adds the same
+///   count, so it does NOT match — unlike the pre-1.14 "any +/- line
+///   contains the needle" test. (True git counts occurrences in the file
+///   before/after; +/- line counts agree whenever the diff is line-based,
+///   which is the approximation the task specifies.)
+/// - `-G`: the regex is applied to each `+`/`-` line INDIVIDUALLY (trailing
+///   newline stripped, so `^`/`$` bind to the line edges without `(?m)`);
+///   any one matching line suffices. It is NOT matched against the
+///   concatenated patch buffer, so a pattern cannot span lines.
+///
+/// Like git's classic pickaxe this applies no rename detection — the +/-
+/// line content is identical either way, while `find_similar` adds an
+/// O(files × candidates) pass per commit. The diff carries no context
+/// lines (only '+'/'-' lines are scanned).
 fn commit_matches_pickaxe(
     repo: &Repository,
     commit: &Commit<'_>,
     needle: Option<&str>,
     re: Option<&regex::Regex>,
-    scratch: &mut String,
+    cancel: Option<&dyn Fn() -> bool>,
 ) -> EngineResult<bool> {
     let mut opts = DiffOptions::new();
     opts.context_lines(0).interhunk_lines(0);
@@ -1492,9 +1745,13 @@ fn commit_matches_pickaxe(
     let parent_tree = commit.parent(0).ok().map(|p| tree_of(&p)).transpose()?;
     let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))?;
     let needle_bytes = needle.map(str::as_bytes);
-    let mut needle_hit = false;
-    scratch.clear();
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut regex_hit = false;
     for delta_idx in 0..diff.deltas().len() {
+        if delta_idx % LOG_CANCEL_EVERY_DELTAS == 0 && delta_idx > 0 && log_cancelled(cancel) {
+            return Err(EngineError::Cancelled);
+        }
         let patch = match Patch::from_diff(&diff, delta_idx)? {
             Some(patch) => patch,
             None => continue, // binary delta
@@ -1508,33 +1765,36 @@ fn commit_matches_pickaxe(
                 }
                 let content = line.content();
                 if let Some(needle_bytes) = needle_bytes {
-                    if content.len() >= needle_bytes.len()
-                        && content
-                            .windows(needle_bytes.len())
-                            .any(|window| window == needle_bytes)
-                    {
-                        needle_hit = true;
-                        if re.is_none() {
-                            return Ok(true); // -S alone: the first hit decides
-                        }
+                    let n = count_occurrences(content, needle_bytes);
+                    if origin == '+' {
+                        added_count += n;
+                    } else {
+                        removed_count += n;
                     }
                 }
-                if re.is_some() {
-                    // Borrowed when the line is valid UTF-8; only invalid
-                    // sequences allocate.
-                    let lossy = String::from_utf8_lossy(content);
-                    scratch.push_str(&lossy);
-                    if !lossy.ends_with('\n') {
-                        scratch.push('\n');
+                if !regex_hit {
+                    if let Some(re) = re {
+                        // Per-line match (task 1.14): strip the trailing line
+                        // terminator so `^`/`$` anchor at the line's edges.
+                        // Borrowed when the line is valid UTF-8; only invalid
+                        // sequences allocate.
+                        let lossy = String::from_utf8_lossy(content);
+                        let text = lossy
+                            .strip_suffix('\n')
+                            .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                            .unwrap_or(&lossy);
+                        if re.is_match(text) {
+                            regex_hit = true;
+                        }
                     }
                 }
             }
         }
     }
     // -S absent (regex-only pass) counts as satisfied; both present require
-    // the needle hit AND the regex match.
-    let needle_ok = needle_bytes.is_none() || needle_hit;
-    Ok(needle_ok && re.is_none_or(|re| re.is_match(scratch.as_str())))
+    // the count change AND the per-line regex match (git intersects them).
+    let needle_ok = needle_bytes.is_none() || added_count != removed_count;
+    Ok(needle_ok && re.is_none_or(|_| regex_hit))
 }
 
 /// `--follow` support: does `commit` touch the followed path (`current`),
@@ -1656,10 +1916,34 @@ impl Parents {
 /// edge. Parents outside the walk (shallow/grafted boundaries) intern like
 /// any commit, carry no parents, and are emitted once their child releases
 /// them — the oid-keyed form did the same.
-fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
+/// Whether interned node `idx` may appear in the topological order: it must
+/// be reachable from a head over the walked edges and not hidden by an
+/// exclusion. `.get` (not indexing) because head-seeding may append a fresh
+/// index beyond `reachable` for a head the walk never yielded (e.g. a
+/// hidden head) — such a node is never a candidate. A free fn (not a
+/// closure) so head-seeding can mutably intern while this is consulted.
+fn topo_candidate(idx: u32, reachable: &[bool], oids: &[Oid], hidden: &HashSet<Oid>) -> bool {
+    reachable.get(idx as usize).copied().unwrap_or(false)
+        && !oids
+            .get(idx as usize)
+            .is_some_and(|oid| hidden.contains(oid))
+}
+
+fn topo_order(
+    repo: &Repository,
+    heads: &[Oid],
+    excludes: &[Oid],
+    first_parent: bool,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> EngineResult<Vec<Oid>> {
     let mut walk = repo.revwalk()?;
     for oid in heads {
         walk.push(*oid)?;
+    }
+    // `^ref` exclusions (task 1.13): hide everything reachable from an
+    // excluded root — the revwalk never yields those commits at all.
+    for oid in excludes {
+        walk.hide(*oid)?;
     }
     let mut oids: Vec<Oid> = Vec::with_capacity(heads.len());
     let mut index_of: HashMap<Oid, u32> = HashMap::with_capacity(heads.len());
@@ -1675,12 +1959,34 @@ fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
             (oids.len() - 1) as u32
         })
     };
+    let mut walked = 0usize;
     for oid in walk {
+        // Cheap checkpoint: the DAG build on a huge repo is the one log
+        // phase that can run long before the filter scan starts.
+        walked += 1;
+        if walked == LOG_CANCEL_EVERY_WALKED {
+            walked = 0;
+            if log_cancelled(cancel) {
+                return Err(EngineError::Cancelled);
+            }
+        }
         let oid = oid?;
         let commit = repo.find_commit(oid)?;
         let idx = intern(oid, &mut oids, &mut index_of, &mut parent_lists);
         let mut list = Parents::Zero;
-        for parent in commit.parent_ids() {
+        // `--first-parent` (task 1.13): record ONLY the first-parent edge.
+        // Side-branch commits are still yielded by the revwalk, but with no
+        // pruned edge pointing at them they are neither seeded (unless they
+        // are a walk head themselves — git follows the first-parent chain
+        // from EACH root) nor released, so the whole side line stays out
+        // of the order. This is edge pruning in the DAG build, not a
+        // predicate over the full order.
+        let parent_ids: Vec<Oid> = if first_parent {
+            commit.parent_ids().take(1).collect()
+        } else {
+            commit.parent_ids().collect()
+        };
+        for parent in parent_ids {
             let p = intern(parent, &mut oids, &mut index_of, &mut parent_lists);
             list = match list {
                 Parents::Zero => Parents::One(p),
@@ -1695,10 +2001,54 @@ fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
         parent_lists[idx as usize] = list;
     }
 
-    // In-degree = number of unemitted children.
+    // Reachable set from the heads over the (possibly first-parent-pruned)
+    // edges. Two kinds of interned nodes must stay OUT of the order even
+    // though their edges were counted above:
+    // - first-parent side lines: yielded by the revwalk, but no pruned edge
+    //   points at them (unless a head seeds their own chain), so they are
+    //   unreachable — and their outgoing edges must not hold their parents'
+    //   in-degree forever (a side commit's parent is usually also a
+    //   mainline ancestor).
+    // - excluded subtrees: `hide` keeps them out of the walk, but a hidden
+    //   commit still gets interned as a walked commit's parent (a phantom
+    //   with no parent list). Enumerate the hidden set with its own
+    //   revwalk (only when exclusions exist) so phantoms reachable from an
+    //   excluded root — git's `^ref` semantics hide the root's whole
+    //   ancestry — never emit. (Shallow-boundary phantoms are in no hidden
+    //   set and keep the pre-1.13 emit-on-release behaviour.)
+    let mut reachable = vec![false; oids.len()];
+    let mut stack: Vec<u32> = heads
+        .iter()
+        .filter_map(|oid| index_of.get(oid).copied())
+        .collect();
+    while let Some(idx) = stack.pop() {
+        if reachable[idx as usize] {
+            continue;
+        }
+        reachable[idx as usize] = true;
+        parent_lists[idx as usize].for_each(|parent| stack.push(parent));
+    }
+    let mut hidden: HashSet<Oid> = HashSet::new();
+    if !excludes.is_empty() {
+        let mut hide_walk = repo.revwalk()?;
+        for oid in excludes {
+            hide_walk.push(*oid)?;
+        }
+        for oid in hide_walk {
+            hidden.insert(oid?);
+        }
+    }
+    // In-degree = number of unemitted children (candidate edges only).
     let mut indegree: Vec<u32> = vec![0; oids.len()];
-    for parents in &parent_lists {
-        parents.for_each(|parent| indegree[parent as usize] += 1);
+    for (idx, parents) in parent_lists.iter().enumerate() {
+        if !topo_candidate(idx as u32, &reachable, &oids, &hidden) {
+            continue;
+        }
+        parents.for_each(|parent| {
+            if topo_candidate(parent, &reachable, &oids, &hidden) {
+                indegree[parent as usize] += 1;
+            }
+        });
     }
 
     // Seed the ready stack newest-first (heads unsorted would emit stale
@@ -1728,7 +2078,9 @@ fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
     let mut ready: Vec<u32> = ready_heads
         .into_iter()
         .rev()
-        .filter(|&(_, idx)| indegree[idx as usize] == 0)
+        .filter(|&(_, idx)| {
+            topo_candidate(idx, &reachable, &oids, &hidden) && indegree[idx as usize] == 0
+        })
         .map(|(_, idx)| idx)
         .collect();
 
@@ -1740,6 +2092,9 @@ fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
         // right under the merge before the first parent's line
         // resumes — git's "keep lines together" behavior.
         parent_lists[idx as usize].for_each(|parent| {
+            if !topo_candidate(parent, &reachable, &oids, &hidden) {
+                return;
+            }
             let degree = &mut indegree[parent as usize];
             *degree -= 1;
             if *degree == 0 {
@@ -1750,12 +2105,190 @@ fn topo_order(repo: &Repository, heads: &[Oid]) -> EngineResult<Vec<Oid>> {
     Ok(ordered)
 }
 
+/// Hard cap on one `repo_status_counts` request (task 1.1): the FE batches
+/// at 200 paths, so 500 leaves headroom while bounding a single diff pair.
+pub(crate) const STATUS_COUNTS_MAX_PATHS: usize = 500;
+
+/// Running per-path counts while both diff sides are folded into one map.
+#[derive(Default)]
+struct PathCountsAcc {
+    index_additions: u32,
+    index_deletions: u32,
+    index_binary: bool,
+    worktree_additions: u32,
+    worktree_deletions: u32,
+    worktree_binary: bool,
+}
+
+/// Fold one side's deltas into `out`, counting `+`/`-` origins per patch
+/// (the same walk [`file_from_delta`] makes, minus text/wrapping work).
+/// Binary is read from the delta flags AFTER `Patch::from_diff` — libgit2
+/// only populates `DiffFlags::BINARY` once the patch loads, and a `None`
+/// patch is a binary delta by definition. Untracked deltas get no patch,
+/// so they reuse the same synthesized all-added count as the diff viewer.
+fn collect_side_counts(
+    repo: &Repository,
+    diff: &Diff<'_>,
+    is_index: bool,
+    out: &mut HashMap<String, PathCountsAcc>,
+) -> EngineResult<()> {
+    for idx in 0..diff.deltas().len() {
+        let Some(delta) = diff.get_delta(idx) else {
+            continue;
+        };
+        let Some(path) = delta_path(&delta) else {
+            continue;
+        };
+        // A gitlink (submodule) delta has no patch and no lines — report
+        // 0/0, not "binary".
+        let gitlink = delta.old_file().mode() == git2::FileMode::Commit
+            || delta.new_file().mode() == git2::FileMode::Commit;
+        let patch = Patch::from_diff(diff, idx)?;
+        let mut binary =
+            !gitlink && (patch.is_none() || delta.flags().contains(git2::DiffFlags::BINARY));
+        let (mut additions, mut deletions) = (0u32, 0u32);
+        if !binary {
+            if let Some(patch) = patch {
+                for h in 0..patch.num_hunks() {
+                    let (_hunk, line_count) = patch.hunk(h)?;
+                    for l in 0..line_count {
+                        match patch.line_in_hunk(h, l)?.origin() {
+                            '+' => additions += 1,
+                            '-' => deletions += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if delta.status() == Delta::Untracked && additions == 0 && deletions == 0 {
+                if let Some((is_binary, _hunks, adds)) = untracked_file_hunk(repo, &path) {
+                    binary = is_binary;
+                    additions = adds;
+                }
+            }
+        }
+        let acc = out.entry(path).or_default();
+        if is_index {
+            acc.index_additions = additions;
+            acc.index_deletions = deletions;
+            acc.index_binary = binary;
+        } else {
+            acc.worktree_additions = additions;
+            acc.worktree_deletions = deletions;
+            acc.worktree_binary = binary;
+        }
+    }
+    Ok(())
+}
+
+impl Libgit2Engine {
+    /// Per-file +/- counts for `paths` (task 1.1): HEAD→index and
+    /// index→workdir diffs restricted to exactly those pathspecs, so the
+    /// diff cost tracks the requested window, never the whole worktree.
+    /// Rename detection mirrors `status` (`renames_head_to_index` /
+    /// `renames_index_to_workdir`): callers asking about a rename pass the
+    /// entry's `old_path` next to its new path so the pairing is visible
+    /// inside the restricted diff. Every deduped requested path comes back
+    /// (zeros when clean), in request order.
+    pub(crate) fn status_counts_impl(
+        &self,
+        repo: &Repository,
+        paths: &[String],
+    ) -> EngineResult<Vec<FileCounts>> {
+        let mut requested: Vec<String> = Vec::new();
+        for path in paths {
+            let path = path.trim_end_matches(['/', '\\']);
+            if !path.is_empty() && !requested.iter().any(|seen| seen == path) {
+                requested.push(path.to_string());
+            }
+        }
+        if requested.len() > STATUS_COUNTS_MAX_PATHS {
+            return Err(EngineError::Invalid(format!(
+                "repo_status_counts accepts at most {STATUS_COUNTS_MAX_PATHS} paths (got {}); batch the request",
+                requested.len()
+            )));
+        }
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut opts = DiffOptions::new();
+        // Literal pathspecs (same reasoning as `build_diff`): glob chars in
+        // real filenames must match exactly, and the engine skips the
+        // whole-repo scan for restricted iterations.
+        opts.disable_pathspec_match(true);
+        for path in &requested {
+            opts.pathspec(path);
+        }
+
+        let index = repo.index()?;
+        let head_tree = match repo.head() {
+            Ok(head) => Some(head.peel_to_tree()?),
+            Err(e)
+                if matches!(
+                    e.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) =>
+            {
+                None
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut accs: HashMap<String, PathCountsAcc> = HashMap::new();
+
+        let mut index_diff =
+            repo.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut opts))?;
+        let mut find = DiffFindOptions::new();
+        find.renames(true);
+        index_diff.find_similar(Some(&mut find))?;
+        collect_side_counts(repo, &index_diff, true, &mut accs)?;
+
+        let mut wt_opts = DiffOptions::new();
+        wt_opts.disable_pathspec_match(true);
+        for path in &requested {
+            wt_opts.pathspec(path);
+        }
+        wt_opts.include_untracked(true).recurse_untracked_dirs(true);
+        let mut wt_diff = repo.diff_index_to_workdir(Some(&index), Some(&mut wt_opts))?;
+        let mut find = DiffFindOptions::new();
+        find.renames(true);
+        wt_diff.find_similar(Some(&mut find))?;
+        collect_side_counts(repo, &wt_diff, false, &mut accs)?;
+
+        Ok(requested
+            .into_iter()
+            .map(|path| {
+                let acc = accs.remove(&path).unwrap_or_default();
+                FileCounts {
+                    path,
+                    index_additions: (!acc.index_binary).then_some(acc.index_additions),
+                    index_deletions: (!acc.index_binary).then_some(acc.index_deletions),
+                    worktree_additions: (!acc.worktree_binary).then_some(acc.worktree_additions),
+                    worktree_deletions: (!acc.worktree_binary).then_some(acc.worktree_deletions),
+                }
+            })
+            .collect())
+    }
+}
+
 impl GitEngine for Libgit2Engine {
     fn status(&self, repo: &Repository, paths: Option<&[String]>) -> EngineResult<RepoStatus> {
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
             .recurse_untracked_dirs(true)
+            // Ignored entries ride along (kind `Ignored`) so the Status
+            // panel can offer its opt-in Ignored group; they never count as
+            // changes anywhere the entries are folded into counts.
+            // `recurse_ignored_dirs(false)` (the libgit2 default, stated
+            // explicitly) keeps an ignored directory a single collapsed
+            // entry instead of one row per file inside it — a
+            // `node_modules/` flood must not explode the payload (pinned
+            // by the status_typechange_ignored_tests below).
+            .include_ignored(true)
+            .recurse_ignored_dirs(false)
             .renames_head_to_index(true)
+            .renames_index_to_workdir(true)
             // Gitlinks show up in the working-copy list like VSCode does:
             // a dirty/uninitialized submodule is a change to the superproject.
             .exclude_submodules(false);
@@ -1846,7 +2379,24 @@ impl GitEngine for Libgit2Engine {
         paths: Option<&[String]>,
         ignore_ws: bool,
     ) -> EngineResult<Vec<FileDiff>> {
-        let Some(diff) = self.diff_build_paths(repo, old, new, ignore_ws, paths)? else {
+        self.diff_with_options(
+            repo,
+            old,
+            new,
+            paths,
+            DiffRenderOptions::from_legacy_ignore_ws(ignore_ws),
+        )
+    }
+
+    fn diff_with_options(
+        &self,
+        repo: &Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        paths: Option<&[String]>,
+        render: DiffRenderOptions,
+    ) -> EngineResult<Vec<FileDiff>> {
+        let Some(diff) = self.diff_build_paths_with_options(repo, old, new, render, paths)? else {
             return Ok(Vec::new());
         };
         diff_to_files(repo, &diff, paths)
@@ -1864,7 +2414,26 @@ impl GitEngine for Libgit2Engine {
         ignore_ws: bool,
         on_file: &mut dyn FnMut(FileDiff) -> bool,
     ) -> EngineResult<()> {
-        let Some(diff) = self.diff_build_paths(repo, old, new, ignore_ws, paths)? else {
+        self.diff_stream_with_options(
+            repo,
+            old,
+            new,
+            paths,
+            DiffRenderOptions::from_legacy_ignore_ws(ignore_ws),
+            on_file,
+        )
+    }
+
+    fn diff_stream_with_options(
+        &self,
+        repo: &Repository,
+        old: &DiffSide,
+        new: &DiffSide,
+        paths: Option<&[String]>,
+        render: DiffRenderOptions,
+        on_file: &mut dyn FnMut(FileDiff) -> bool,
+    ) -> EngineResult<()> {
+        let Some(diff) = self.diff_build_paths_with_options(repo, old, new, render, paths)? else {
             return Ok(());
         };
         for idx in 0..diff.deltas().len() {
@@ -1884,6 +2453,42 @@ impl GitEngine for Libgit2Engine {
         limit: usize,
         after: Option<&str>,
     ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
+        self.log_for_consumer(repo, filter, limit, after, DEFAULT_LOG_CONSUMER, None)
+    }
+
+    fn log_with_cancel(
+        &self,
+        repo: &Repository,
+        filter: &LogFilter,
+        limit: usize,
+        after: Option<&str>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
+        self.log_for_consumer(
+            repo,
+            filter,
+            limit,
+            after,
+            DEFAULT_LOG_CONSUMER,
+            cancel,
+        )
+    }
+
+    fn log_for_consumer(
+        &self,
+        repo: &Repository,
+        filter: &LogFilter,
+        limit: usize,
+        after: Option<&str>,
+        consumer: &str,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> EngineResult<(Vec<CommitInfo>, Option<String>)> {
+        let consumer = normalize_log_consumer(consumer);
+        // Superseded before the page even starts: answer immediately
+        // instead of building the order / scanning the pickaxe.
+        if log_cancelled(cancel) {
+            return Err(EngineError::Cancelled);
+        }
         // Hard stream cap (`LogFilter::limit`): a capped page emits NO
         // cursor, so a resumed page can only be a stale continuation of a
         // stream that already ended.
@@ -1946,6 +2551,21 @@ impl GitEngine for Libgit2Engine {
             return Ok((Vec::new(), None));
         }
 
+        // `^ref` exclusions (task 1.13) resolve to hidden roots up front
+        // (unknown refs fail like unknown `refs` roots do). Sorted +
+        // deduped so the topo-order cache key below is canonical
+        // regardless of the order the FE listed them in.
+        let mut excludes: Vec<Oid> = Vec::new();
+        for spec in filter.exclude_refs.as_deref().unwrap_or(&[]) {
+            let spec = spec.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            excludes.push(resolve_commit(repo, spec)?.id());
+        }
+        excludes.sort_unstable();
+        excludes.dedup();
+
         // Pages of one stream share a head set, so the expensive DAG walk +
         // topological order is built once and reused; only the (cheap) page
         // cursor advances. A head change derives a new key and rebuilds.
@@ -1955,11 +2575,29 @@ impl GitEngine for Libgit2Engine {
         let (order, start): (Option<Arc<Vec<Oid>>>, usize) = match stream_cap {
             Some(_) => (None, 0),
             None => {
-                let (order, cached_cursor) = match self.cached_log_order(repo.path(), &heads) {
+                let (order, cached_cursor) = match self.cached_log_order(
+                    repo.path(),
+                    &heads,
+                    &excludes,
+                    filter.first_parent.unwrap_or(false),
+                    consumer,
+                ) {
                     Some(hit) => (hit.order, hit.last_cursor),
                     None => {
-                        let order = Arc::new(topo_order(repo, &heads)?);
-                        self.store_log_order(repo.path(), &heads, order.clone());
+                        let order = Arc::new(topo_order(
+                            repo,
+                            &heads,
+                            &excludes,
+                            filter.first_parent.unwrap_or(false),
+                            cancel,
+                        )?);
+                        self.store_log_order(
+                            repo.path(),
+                            &heads,
+                            &excludes,
+                            filter.first_parent.unwrap_or(false),
+                            order.clone(),
+                        );
                         (order, None)
                     }
                 };
@@ -2001,10 +2639,12 @@ impl GitEngine for Libgit2Engine {
         // the examined count so huge-repo queries stay responsive (the FE
         // keeps streaming pages, so the budget applies per page request).
         let mut pickaxe_examined = 0usize;
-        // Buffers reused across the whole walk (author haystack, pickaxe
-        // patch text) instead of reallocating per commit.
+        // Cancel checkpoints in both scan loops below (every
+        // `LOG_CANCEL_EVERY_COMMITS` examined candidates).
+        let mut examined_since_cancel_check = 0usize;
+        // Buffer reused across the whole walk (author/committer haystack)
+        // instead of reallocating per commit.
         let mut author_scratch = String::new();
-        let mut pickaxe_scratch = String::new();
 
         if stream_cap.is_some() {
             // Capped lookup (`LogFilter::limit`): walk lazily from the heads
@@ -2016,7 +2656,24 @@ impl GitEngine for Libgit2Engine {
             for oid in &heads {
                 walk.push(*oid)?;
             }
+            // Same walk shaping as the topo path (task 1.13): hidden roots
+            // never yield, and first-parent simplification keeps only the
+            // first-parent chain. (No order cache here — the capped walk
+            // is lazy and stops at the cap.)
+            for oid in &excludes {
+                walk.hide(*oid)?;
+            }
+            if filter.first_parent.unwrap_or(false) {
+                walk.simplify_first_parent()?;
+            }
             for oid in walk {
+                examined_since_cancel_check += 1;
+                if examined_since_cancel_check == LOG_CANCEL_EVERY_COMMITS {
+                    examined_since_cancel_check = 0;
+                    if log_cancelled(cancel) {
+                        return Err(EngineError::Cancelled);
+                    }
+                }
                 let commit = repo.find_commit(oid?)?;
                 match predicates.matches(
                     repo,
@@ -2026,7 +2683,7 @@ impl GitEngine for Libgit2Engine {
                     &effective_paths,
                     &mut pickaxe_examined,
                     &mut author_scratch,
-                    &mut pickaxe_scratch,
+                    cancel,
                 )? {
                     // Single page by contract: a budget-exhausted capped
                     // lookup returns what it has, without a cursor.
@@ -2044,6 +2701,13 @@ impl GitEngine for Libgit2Engine {
 
         let order = order.expect("uncapped log walks carry a topological order");
         for (index, oid) in order.iter().copied().enumerate().skip(start) {
+            examined_since_cancel_check += 1;
+            if examined_since_cancel_check == LOG_CANCEL_EVERY_COMMITS {
+                examined_since_cancel_check = 0;
+                if log_cancelled(cancel) {
+                    return Err(EngineError::Cancelled);
+                }
+            }
             let commit = repo.find_commit(oid)?;
 
             match predicates.matches(
@@ -2054,7 +2718,7 @@ impl GitEngine for Libgit2Engine {
                 &effective_paths,
                 &mut pickaxe_examined,
                 &mut author_scratch,
-                &mut pickaxe_scratch,
+                cancel,
             )? {
                 LogMatch::Budget => {
                     // Budget exhausted: the caller resumes from the last
@@ -2063,7 +2727,7 @@ impl GitEngine for Libgit2Engine {
                     // walk. The cursor advances every page, so this stays
                     // finite.
                     next_cursor = Some(commit.id().to_string());
-                    self.remember_log_cursor(&order, oid, index);
+                    self.remember_log_cursor(&order, consumer, oid, index);
                     break;
                 }
                 LogMatch::Skip => continue,
@@ -2075,7 +2739,7 @@ impl GitEngine for Libgit2Engine {
                 // `commit_info` already built the sha; reuse it for the
                 // cursor instead of hex-encoding the oid a second time.
                 next_cursor = Some(commits.last().unwrap().sha.clone());
-                self.remember_log_cursor(&order, oid, index);
+                self.remember_log_cursor(&order, consumer, oid, index);
                 break;
             }
         }
@@ -2433,6 +3097,15 @@ impl GitEngine for Libgit2Engine {
         self.discard_impl(repo, targets)
     }
 
+    fn discard_with_options(
+        &self,
+        repo: &Repository,
+        targets: &[StageTarget],
+        render: DiffRenderOptions,
+    ) -> EngineResult<()> {
+        self.discard_impl_with_options(repo, targets, render)
+    }
+
     fn commit(&self, repo: &Repository, opts: &CommitOptions) -> EngineResult<String> {
         self.commit_impl(repo, opts)
     }
@@ -2667,8 +3340,10 @@ mod m12_pickaxe_tests {
     }
 
     /// c1 base; c2 adds "alpha NEEDLE" to f.txt; c3 adds "NEEDLE" to a new
-    /// g.txt (patch has no "alpha"); c4 edits the "alpha NEEDLE" line away
-    /// (removes the old line, adds a new one).
+    /// g.txt (patch has no "alpha"); c4 edits the "alpha NEEDLE" line to
+    /// "alpha NEEDLE v2" (removes the old line, adds a new one — the NEEDLE
+    /// occurrence count is unchanged, 1 -> 1, so task 1.14's `-S` count
+    /// semantics must NOT match c4, while `-G` still matches its lines).
     fn token_fixture(name: &str) -> (Fixture, [String; 4]) {
         let fx = init_fixture(name);
         let c1 = commit_file(&fx.repo, "f.txt", "one\ntwo\n", "c1 base");
@@ -2729,7 +3404,9 @@ mod m12_pickaxe_tests {
     fn pickaxe_regex_and_substring_intersect() {
         let (fx, [c1, c2, c3, c4]) = token_fixture("intersect");
 
-        // -S alone: every commit whose patch adds/removes NEEDLE (c2, c3, c4).
+        // -S alone (task 1.14 count semantics): commits whose patch changes
+        // the NEEDLE occurrence count — c2 (0 -> 1) and c3 (0 -> 1). c4
+        // edits "alpha NEEDLE" to "alpha NEEDLE v2" (1 -> 1): no match.
         let (commits, _) = ENGINE
             .log(
                 &fx.repo,
@@ -2741,10 +3418,15 @@ mod m12_pickaxe_tests {
                 None,
             )
             .expect("log");
-        assert_eq!(shas(&commits), [c4.as_str(), c3.as_str(), c2.as_str()]);
+        assert_eq!(
+            shas(&commits),
+            [c3.as_str(), c2.as_str()],
+            "-S count change"
+        );
 
-        // -S "NEEDLE" + -G "alpha" (both set: git requires both) = c2 + c4;
-        // c3's NEEDLE patch never mentions alpha.
+        // -S "NEEDLE" + -G "alpha" (both set: git requires both) = c2 only:
+        // c3's NEEDLE patch never mentions alpha, and c4's alpha lines match
+        // -G but its NEEDLE count is unchanged so -S rejects it.
         let (commits, _) = ENGINE
             .log(
                 &fx.repo,
@@ -2757,12 +3439,8 @@ mod m12_pickaxe_tests {
                 None,
             )
             .expect("log");
-        assert_eq!(
-            shas(&commits),
-            [c4.as_str(), c2.as_str()],
-            "S+G intersection"
-        );
-        let _ = (c1, c3);
+        assert_eq!(shas(&commits), [c2.as_str()], "S+G intersection");
+        let _ = (c1, c3, c4);
     }
 
     #[test]
@@ -2778,6 +3456,31 @@ mod m12_pickaxe_tests {
             }
             other => panic!("expected Invalid, got {other:?}"),
         }
+    }
+
+    /// A pre-cancelled token (superseded stream) aborts the pickaxe page at
+    /// the entry checkpoint with `EngineError::Cancelled` instead of
+    /// running the scan to completion; a clear token runs the identical
+    /// filter normally (task 0.9).
+    #[test]
+    fn pickaxe_log_pre_cancelled_returns_cancelled() {
+        let (fx, [_c1, c2, c3, c4]) = token_fixture("cancelled");
+        let filter = LogFilter {
+            pickaxe: Some("NEEDLE".into()),
+            ..Default::default()
+        };
+
+        match ENGINE.log_with_cancel(&fx.repo, &filter, 100, None, Some(&|| true)) {
+            Err(EngineError::Cancelled) => {}
+            other => panic!("expected EngineError::Cancelled, got {other:?}"),
+        }
+
+        let (commits, _) = ENGINE
+            .log_with_cancel(&fx.repo, &filter, 100, None, Some(&|| false))
+            .expect("clear token runs the pickaxe");
+        // -S count semantics (task 1.14): c4 keeps the NEEDLE count at 1.
+        assert_eq!(shas(&commits), [c3.as_str(), c2.as_str()]);
+        let _ = c4;
     }
 
     #[test]
@@ -2799,6 +3502,125 @@ mod m12_pickaxe_tests {
             [c4.as_str(), c3.as_str(), c2.as_str(), c1.as_str()],
             "no filter applied"
         );
+    }
+
+    // -- task 1.14: correct pickaxe semantics -------------------------------
+
+    /// `-S` pure move: c2 moves the NEEDLE line from the top of f.txt to the
+    /// bottom (the patch removes and re-adds the same line: occurrence
+    /// count 1 -> 1), so only c1 (which introduced the line, 0 -> 1) matches.
+    /// The pre-1.14 any-line test would have matched c2 as well.
+    #[test]
+    fn pickaxe_s_pure_move_does_not_match() {
+        let fx = init_fixture("s-move");
+        let c1 = commit_file(&fx.repo, "f.txt", "NEEDLE\none\ntwo\n", "c1 base");
+        let _c2 = commit_file(&fx.repo, "f.txt", "one\ntwo\nNEEDLE\n", "c2 move line");
+
+        let (commits, _) = ENGINE
+            .log(
+                &fx.repo,
+                &LogFilter {
+                    pickaxe: Some("NEEDLE".into()),
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .expect("log");
+        assert_eq!(
+            shas(&commits),
+            [c1.as_str()],
+            "-S matches only the commit that changed the occurrence count"
+        );
+    }
+
+    /// `-S` count change: c2 edits 1 -> 2 occurrences (match), c3 edits the
+    /// line keeping 2 occurrences (no match), c4 removes both (match).
+    #[test]
+    fn pickaxe_s_matches_occurrence_count_changes() {
+        let fx = init_fixture("s-count");
+        let c1 = commit_file(&fx.repo, "f.txt", "token\n", "c1 base");
+        let c2 = commit_file(&fx.repo, "f.txt", "token token\n", "c2 double");
+        let _c3 = commit_file(&fx.repo, "f.txt", "token token edited\n", "c3 reword");
+        let c4 = commit_file(&fx.repo, "f.txt", "other\n", "c4 remove");
+
+        let (commits, _) = ENGINE
+            .log(
+                &fx.repo,
+                &LogFilter {
+                    pickaxe: Some("token".into()),
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .expect("log");
+        assert_eq!(
+            shas(&commits),
+            [c4.as_str(), c2.as_str(), c1.as_str()],
+            "-S matches count changes only (c3 keeps 2 -> 2)"
+        );
+    }
+
+    /// `-G` is per-line (task 1.14): `beta$` (no `(?m)`) matches c2's added
+    /// `beta` line even though it is not at the end of the patch buffer,
+    /// and a cross-line pattern `(?s)one\ntwo` matches nothing (the old
+    /// concatenated-buffer match would have hit c3).
+    #[test]
+    fn pickaxe_g_matches_per_line_not_concatenated_buffer() {
+        let fx = init_fixture("g-per-line");
+        let _c1 = commit_file(&fx.repo, "f.txt", "x\n", "c1 base");
+        let c2 = commit_file(&fx.repo, "f.txt", "x\nbeta\ngamma\n", "c2 beta");
+        let _c3 = commit_file(
+            &fx.repo,
+            "f.txt",
+            "x\nbeta\ngamma\none\ntwo\n",
+            "c3 one two",
+        );
+
+        let (commits, _) = ENGINE
+            .log(
+                &fx.repo,
+                &LogFilter {
+                    pickaxe_regex: Some("beta$".into()),
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .expect("log");
+        assert_eq!(shas(&commits), [c2.as_str()], "anchored per-line -G match");
+
+        let (commits, _) = ENGINE
+            .log(
+                &fx.repo,
+                &LogFilter {
+                    pickaxe_regex: Some("(?s)one\ntwo".into()),
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .expect("log");
+        assert!(
+            commits.is_empty(),
+            "-G must not span lines: {:?}",
+            shas(&commits)
+        );
+
+        // Sanity: a plain per-line pattern still finds c3's added lines.
+        let (commits, _) = ENGINE
+            .log(
+                &fx.repo,
+                &LogFilter {
+                    pickaxe_regex: Some("^two$".into()),
+                    ..Default::default()
+                },
+                100,
+                None,
+            )
+            .expect("log");
+        assert_eq!(shas(&commits), [_c3.as_str()]);
     }
 
     // -- multi-pathspec log filter (Phase 5 item 47) ------------------------
@@ -3141,7 +3963,7 @@ mod perf_parity_tests {
             vec!["HEAD", &u1, &t1, &f2],
         ] {
             let heads = heads_of(&specs);
-            let dense = topo_order(&repo, &heads).expect("dense topo");
+            let dense = topo_order(&repo, &heads, &[], false, None).expect("dense topo");
             let reference = topo_order_reference(&repo, &heads).expect("reference topo");
             assert_eq!(
                 dense.len(),
@@ -3164,26 +3986,1120 @@ mod perf_parity_tests {
         let order = |n: u8| Arc::new(vec![oid(n)]);
 
         for n in 1..=4 {
-            engine.store_log_order(repo_path, &heads(n), order(n));
+            engine.store_log_order(repo_path, &heads(n), &[], false, order(n));
         }
         // A hit bumps the entry to most-recently-used.
-        assert!(engine.cached_log_order(repo_path, &heads(1)).is_some());
+        assert!(engine
+            .cached_log_order(repo_path, &heads(1), &[], false, "default")
+            .is_some());
         // Capacity exceeded: the LRU entry (2) goes, not the bumped 1.
-        engine.store_log_order(repo_path, &heads(5), order(5));
-        assert!(engine.cached_log_order(repo_path, &heads(2)).is_none());
+        engine.store_log_order(repo_path, &heads(5), &[], false, order(5));
+        assert!(engine
+            .cached_log_order(repo_path, &heads(2), &[], false, "default")
+            .is_none());
         for n in [1u8, 3, 4, 5] {
             assert!(
-                engine.cached_log_order(repo_path, &heads(n)).is_some(),
+                engine
+                    .cached_log_order(repo_path, &heads(n), &[], false, "default")
+                    .is_some(),
                 "entry {n} still cached"
             );
         }
 
-        // The cursor lands on the order it belongs to (Arc identity).
+        // The cursor lands on the order it belongs to (Arc identity), and
+        // is keyed by consumer (task 2.6): another consumer on the same
+        // order sees no cursor (its page falls back to the position
+        // scan), and paging as that consumer does not clobber this one.
         let kept = order(6);
-        engine.store_log_order(repo_path, &heads(6), kept.clone());
-        engine.remember_log_cursor(&kept, oid(9), 7);
-        let hit = engine.cached_log_order(repo_path, &heads(6)).expect("hit");
+        engine.store_log_order(repo_path, &heads(6), &[], false, kept.clone());
+        engine.remember_log_cursor(&kept, "log:history", oid(9), 7);
+        let hit = engine
+            .cached_log_order(repo_path, &heads(6), &[], false, "log:history")
+            .expect("hit");
         assert_eq!(hit.last_cursor, Some((oid(9), 7)));
         assert!(Arc::ptr_eq(&hit.order, &kept));
+        let other = engine
+            .cached_log_order(repo_path, &heads(6), &[], false, "log:popout-history")
+            .expect("hit");
+        assert_eq!(other.last_cursor, None, "popout has paged nothing yet");
+        engine.remember_log_cursor(&kept, "log:popout-history", oid(8), 3);
+        assert_eq!(
+            engine
+                .cached_log_order(repo_path, &heads(6), &[], false, "log:history")
+                .expect("hit")
+                .last_cursor,
+            Some((oid(9), 7)),
+            "popout paging must not evict the main-history cursor"
+        );
+        assert_eq!(
+            engine
+                .cached_log_order(repo_path, &heads(6), &[], false, "log:popout-history")
+                .expect("hit")
+                .last_cursor,
+            Some((oid(8), 3))
+        );
+    }
+
+    /// The per-consumer cursor map is bounded at
+    /// [`LOG_CURSOR_MAX_CONSUMERS`] with least-recently-paged eviction,
+    /// and an empty consumer id folds into `"default"` (task 2.6).
+    #[test]
+    fn consumer_cursors_are_bounded_lru_and_default_folded() {
+        let oid = |n: u8| Oid::from_bytes(&[n; 20]).expect("oid");
+        let mut cursors = ConsumerCursors::default();
+        for n in 0..LOG_CURSOR_MAX_CONSUMERS {
+            cursors.put(&format!("c{n}"), (oid(n as u8 + 1), n));
+        }
+        // Refreshing c0 makes it most-recent, so the next new consumer
+        // evicts c1 (now the oldest), not c0.
+        cursors.put("c0", (oid(99), 0));
+        cursors.put("newcomer", (oid(42), 1));
+        assert_eq!(cursors.get("c0"), Some((oid(99), 0)));
+        assert_eq!(cursors.get("c1"), None, "oldest consumer evicted");
+        assert_eq!(cursors.get("newcomer"), Some((oid(42), 1)));
+        assert_eq!(
+            cursors.entries.len(),
+            LOG_CURSOR_MAX_CONSUMERS,
+            "bound holds"
+        );
+        // Empty folds into the default key both ways.
+        cursors.put("", (oid(7), 7));
+        assert_eq!(cursors.get("default"), Some((oid(7), 7)));
+        assert_eq!(cursors.get(""), Some((oid(7), 7)));
+    }
+
+    /// Two consumers paging the SAME heads alternately (main history +
+    /// popout) each resume from their own cursor slot: pages are correct
+    /// throughout, and the stored per-consumer cursors prove the O(1)
+    /// `resume_index` hit is what each following page resolves through
+    /// (task 2.6 — with the old single slot, the second consumer's page
+    /// overwrote the first's cursor on every alternation).
+    #[test]
+    fn interleaved_consumers_resume_from_their_own_cursors() {
+        let (_dir, repo) = init_repo("cursor-interleave");
+        // c1..=c10 oldest→newest; the walk order is newest-first.
+        let shas: Vec<String> = (1..=10)
+            .map(|i| {
+                commit_file(
+                    &repo,
+                    "f.txt",
+                    &format!("content {i}\n"),
+                    &format!("c{i}"),
+                    &[],
+                )
+            })
+            .collect();
+        let newest_first: Vec<&str> = shas.iter().rev().map(String::as_str).collect();
+        let engine = Libgit2Engine::new();
+        let filter = LogFilter::default();
+
+        // Alternate page-sized-asymmetric walks: main 3 at a time,
+        // popout 2 at a time, same heads, strictly interleaved.
+        let mut main_seen: Vec<String> = Vec::new();
+        let mut popout_seen: Vec<String> = Vec::new();
+        let mut main_cursor: Option<String> = None;
+        let mut popout_cursor: Option<String> = None;
+        let mut main_done = false;
+        let mut popout_done = false;
+        while !(main_done && popout_done) {
+            if !main_done {
+                let (page, next) = engine
+                    .log_for_consumer(&repo, &filter, 3, main_cursor.as_deref(), "log:history", None)
+                    .expect("main page");
+                main_seen.extend(page.iter().map(|c| c.sha.clone()));
+                main_done = next.is_none();
+                main_cursor = next;
+            }
+            if !popout_done {
+                let (page, next) = engine
+                    .log_for_consumer(
+                        &repo,
+                        &filter,
+                        2,
+                        popout_cursor.as_deref(),
+                        "log:popout-history",
+                        None,
+                    )
+                    .expect("popout page");
+                popout_seen.extend(page.iter().map(|c| c.sha.clone()));
+                popout_done = next.is_none();
+                popout_cursor = next;
+            }
+        }
+        assert_eq!(main_seen, newest_first, "main walk is complete + ordered");
+        assert_eq!(
+            popout_seen, newest_first,
+            "popout walk is complete + ordered"
+        );
+
+        // O(1)-resume evidence: each consumer's slot holds its own last
+        // full-page oid (main paged 3+3+3+1 — recorded at c2; popout
+        // paged 2×5 — recorded at c1), NOT whichever consumer paged
+        // most recently overall — the single-slot bug this replaces.
+        let head_oid = Oid::from_str(shas.last().expect("head")).expect("head oid");
+        let main_hit = engine
+            .cached_log_order(repo.path(), &[head_oid], &[], false, "log:history")
+            .expect("order cached");
+        let popout_hit = engine
+            .cached_log_order(repo.path(), &[head_oid], &[], false, "log:popout-history")
+            .expect("order cached");
+        assert_eq!(main_hit.order.len(), 10);
+        assert_eq!(
+            main_hit.last_cursor,
+            Some((Oid::from_str(&shas[1]).expect("c2 oid"), 8)),
+            "main slot is its own last full page (c2), not popout's"
+        );
+        assert_eq!(
+            popout_hit.last_cursor,
+            Some((Oid::from_str(&shas[0]).expect("c1 oid"), 9)),
+            "popout slot is its own last full page (c1)"
+        );
+        assert!(main_hit.last_cursor.is_some(), "main slot recorded");
+        assert!(popout_hit.last_cursor.is_some(), "popout slot recorded");
+        // The recorded (oid, index) pairs are self-consistent: the oid
+        // sits at the recorded index in the shared order — exactly what
+        // `resume_index`'s O(1) branch validates before trusting them.
+        for hit in [&main_hit, &popout_hit] {
+            let (oid, index) = hit.last_cursor.expect("recorded cursor");
+            assert_eq!(hit.order.get(index), Some(&oid));
+        }
+    }
+}
+
+// ===== task 1.13: history filter parity (batch 1) =====
+
+#[cfg(test)]
+mod log_filter_parity_tests {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    use git2::{IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, Time};
+
+    use super::*;
+
+    static ENGINE: Libgit2Engine = Libgit2Engine::new();
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("mygitui-logfilter-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let dir = self.0.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        }
+    }
+
+    struct Fixture {
+        repo: Repository,
+        _dir: Option<TempDir>,
+    }
+
+    fn init_fixture(name: &str) -> Fixture {
+        let dir = TempDir::new(name);
+        let mut opts = RepositoryInitOptions::new();
+        opts.bare(false).initial_head("main");
+        let repo = Repository::init_opts(dir.path(), &opts).expect("init temp repo");
+        repo.config()
+            .and_then(|mut c| {
+                c.set_str("user.name", "Filter Test")?;
+                c.set_str("user.email", "filter@test.local")?;
+                c.set_bool("core.autocrlf", false)
+            })
+            .expect("configure identity");
+        Fixture {
+            repo,
+            _dir: Some(dir),
+        }
+    }
+
+    fn sig(name: &'static str, email: &'static str, ts: i64) -> Signature<'static> {
+        Signature::new(name, email, &Time::new(ts, 0)).expect("signature")
+    }
+
+    /// Commit exactly `files` (the known fixture file set) on `update_ref`
+    /// with explicit parents/signatures — the workdir index is cleared and
+    /// re-staged per commit so absent files stay absent.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_files(
+        repo: &Repository,
+        update_ref: &str,
+        files: &[(&str, &str)],
+        parents: &[Oid],
+        message: &str,
+        author: &Signature,
+        committer: &Signature,
+    ) -> String {
+        let workdir = repo.workdir().expect("workdir");
+        for known in ["f.txt", "main.txt", "feat.txt"] {
+            if !files.iter().any(|(p, _)| *p == known) {
+                let _ = std::fs::remove_file(workdir.join(known));
+            }
+        }
+        for (path, content) in files {
+            std::fs::write(workdir.join(path), content).expect("write fixture file");
+        }
+        let mut index = repo.index().expect("index");
+        index.clear().expect("clear index");
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .expect("add all");
+        index.write().expect("write index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("tree");
+        let parent_commits: Vec<Commit<'_>> = parents
+            .iter()
+            .map(|oid| repo.find_commit(*oid).expect("parent"))
+            .collect();
+        let parent_refs: Vec<&Commit<'_>> = parent_commits.iter().collect();
+        repo.commit(
+            Some(update_ref),
+            author,
+            committer,
+            message,
+            &tree,
+            &parent_refs,
+        )
+        .expect("commit")
+        .to_string()
+    }
+
+    /// Merge-heavy fixture: c1 base on main; cmain on main (committer Carol,
+    /// author Alice); cfeat1 -> cfeat2 on `feature` (branched from c1);
+    /// merge of feature into main. Returns [c1, cmain, cfeat1, cfeat2, merge].
+    fn merge_fixture(name: &str) -> (Fixture, [String; 5]) {
+        let fx = init_fixture(name);
+        let ts = 1_700_000_000;
+        let alice = sig("Alice Author", "alice@test.local", ts);
+        let carol = sig("Carol Committer", "carol@test.local", ts);
+        let c1 = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[("f.txt", "base\n")],
+            &[],
+            "base commit",
+            &alice,
+            &alice,
+        );
+        let cmain = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[("f.txt", "base\n"), ("main.txt", "main work\n")],
+            &[Oid::from_str(&c1).unwrap()],
+            "main work",
+            &alice,
+            &carol,
+        );
+        let cfeat1 = commit_files(
+            &fx.repo,
+            "refs/heads/feature",
+            &[("f.txt", "base\n"), ("feat.txt", "feature one\n")],
+            &[Oid::from_str(&c1).unwrap()],
+            "feature one",
+            &alice,
+            &alice,
+        );
+        let cfeat2 = commit_files(
+            &fx.repo,
+            "refs/heads/feature",
+            &[
+                ("f.txt", "base\n"),
+                ("feat.txt", "feature one\nfeature two\n"),
+            ],
+            &[Oid::from_str(&cfeat1).unwrap()],
+            "feature two",
+            &alice,
+            &alice,
+        );
+        let merge = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[
+                ("f.txt", "base\n"),
+                ("main.txt", "main work\n"),
+                ("feat.txt", "feature one\nfeature two\n"),
+            ],
+            &[
+                Oid::from_str(&cmain).unwrap(),
+                Oid::from_str(&cfeat2).unwrap(),
+            ],
+            "Merge branch 'feature'",
+            &alice,
+            &alice,
+        );
+        (fx, [c1, cmain, cfeat1, cfeat2, merge])
+    }
+
+    fn log_shas(repo: &Repository, filter: &LogFilter) -> Vec<String> {
+        let (commits, _) = ENGINE.log(repo, filter, 100, None).expect("log");
+        commits.iter().map(|c| c.sha.clone()).collect()
+    }
+
+    fn as_set(shas: &[String]) -> HashSet<&str> {
+        shas.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn first_parent_excludes_side_branch_commits() {
+        let (fx, [c1, cmain, cfeat1, cfeat2, merge]) = merge_fixture("first-parent");
+        let plain = LogFilter {
+            refs: vec![merge.clone()],
+            ..Default::default()
+        };
+        assert_eq!(log_shas(&fx.repo, &plain).len(), 5, "sanity: full walk");
+
+        let filter = LogFilter {
+            first_parent: Some(true),
+            ..plain.clone()
+        };
+        assert_eq!(
+            log_shas(&fx.repo, &filter),
+            [merge.as_str(), cmain.as_str(), c1.as_str()],
+            "first-parent chain only: merge -> main -> base"
+        );
+        let _ = (cfeat1, cfeat2);
+    }
+
+    #[test]
+    fn merges_only_and_no_merges() {
+        let (fx, [c1, cmain, cfeat1, cfeat2, merge]) = merge_fixture("merge-mode");
+        let base = LogFilter {
+            refs: vec![merge.clone()],
+            ..Default::default()
+        };
+        let merges = LogFilter {
+            merge_mode: Some(MergeMode::Merges),
+            ..base.clone()
+        };
+        assert_eq!(log_shas(&fx.repo, &merges), [merge.as_str()]);
+
+        let no_merges = LogFilter {
+            merge_mode: Some(MergeMode::NoMerges),
+            ..base
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &no_merges)),
+            [
+                c1.as_str(),
+                cmain.as_str(),
+                cfeat1.as_str(),
+                cfeat2.as_str()
+            ]
+            .into_iter()
+            .collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
+    fn exclude_refs_hide_reachable_subtree() {
+        let (fx, [_c1, cmain, cfeat1, cfeat2, merge]) = merge_fixture("exclude-refs");
+        // By branch name: the whole feature side disappears INCLUDING the
+        // shared base c1 — git's `B ^A` hides A's entire reachable set,
+        // and c1 is reachable from `feature`.
+        let by_name = LogFilter {
+            refs: vec![merge.clone()],
+            exclude_refs: Some(vec!["feature".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &by_name)),
+            [merge.as_str(), cmain.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
+        // By sha: hiding cmain also hides its ancestor c1.
+        let by_sha = LogFilter {
+            refs: vec![merge.clone()],
+            exclude_refs: Some(vec![cmain.clone()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &by_sha)),
+            [merge.as_str(), cfeat1.as_str(), cfeat2.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
+    fn invert_grep_flips_text_and_regex_matches() {
+        let (fx, [c1, cmain, cfeat1, cfeat2, merge]) = merge_fixture("invert");
+        let base = LogFilter {
+            refs: vec![merge.clone()],
+            text: Some("main work".into()),
+            ..Default::default()
+        };
+        assert_eq!(log_shas(&fx.repo, &base), [cmain.as_str()]);
+
+        let inverted = LogFilter {
+            invert_grep: Some(true),
+            ..base.clone()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &inverted)),
+            [
+                c1.as_str(),
+                cfeat1.as_str(),
+                cfeat2.as_str(),
+                merge.as_str()
+            ]
+            .into_iter()
+            .collect::<HashSet<_>>(),
+            "invert keeps every non-matching commit"
+        );
+
+        let regex_inverted = LogFilter {
+            text: Some("^main".into()),
+            regex: true,
+            invert_grep: Some(true),
+            ..LogFilter {
+                refs: vec![merge.clone()],
+                ..Default::default()
+            }
+        };
+        assert!(
+            !log_shas(&fx.repo, &regex_inverted).contains(&cmain),
+            "regex + invert also drops the matching commit"
+        );
+        let _ = regex_inverted;
+    }
+
+    #[test]
+    fn committer_filter_matches_committer_signature() {
+        let (fx, [c1, cmain, cfeat1, cfeat2, merge]) = merge_fixture("committer");
+        let by_email = LogFilter {
+            refs: vec![merge.clone()],
+            committer: Some("carol@test".into()),
+            ..Default::default()
+        };
+        assert_eq!(log_shas(&fx.repo, &by_email), [cmain.as_str()]);
+
+        // Case-insensitive substring (git --committer parity with --author).
+        let by_name = LogFilter {
+            committer: Some("CAROL".into()),
+            ..by_email
+        };
+        assert_eq!(log_shas(&fx.repo, &by_name), [cmain.as_str()]);
+
+        let alice = LogFilter {
+            refs: vec![merge.clone()],
+            committer: Some("alice".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &alice)),
+            [
+                c1.as_str(),
+                cfeat1.as_str(),
+                cfeat2.as_str(),
+                merge.as_str()
+            ]
+            .into_iter()
+            .collect::<HashSet<_>>(),
+            "cmain's committer is Carol; everyone else's is Alice"
+        );
+    }
+
+    #[test]
+    fn regex_case_insensitive_flag() {
+        let (fx, [_c1, cmain, _cf1, _cf2, merge]) = merge_fixture("regex-ci");
+        let sensitive = LogFilter {
+            refs: vec![merge.clone()],
+            text: Some("MAIN WORK".into()),
+            regex: true,
+            ..Default::default()
+        };
+        assert!(
+            log_shas(&fx.repo, &sensitive).is_empty(),
+            "case-sensitive regex does not match"
+        );
+        let insensitive = LogFilter {
+            regex_case_insensitive: Some(true),
+            ..sensitive
+        };
+        assert_eq!(log_shas(&fx.repo, &insensitive), [cmain.as_str()]);
+    }
+
+    /// `author_date`: c2's author time (2020) predates the bound while its
+    /// committer time (2023) passes it — the two clocks must diverge.
+    #[test]
+    fn author_date_uses_author_clock() {
+        let fx = init_fixture("author-date");
+        let old = 1_600_000_000; // 2020
+        let new = 1_700_000_000; // 2023
+        let bound = 1_650_000_000;
+        let old_sig = |name: &'static str, email: &'static str| sig(name, email, old);
+        let new_sig = |name: &'static str, email: &'static str| sig(name, email, new);
+        let alice_old = old_sig("Alice Author", "alice@test.local");
+        let alice_new = new_sig("Alice Author", "alice@test.local");
+        let c1 = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[("f.txt", "one\n")],
+            &[],
+            "c1 old",
+            &alice_old,
+            &alice_old,
+        );
+        let c2 = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[("f.txt", "two\n")],
+            &[Oid::from_str(&c1).unwrap()],
+            "c2 divergent",
+            &alice_old,
+            &alice_new,
+        );
+        let c3 = commit_files(
+            &fx.repo,
+            "refs/heads/main",
+            &[("f.txt", "three\n")],
+            &[Oid::from_str(&c2).unwrap()],
+            "c3 new",
+            &alice_new,
+            &alice_new,
+        );
+
+        // After-bound: committer clock keeps c2, author clock drops it.
+        let after = LogFilter {
+            refs: vec![c3.clone()],
+            after_unix: Some(bound),
+            ..Default::default()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &after)),
+            [c2.as_str(), c3.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
+        let after_author = LogFilter {
+            author_date: Some(true),
+            ..after.clone()
+        };
+        assert_eq!(log_shas(&fx.repo, &after_author), [c3.as_str()]);
+
+        // Before-bound: mirror image.
+        let before = LogFilter {
+            refs: vec![c3.clone()],
+            before_unix: Some(bound),
+            ..Default::default()
+        };
+        assert_eq!(log_shas(&fx.repo, &before), [c1.as_str()]);
+        let before_author = LogFilter {
+            author_date: Some(true),
+            ..before
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &before_author)),
+            [c1.as_str(), c2.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    /// The capped lazy walk (no topo cache) honours the same walk shaping:
+    /// first-parent simplification + hidden roots apply there too.
+    #[test]
+    fn capped_walk_honours_first_parent_and_excludes() {
+        let (fx, [_c1, cmain, _cf1, _cf2, merge]) = merge_fixture("capped-shape");
+        let fp = LogFilter {
+            refs: vec![merge.clone()],
+            first_parent: Some(true),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let shas = log_shas(&fx.repo, &fp);
+        assert_eq!(shas.len(), 3, "merge + mainline only: {shas:?}");
+        assert_eq!(shas[0], merge);
+        assert_eq!(shas[1], cmain);
+
+        let excluded = LogFilter {
+            refs: vec![merge.clone()],
+            exclude_refs: Some(vec!["feature".into()]),
+            limit: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &excluded)),
+            [merge.as_str(), cmain.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
+    }
+
+    /// Same heads, different walk-shaping filters, sequential calls on one
+    /// engine: the topo-order cache must key on excludes + first_parent,
+    /// or a plain walk's order would poison the shaped ones (task 1.13).
+    #[test]
+    fn topo_cache_keys_on_excludes_and_first_parent() {
+        let (fx, [c1, cmain, _cf1, _cf2, merge]) = merge_fixture("cache-key");
+        let plain = LogFilter {
+            refs: vec![merge.clone()],
+            ..Default::default()
+        };
+        assert_eq!(log_shas(&fx.repo, &plain).len(), 5);
+
+        let excluded = LogFilter {
+            exclude_refs: Some(vec!["feature".into()]),
+            ..plain.clone()
+        };
+        assert_eq!(
+            as_set(&log_shas(&fx.repo, &excluded)),
+            [merge.as_str(), cmain.as_str()]
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            "excludes must not reuse the plain cached order (^feature also hides base c1)"
+        );
+
+        let first_parent = LogFilter {
+            first_parent: Some(true),
+            ..plain.clone()
+        };
+        assert_eq!(
+            log_shas(&fx.repo, &first_parent),
+            [merge.as_str(), cmain.as_str(), c1.as_str()]
+        );
+
+        // And back to plain: still the full walk.
+        assert_eq!(log_shas(&fx.repo, &plain).len(), 5);
+    }
+}
+
+// ===== status: typechange kind + ignored inclusion (tasks 1.6/1.7) =====
+
+#[cfg(test)]
+mod status_typechange_ignored_tests {
+    use std::path::{Path, PathBuf};
+
+    use git2::{IndexAddOption, Repository, RepositoryInitOptions};
+
+    use super::*;
+
+    static ENGINE: Libgit2Engine = Libgit2Engine::new();
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("mygitui-status17-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let dir = self.0.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        }
+    }
+
+    fn init_repo(name: &str) -> (TempDir, Repository) {
+        let dir = TempDir::new(name);
+        let mut opts = RepositoryInitOptions::new();
+        opts.bare(false).initial_head("main");
+        let repo = Repository::init_opts(dir.path(), &opts).expect("init temp repo");
+        repo.config()
+            .and_then(|mut c| {
+                c.set_str("user.name", "Status17 Test")?;
+                c.set_str("user.email", "status17@test.local")?;
+                c.set_bool("core.autocrlf", false)
+            })
+            .expect("configure identity");
+        (dir, repo)
+    }
+
+    fn commit_all(repo: &Repository, message: &str) {
+        let mut index = repo.index().expect("index");
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .expect("add all");
+        index.write().expect("write index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("find tree");
+        let sig = repo.signature().expect("signature");
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+            .expect("commit");
+    }
+
+    #[test]
+    fn ignored_entries_present_and_dir_collapsed() {
+        let (_dir, repo) = init_repo("ignored-collapse");
+        let root = repo.workdir().unwrap().to_path_buf();
+        std::fs::write(root.join("tracked.txt"), "x\n").expect("write tracked");
+        std::fs::write(root.join(".gitignore"), "node_modules/\n*.log\n").expect("gitignore");
+        commit_all(&repo, "init");
+
+        // A massive ignored directory plus one loose ignored file: with
+        // `recurse_ignored_dirs(false)` the directory must collapse to a
+        // single entry, so 5k files cannot flood the status payload.
+        let nm = root.join("node_modules/pkg");
+        std::fs::create_dir_all(&nm).expect("create node_modules");
+        for i in 0..5_000 {
+            std::fs::write(nm.join(format!("f{i}.js")), "x").expect("write ignored file");
+        }
+        std::fs::write(root.join("debug.log"), "log").expect("write log");
+
+        let status = ENGINE.status(&repo, None).expect("status");
+        let ignored: Vec<&StatusEntry> = status
+            .entries
+            .iter()
+            .filter(|e| e.worktree == ChangeKind::Ignored)
+            .collect();
+        assert!(
+            ignored.len() <= 2,
+            "ignored dir collapsed (<= dir + loose file), got {}: {:?}",
+            ignored.len(),
+            ignored.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+        assert!(
+            ignored.iter().any(|e| e.path.starts_with("node_modules")),
+            "collapsed ignored dir present: {:?}",
+            ignored.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+        assert!(
+            ignored.iter().any(|e| e.path == "debug.log"),
+            "loose ignored file present: {:?}",
+            ignored.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+        // Ignored entries never carry an index-side change…
+        assert!(ignored.iter().all(|e| e.index == ChangeKind::Unmodified));
+        // …and on an otherwise clean tree they are the ONLY entries.
+        assert!(
+            status
+                .entries
+                .iter()
+                .all(|e| e.worktree == ChangeKind::Ignored),
+            "only ignored entries on a clean tree: {:?}",
+            status.entries
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typechange_reports_typechanged_kind() {
+        let (_dir, repo) = init_repo("typechange");
+        let root = repo.workdir().unwrap().to_path_buf();
+        std::fs::write(root.join("target.txt"), "target\n").expect("write target");
+        std::fs::write(root.join("link.txt"), "regular\n").expect("write regular");
+        commit_all(&repo, "init");
+
+        // Replace the regular file with a symlink: a typechange on the
+        // worktree side, reported as its own kind (not `Modified`).
+        std::fs::remove_file(root.join("link.txt")).expect("remove regular");
+        std::os::unix::fs::symlink("target.txt", root.join("link.txt")).expect("symlink");
+
+        let status = ENGINE.status(&repo, None).expect("status");
+        let entry = status
+            .entries
+            .iter()
+            .find(|e| e.path == "link.txt")
+            .expect("typechange entry present");
+        assert_eq!(entry.worktree, ChangeKind::Typechanged);
+        assert_eq!(entry.index, ChangeKind::Unmodified);
+
+        // Staging the symlink puts the typechange on the index side.
+        {
+            let mut index = repo.index().expect("index");
+            index
+                .add_path(Path::new("link.txt"))
+                .expect("stage symlink");
+            index.write().expect("write index");
+        }
+        let status = ENGINE.status(&repo, None).expect("status");
+        let entry = status
+            .entries
+            .iter()
+            .find(|e| e.path == "link.txt")
+            .expect("staged typechange entry present");
+        assert_eq!(entry.index, ChangeKind::Typechanged);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 1.1: `status_counts_impl` — per-file +/- counts per side.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod status_counts_tests {
+    use std::path::{Path, PathBuf};
+
+    use git2::{IndexAddOption, Repository, RepositoryInitOptions};
+
+    use super::*;
+
+    static ENGINE: Libgit2Engine = Libgit2Engine::new();
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!(
+                "mygitui-status-counts-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let dir = self.0.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        }
+    }
+
+    fn init_repo(name: &str) -> (TempDir, Repository) {
+        let dir = TempDir::new(name);
+        let mut opts = RepositoryInitOptions::new();
+        opts.bare(false).initial_head("main");
+        let repo = Repository::init_opts(dir.path(), &opts).expect("init temp repo");
+        repo.config()
+            .and_then(|mut c| {
+                c.set_str("user.name", "Counts Test")?;
+                c.set_str("user.email", "counts@test.local")?;
+                c.set_bool("core.autocrlf", false)
+            })
+            .expect("configure identity");
+        (dir, repo)
+    }
+
+    fn write(repo: &Repository, path: &str, body: &[u8]) {
+        let full = repo.workdir().unwrap().join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdirs");
+        }
+        std::fs::write(&full, body).expect("write file");
+    }
+
+    fn stage(repo: &Repository, path: &str) {
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new(path)).expect("stage path");
+        index.write().expect("write index");
+    }
+
+    fn commit_all(repo: &Repository, message: &str) {
+        let mut index = repo.index().expect("index");
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .expect("add all");
+        index.write().expect("write index");
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("find tree");
+        let sig = repo.signature().expect("signature");
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
+            .expect("commit");
+    }
+
+    fn by_path<'a>(counts: &'a [FileCounts], path: &str) -> &'a FileCounts {
+        counts
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("counts for {path} present in {counts:?}"))
+    }
+
+    #[test]
+    fn counts_cover_staged_unstaged_binary_untracked_and_rename() {
+        let (_dir, repo) = init_repo("sides");
+        let root = repo.workdir().unwrap().to_path_buf();
+        write(&repo, "a.txt", b"one\ntwo\nthree\n");
+        write(&repo, "staged.txt", b"s1\ns2\n");
+        write(&repo, "bin.dat", b"plain\n");
+        write(&repo, "old_name.txt", b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n");
+        commit_all(&repo, "init");
+
+        // Unstaged: +1 -1 on a.txt; binary change on bin.dat.
+        write(&repo, "a.txt", b"one\nTWO\nthree\nfour\n");
+        write(&repo, "bin.dat", b"\0\x01\x02binary\n");
+        // Staged: +1 -0 on staged.txt (then a further unstaged +0 -1).
+        write(&repo, "staged.txt", b"s1\ns2\ns3\n");
+        stage(&repo, "staged.txt");
+        write(&repo, "staged.txt", b"s1\ns3\n");
+        // Untracked: 2 added lines.
+        write(&repo, "new.txt", b"n1\nn2\n");
+        // Staged rename with one line tweaked (+1 -1, NOT a full copy).
+        std::fs::rename(root.join("old_name.txt"), root.join("new_name.txt")).expect("rename file");
+        write(
+            &repo,
+            "new_name.txt",
+            b"l1\nl2\nl3\nl4\nl5\nl6\nCHANGED\nl8\n",
+        );
+        {
+            let mut index = repo.index().expect("index");
+            index
+                .remove_path(Path::new("old_name.txt"))
+                .expect("unindex old");
+            index
+                .add_path(Path::new("new_name.txt"))
+                .expect("index new");
+            index.write().expect("write index");
+        }
+
+        let counts = ENGINE
+            .status_counts_impl(
+                &repo,
+                &[
+                    "a.txt".into(),
+                    "bin.dat".into(),
+                    "staged.txt".into(),
+                    "new.txt".into(),
+                    "old_name.txt".into(),
+                    "new_name.txt".into(),
+                    "a.txt".into(), // duplicate must collapse
+                ],
+            )
+            .expect("counts");
+
+        // Request order preserved, deduped (a.txt once, first).
+        let order: Vec<&str> = counts.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "a.txt",
+                "bin.dat",
+                "staged.txt",
+                "new.txt",
+                "old_name.txt",
+                "new_name.txt"
+            ]
+        );
+
+        let a = by_path(&counts, "a.txt");
+        assert_eq!(a.index_additions, Some(0));
+        assert_eq!(a.worktree_additions, Some(2), "TWO swap (1) + four (1)");
+        assert_eq!(a.worktree_deletions, Some(1));
+
+        let bin = by_path(&counts, "bin.dat");
+        assert_eq!(bin.index_additions, Some(0));
+        assert_eq!(bin.worktree_additions, None, "binary side is null");
+        assert_eq!(bin.worktree_deletions, None);
+
+        let staged = by_path(&counts, "staged.txt");
+        assert_eq!(staged.index_additions, Some(1), "s3 staged");
+        assert_eq!(staged.index_deletions, Some(0));
+        assert_eq!(staged.worktree_additions, Some(0));
+        assert_eq!(staged.worktree_deletions, Some(1), "s2 dropped unstaged");
+
+        let untracked = by_path(&counts, "new.txt");
+        assert_eq!(untracked.index_additions, Some(0));
+        assert_eq!(untracked.worktree_additions, Some(2));
+        assert_eq!(untracked.worktree_deletions, Some(0));
+
+        let renamed = by_path(&counts, "new_name.txt");
+        assert_eq!(
+            renamed.index_additions,
+            Some(1),
+            "rename pairs, one line changed"
+        );
+        assert_eq!(renamed.index_deletions, Some(1));
+        assert_eq!(renamed.worktree_additions, Some(0));
+
+        // The old rename source was also requested: it comes back clean
+        // (counts are keyed by the delta's new path).
+        let old = by_path(&counts, "old_name.txt");
+        assert_eq!(old.index_additions, Some(0));
+        assert_eq!(old.worktree_additions, Some(0));
+    }
+
+    #[test]
+    fn counts_reject_over_cap_and_return_clean_paths_as_zeros() {
+        let (_dir, repo) = init_repo("cap");
+        write(&repo, "clean.txt", b"x\n");
+        commit_all(&repo, "init");
+
+        let too_many: Vec<String> = (0..super::STATUS_COUNTS_MAX_PATHS + 1)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        let err = ENGINE
+            .status_counts_impl(&repo, &too_many)
+            .expect_err("over-cap request rejected");
+        assert!(err.to_string().contains("500"), "got: {err}");
+
+        let counts = ENGINE
+            .status_counts_impl(&repo, &["clean.txt".into()])
+            .expect("clean path counts");
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].index_additions, Some(0));
+        assert_eq!(counts[0].worktree_deletions, Some(0));
+
+        assert_eq!(
+            ENGINE.status_counts_impl(&repo, &[]).expect("empty"),
+            Vec::<FileCounts>::new()
+        );
+    }
+
+    /// Perf probe (task 1.1 measurement): counts for N changed files,
+    /// one batched 200-path call at a time like the FE does. Ignored in
+    /// normal runs; `cargo test -- --ignored status_counts_perf --nocapture`.
+    #[test]
+    #[ignore = "perf probe: generates a large dirty repo"]
+    fn status_counts_perf_many_files() {
+        let (_dir, repo) = init_repo("perf");
+        let n = 2_000usize;
+        for i in 0..n {
+            write(&repo, &format!("f{i:05}.txt"), b"a\nb\nc\nd\ne\n");
+        }
+        commit_all(&repo, "init");
+        for i in 0..n {
+            write(&repo, &format!("f{i:05}.txt"), b"a\nB\nc\nd\ne\nf\n");
+        }
+
+        let paths: Vec<String> = (0..n).map(|i| format!("f{i:05}.txt")).collect();
+        let started = std::time::Instant::now();
+        let mut total = 0u32;
+        for batch in paths.chunks(200) {
+            let counts = ENGINE.status_counts_impl(&repo, batch).expect("counts");
+            total += counts
+                .iter()
+                .map(|c| c.worktree_additions.unwrap_or(0) + c.worktree_deletions.unwrap_or(0))
+                .sum::<u32>();
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "status_counts_perf: {n} modified files (10 batches of 200) in {elapsed:?} ({total} changed lines)"
+        );
+        assert_eq!(total, (n * 3) as u32, "+2 -1 per file");
+        assert!(
+            elapsed.as_secs() < 30,
+            "counts stayed interactive-bounded: {elapsed:?}"
+        );
     }
 }

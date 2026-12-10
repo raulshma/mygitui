@@ -133,27 +133,40 @@ export interface StatusGroups {
 }
 
 /**
+ * Whether a status side counts as a change (mirrors `tabBadge.ts`'s
+ * `isChange`: every kind except `unmodified`/`ignored` counts — including
+ * `typechanged`, `untracked` and `conflicted`). Inlined rather than imported
+ * because `tabBadge` only exposes the aggregate changed count, while the
+ * Overview needs this per-side breakdown.
+ */
+function isChangeKind(kind: ChangeKind): boolean {
+  return kind !== "unmodified" && kind !== "ignored";
+}
+
+/**
  * Groups entries into Staged / Changed / Untracked, preserving the backend's
  * entry order inside each group. One entry lands in exactly one group: an
  * untracked worktree file always goes to `untracked`; otherwise an index-side
  * change is `staged` — even when the worktree is dirty too; otherwise a dirty
- * worktree (including `conflicted`) is `changed`.
+ * worktree (including `conflicted`) is `changed`. Ignored-only entries (the
+ * engine sends them for the Status panel's opt-in group) land in NO group —
+ * the Overview has no Ignored surface, so they are dropped here.
  */
 export function groupStatusEntries(entries: StatusEntry[]): StatusGroups {
   const groups: StatusGroups = { staged: [], changed: [], untracked: [] };
   for (const entry of entries) {
     if (entry.worktree === "untracked") {
       groups.untracked.push(entry);
-    } else if (entry.index !== "unmodified") {
+    } else if (isChangeKind(entry.index)) {
       groups.staged.push(entry);
-    } else if (entry.worktree !== "unmodified") {
+    } else if (isChangeKind(entry.worktree)) {
       groups.changed.push(entry);
     }
   }
   return groups;
 }
 
-/** One-letter kind badge for a row (`M`/`A`/`D`/`R`/`C`/`U`, `!`, `·`). */
+/** One-letter kind badge for a row (`M`/`A`/`D`/`R`/`C`/`T`/`U`, `!`, `·`). */
 export function kindLetter(kind: ChangeKind): string {
   switch (kind) {
     case "added":
@@ -166,6 +179,8 @@ export function kindLetter(kind: ChangeKind): string {
       return "R";
     case "copied":
       return "C";
+    case "typechanged":
+      return "T";
     case "untracked":
       return "U";
     case "conflicted":
@@ -213,10 +228,12 @@ export function countsFromEntries(entries: StatusEntry[]): OverviewCounts {
       counts.conflicts += 1;
       continue;
     }
-    if (entry.index !== "unmodified") counts.staged += 1;
+    // Ignored-only entries never count on either side (`tabBadge` rule);
+    // a `typechanged` side counts like any real change.
+    if (isChangeKind(entry.index)) counts.staged += 1;
     if (entry.worktree === "untracked") {
       counts.untracked += 1;
-    } else if (entry.worktree !== "unmodified") {
+    } else if (isChangeKind(entry.worktree)) {
       counts.unstaged += 1;
     }
   }

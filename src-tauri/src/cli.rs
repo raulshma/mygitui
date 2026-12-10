@@ -124,11 +124,29 @@ pub(crate) fn build_commit_args(message_file: &str, opts: &CommitOptions) -> Vec
         args.push("--allow-empty".to_string());
     }
     if let Some(author) = &opts.author {
-        // Author date is not carried (CommitOptions has no date field).
         args.push("--author".to_string());
         args.push(format!("{} <{}>", author.name, author.email));
+        // Carry the author date when the model has one (0 = unset sentinel:
+        // manual overrides send "now", automated picks/replays send the
+        // original commit's author time, which a bare `--author` would
+        // silently reset to the commit time). Internal `@<unix> <tz>` form.
+        if author.time != 0 {
+            args.push("--date".to_string());
+            args.push(format!(
+                "@{} {}",
+                author.time,
+                format_tz_offset(author.offset_minutes)
+            ));
+        }
     }
     args
+}
+
+/// `git2::Time` offset (minutes east of UTC) -> git's `±HHMM` zone suffix.
+fn format_tz_offset(offset_minutes: i32) -> String {
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let abs = offset_minutes.unsigned_abs();
+    format!("{sign}{:02}{:02}", abs / 60, abs % 60)
 }
 
 /// Pure: argv for `git push`. Mirrors [`PushOptions`] 1:1; `--force-with-lease`
@@ -227,9 +245,9 @@ fn git(workdir: &Path, args: &[String], cancel: Option<&AtomicBool>) -> Result<S
 
 /// Captured output of a streamed child, split by stream.
 #[derive(Debug, Default)]
-struct StreamOutput {
-    stdout: String,
-    stderr: String,
+pub(crate) struct StreamOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 /// Run `git <args>` while streaming stdout/stderr lines to `on_line`.
@@ -247,7 +265,11 @@ struct StreamOutput {
 /// slow hook (a release build inside `pre-commit`) is legitimate work and
 /// only the user's op-cancel may stop it — an aggressive timeout would
 /// kill honest commits.
-fn git_stream(
+///
+/// Shared with the lease-push lane (`engine/netops.rs`) and the blobless
+/// CLI clone (`ipc/net.rs`), which stream through the same token-polled
+/// wait instead of a blocking `output()` capture.
+pub(crate) fn git_stream(
     workdir: &Path,
     args: &[String],
     on_line: &mut dyn FnMut(&str),
@@ -488,6 +510,7 @@ mod tests {
             allow_empty: false,
             author: None,
             signoff: false,
+            paths: None,
         }
     }
 
@@ -546,6 +569,26 @@ mod tests {
             Some("Ada <ada@example.com>")
         );
         assert!(args.contains(&"--author".to_string()));
+        // time=0 is the unset sentinel: no --date backdating to the epoch.
+        assert!(!args.contains(&"--date".to_string()));
+    }
+
+    #[test]
+    fn commit_args_author_override_carries_its_date_when_set() {
+        let mut options = opts();
+        options.author = Some(GitSignature {
+            name: "Orig".to_string(),
+            email: "orig@example.com".to_string(),
+            time: 1_600_000_000,
+            offset_minutes: 330,
+        });
+        let args = build_commit_args("/tmp/m.msg", &options);
+        assert_eq!(args.last().map(String::as_str), Some("@1600000000 +0530"));
+        assert!(args.contains(&"--date".to_string()));
+
+        options.author.as_mut().unwrap().offset_minutes = -300;
+        let args = build_commit_args("/tmp/m.msg", &options);
+        assert_eq!(args.last().map(String::as_str), Some("@1600000000 -0500"));
     }
 
     #[test]

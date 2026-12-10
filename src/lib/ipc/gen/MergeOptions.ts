@@ -20,4 +20,14 @@ no_commit: boolean,
 /**
  * Auto-resolve conflicting hunks in favor of one side (`-X ours/theirs`).
  */
-favor: MergeFavor, };
+favor: MergeFavor, 
+/**
+ * Fail unless the merge can fast-forward (`--ff-only`); checked from the
+ * pure merge analysis before anything in the worktree/index is touched.
+ */
+ff_only: boolean, 
+/**
+ * Caller-supplied merge commit message (the merge dialog's editable
+ * field); `None`/blank falls back to the generated default message.
+ */
+message: string | null, };

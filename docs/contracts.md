@@ -11,9 +11,11 @@ are GENERATED from it (see "Type single-sourcing" below).
 |---|---|---|---|
 | `repo_open` | `path: string` | `RepoInfo` | opens repo, starts watcher, new tab |
 | `repo_close` | `repo_id: string` | `void` | stops watcher, drops caches |
-| `repo_status` | `repo_id: string, paths?: string[]` | `RepoStatus` (gained additive `bisecting: bool` — a `BISECT_LOG` search no longer reads as "clean"; both engines share one precedence function, `engine/in_progress.rs`). `paths` (repo-relative, from a watcher batch's `paths`) gates an incremental refresh: only those pathspecs are rescanned and merged into a cached full snapshot keyed by the repo generation. Absent/empty `paths`, any generation move (stale cache), git-dir paths (`.git/…` — index churn can restage everything), or >200 touched paths fall back to a full rescan. Same shape and path-sorted entry order either way; remote repos always rescan fully | |
-| `repo_diff` | `repo_id, old: DiffSide, new: DiffSide, paths?: string[]` | `FileDiff[]` | small/medium diffs |
-| `repo_diff_stream` | `repo_id, old, new, paths?, consumer_id?: string, channel: Channel<FileDiff[]>` | `void` | pages of ~50 files; carries a per-consumer stream slot (cancels per page) |
+| `repo_status` | `repo_id: string, paths?: string[]` | `RepoStatus` (gained additive `bisecting: bool` — a `BISECT_LOG` search no longer reads as "clean"; both engines share one precedence function, `engine/in_progress.rs`). `paths` (repo-relative, from a watcher batch's `paths`) gates an incremental refresh: only those pathspecs are rescanned and merged into a cached full snapshot keyed by the repo generation. Absent/empty `paths` is a full request served from that cache with no scan when the watcher dirty tracker is `Clean` and the snapshot is at the current generation (task 2.1 — tab activation of an untouched repo); a `Paths`/`Full` dirty tracker, any generation move (stale/absent cache), git-dir paths (`.git/…` — index churn can restage everything), or >200 touched paths otherwise fall back to a full rescan. Same shape and path-sorted entry order either way; remote repos always rescan fully (they bypass the local cache entirely in `ipc/status.rs`). Entries now also carry `Ignored` rows (worktree kind `ignored`, index `unmodified`) for gitignored paths — ignored directories collapse to one entry (`recurse_ignored_dirs` stays off), and `ChangeKind` gained the additive `typechanged` value (file ↔ symlink/gitlink type change; was folded into `modified`). Consumers folding entries into change counts must treat `ignored` as "not a change"; `repo_summary` filters ignored entries out before counting/listing | |
+| `repo_status_counts` | `repo_id: string, paths: string[]` | `FileCounts[]` (task 1.1) | Lazy per-file `+`/`−` counts, deliberately NOT part of `repo_status` (status stays diff-free). `index_*` = HEAD→index, `worktree_*` = index→workdir (untracked files count as pure additions); a side is `null` for binary files, `0` when the side has no delta. Two pathspec-restricted diffs (`diff_tree_to_index` + `diff_index_to_workdir` with rename detection mirroring status), so cost tracks the requested paths only. Caps: max 500 paths per call (backend rejects above) — the FE batches at 200, debounced, cached per (repo, path, status generation); rename callers pass `old_path` alongside the new path so pairing sees both sides; results return in request order. Remote: composed from the two numstat diffs over the same path list |
+| `repo_diff` | `repo_id, old: DiffSide, new: DiffSide, query?: DiffQuery` | `FileDiff[]` | small/medium diffs |
+| `repo_diff_stream` | `repo_id, old, new, query?: DiffQuery, consumer_id?: string, channel: Channel<FileDiff[]>` | `void` | pages of ~50 files; carries a per-consumer stream slot (cancels per page) |
+| `repo_diff_stream_cancel` | `repo_id, consumer_id?: string` | `boolean` | explicit cancel of one consumer's diff stream slot (omitted consumer → `"default"`); `true` when a slot existed and was cancelled; the stream stops building patches at the next page boundary. FE: `cancelDiffStream(repoId, consumerId?)` in `src/lib/ipc/client.ts`, called fire-and-forget from `RepoView.cancelDiffStream` (`"repo-diff"`) and PopoutDiff cleanup (`"popout-diff"`) |
 | `repo_log_stream` | `repo_id, filter: LogFilter, consumer_id?: string, channel: Channel<LogPage>` | `void` | pages of 500; see LogPage. Additive `filter.limit?: number \| null` (`#[serde(default)]`): a hard cap on the whole stream — the page stops at the cap WITHOUT a `next_cursor` (the stream ends there; a resumed page yields nothing), and the engine walks lazily up to the cap instead of materialising the head set's full topological order. `limit: 1` + `refs: [sha]` is a single-commit lookup (parent-commit probes). `null`/`0` = uncapped (default) |
 | `repo_blame` | `repo_id, path: string, from?: string` | `BlameLine[]` | |
 | `repo_refs` | `repo_id` | `[string, string][]` | ref name → sha |
@@ -25,6 +27,30 @@ are GENERATED from it (see "Type single-sourcing" below).
 `CommitInfo` carries `summary` (first message line) but NOT the full
 message — full bodies dominated the page payload. Commit detail and similar
 surfaces fetch the body on demand via `repo_commit_message`.
+
+`DiffSide::Commit(<oid>)` naming git's well-known empty-tree oid
+(`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) resolves to the empty tree
+rather than failing to peel to a commit; when the repo's odb does not carry
+that object yet it is materialized (`treebuilder(None)` write) first. This
+is how a root commit's diff (`CommitDetail`: empty tree → sha, every file
+added) and merge-commit per-parent diffs (chosen `parents[i]` → sha; the
+selector lives in CommitDetail's action row) stream through the existing
+`repo_diff`/`repo_diff_stream` sides — no contract change, just a side
+value the backend now resolves.
+
+`DiffQuery` (tasks 1.8/1.9, additive; absent = defaults): `paths` (prefix
+filter), legacy `ignore_whitespace: bool` (deprecated), `whitespace?:
+WhitespaceMode`, `context_lines?: number`. `WhitespaceMode` is
+`"all" | "ignore_all" | "ignore_at_eol" | "ignore_space_change" |
+"ignore_blank_lines"`; an explicit `whitespace` wins over the legacy bool
+(`true` → `ignore_all`, `-w` parity), mapping 1:1 to libgit2 `DiffOptions`
+flags locally and to `--ignore-all-space` / `--ignore-space-at-eol` /
+`--ignore-space-change` / `--ignore-blank-lines` remotely.
+`context_lines: null`/absent = engine default (3), else `-U<n>` /
+`DiffOptions::context_lines`. The FE threads the toolbar's persisted
+`diffPrefs.wsMode`/`contextLines` through `streamDiff` on EVERY streaming
+host (RepoView via the `diff-prefs-changed` bus event, CommitDetail and
+PopoutDiff via reactive reads in their streaming effects).
 
 Streaming rules: every stream carries a `generation` number; when repo state
 changes the backend bumps the generation and clients discard stale pages.
@@ -38,8 +64,9 @@ stream (new view wins within a consumer); other consumers are unaffected —
 e.g. the main history view and a popout commit detail never cancel each
 other. Per kind (`log`, `file_history`, `diff`) the repo keeps at most 4
 installed consumers; beyond that the OLDEST consumer's token is evicted
-(cancelled). Cancel = drop the channel (backend detects closed channel) or
-a new request with the same kind+consumer as above. The remote log walk
+(cancelled). Cancel = drop the channel (backend detects closed channel), a
+new request with the same kind+consumer as above, or (diff streams) an
+explicit `repo_diff_stream_cancel` call for that consumer. The remote log walk
 fetches in pages of 500 (one SSH round-trip per page, cancel checks
 between pages) under a hard cap of 100 000 fetched commits — reaching the
 cap ends the walk as exhausted (`next_cursor: null`).
@@ -154,9 +181,9 @@ events). Arg keys snake_case (commands use `rename_all`).
 
 | Command | Args | Returns |
 |---|---|---|
-| `stage` | `repo_id, request: StageRequest` | `void` |
+| `stage` | `repo_id, request: StageRequest` | `void` — `targets` apply in the `unstage` direction, then additive `also_unstage` (absent = empty) in the opposite direction, in one op-queue slot (task 0.14: a mixed selection is a single request). Failure stops at the first failing sub-batch and the error states how many targets landed (`applied N of M targets; failed at <path>: …`); earlier targets stay applied. Single-target requests keep the original error text. Additive `whitespace?: WhitespaceMode` + `context_lines?: number` (tasks 1.8/1.9, absent = `all`/default): the render options the displayed diff was built with — `diffcore` recomputes the source diff with the same options so hunk indices/fingerprints match the render (a ws/context-filtered hunk staging against a default recomputation would mismatch/reject) |
 | `stage_all` | `repo_id, unstage: bool` | `void` |
-| `commit` | `repo_id, options: CommitOptions` | `String` (new sha) |
+| `commit` | `repo_id, options: CommitOptions` | `String` (new sha) — additive `options.paths?: string[] \| null` (task 1.2, absent/`null`/empty = commit the index as-is): when non-empty, those repo-relative paths are pre-staged (workdir → index, deletions included, escape-validated before anything is touched) inside the same op-queue slot BEFORE the commit, and before the hooks/signing CLI-routing decision — so the CLI lane commits the just-staged index with hooks and signing really running (single op, no separate stage call). A pre-stage failure aborts the commit (earlier paths in the list stay staged, reported via the usual landed-count error). Paths already staged in the index ride along (commit always commits the whole index). The remote lane pre-stages through its own stage primitive in the same queued mutation |
 | `signing_info` | `repo_id` | `SigningInfo` |
 | `hooks_list` | `repo_id` | `HookInfo[]` |
 | `branches` | `repo_id` | `BranchInfo[]` |
@@ -197,7 +224,7 @@ Same op-queue + op-progress machinery as M2. All `#[tauri::command(rename_all = 
 
 | Command | Args | Returns |
 |---|---|---|
-| `merge_branch` | `repo_id, ref_name, no_ff: bool` | `MergeResult` |
+| `merge_branch` | `repo_id, ref_name, opts: MergeOptions` (incl. additive `ff_only?`, `message?`) | `MergeResult` |
 | `merge_abort` | `repo_id` | `void` |
 | `conflicts` | `repo_id` | `ConflictFile[]` |
 | `conflict_resolve` | `repo_id, path, resolution, custom_content_b64?: string (base64, STANDARD with padding — the editor's file bytes; same encoding as `repo_write_file`'s `content_b64`)` | `void` |
@@ -520,9 +547,14 @@ per call. TS mirrors live in `src/lib/ipc/client.ts` (`DayCount`,
 
 ### Engine additions (all mirrored in `src/lib/ipc/types.ts`)
 
-- **`MergeOptions`** `{ no_ff, squash, no_commit, favor }` — `favor` is
+- **`MergeOptions`** `{ no_ff, squash, no_commit, favor, ff_only?, message? }` — `favor` is
   `none | ours | theirs` (git `-X` file favor). `merge_branch(repo_id,
-  ref_name, opts)` replaces the old `no_ff: bool` arg. New
+  ref_name, opts)` replaces the old `no_ff: bool` arg. `ff_only` (`--ff-only`,
+  serde-default `false`) fails non-fast-forward merges from the pure merge
+  analysis before the worktree/index is touched (up-to-date stays a no-op);
+  `message` is the merge dialog's edited commit message — blank/`null` falls
+  back to the generated default (`Merge branch '<name>'`), and on the
+  conflicted/`--no-commit`/`--squash` paths it seeds `MERGE_MSG`/`SQUASH_MSG`. New
   `MergeOutcome` values: `squashed` (result staged + `SQUASH_MSG`
   written, NO merge state — the next commit is a normal 1-parent
   commit, also when the squash merge conflicted) and `no_commit`
@@ -553,12 +585,15 @@ per call. TS mirrors live in `src/lib/ipc/client.ts` (`DayCount`,
   creates + checks out a local branch tracking `<remote>/<name>`
   with upstream configured; returns the local name; errors when it
   already exists.
-- **`discard`** `{ targets: StageTarget[] }` — `git checkout --` on
-  steroids: whole file = index+workdir back to HEAD (or deleted when
-  not in HEAD); hunk/line targets = workdir-only line surgery (the
-  index is untouched; libgit2 `apply(WorkDir)` cannot be used because
-  its preimage is the index). A checkpoint is created BEFORE any side
-  effect (same ordering rule as `repo_clean`).
+- **`discard`** `{ targets: StageTarget[], whitespace?, context_lines? }`
+  — `git checkout --` on steroids: whole file = index+workdir back to HEAD
+  (or deleted when not in HEAD); hunk/line targets = workdir-only line
+  surgery (the index is untouched; libgit2 `apply(WorkDir)` cannot be used
+  because its preimage is the index). A checkpoint is created BEFORE any
+  side effect (same ordering rule as `repo_clean`). Additive
+  `whitespace?: WhitespaceMode` / `context_lines?: number` (tasks 1.8/1.9,
+  absent = defaults) carry the render options for the same
+  fingerprint/index integrity as `stage`.
 - **Regex log filter**: `LogFilter.regex` is live (Rust `regex` crate,
   compiled once per query; invalid patterns → `Invalid`).
 - **Diff Index→Commit** side pair is implemented (index materialized
@@ -660,11 +695,29 @@ walk midpoint, known-bad tip excluded)
   `exec_error` (new additive fields); `rebase_continue` RE-RUNS the
   failed step (git semantics); validation demands a non-empty command;
   plans of only exec steps require `onto`.
-- **Pickaxe**: `LogFilter.pickaxe` (optional) — `-S` semantics: a commit
-  matches when its first-parent patch adds or removes the string
-  (per-hunk patch line scan, rename detection on). Mirrored:
-  `HistoryFilterFields.pickaxe` + the History filter-bar
-  "Changes containing… (-S)" input.
+- **Pickaxe**: `LogFilter.pickaxe` (optional) — `-S` semantics (corrected
+  task 1.14): a commit matches when its patch changes the needle's
+  occurrence COUNT (non-overlapping occurrences in `+` lines vs `-` lines
+  differ; a pure line move does not match). `-G` (`pickaxe_regex`) applies
+  per `+`/`-` line individually (trailing newline stripped), not over the
+  concatenated patch buffer. Mirrored: `HistoryFilterFields.pickaxe` + the
+  History filter-bar "Changes containing… (-S)" input.
+- **History filter parity batch 1** (task 1.13, additive `LogFilter`
+  fields, all `Option` + `#[serde(default)]` so omitted = pre-1.13
+  behaviour): `first_parent` (`--first-parent`; prunes non-first edges in
+  the topo DAG build and is part of the topo-order cache key together with
+  `exclude_refs`), `merge_mode: "all"|"merges"|"no_merges"` (`MergeMode`
+  enum, `--merges`/`--no-merges`; post-cache parent-count predicate),
+  `exclude_refs` (`^ref` roots hidden via revwalk `hide`; cache-keyed),
+  `invert_grep`, `committer` (case-insensitive `Name <email>` substring),
+  `author_date` (date bounds compare author time instead of committer
+  time; remote post-filters client-side since git `--since`/`--until` are
+  committer-clock), `regex_case_insensitive` (`-i` for the regex text
+  search). The FE range input converts `A..B` → roots `[B]` + hide `[A]`
+  and `A...B` → roots `[A,B]` + hide the merge base resolved via
+  `repo_merge_base` on submit (`rangeBaseSha`, persisted). Inline regex
+  validation in the popover is a JS `RegExp` heuristic — JS/Rust-regex
+  syntax differ slightly, the backend remains the final arbiter.
 
 ### Frontend
 
@@ -707,8 +760,17 @@ walk midpoint, known-bad tip excluded)
   (`git lfs version` probe + `filter=lfs` patterns from tracked
   `.gitattributes`); **`lfs_run(subcommand)`** — `pull|push|fetch|install`
   only (allowlist).
-- **`clone_blobless(url, destination, depth?)`** — `git clone
-  --filter=blob:none` CLI path (libgit2 cannot filter-promote).
+- **`clone_blobless(url, destination, depth?, run_id?)`** — `git clone
+  --filter=blob:none` CLI path (libgit2 cannot filter-promote), run through
+  the token-polled streaming runner: stderr progress lines stream as the
+  same `clone-progress` events as `repo_clone` (parsed
+  `Receiving objects`/`Resolving deltas` counts; byte counter carried when
+  git prints one). Additive `run_id` (same role as `repo_clone`'s) echoes
+  in every event and keys cancellation: `clone_cancel(run_id)` kills the
+  CLI child and the command resolves with the shared `"cancelled"` error.
+  A failed/cancelled clone removes the partial destination it created
+  (a pre-existing empty dir keeps the dir, loses only git-created
+  children).
 - **Pickaxe budget**: `-S` page requests scan at most
   `LOG_CURSOR_SCAN_LIMIT` (100k) commits per page (~2.6 ms/commit measured
   on the bench fixture — `git log -S` is inherently expensive; the budget
@@ -801,7 +863,17 @@ existing field changed meaning.
   sequential same-URL clones from different windows can no longer
   cross-match); `null` keeps URL-keyed matching for callers predating the
   argument. The `clone-progress` payload is `{url, received, total,
-  objects, run_id}`; the blobless CLI path emits no progress events.
+  objects, run_id}`; the blobless CLI path emits the same events (parsed
+  from its stderr progress — see the `clone_blobless` row).
+- **`clone_cancel(run_id)` → `boolean`** (clone lane, off the op queue —
+  no repository exists yet, so `op_cancel` cannot reach a clone): flips
+  the run's registered cancel token; `true` when a live clone was
+  signalled. The git2 lane polls it in the transfer-progress callback
+  (returning `false` aborts the transfer); the blobless CLI lane polls it
+  in the streaming wait (kills the child). Either way the clone command
+  resolves with the shared `"cancelled"` error and the partial
+  destination the clone created is removed. Unknown/finished run ids are
+  `false`, never an error (mirrors `action_cancel`).
 - **`DeviceProfile.auto_connect`** (`devices.json` + `device_add` /
   `device_update` input, `DeviceInput.auto_connect: Option<bool>`, `None` =
   off) — opt-in per-device connect-at-launch. `#[serde(default)]` keeps
