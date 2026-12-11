@@ -73,9 +73,14 @@ export class WatchHealthStore {
 
   /** Applies one event (public for tests; `start` routes through here). */
   apply(event: RepoWatchStateEvent): void {
-    this.states = {
-      ...this.states,
-      [event.repo_id]: { alive: event.alive, mode: event.mode, since: Date.now() },
+    const prev = this.states[event.repo_id];
+    // Same state reported again: keep the entry (and its `since`) so
+    // readers don't re-render over a non-change.
+    if (prev && prev.alive === event.alive && prev.mode === event.mode) return;
+    this.states[event.repo_id] = {
+      alive: event.alive,
+      mode: event.mode,
+      since: Date.now(),
     };
   }
 

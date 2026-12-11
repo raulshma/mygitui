@@ -194,6 +194,21 @@ describe("OpStore", () => {
     expect(store.busy("repo-1", "commit")).toBe(false);
   });
 
+  it("skips the reactive write for unchanged progress events", () => {
+    const store = new OpStore();
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", pct: 10 }));
+    const before = store.ops;
+
+    // Identical re-emission: identity preserved, no new write.
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", pct: 10 }));
+    expect(store.ops).toBe(before);
+
+    // A real change still writes.
+    store.applyProgress(progress({ op_id: "a", repo_id: "repo-1", pct: 11 }));
+    expect(store.ops).not.toBe(before);
+    expect(store.opsFor("repo-1")[0]).toMatchObject({ pct: 11 });
+  });
+
   it("drops the op on done and clears the repo bucket when empty", () => {
     const store = new OpStore();
     store.applyProgress(progress({ op_id: "a", repo_id: "repo-1" }));

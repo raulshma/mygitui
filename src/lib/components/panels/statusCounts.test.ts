@@ -1,6 +1,6 @@
 /**
  * Task 1.1: the lazy status-counts store — batching, debounce,
- * generation (status-object identity) invalidation, and the pure
+ * per-entry signature pruning across status snapshots, and the pure
  * formatting/summing helpers the Status rows and CommitBar totals use.
  */
 
@@ -148,18 +148,41 @@ describe("ensure (fetch scheduling)", () => {
     expect(countsFor("r1", `f${STATUS_COUNTS_BATCH + 4}.txt`)).toBeDefined();
   });
 
-  it("a new status object (new generation) invalidates and refetches", async () => {
+  it("a new status object with unchanged entries keeps cached counts", async () => {
     const entries = [entry("a.txt")];
     ensure("r1", status(entries));
     await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
     expect(countsFor("r1", "a.txt")).toBeDefined();
     expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
 
-    // Same entries, NEW snapshot object: generation moved, cache dropped now.
+    // Same entries, NEW snapshot object: signatures unchanged, so the
+    // cached counts carry over — no blanking wave, no refetch.
     ensure("r1", status(entries));
-    expect(countsFor("r1", "a.txt")).toBeUndefined();
+    expect(countsFor("r1", "a.txt")).toBeDefined();
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS * 2);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("prunes only the changed/removed entries' counts on a new snapshot", async () => {
+    ensure("r1", status([entry("a.txt"), entry("b.txt"), entry("c.txt")]));
     await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
+
+    // a.txt flips kind (signature change), b.txt is unchanged,
+    // c.txt vanished from the status entirely.
+    ensure(
+      "r1",
+      status([entry("a.txt", "added", "unmodified"), entry("b.txt")]),
+    );
+    // Changed + removed drop immediately; unchanged keeps its counts.
+    expect(countsFor("r1", "a.txt")).toBeUndefined();
+    expect(countsFor("r1", "b.txt")).toBeDefined();
+    expect(countsFor("r1", "c.txt")).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    // Only the changed path refetches.
     expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(2);
+    expect(mocks.repoStatusCounts.mock.calls[1][1]).toEqual(["a.txt"]);
     expect(countsFor("r1", "a.txt")).toBeDefined();
   });
 

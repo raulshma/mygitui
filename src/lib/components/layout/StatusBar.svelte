@@ -924,7 +924,9 @@
           </div>
         {/if}
         {#if row.op.pct !== null}
-          <span class="flex-none tabular-nums">{Math.round(row.op.pct)}%</span>
+          <!-- Fixed-width right-aligned slot: 9%→100% must not widen the
+               row and re-truncate the op message mid-flight. -->
+          <span class="min-w-7 flex-none text-right tabular-nums">{Math.round(row.op.pct)}%</span>
         {/if}
         {#if row.op.cancelling}
           <span

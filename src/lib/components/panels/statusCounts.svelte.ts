@@ -11,9 +11,15 @@
  *   only those paths are queued — a full-status sweep would diff the
  *   whole tree behind a 10k-entry refresh. (No `paths` = every countable
  *   entry; tests and small callers use that.)
- *   The STATUS OBJECT IDENTITY is the generation: a new snapshot object
- *   bumps the repo's generation and drops its cached counts, so a counts
- *   row can never outlive the status it was computed against.
+ *   A new status OBJECT bumps the repo's generation (in-flight fetch
+ *   rounds computed against the old snapshot are discarded), but the
+ *   CACHE is pruned per entry, not wholesale: counts survive for paths
+ *   whose entry signature (index/worktree/old_path) is unchanged, and
+ *   only changed/removed paths drop theirs and refetch. Wholesale
+ *   invalidation blanked every row's ±counts on any single-file change
+ *   and refilled them in batches — a visible wave down the tree on
+ *   every save. A counts row can still never outlive the entry
+ *   signature it was computed against.
  * - Fetching is debounced (300 ms after the last ensure) and batched at
  *   200 paths per `repo_status_counts` call (backend cap 500), oldest
  *   uncached paths first. `old_path` rides along for renames so the
@@ -37,8 +43,8 @@ type CountsSide = "index" | "worktree";
 
 /** `${repoId}\0${path}` -> counts, for the repo's CURRENT generation. */
 let cache = $state<Record<string, FileCounts>>({});
-/** Last status object seen per repo (identity = generation). */
-const lastStatusByRepo = new Map<string, object>();
+/** Last status object seen per repo (identity change triggers the per-entry prune). */
+const lastStatusByRepo = new Map<string, RepoStatus>();
 /** Bumped whenever a repo's status object identity changes. */
 const generationByRepo = new Map<string, number>();
 /** Debounce timer (module-wide: repos debounce independently by key). */
@@ -124,22 +130,59 @@ export function sumSideCounts(
   return { additions, deletions, binaries, loaded };
 }
 
+/** True when two entries for the same path carry identical count-relevant state. */
+function sameEntrySignature(a: StatusEntry, b: StatusEntry): boolean {
+  return a.index === b.index && a.worktree === b.worktree && a.old_path === b.old_path;
+}
+
 /**
- * Drops one repo's cached counts and bumps its generation (a new status
- * snapshot object identity does the same implicitly in `ensure`).
+ * Prunes one repo's cached counts after a status change: entries that
+ * disappeared or whose signature changed lose their counts (and any
+ * queued fetch for them); everything else keeps its cached counts —
+ * see the module doc for why wholesale invalidation twitched. Always
+ * bumps the generation so fetch rounds in flight against the previous
+ * snapshot discard their results instead of caching stale rows.
  */
-function invalidateRepo(repoId: string): void {
+function pruneChangedEntries(
+  repoId: string,
+  prev: RepoStatus | undefined,
+  next: RepoStatus,
+): void {
   generationByRepo.set(repoId, (generationByRepo.get(repoId) ?? 0) + 1);
-  const prefix = `${repoId}\0`;
+  if (!prev) return;
+  const prevEntries = Array.isArray(prev.entries) ? prev.entries : [];
+  const nextEntries = Array.isArray(next.entries) ? next.entries : [];
+  const nextByPath = new Map<string, StatusEntry>();
+  for (const entry of nextEntries) nextByPath.set(entry.path, entry);
+
+  const dropped = new Set<string>();
+  for (const entry of prevEntries) {
+    const current = nextByPath.get(entry.path);
+    if (!current || !sameEntrySignature(entry, current)) {
+      dropped.add(entry.path);
+      if (entry.old_path) dropped.add(entry.old_path);
+      if (current?.old_path) dropped.add(current.old_path);
+    }
+  }
+  if (dropped.size === 0) return;
+
   let changed = false;
-  const next = { ...cache };
-  for (const key of Object.keys(next)) {
-    if (key.startsWith(prefix)) {
-      delete next[key];
+  const nextCache = { ...cache };
+  for (const path of dropped) {
+    const key = cacheKey(repoId, path);
+    if (key in nextCache) {
+      delete nextCache[key];
       changed = true;
     }
   }
-  if (changed) cache = next;
+  if (changed) cache = nextCache;
+
+  const queued = pendingByRepo.get(repoId);
+  if (queued) {
+    const kept = queued.filter((path) => !dropped.has(path));
+    if (kept.length > 0) pendingByRepo.set(repoId, kept);
+    else pendingByRepo.delete(repoId);
+  }
 }
 
 /**
@@ -209,11 +252,11 @@ async function runRound(repoId: string): Promise<void> {
  * Ensures counts for the countable entries of `status` named by `paths`
  * (task 1.1 windowed: the Status panel passes its rendered-window paths;
  * omitted `paths` = every countable entry). A new status OBJECT for this
- * repo invalidates the repo's cache first (identity = generation), then
- * any wanted path not already cached (that the backend hasn't already
- * been asked about this generation) is queued for a debounced, batched
- * fetch. Cheap to call repeatedly: unchanged generations with a warm
- * cache queue nothing.
+ * repo prunes only the changed/removed entries' counts first (see the
+ * module doc), then any wanted path not already cached (that the backend
+ * hasn't already been asked about this generation) is queued for a
+ * debounced, batched fetch. Cheap to call repeatedly: unchanged
+ * generations with a warm cache queue nothing.
  */
 export function ensure(
   repoId: string,
@@ -222,8 +265,9 @@ export function ensure(
 ): void {
   if (!repoId || !status) return;
   if (lastStatusByRepo.get(repoId) !== status) {
+    const prev = lastStatusByRepo.get(repoId);
     lastStatusByRepo.set(repoId, status);
-    invalidateRepo(repoId);
+    pruneChangedEntries(repoId, prev, status);
   }
   // Defensive: mock-shaped snapshots without an entries array (e2e
   // fixtures) must never throw here (review wart: null-rows rejection).

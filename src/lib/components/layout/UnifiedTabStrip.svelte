@@ -63,7 +63,7 @@
    * container (TabGroup's "+ Add panel"); the ⋯ button renders between the
    * tablist and whatever the caller puts after this component.
    */
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
   import OverflowMenu from "./OverflowMenu.svelte";
   import { cn } from "$lib/utils.js";
@@ -226,15 +226,37 @@
    */
   let hiddenIds = $state<string[]>([]);
 
+  /**
+   * Assigns only on a real change: scroll/resize fire `syncOverflow`
+   * constantly, and a fresh array per measure would re-render the ⋯
+   * menu (and flash its mount) even when the hidden set is identical.
+   */
+  function setHiddenIds(next: string[]): void {
+    // Untracked read: `measureHidden` also runs inside the reveal
+    // `$effect`, and subscribing that effect to `hiddenIds` would make
+    // it re-run (and re-scroll the strip) whenever the hidden set moves.
+    const current = untrack(() => hiddenIds);
+    if (next.length !== current.length) {
+      hiddenIds = next;
+      return;
+    }
+    for (let i = 0; i < next.length; i++) {
+      if (next[i] !== current[i]) {
+        hiddenIds = next;
+        return;
+      }
+    }
+  }
+
   function measureHidden(): void {
     const node = stripEl;
     if (!node || node.clientWidth <= 0) {
-      hiddenIds = [];
+      setHiddenIds([]);
       return;
     }
     const bounds = node.getBoundingClientRect();
     if (bounds.width <= 0) {
-      hiddenIds = [];
+      setHiddenIds([]);
       return;
     }
     const hidden: string[] = [];
@@ -246,7 +268,7 @@
         hidden.push(tabs[index]!.id);
       }
     }
-    hiddenIds = hidden;
+    setHiddenIds(hidden);
   }
 
   /** Shared reveal math: scrolls the strip so `bounds` is fully in view. */

@@ -24,30 +24,50 @@ export interface WidthTracker {
 	/** Latest content-box width; 0 before the element attaches. */
 	readonly width: number;
 	/**
-	 * `width < threshold`, but false while unmeasured (width 0) so mount
-	 * renders the wide layout instead of flashing the collapsed one.
+	 * `width < threshold` (with the optional hysteresis dead band), but
+	 * false while unmeasured (width 0) so mount renders the wide layout
+	 * instead of flashing the collapsed one.
 	 */
 	readonly narrow: boolean;
 }
 
-export function createWidthTracker(threshold: number = NARROW_PANEL_PX): WidthTracker {
+export function createWidthTracker(
+	threshold: number = NARROW_PANEL_PX,
+	/** Dead band (px) above the threshold before `narrow` clears — without
+	 *  it, slowly dragging a splitter across the threshold flaps the
+	 *  layout (mount/unmount/remount) on every pixel. 0 = no dead band. */
+	hysteresisPx = 0,
+): WidthTracker {
 	let el = $state<HTMLElement | undefined>(undefined);
 	let width = $state(0);
-	// `$derived` (not a plain getter expression): consumers re-run only when
-	// the boolean FLIPS, not on every resize pixel the observer reports.
-	let narrow = $derived(width > 0 && width < threshold);
+	// A maintained boolean (not a `$derived` off `width`) so the dead band
+	// can hold the previous value between threshold and threshold+hysteresis.
+	// Consumers still re-run only when the boolean FLIPS, not per resize px.
+	let narrowState = $state(false);
+
+	function update(w: number): void {
+		width = w;
+		if (w <= 0) {
+			narrowState = false;
+		} else if (w < threshold) {
+			narrowState = true;
+		} else if (w >= threshold + hysteresisPx) {
+			narrowState = false;
+		}
+	}
 
 	$effect(() => {
 		const node = el;
 		if (!node) return;
-		width = node.clientWidth;
+		update(node.clientWidth);
 		const observer = new ResizeObserver((entries) => {
-			width = entries[0]?.contentRect.width ?? node.clientWidth;
+			update(entries[0]?.contentRect.width ?? node.clientWidth);
 		});
 		observer.observe(node);
 		return () => {
 			observer.disconnect();
 			width = 0;
+			narrowState = false;
 		};
 	});
 
@@ -62,7 +82,7 @@ export function createWidthTracker(threshold: number = NARROW_PANEL_PX): WidthTr
 			return width;
 		},
 		get narrow() {
-			return narrow;
+			return narrowState;
 		},
 	};
 }

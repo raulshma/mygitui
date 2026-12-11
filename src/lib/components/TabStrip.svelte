@@ -115,11 +115,26 @@
     tabStore.tabs.find((entry) => entry.id === tabStore.activeId) ?? null,
   );
 
-  /** Strip items: the tab itself (cell markup reads every field) + the
-   * ⋯ overflow menu label. */
-  type RepoStripTab = Tab & { label: string };
+  /**
+   * Strip items: only the fields the cells actually render. Spreading
+   * the whole tab (`{...entry}`) also subscribes this derived to
+   * `generation`/`statusError`/`openError` — `generation` bumps on
+   * every watcher batch, so every save re-derived (and reconciled)
+   * every tab cell over fields nobody displays. Picking the rendered
+   * fields keeps the strip inert until a badge-relevant value moves.
+   */
+  type RepoStripTab = Pick<Tab, "id" | "name" | "root" | "deviceId" | "status"> & {
+    label: string;
+  };
   const stripTabs: RepoStripTab[] = $derived(
-    tabStore.tabs.map((entry) => ({ ...entry, label: entry.name })),
+    tabStore.tabs.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      root: entry.root,
+      deviceId: entry.deviceId,
+      status: entry.status,
+      label: entry.name,
+    })),
   );
 
   // -- GitHub attention badges (E1, §9.2) --------------------------------------
@@ -231,7 +246,7 @@
     );
   }
 
-  function onTabDragOver(event: DragEvent, tab: Tab): void {
+  function onTabDragOver(event: DragEvent, tab: RepoStripTab): void {
     if (!isTabDrag(event)) return;
     if (tab.id === dragTabId) {
       // Hovering the dragged tab: no drop target (dropping onto itself is
@@ -285,7 +300,7 @@
    * Remote tabs (`ssh://`) have no local path: Copy still works (the URI),
    * Reveal is disabled.
    */
-  function tabMenu(event: MouseEvent, tab: Tab): void {
+  function tabMenu(event: MouseEvent, tab: RepoStripTab): void {
     const others = tabStore.tabs.filter((entry) => entry.id !== tab.id);
     const entries: MenuEntry[] = [
       { id: "close", label: "Close", run: () => void closeTab(tab.id) },
@@ -396,13 +411,17 @@
             </span>
           {/if}
           <span class="name block min-w-0 truncate">{activeTab.name}</span>
-          {#if tabBadge(activeTab.status).changed > 0}
-            <span
-              class="dirty-mark inline-block size-1.5 flex-none rounded-full bg-primary"
-              role="img"
-              aria-label={changedLabel(tabBadge(activeTab.status).changed)}
-            ></span>
-          {/if}
+          <!-- Slot always rendered (invisible when clean) — same
+               anti-shift reservation as the tab cells. -->
+          {@const activeChanged = tabBadge(activeTab.status).changed}
+          <span
+            class="dirty-mark inline-block size-1.5 flex-none rounded-full {activeChanged > 0
+              ? 'bg-primary'
+              : 'opacity-0'}"
+            role={activeChanged > 0 ? "img" : undefined}
+            aria-hidden={activeChanged > 0 ? undefined : "true"}
+            aria-label={activeChanged > 0 ? changedLabel(activeChanged) : undefined}
+          ></span>
           {@render repoAttentionBadge(activeTab.id)}
         {:else}
           <span class="name block min-w-0 truncate">Repositories</span>
@@ -471,6 +490,7 @@
       {@const deviceConnected =
         item.deviceId !== null && remoteDevices.statusOf(item.deviceId) === "connected"}
       {@const badge = tabBadge(item.status)}
+      {@const abAny = badge.ahead > 0 || badge.behind > 0}
       <!-- Dragover/drop live on the tab cell (label + close area both accept
            a drop); dragstart only from the label — the close button stays a
            plain click target. -->
@@ -531,32 +551,45 @@
                 </span>
               {/if}
               <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
-              {#if badge.changed > 0}
-                <!-- Dirty mark: dot only (a count would resize the strip);
-                     the number lives in the tooltip / accessible name. -->
-                <span
-                  class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full {isActive
+              <!-- Dirty mark: dot only (a count would resize the strip);
+                   the number lives in the tooltip / accessible name. The
+                   slot ALWAYS renders (invisible when clean) so the dot
+                   appearing on save/stage doesn't widen the tab and push
+                   every sibling sideways. -->
+              <span
+                class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full {badge.changed >
+                0
+                  ? isActive
                     ? 'bg-accent-foreground'
-                    : 'bg-primary'}"
-                  role="img"
-                  aria-label={changedLabel(badge.changed)}
-                  title={changedLabel(badge.changed)}
-                ></span>
-              {/if}
-              {#if badge.ahead > 0 || badge.behind > 0}
-                <!-- Ahead/behind chip: halves render only when non-zero. -->
-                <span
-                  class="ab-chip ml-0.5 inline-flex flex-none items-center gap-0.5 text-ui-micro leading-none tabular-nums {isActive
+                    : 'bg-primary'
+                  : 'opacity-0'}"
+                role={badge.changed > 0 ? "img" : undefined}
+                aria-hidden={badge.changed > 0 ? undefined : "true"}
+                aria-label={badge.changed > 0 ? changedLabel(badge.changed) : undefined}
+                title={badge.changed > 0 ? changedLabel(badge.changed) : undefined}
+              ></span>
+              <!-- Ahead/behind chip: halves render only when non-zero, but
+                   the chip slot always reserves its width (invisible
+                   placeholder at zero) so an auto-fetch flipping
+                   behind 0→n doesn't resize the tab either. -->
+              <span
+                class="ab-chip ml-0.5 inline-flex min-w-7 flex-none items-center justify-center gap-0.5 text-ui-micro leading-none tabular-nums {abAny
+                  ? isActive
                     ? 'text-accent-foreground/80'
-                    : 'text-muted-foreground'}"
-                  role="img"
-                  aria-label={aheadBehindLabel(badge.ahead, badge.behind)}
-                  title={aheadBehindLabel(badge.ahead, badge.behind)}
-                >
+                    : 'text-muted-foreground'
+                  : 'invisible'}"
+                role={abAny ? "img" : undefined}
+                aria-hidden={abAny ? undefined : "true"}
+                aria-label={abAny ? aheadBehindLabel(badge.ahead, badge.behind) : undefined}
+                title={abAny ? aheadBehindLabel(badge.ahead, badge.behind) : undefined}
+              >
+                {#if abAny}
                   {#if badge.ahead > 0}<span class="ab-ahead">↑{badgeCount(badge.ahead)}</span>{/if}
                   {#if badge.behind > 0}<span class="ab-behind">↓{badgeCount(badge.behind)}</span>{/if}
-                </span>
-              {/if}
+                {:else}
+                  <span>↑0↓0</span>
+                {/if}
+              </span>
               {@render repoAttentionBadge(item.id)}
             </button>
           {/snippet}

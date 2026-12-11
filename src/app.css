@@ -638,6 +638,31 @@
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
+/*
+ * Reserve the scrollbar gutter on every native-scroll pane: without it,
+ * a list that grows or shrinks across the overflow threshold gains or
+ * loses the 8px classic scrollbar, the content column narrows/widens,
+ * text rewraps, and right-aligned rows visibly jump sideways — the
+ * classic "new items arrived and everything twitched" shift. Panes that
+ * hide their scrollbar are excluded: overlay scrollbars
+ * (`no-scrollbar` — OverlayScrollbar floats over the content) and
+ * arbitrary `[scrollbar-width:none]` panes intentionally span 100%
+ * with no gutter at all.
+ *
+ * In `@layer base` (below utilities) so a pane whose scroll geometry is
+ * managed by hand can opt out with `[scrollbar-gutter:auto]` — the
+ * history virtualized scroller does: gutter reservation there breaks
+ * real mouse clicks in Chromium (focus-scroll during the click gesture
+ * retargets it; proven by the panel-keepalive e2e).
+ */
+@layer base {
+  :where(.overflow-y-auto, .overflow-auto):not(.no-scrollbar):not(
+      [class*="scrollbar-width:none"]
+    ) {
+    scrollbar-gutter: stable;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

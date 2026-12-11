@@ -273,11 +273,23 @@
       void overviewData.deactivate();
     });
 
-    const onFocus = (): void => {
+    // One coalesced entry for both signals: an alt-tab back fires
+    // `focus` AND `visibilitychange`, and two back-to-back full
+    // refreshes (tab-status swap + rescan) landed simultaneously —
+    // a double churn wave on every return to the window. A 1s guard
+    // collapses the pair (and any focus flapping) into one refresh.
+    let lastRefreshAt = 0;
+    const queueRefresh = (): void => {
+      const now = Date.now();
+      if (now - lastRefreshAt < 1000) return;
+      lastRefreshAt = now;
       void overviewData.refresh();
     };
+    const onFocus = (): void => {
+      queueRefresh();
+    };
     const onVisibility = (): void => {
-      if (document.visibilityState === "visible") void overviewData.refresh();
+      if (document.visibilityState === "visible") queueRefresh();
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);

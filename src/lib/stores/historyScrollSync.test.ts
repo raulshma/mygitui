@@ -109,6 +109,21 @@ describe("renderWindow", () => {
     expect(sync.renderWindow()).toEqual({ start: 5, end: 30 });
   });
 
+  it("unions overlapping canvas and local windows (neither pane lags a frame)", () => {
+    const h = harness({ total: 100, listTop: 48 });
+    h.sync.updateOwnRange(); // local window from scrollTop 48
+    const own = h.ownRange;
+    h.sync.onCanvasVisible(own.start + 1, own.end - 5);
+    expect(h.sync.renderWindow()).toEqual({ start: own.start, end: own.end });
+  });
+
+  it("does not union diverged windows (stale canvas window wins verbatim)", () => {
+    const h = harness({ total: 500, listTop: 48 });
+    h.sync.updateOwnRange();
+    h.sync.onCanvasVisible(400, 430);
+    expect(h.sync.renderWindow()).toEqual({ start: 400, end: 430 });
+  });
+
   it("clamps a negative canvas first row (overscan) to 0", () => {
     const { sync } = harness();
     sync.onCanvasVisible(-20, 15);

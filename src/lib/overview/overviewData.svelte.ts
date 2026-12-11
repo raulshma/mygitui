@@ -404,6 +404,25 @@ export class OverviewData {
       row.repoId = row.open
         ? (tab?.id ?? null)
         : (this.#warmer.idFor(entry.root) ?? null);
+
+      // Reuse the previous row object when the sync changed nothing:
+      // `sync()` runs on every activate/tabs/recents change, and fresh
+      // `{...old}` copies made every row a new prop identity — each
+      // row component re-rendered (and the keyed list reconciled) even
+      // for a no-op sync triggered by an unrelated tab event.
+      if (
+        old &&
+        row.pinned === old.pinned &&
+        row.favorite === old.favorite &&
+        row.open === old.open &&
+        row.lastOpened === old.lastOpened &&
+        row.isRemoteDevice === old.isRemoteDevice &&
+        row.hasRemote === old.hasRemote &&
+        row.remoteUrl === old.remoteUrl &&
+        row.repoId === old.repoId
+      ) {
+        return old;
+      }
       return row;
     });
   }
