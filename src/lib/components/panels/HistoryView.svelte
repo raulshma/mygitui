@@ -266,7 +266,10 @@ import { appSettings } from "$lib/state/appSettings.svelte";
    * history container (not the window) is too narrow to show a column
    * beside the list. Bound to the section root below.
    */
-  const historyWidth = createWidthTracker(GRAPH_AUTO_COLLAPSE_PX);
+  // 48px dead band: collapse below 560, re-expand at ≥608 — dragging a
+  // splitter slowly across the floor must not flap the graph column
+  // (unmount/remount/rebuild per pixel).
+  const historyWidth = createWidthTracker(GRAPH_AUTO_COLLAPSE_PX, 48);
 
   /** Effective visibility: user toggle AND the container-width floor. */
   const graphVisible = $derived(!graphCollapsed && !historyWidth.narrow);
@@ -825,6 +828,28 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   });
 
   $effect(() => {
+    // List-scroller salvage across `logPane` branch swaps: opening/closing
+    // the commit detail (or collapsing the graph) moves `logPane()`
+    // between mutually exclusive {#if} branches, which DESTROYS and
+    // recreates the scroller div — a fresh element sits at scrollTop 0
+    // while the render window (view-owned state) still points deep into
+    // the log, so the list visibly jumped to the top exactly as the
+    // detail opened. `lastScroll` (captured at scroll time) is the last
+    // user position; seed a fresh 0-scroller from it when its anchor
+    // commit is still in the log. Runs before the canvas-seed effect
+    // below so a remounted canvas copies the salvaged offset. A pending
+    // persisted-selection restore (`restoreScroll`) owns the scroll
+    // instead, and any live scroller already scrolled is left alone.
+    const el = scrollerEl;
+    if (!el || restoreScroll) return;
+    if (el.scrollTop > 0 || lastScroll.top <= 0 || lastScroll.sha === null) return;
+    if (total === 0) return;
+    if (store.indexOfSha(lastScroll.sha) < 0) return;
+    el.scrollTop = lastScroll.top;
+    sync.onListScroll();
+  });
+
+  $effect(() => {
     // Graph (re)mount — expand from a collapse, or the first paint of the
     // full variant: seed the canvas's scroll offset from the list BEFORE
     // the canvas reports its drawn window. A fresh canvas sits at scrollTop
@@ -848,7 +873,17 @@ import { appSettings } from "$lib/state/appSettings.svelte";
    * `lastScroll`); the effect below jumps back to it once the re-walked log
    * delivers that commit. Null when there is nothing to restore.
    */
-  let pendingScrollRestore = $state<{ sha: string } | null>(null);
+  let pendingScrollRestore = $state<{
+    sha: string;
+    /** scrollTop at arm time — the "user hasn't moved" reference. */
+    top: number;
+    /** Sub-row offset (`top % ROW_HEIGHT`) re-applied at the anchor's new index. */
+    offset: number;
+    /** True when the store retained the previous log across the restart
+     *  (scroll preserved) rather than wiping it — the restore then only
+     *  absorbs the anchor's index shift at swap time. */
+    retained: boolean;
+  } | null>(null);
 
   /**
    * Parked `history-select-commit` request whose commit has not reached the
@@ -873,6 +908,19 @@ import { appSettings } from "$lib/state/appSettings.svelte";
 
   let jumpError = $state<string | null>(null);
   let jumpInputEl = $state<HTMLInputElement | null>(null);
+
+  /**
+   * Sticky filter-error slot: the jump/regex error lines are full-width
+   * rows in the wrapping filter bar, so each validity flip while typing
+   * added/removed a line (~18px) and shoved the list down/up. Once any
+   * error has shown, the slot stays mounted (blank when clear) so
+   * later flips are height-stable. Sessions that never error never
+   * pay for the slot.
+   */
+  let filterErrorSlotSeen = $state(false);
+  $effect(() => {
+    if (jumpError !== null || textRegexError !== null) filterErrorSlotSeen = true;
+  });
 
   /** Palette `history.jump-to-sha`: focus the header field. */
   function openJump(): void {
@@ -998,30 +1046,36 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   });
 
   $effect(() => {
-    // Reset the scroll windows on EVERY stream restart, not only repo
-    // re-targets: filter edits, watcher-driven refreshes and manual retries
-    // all bump the store's epoch in #beginStream, and a render window
-    // indexes into ONE stream's rows — inheriting the previous stream's
-    // window (or its scrollTop) renders nothing until the first scroll
-    // event. The repo re-target effect above resets too (root-only
-    // re-targets keep the same repoId, so no epoch bump there); a persisted
-    // selection re-resolves and re-scrolls as its commit lands (the
-    // restore effects below). Untracked reset: the ports read the bound
-    // elements, which must not enter this effect's dependencies.
+    // Restart handling split by what the store did with the old log:
     //
-    // The reset also collapses the spacer (the store wiped its pages), so
-    // the browser clamps scrollTop to 0 — arm the viewport restore from the
-    // pre-restart anchor (`lastScroll`, captured at scroll time) so a
-    // background refresh lands the user back where they were instead of at
-    // the top. At the very top there is nothing to preserve, and a pending
-    // persisted selection owns the scroll instead.
+    // - RETAINED (`store.stale`): the previous log stays rendered until
+    //   the fresh walk's first page swaps in atomically, so the scroll
+    //   positions and render windows still index the rows on screen.
+    //   Keep them EXACTLY as they are — resetting here threw the user
+    //   to the top (blank window for a few frames) and the restore
+    //   effect below then jumped back seconds later: the two-jump
+    //   "the list twitches on every refresh" report. The armed restore
+    //   only absorbs the anchor's index shift at swap time.
+    // - WIPED (first load / repo re-target — nothing retained): reset
+    //   the windows and zero the scrollers as before; a window from a
+    //   dead stream would render nothing until the next scroll event.
+    // Untracked: the ports read the bound elements, which must not
+    // enter this effect's dependencies. At the very top there is
+    // nothing to preserve, and a pending persisted selection owns the
+    // scroll instead.
     void store.restartEpoch;
     untrack(() => {
       cancelScrollRaf();
-      sync.reset();
+      const retained = store.stale;
+      if (!retained) sync.reset();
       pendingScrollRestore =
         lastScroll.sha !== null && lastScroll.top > 0 && !restoreScroll
-          ? { sha: lastScroll.sha }
+          ? {
+              sha: lastScroll.sha,
+              top: lastScroll.top,
+              offset: lastScroll.top % ROW_HEIGHT,
+              retained,
+            }
           : null;
     });
   });
@@ -1061,14 +1115,16 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   });
 
   /**
-   * Restores the viewport across a stream restart. `#beginStream` wipes the
-   * pages on every restart (watcher refresh, abort-restart, filter edit) —
-   * the spacer collapses, scrollTop clamps to 0 and the user is thrown to
-   * the top mid-browse, which on an active repo (background fetches,
-   * worktree churn re-triggering the walk) reads as "the list keeps
-   * resetting itself". The anchor commit usually sits on the re-walked
-   * log's first pages (the walk is newest-first and the tip rarely moves),
-   * so the jump lands within the already-released window.
+   * Restores the viewport across a stream restart. With a retained
+   * restart the stale log never leaves the screen: this effect waits
+   * for the atomic swap, then re-seats scrollTop on the anchor's NEW
+   * index (plus its sub-row offset) so a tip shift (one new commit =
+   * anchor +1 row) doesn't move the visible rows. With a wiped restart
+   * the spacer collapses and scrollTop clamps to 0 — the same jump
+   * lands the user back where they were instead of at the top. The
+   * anchor commit usually sits on the re-walked log's first pages (the
+   * walk is newest-first and the tip rarely moves), so the jump lands
+   * within the already-released window.
    *
    * Deliberately NO eager page release (`resolveRestoredSelection`'s
    * reveal loop): a commit the natural window never reaches — deep in a
@@ -1091,20 +1147,30 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       pendingScrollRestore = null;
       return;
     }
-    // A non-zero scrollTop with rows on screen means the user scrolled
-    // after the data landed — their position wins. During the wipe gap
-    // (total === 0) the collapsed spacer pins scrollTop to 0, so this
-    // cannot misfire on the arming flush.
-    if (total > 0 && el.scrollTop > 0) {
-      pendingScrollRestore = null;
-      return;
-    }
     void store.flat; // re-run as pages release into the index
+    // Retained restart: the stale log is still on screen and the anchor
+    // resolves against the OLD index — restoring now would consume the
+    // pending state before the swap shifts the anchor. Wait for the
+    // swap (the `store.flat` subscription above re-runs us then).
+    if (store.stale) return;
     const idx = store.indexOfSha(pending.sha);
     if (idx >= 0) {
+      const target = idx * ROW_HEIGHT + pending.offset;
+      // The user's own scrolling always wins over the restore:
+      // - retained: any move away from the armed scrollTop (the swap
+      //   itself never moves scrollTop, so a diff means hands-on);
+      // - wiped: a non-zero scrollTop with rows on screen means the
+      //   user scrolled after the data landed (during the wipe gap the
+      //   collapsed spacer pins scrollTop to 0, so this cannot misfire
+      //   on the arming flush).
+      const userMoved = pending.retained
+        ? Math.abs(el.scrollTop - pending.top) > 1 && Math.abs(el.scrollTop - target) > 1
+        : total > 0 && el.scrollTop > 0;
       pendingScrollRestore = null;
-      el.scrollTop = idx * ROW_HEIGHT;
-      sync.onListScroll();
+      if (!userMoved) {
+        el.scrollTop = target;
+        sync.onListScroll();
+      }
     } else if (!store.loading && !store.hasMore) {
       pendingScrollRestore = null;
     }
@@ -1995,15 +2061,24 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         onclick={() => void jumpSubmit()}
       >Go</Button>
     </span>
-    {#if jumpError !== null}
-      <span class="jump-error w-full basis-full text-ui-meta text-destructive" role="alert">{jumpError}</span>
-    {/if}
-    {#if textRegexError !== null}
-      <!-- Task 1.13 inline validation: browser RegExp heuristic; the Rust
-           regex engine remains the final arbiter on submit. -->
-      <span class="regex-error w-full basis-full text-ui-meta text-destructive" role="alert"
-        >Invalid regex: {textRegexError}</span
-      >
+    {#if filterErrorSlotSeen}
+      <div class="filter-errors w-full basis-full">
+        {#if jumpError !== null}
+          <span class="jump-error block truncate text-ui-meta text-destructive" role="alert" title={jumpError}>{jumpError}</span>
+        {/if}
+        {#if textRegexError !== null}
+          <!-- Task 1.13 inline validation: browser RegExp heuristic; the Rust
+               regex engine remains the final arbiter on submit. -->
+          <span
+            class="regex-error block truncate text-ui-meta text-destructive"
+            role="alert"
+            title={`Invalid regex: ${textRegexError}`}>Invalid regex: {textRegexError}</span
+          >
+        {/if}
+        {#if jumpError === null && textRegexError === null}
+          <span aria-hidden="true">&nbsp;</span>
+        {/if}
+      </div>
     {/if}
 
     <!-- Workstream D §8.4: the advanced filters (author / path / date range /
@@ -2207,9 +2282,9 @@ import { appSettings } from "$lib/state/appSettings.svelte";
          scrolled. Loading / empty render as overlays instead (the spacer is
          0px tall while total === 0, so the scroller itself shows nothing). -->
     <div
-      class="scroller min-w-0 flex-1 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {sidebar
-        ? ""
-        : "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden"}"
+      class="scroller min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:auto] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {sidebar
+        ? ''
+        : 'no-scrollbar'}"
       bind:this={scrollerEl}
       onscroll={onScroll}
       onpointerleave={() => (hoveredSha = null)}
@@ -2277,14 +2352,16 @@ import { appSettings } from "$lib/state/appSettings.svelte";
                  branch labels → hover actions → relative time. The hash
                  lives in the summary tooltip, the copy chip, and the
                  detail pane. §8.5: the avatar is a hover/wide affordance —
-                 hidden by default, shown on row hover, always shown once
-                 the container is ≥40rem (the narrow rows need the width
-                 for the message). -->
+                 shown on row hover, always shown once the container is
+                 ≥40rem (the narrow rows need the width for the message).
+                 The slot ALWAYS occupies its width (opacity/pointer
+                 toggled): mounting it on hover shoved the summary ~22px
+                 right on every row-enter and back on leave. -->
             <Hint label={`${v.commit.author.name}${v.commit.author.email ? ` <${v.commit.author.email}>` : ""}`}>
               {#snippet child({ props })}
                 <span
                   {...props}
-                  class="avatar-cell hidden flex-none cursor-help group-hover:flex @[40rem]:flex"
+                  class="avatar-cell flex flex-none cursor-help opacity-0 transition-opacity duration-100 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto @[40rem]:opacity-100 @[40rem]:pointer-events-auto"
                 >
                   <AuthorAvatar name={v.commit.author.name} email={v.commit.author.email} />
                 </span>

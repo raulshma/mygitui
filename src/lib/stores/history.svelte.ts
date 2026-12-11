@@ -117,6 +117,15 @@ export class HistoryStore {
    * own reset-in-place identity contract is pinned in history-logic tests.)
    */
   #index = new LogIndex();
+  /**
+   * The NEXT walk's index, built while the previous log stays rendered
+   * (`#staleRender`). Swapped into `#index` atomically at the fresh
+   * walk's first accepted page (`#onPage`), so `indexOfSha`/`count`
+   * keep answering for the rows actually on screen during the gap —
+   * replacing `#index` at restart time made the rendered selection
+   * resolve to -1 (highlight/aria flash-off) until the swap landed.
+   */
+  #nextIndex: LogIndex | null = null;
   /** Rename-following walk (file-history mode). */
   readonly #follow: boolean;
   /**
@@ -192,6 +201,17 @@ export class HistoryStore {
   /** Total flattened commits currently released to the UI. */
   get count(): number {
     return this.#index.size;
+  }
+
+  /**
+   * True between a restart and the new walk's first accepted page,
+   * while the previous log stays rendered (`#staleRender`). Views read
+   * this in their restart effect to keep scroll positions and render
+   * windows intact instead of resetting them for a swap that the
+   * store will land atomically.
+   */
+  get stale(): boolean {
+    return this.#staleRender;
   }
 
   /** Index of a sha in the flattened list, or -1 (e.g. parent beyond window). */
@@ -360,12 +380,21 @@ export class HistoryStore {
       this.#staleRender = this.pages.length > 0;
       this.flat = { commits: this.flat.commits, rows: this.flat.rows };
     });
-    this.#index = new LogIndex();
+    // Build the fresh walk into #nextIndex; #index keeps describing the
+    // still-rendered stale log until #onPage swaps it (see field doc).
+    this.#nextIndex = new LogIndex();
     this.#pending = [];
     this.#pendingHead = 0;
     this.#acceptedCursor = undefined;
+    // Seed the new walk's release cap with what the previous walk had
+    // released: the first-page swap then lands at ≈ the same spacer
+    // height instead of collapsing to one chunk (1000 rows), which
+    // shrank both spacers in one frame — scrollbar thumb jumping,
+    // deep scrollTop browser-clamped — and then ratcheted back up
+    // 28,000px per scroll-driven release. The cap is only a ceiling,
+    // so a smaller new log (filter edit) is unaffected.
+    this.#releaseCap = Math.max(RELEASE_CHUNK_COMMITS, this.#releasedCommits);
     this.#releasedCommits = 0;
-    this.#releaseCap = RELEASE_CHUNK_COMMITS;
     this.loading = true;
     this.error = null;
     this.pendingCount = 0;
@@ -436,6 +465,13 @@ export class HistoryStore {
     if (page.generation > this.#acceptedGen) {
       this.#acceptedGen = page.generation;
       this.generation = page.generation;
+    }
+    if (this.#nextIndex) {
+      // First page of the new walk: the fresh index becomes the live
+      // one in the same tick its first rows release (below), so
+      // index-based readers never observe a half-swapped state.
+      this.#index = this.#nextIndex;
+      this.#nextIndex = null;
     }
     if (this.#staleRender) {
       // First page of the new walk: retire the retained list in the same
@@ -564,6 +600,7 @@ export class HistoryStore {
 
   #resetState(): void {
     this.#index = new LogIndex();
+    this.#nextIndex = null;
     this.#pending = [];
     this.#pendingHead = 0;
     this.#acceptedCursor = undefined;

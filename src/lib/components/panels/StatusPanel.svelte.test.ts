@@ -200,8 +200,8 @@ describe("StatusPanel", () => {
     await fireEvent.keyDown(firstRow, { key: "End" });
     await tick();
 
-    // STATUS_SECTION_HEIGHT (26) + 199 * STATUS_ROW_HEIGHT (24) + 24 - 240 = 4586.
-    expect(tree.scrollTop).toBe(26 + 199 * 24 + 24 - 240);
+    // STATUS_SECTION_HEIGHT (24) + 199 * STATUS_ROW_HEIGHT (24) + 24 - 240 = 4584.
+    expect(tree.scrollTop).toBe(24 + 199 * 24 + 24 - 240);
 
     // The target row is now mounted and focused on the next animation frame.
     const lastRow = container.querySelector<HTMLElement>(
@@ -270,9 +270,9 @@ describe("StatusPanel", () => {
     await tick();
 
     // Expected offset:
-    // main accordion (28) + main changes header (26) + 2 main rows (48)
-    // + sub accordion (28) + sub changes header (26) + 199 * 24
-    const expectedRowTop = 28 + 26 + 2 * 24 + 28 + 26 + 199 * 24;
+    // main accordion (28) + main changes header (24) + 2 main rows (48)
+    // + sub accordion (28) + sub changes header (24) + 199 * 24
+    const expectedRowTop = 28 + 24 + 2 * 24 + 28 + 24 + 199 * 24;
     expect(tree.scrollTop).toBe(expectedRowTop + 24 - 240);
 
     const lastSubRow = container.querySelector<HTMLElement>(
@@ -745,8 +745,8 @@ describe("StatusPanel", () => {
     await fireEvent.keyDown(firstRow, { key: "End" });
     await tick();
 
-    // Section header (26) + folder row (24) + 199 file rows (24) + row (24) - viewport (240).
-    expect(tree.scrollTop).toBe(26 + 1 * 24 + 199 * 24 + 24 - 240);
+    // Section header (24) + folder row (24) + 199 file rows (24) + row (24) - viewport (240).
+    expect(tree.scrollTop).toBe(24 + 1 * 24 + 199 * 24 + 24 - 240);
 
     const lastRow = container.querySelector<HTMLElement>(
       `[data-row-key="${lastKey}"]`,

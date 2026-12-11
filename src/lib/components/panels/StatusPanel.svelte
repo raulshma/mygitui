@@ -73,7 +73,13 @@
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { pushUndoAction } from "$lib/stores/ops.svelte";
   import { sortNewestFirst } from "$lib/components/safety/safetyModel";
-  import { openTab, parseSshUri, refreshStatus, tabStore } from "$lib/stores/tabs.svelte";
+  import {
+    openTab,
+    parseSshUri,
+    refreshStatus,
+    repoStatusEqual,
+    tabStore,
+  } from "$lib/stores/tabs.svelte";
   import { normalizeRepoPath } from "$lib/stores/switcher.svelte";
   import CommitBar, { type CommitScope } from "$lib/components/panels/CommitBar.svelte";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
@@ -287,8 +293,45 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       },
     };
   }
+  /**
+   * Scroll anchoring across data updates: when a watcher refresh inserts
+   * or removes rows ABOVE the viewport (a new file sorted above, a
+   * section header created by staging the first file), the numeric
+   * `scrollTop` stays but every visible row shifts by the delta — the
+   * "everything jumps when something arrives" twitch. Captured pre-render
+   * (in the `syncTreeWindows` $effect.pre) as the topmost visible row's
+   * offset from the container top; the paired post-render effect
+   * re-seats `scrollTop` by that row's offset change. Bails when the
+   * user (or a programmatic scroll) moved `scrollTop` during the flush,
+   * when the anchor row unmounted (collapse of its own section), or at
+   * the very top (insertions there should simply appear).
+   */
+  let treeAnchor: { key: string; delta: number; scrollTop: number } | null = null;
+  let treeAnchorEpoch = $state(0);
+
+  function captureTreeAnchor(): void {
+    treeAnchor = null;
+    const el = treeElement;
+    if (!el || el.clientHeight === 0 || el.scrollTop <= 0) return;
+    const top = el.getBoundingClientRect().top;
+    let best: { key: string; delta: number } | null = null;
+    for (const [key, rowEl] of rowEls) {
+      const r = rowEl.getBoundingClientRect();
+      if (r.height === 0) continue;
+      const delta = r.top - top;
+      if (delta <= -STATUS_ROW_HEIGHT) continue; // fully above the viewport
+      if (best === null || Math.abs(delta) < Math.abs(best.delta)) {
+        best = { key, delta };
+      }
+    }
+    if (best) treeAnchor = { ...best, scrollTop: el.scrollTop };
+  }
+
   const STATUS_ROW_HEIGHT = 24;
-  const STATUS_SECTION_HEIGHT = 26;
+  // Section headers render `h-6 box-border` — exactly 24px like the rows.
+  // (Was 26: +2px of phantom height per section drifted the virtualized
+  // spacer/window math in multi-section lists.)
+  const STATUS_SECTION_HEIGHT = 24;
   const STATUS_ACCORDION_HEIGHT = 28;
   const STATUS_ROW_OVERSCAN = 12;
   const STATUS_VIRTUALIZE_THRESHOLD = 150;
@@ -793,9 +836,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    * Walks every section's DISPLAY items (file rows plus, in tree mode,
    * folder header rows). Every item occupies exactly STATUS_ROW_HEIGHT:
    * folder rows render at the file-row box (h-6), so the fixed-height
-   * spacer arithmetic and the O(1) visibleRange stay exact — using the
-   * 26px section-header constant for folders would drift 2px per folder.
-   * The section headers/accordions keep their own constants.
+   * spacer arithmetic and the O(1) visibleRange stay exact. Section
+   * headers render the same h-6 box (24px); accordions keep their own
+   * constant.
    */
   function walkTreeSections<R = void>(
     visit: (
@@ -901,7 +944,32 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     void mainDisplayBySection;
     void subDisplayByKey;
     Object.values(folderCollapsed);
-    untrack(() => syncTreeWindows());
+    // Capture the scroll anchor against the PRE-update DOM, then bump
+    // the epoch so the post-render effect below re-seats scrollTop.
+    untrack(() => {
+      captureTreeAnchor();
+      treeAnchorEpoch += 1;
+      syncTreeWindows();
+    });
+  });
+
+  $effect(() => {
+    void treeAnchorEpoch;
+    const anchor = treeAnchor;
+    treeAnchor = null;
+    if (!anchor) return;
+    const el = treeElement;
+    if (!el) return;
+    // The user (or a programmatic scroll — End key, reveal) moved
+    // scrollTop during this flush: their position wins, never fight it.
+    if (Math.abs(el.scrollTop - anchor.scrollTop) > 1) return;
+    const rowEl = rowEls.get(anchor.key);
+    if (!rowEl) return;
+    const delta = rowEl.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    const shift = delta - anchor.delta;
+    if (Math.abs(shift) >= 1) {
+      el.scrollTop = anchor.scrollTop + shift;
+    }
   });
 
   /**
@@ -971,9 +1039,20 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     }
     const bounds = windowBounds.get(boundsKey);
     const first = bounds ? Math.min(items.length, bounds.first) : 0;
+    // Missing bounds (first mount before the viewport action syncs, a
+    // brand-new section this frame): for a LARGE list, default to one
+    // viewport of rows instead of mounting the entire section for a
+    // frame — a 10k-row mount janked the first paint. The pre-render
+    // sync populates real bounds on the next flush. Small lists keep
+    // the render-everything fallback (their bounds are full-range).
     const last = bounds
       ? Math.max(first, Math.min(items.length, bounds.last))
-      : items.length;
+      : items.length > STATUS_VIRTUALIZE_THRESHOLD
+        ? Math.min(
+            items.length,
+            Math.ceil(treeViewportHeight / STATUS_ROW_HEIGHT) + STATUS_ROW_OVERSCAN * 2,
+          )
+        : items.length;
     return {
       first,
       last,
@@ -1046,8 +1125,15 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         }
         try {
           const st = await repoStatus(subRepoId);
-          entry.status = st;
-          entry.index = buildStatusIndex(st.entries, entry.info.path, entry.info.path);
+          // Same equality gate as the main repo (`refreshStatus`): an
+          // unchanged rescan keeps the previous status/index objects so
+          // counts and deriveds don't churn on every reload. Without
+          // it, each `reloadModules` (every mutation, every watcher
+          // full-event) flashed every submodule row's counts.
+          if (!repoStatusEqual(entry.status, st) || !entry.index) {
+            entry.status = st;
+            entry.index = buildStatusIndex(st.entries, entry.info.path, entry.info.path);
+          }
           entry.error = null;
           return;
         } catch (err) {
@@ -1112,7 +1198,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     openedRepoIds.clear();
   }
 
-  async function reloadModules(): Promise<void> {
+  async function reloadModules(manual = false): Promise<void> {
     if (!repoId) {
       moduleToken++;
       moduleList = [];
@@ -1123,7 +1209,12 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       return;
     }
     const token = ++moduleToken;
-    moduleLoading = true;
+    // `moduleLoading` spins + disables the header refresh button, so
+    // only manual refreshes (and the first load, before anything is on
+    // screen) raise it. Background reloads — every mutation and
+    // watcher full-event — used to flash the spinner and lock the
+    // button several times per operation.
+    if (manual || moduleList.length === 0) moduleLoading = true;
     try {
       const list = await listSubmodules(repoId);
       if (token !== moduleToken) return;
@@ -1143,9 +1234,14 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           index: existing?.index ?? null,
           // Every initialized module refetches below, so a fresh map entry
           // starts as loading — never reuse `initialized` as a pseudo-
-          // loading flag here, and never carry a stale error over it.
+          // loading flag here. A previous ERROR is preserved until the
+          // refetch resolves (success clears it in loadSubmoduleStatus):
+          // clearing it here while `status` is still null and `loading`
+          // false left no template branch rendering — the accordion
+          // body collapsed to zero height for the whole refetch, then
+          // popped back, shoving everything below it.
           loading: existing ? existing.loading : info.initialized,
-          error: null,
+          error: existing?.error ?? null,
         };
       }
       submodulesMap = nextMap;
@@ -1220,7 +1316,9 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
 
   function refreshAll(): void {
     onAfterMutation?.();
-    void reloadModules();
+    // User-initiated (header refresh, commit completion): the refresh
+    // button may spin for this one.
+    void reloadModules(true);
   }
 
   const selectedSet = $derived(new Set(selected));
@@ -1351,8 +1449,35 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     requestAnimationFrame(() => rowEls.get(key)?.focus({ preventScroll: true }));
   }
 
+  /**
+   * Scroll/focus salvage across tree-container swaps: the multi-repo
+   * (submodule) and single-repo markups are separate branches, and the
+   * clean/filter-empty states replace the tree with EmptyState — each
+   * swap destroyed the scroll container, resetting scrollTop to 0 and
+   * dropping focus to <body>. The destroy handler parks scrollTop +
+   * the focused row key (scoped to the repo they belong to, so a repo
+   * switch never inherits another repo's position); the next mount
+   * restores both.
+   */
+  let savedTreeScrollTop = 0;
+  let savedTreeScrollRepoId: string | null = null;
+  let savedTreeFocusKey: string | null = null;
+
   function trackTreeViewport(node: HTMLDivElement) {
     treeElement = node;
+    const currentRepoId = repoId ?? null;
+    if (savedTreeScrollRepoId === currentRepoId && savedTreeScrollTop > 0) {
+      node.scrollTop = savedTreeScrollTop;
+    }
+    const restoreFocusKey =
+      savedTreeScrollRepoId === currentRepoId ? savedTreeFocusKey : null;
+    if (restoreFocusKey) {
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) {
+          rowEls.get(restoreFocusKey)?.focus({ preventScroll: true });
+        }
+      });
+    }
     let rafId = 0;
     const syncFromNode = () => {
       treeScrollTop = node.scrollTop;
@@ -1383,6 +1508,15 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         observer.disconnect();
         node.removeEventListener("scroll", onScroll);
         if (treeElement === node) treeElement = undefined;
+        // Park position for the likely remount (branch swap). A tree
+        // with no scrollable overflow (clean/empty) parks 0 — there is
+        // no meaningful position to restore into the next dirty tree.
+        savedTreeScrollRepoId = repoId ?? null;
+        savedTreeScrollTop =
+          node.scrollHeight > node.clientHeight ? node.scrollTop : 0;
+        const active = document.activeElement as HTMLElement | null;
+        savedTreeFocusKey =
+          active && node.contains(active) ? (active.dataset.rowKey ?? null) : null;
       },
     };
   }
@@ -1645,7 +1779,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             label: undoStageLabel(actions.stage.length, actions.unstage.length),
           });
           if (subPath) {
-            void loadSubmoduleStatus(subPath);
             onAfterMutation?.();
             void reloadModules();
           } else {
@@ -1670,7 +1803,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       void mutate("Stage", () => stageAll(sub.repoId!, true)).then((ok) => {
         settleRemaps(remaps, ok);
         if (ok) {
-          void loadSubmoduleStatus(subPath);
           onAfterMutation?.();
           void reloadModules();
         }
@@ -1694,7 +1826,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       ).then((ok) => {
         settleRemaps(remaps, ok);
         if (ok) {
-          void loadSubmoduleStatus(subPath);
           onAfterMutation?.();
           void reloadModules();
         }
@@ -1735,7 +1866,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     ).then((ok) => {
       settleRemaps(remaps, ok);
       if (ok) {
-        void loadSubmoduleStatus(subPath);
         onAfterMutation?.();
         void reloadModules();
       }
@@ -2422,9 +2552,6 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           // UI-undo entry (the Undo panel still lists the checkpoint).
         }
       });
-      if (subPath) {
-        void loadSubmoduleStatus(subPath);
-      }
     }
     onAfterMutation?.();
     void reloadModules();
@@ -3086,13 +3213,16 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             </Hint>
             <!-- Task 1.1: lazy per-file +/- counts (index side in Staged,
                  worktree side in Changes; "bin" for binary). Loaded by the
-                 CommitBar-driven statusCounts store, keyed by repo+path. -->
-            {#if countsText !== null}
+                 CommitBar-driven statusCounts store, keyed by repo+path.
+                 The slot always reserves its width (min-w, empty until
+                 loaded) so counts landing/vanishing never shifts the
+                 path — ignored/conflicted rows never carry counts. -->
+            {#if row.section !== "ignored" && row.kind !== "conflicted"}
               <span
-                class="counts shrink-0 font-mono text-ui-micro tabular-nums text-muted-foreground"
+                class="counts min-w-[3.75rem] shrink-0 font-mono text-ui-micro tabular-nums text-muted-foreground"
                 aria-hidden="true"
               >
-                {countsText}
+                {countsText ?? ""}
               </span>
             {/if}
             <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100">
@@ -3186,7 +3316,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                   <Icon icon={iconOpen} size={16} />
                 </Button>
               {/if}
-              {#if row.kind === "untracked" && !info && targetRepoId && !mutating}
+              {#if row.kind === "untracked" && !info && targetRepoId}
                 <span class="ignore-wrap relative shrink-0 inline-flex">
                   {#if ignoreFor === row.key}
                     <DropdownMenu.Root
@@ -3414,7 +3544,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       <span class="section-name min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-[1.2]">{section.label}</span>
                       <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{section.rows.length}</span>
                     </button>
-                    {#if canMutate && section.id !== "ignored" && (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
+                    {#if repoId !== null && section.id !== "ignored" && (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
                       <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                         <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
                           {#snippet child({ props })}
@@ -3425,6 +3555,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                               size="icon-xs"
                               type="button"
                               aria-label={`${section.id === "staged" ? "Unstage" : "Stage"} all in ${section.label}`}
+                              disabled={mutating}
                               onclick={(event) => stageSection(section, event)}
                             >
                               <Icon icon={section.id === "staged" ? iconUnstage : iconStage} size={16} />
@@ -3441,6 +3572,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                                 size="icon-xs"
                                 type="button"
                                 aria-label={`Discard all changes in ${section.label}`}
+                                disabled={mutating}
                                 onclick={(event) => requestDiscardSection(section, event)}
                               >
                                 <Icon icon={iconDiscard} size={16} />
@@ -3801,7 +3933,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 <span class="section-name min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-[1.2]">{section.label}</span>
                 <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{section.rows.length + section.modules.length}</span>
               </button>
-              {#if canMutate && section.id !== "ignored" &&
+              {#if repoId !== null && section.id !== "ignored" &&
                 (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
                 <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                   <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
@@ -3813,6 +3945,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                         size="icon-xs"
                         type="button"
                         aria-label={`${section.id === "staged" ? "Unstage" : "Stage"} all in ${section.label}`}
+                        disabled={mutating}
                         onclick={(event) => stageSection(section, event)}
                       >
                         <Icon icon={section.id === "staged" ? iconUnstage : iconStage} size={16} />
@@ -3829,6 +3962,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                           size="icon-xs"
                           type="button"
                           aria-label={`Discard all changes in ${section.label}`}
+                          disabled={mutating}
                           onclick={(event) => requestDiscardSection(section, event)}
                         >
                           <Icon icon={iconDiscard} size={16} />

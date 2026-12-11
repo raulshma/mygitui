@@ -186,15 +186,29 @@ describe("TabStrip overflow", () => {
 });
 
 describe("TabStrip status badges", () => {
-  it("stays bare for tabs without a status or a clean one", async () => {
+  it("reserves invisible badge slots for tabs without a status or a clean one", async () => {
     tabStore.tabs = [
       tab(1),
       { ...tab(2), status: status({ entries: [] }) },
     ];
     render(TabStrip);
     await tick();
-    expect(document.querySelector(".dirty-mark")).toBeNull();
-    expect(document.querySelector(".ab-chip")).toBeNull();
+    // The slots always render (invisible when clean) so a badge appearing
+    // later — dirty on save, behind after a fetch — doesn't resize the
+    // tab and shove its siblings. Invisible + aria-hidden keeps them
+    // out of the accessible tree while they hold the space.
+    const dots = [...document.querySelectorAll<HTMLElement>(".dirty-mark")];
+    expect(dots.length).toBe(2);
+    for (const dot of dots) {
+      expect(dot.className).toContain("opacity-0");
+      expect(dot.getAttribute("aria-hidden")).toBe("true");
+    }
+    const chips = [...document.querySelectorAll<HTMLElement>(".ab-chip")];
+    expect(chips.length).toBe(2);
+    for (const chip of chips) {
+      expect(chip.className).toContain("invisible");
+      expect(chip.getAttribute("aria-hidden")).toBe("true");
+    }
     // The accessible name keeps its original shape.
     expect(screen.getByLabelText("repo 2 — /repos/2")).toBeTruthy();
   });
@@ -220,7 +234,10 @@ describe("TabStrip status badges", () => {
     expect(dot!.title).toBe("2 changed");
     expect(screen.getByLabelText("2 changed")).toBeTruthy();
     expect(screen.getByLabelText("repo 1 — /repos/1, 2 changed")).toBeTruthy();
-    expect(document.querySelector(".ab-chip")).toBeNull();
+    // No ahead/behind yet: the chip slot stays reserved but invisible.
+    const chip = document.querySelector<HTMLElement>(".ab-chip");
+    expect(chip).not.toBeNull();
+    expect(chip!.className).toContain("invisible");
   });
 
   it("renders the ahead/behind chip with only the non-zero halves", async () => {

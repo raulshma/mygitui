@@ -90,7 +90,13 @@ export interface HistoryScrollSyncDeps {
 }
 
 export interface HistoryScrollSync {
-  /** Render window: the canvas's reported window when live, else our own. */
+  /**
+   * Render window: the UNION of the canvas's reported window and the
+   * local window while they overlap (each pane can be a frame ahead of
+   * the other mid-scroll; preferring one verbatim let the DOM rows lag
+   * the graph by a frame and snap at the edges), else the canvas
+   * window when live, else our own.
+   */
   renderWindow(): ScrollWindow;
   /** Recomputes the local window from the list port (no-op when unmounted). */
   updateOwnRange(): void;
@@ -130,12 +136,20 @@ export function createHistoryScrollSync(
     }
   }
 
-  /** Render window: the canvas's reported window when live, else our own. */
+  /** Render window: overlapping union of both windows, else canvas > own. */
   function renderWindow(): ScrollWindow {
     const canvas = deps.canvasWindow();
-    return canvas && canvas.last > canvas.first
-      ? { start: Math.max(0, canvas.first), end: canvas.last }
-      : deps.ownRange();
+    if (!canvas || canvas.last <= canvas.first) return deps.ownRange();
+    const start = Math.max(0, canvas.first);
+    const end = canvas.last;
+    const own = deps.ownRange();
+    // Union only when the windows overlap: a diverged pair (canvas
+    // reporting a stale stream's window against a fresh local one)
+    // would otherwise render every row between them.
+    if (own.end > own.start && own.start < end && start < own.end) {
+      return { start: Math.min(start, own.start), end: Math.max(end, own.end) };
+    }
+    return { start, end };
   }
 
   /**

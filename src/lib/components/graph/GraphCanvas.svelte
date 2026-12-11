@@ -116,6 +116,17 @@
   let dpr = $state(1);
   let scrollTop = $state(0);
   let rowCount = $state(0);
+  /**
+   * Monotonic bump on every accepted data change. `RowCache` mutates
+   * its arrays in place, so a swap that keeps the row count identical
+   * (one new commit landed, same release window) leaves `rowCount`
+   * equal — and Svelte's primitive equality would suppress every
+   * downstream invalidation, leaving the canvas painting the OLD
+   * topology until the next scroll. Reading this version in the paint
+   * effect (and the deriveds that index into the cache) makes each
+   * accepted swap repaint exactly once.
+   */
+  let dataVersion = $state(0);
   let focusRow = $state(0);
   let hasFocus = $state(false);
   /** Row/lane under the pointer (drives cursor + redraw); null when off-rows. */
@@ -126,13 +137,18 @@
 
   const totalHeight = $derived(rowCount * rowHeight);
   const visible = $derived(visibleRange(scrollTop, viewport.h, rowCount, rowHeight, overscan));
-  // Reading `rowCount` makes these recompute after every data sync.
-  const headRow = $derived(headSha && rowCount > 0 ? cache.indexOfSha(headSha) : -1);
+  // Reading `rowCount` makes these recompute after every data sync; the
+  // `dataVersion` read additionally covers same-count swaps (see above).
+  const headRow = $derived.by(() => {
+    void dataVersion;
+    return headSha && rowCount > 0 ? cache.indexOfSha(headSha) : -1;
+  });
   const safeFocusRow = $derived(rowCount === 0 ? -1 : Math.min(focusRow, rowCount - 1));
 
   const tip = $derived.by(() => {
     if (!hover || hover.row < 0) return null;
     void rowCount; // invalidate when the flattened list changes
+    void dataVersion; // …including same-count swaps
     const commit = cache.commitAt(hover.row);
     if (!commit) return null;
     const x = Math.min(Math.max(8, tipPos.x + 14), Math.max(8, viewport.w - 268));
@@ -146,7 +162,10 @@
 
   /** Flatten incrementally; `rowCount` bumps trigger every dependent effect. */
   $effect(() => {
-    if (cache.update(pages)) rowCount = cache.length;
+    if (cache.update(pages)) {
+      rowCount = cache.length;
+      dataVersion += 1;
+    }
   });
 
   /** Parent (HistoryView) syncs its DOM commit list to this window. */
@@ -284,6 +303,7 @@
   // ---------------------------------------------------------------------------
 
   $effect(() => {
+    void dataVersion; // repaint on same-count data swaps (see declaration)
     const canvas = canvasEl;
     const ctx = canvasCtx;
     if (!canvas) return;

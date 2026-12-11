@@ -812,11 +812,14 @@ describe("stream restart detach", () => {
       store.restart();
       // No 50k-element copies on restart: the rendered snapshot keeps the
       // OLD arrays' identity while the fresh walk appends into a brand-new
-      // index (count already reset — identical timing to reset-in-place).
+      // index. The live index swaps only at the first new page, so
+      // `count`/`indexOfSha` keep describing the rows on screen during
+      // the gap (the selection highlight no longer flashes off).
       expect(store.flat.commits).toBe(detachedCommits);
       expect(store.flat.rows).toBe(detachedRows);
       expect(store.flat.commits).toHaveLength(3); // stale retention renders
-      expect(store.count).toBe(0);
+      expect(store.count).toBe(3);
+      expect(store.stale).toBe(true);
       expect(store.loading).toBe(true);
 
       // The fresh walk's first page swaps atomically onto the new arrays.
@@ -825,6 +828,8 @@ describe("stream restart detach", () => {
       expect(store.flat.rows).not.toBe(detachedRows);
       expect(store.flat.commits).toHaveLength(2);
       expect(store.pages).toHaveLength(1);
+      expect(store.stale).toBe(false);
+      expect(store.count).toBe(2);
     } finally {
       vi.useRealTimers();
     }

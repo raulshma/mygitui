@@ -118,6 +118,40 @@ describe("SignatureBadge", () => {
     expect(container.querySelector(".sig-badge")).toBeNull();
   });
 
+  it("icon variant always reserves its slot (empty while loading/unsigned)", async () => {
+    // Loading: slot present and empty (no glyph) — the flex row around
+    // it never shifts when the result lands.
+    setTransport(() => new Promise(() => {})); // never resolves
+    const loading = render(SignatureBadge, {
+      props: { repoId: "r1", sha: "abc", variant: "icon" },
+    });
+    const slot = loading.container.querySelector(".sig-icon-slot");
+    expect(slot).toBeTruthy();
+    expect(slot?.getAttribute("aria-hidden")).toBe("true");
+    expect(loading.container.querySelector(".sig-icon")).toBeNull();
+    loading.unmount();
+
+    // Unsigned + hidden: still just the empty slot.
+    setTransport(transportOf(sig({ signed: false, kind: null, valid: null, detail: "" })));
+    const unsigned = render(SignatureBadge, {
+      props: { repoId: "r1", sha: "abc", variant: "icon" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(unsigned.container.querySelector(".sig-icon-slot")).toBeTruthy();
+    expect(unsigned.container.querySelector(".sig-icon")).toBeNull();
+    unsigned.unmount();
+
+    // Verified: the glyph lands inside the same slot.
+    setTransport(transportOf(sig({ kind: "gpg", valid: true })));
+    const verified = render(SignatureBadge, {
+      props: { repoId: "r1", sha: "abc", variant: "icon" },
+    });
+    await vi.waitFor(() => {
+      expect(verified.container.querySelector(".sig-icon")).toBeTruthy();
+    });
+    expect(verified.container.querySelector(".sig-icon-slot")).toBeTruthy();
+  });
+
   it("re-queries when the sha prop changes", async () => {
     const transport = vi.fn((command: string, args?: Record<string, unknown>) => {
       const sha = String(args?.sha);

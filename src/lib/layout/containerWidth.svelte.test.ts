@@ -120,4 +120,51 @@ describe("createWidthTracker", () => {
       dispose();
     }
   });
+
+  it("holds the narrow state through the hysteresis dead band", () => {
+    let tracker: ReturnType<typeof createWidthTracker>;
+    const dispose = $effect.root(() => {
+      tracker = createWidthTracker(560, 48);
+    });
+    try {
+      const node = document.createElement("div");
+      document.body.appendChild(node);
+      tracker!.el = node;
+      flushSync();
+      const observer = FakeResizeObserver.instances.at(-1)!;
+
+      observer.resize(800);
+      flushSync();
+      expect(tracker!.narrow).toBe(false);
+
+      // Below the floor: narrow sets immediately.
+      observer.resize(559);
+      flushSync();
+      expect(tracker!.narrow).toBe(true);
+
+      // Inside the dead band (560–607): stays narrow — no flap.
+      observer.resize(600);
+      flushSync();
+      expect(tracker!.narrow).toBe(true);
+      observer.resize(561);
+      flushSync();
+      expect(tracker!.narrow).toBe(true);
+
+      // Clearing the band re-expands.
+      observer.resize(608);
+      flushSync();
+      expect(tracker!.narrow).toBe(false);
+
+      // And from wide, entering the band from above does not collapse
+      // early: only crossing below the floor sets narrow.
+      observer.resize(590);
+      flushSync();
+      expect(tracker!.narrow).toBe(false);
+      observer.resize(559);
+      flushSync();
+      expect(tracker!.narrow).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
 });

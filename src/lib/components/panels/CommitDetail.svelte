@@ -231,9 +231,17 @@
     // fresh empty list) when the parent selector switches.
     const oldCommit = diffOldCommit;
     detailLoading = true;
-    detailFiles = [];
+    // NO `detailFiles = []` here: the previous commit's files stay
+    // rendered (dimmed via aria-busy on `.dbody`) until this stream's
+    // first page lands and swaps them atomically below. Clearing up
+    // front collapsed the pane into the bare "Loading diff…" branch on
+    // every selection change (every j/k step, click, parent switch) —
+    // a full-surface flash for what is usually a <100ms load. `landed`
+    // (effect-local) tracks THIS stream's first page so it REPLACES
+    // the retained files instead of appending to them.
     detailError = null;
     detailIncomplete = null;
+    let landed = false;
     // Streamed like every other large diff (RepoView/PopoutDiff): pages of
     // ~50 files accumulate, so huge merge commits render incrementally
     // instead of waiting on one multi-megabyte response. Page 1 flushes
@@ -265,8 +273,10 @@
       (page) => {
         if (token !== diffToken) return;
         if (page.length === 0) return;
-        if (detailFiles === null || detailFiles.length === 0) {
-          // First non-empty page paints synchronously for instant first paint.
+        if (!landed) {
+          // First non-empty page paints synchronously for instant first
+          // paint — replacing any retained previous-commit files.
+          landed = true;
           detailFiles = [...page];
           return;
         }
@@ -284,13 +294,16 @@
         if (token !== diffToken) return;
         cancelDiffFlush();
         flush();
+        // An empty diff lands no page at all: drop the retained files
+        // so the empty-diff message shows instead of the last commit's.
+        if (!landed) detailFiles = [];
         detailLoading = false;
       })
       .catch((err: unknown) => {
         if (token !== diffToken) return;
         cancelDiffFlush();
         const message = describeError(err);
-        if ((detailFiles?.length ?? 0) > 0 || pending.length > 0) {
+        if (landed || pending.length > 0) {
           // Partial stream (task 2.16): pages that already landed stay
           // rendered (flush the rAF-buffered ones too) and the failure
           // degrades to the inline "stream incomplete" notice instead of
@@ -1028,7 +1041,14 @@
       </span>
     </div>
   {/if}
-  <div class="dbody flex min-h-0 flex-1 flex-col [&>*]:min-w-0">
+  <div
+    class="dbody flex min-h-0 flex-1 flex-col transition-opacity duration-100 [&>*]:min-w-0 {detailLoading &&
+    detailFiles !== null &&
+    detailFiles.length > 0
+      ? 'opacity-60'
+      : ''}"
+    aria-busy={detailLoading}
+  >
     {#snippet fileMeta(file: FileDiff)}
       {@const kind = fileChangeKind(file)}
       <Hint label={fileKindLabel(kind)}>

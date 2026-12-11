@@ -17,7 +17,7 @@ import {
   remoteRepoOpen,
   repoStatus,
 } from "$lib/ipc/client";
-import type { RepoId, RepoStatus } from "$lib/ipc/types";
+import type { RepoId, RepoStatus, StatusEntry } from "$lib/ipc/types";
 import { onRepoChange } from "$lib/events/repoEvents";
 import { RecentRepoStore } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
@@ -142,6 +142,68 @@ class TabEntry implements Tab {
       },
     });
   }
+}
+
+/** True when two status entries describe the same path change. */
+function statusEntryEqual(a: StatusEntry, b: StatusEntry): boolean {
+  return (
+    a.path === b.path &&
+    a.old_path === b.old_path &&
+    a.index === b.index &&
+    a.worktree === b.worktree
+  );
+}
+
+/**
+ * True when two `repo_status` snapshots carry identical content.
+ *
+ * Watcher batches fire constantly (every save, stage, index write), and
+ * most of them leave the status snapshot unchanged — a touched file that
+ * was already dirty, a focus refresh that found nothing new. Swapping in
+ * the fresh object anyway would invalidate every reader (status tree,
+ * header chips, tab badges, counts cache keyed on object identity) and
+ * the whole workspace would twitch on data nobody changed. Comparing
+ * here lets {@link TabStore.refreshStatus} keep the previous object —
+ * and its identity — when nothing actually moved, the same no-churn
+ * contract the forge snapshot poll uses (`snapshotHashesEqual`). Entry
+ * order is ignored: the backend may rescan incrementally and answer in
+ * a different (still deterministic) order for the same set of changes.
+ */
+export function repoStatusEqual(a: RepoStatus | null, b: RepoStatus | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (
+    a.branch !== b.branch ||
+    a.head !== b.head ||
+    a.detached !== b.detached ||
+    a.ahead !== b.ahead ||
+    a.behind !== b.behind ||
+    a.merging !== b.merging ||
+    a.rebasing !== b.rebasing ||
+    a.sequencer !== b.sequencer ||
+    a.bisecting !== b.bisecting ||
+    a.entries.length !== b.entries.length
+  ) {
+    return false;
+  }
+  // Fast path: same order (the common case — a full rescan answers in a
+  // stable order), then the order-insensitive fallback via a path index.
+  let sameOrder = true;
+  for (let i = 0; i < a.entries.length; i++) {
+    if (!statusEntryEqual(a.entries[i]!, b.entries[i]!)) {
+      sameOrder = false;
+      break;
+    }
+  }
+  if (sameOrder) return true;
+  const byPath = new Map<string, StatusEntry>();
+  for (const entry of a.entries) byPath.set(entry.path, entry);
+  if (byPath.size !== a.entries.length) return false; // duplicate paths: don't guess
+  for (const entry of b.entries) {
+    const prev = byPath.get(entry.path);
+    if (prev === undefined || !statusEntryEqual(prev, entry)) return false;
+  }
+  return true;
 }
 
 // -- ssh:// remote paths -----------------------------------------------------
@@ -810,10 +872,18 @@ export class TabStore {
           // Show-ignored rides every refresh (task 1.7): the persisted
           // toggle decides whether ignored entries are in the payload.
           const includeIgnored = statusIgnoredPrefs.show;
-          tab.status =
+          const next =
             batch === null
               ? await repoStatus(id, undefined, { includeIgnored })
               : await repoStatus(id, [...batch], { includeIgnored });
+          // Keep the previous object (and its identity) when the rescan
+          // found nothing new: an equal swap would invalidate every
+          // status reader and twitch the workspace for no visible
+          // change. `statusCounts` keys its cache on this identity, so
+          // an unchanged refresh also skips the counts refetch.
+          if (!repoStatusEqual(tab.status, next)) {
+            tab.status = next;
+          }
           tab.statusError = null;
         } catch (err) {
           console.warn(`[tabs] repo_status failed for ${id}:`, err);

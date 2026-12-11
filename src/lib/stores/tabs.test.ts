@@ -11,7 +11,7 @@ import {
   remoteRepoOpen,
   repoStatus,
 } from "$lib/ipc/client";
-import type { OpProgress, RepoChangedEvent } from "$lib/ipc/types";
+import type { OpProgress, RepoChangedEvent, StatusEntry } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { registerRepoEvictor } from "$lib/state/repoEvictors";
@@ -807,6 +807,47 @@ describe("refreshStatus", () => {
     const after = store.tabs[0]?.status;
     expect(after).not.toBe(before); // new reference → $state mutation fires
     expect(after).toEqual(STATUS_2);
+  });
+
+  it("keeps the previous status object when a refresh finds nothing new", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const withEntries = {
+      ...status("main", 2, 1),
+      entries: [
+        { path: "a.ts", old_path: null, index: "unmodified", worktree: "modified" },
+        { path: "b.ts", old_path: null, index: "added", worktree: "unmodified" },
+      ] as StatusEntry[],
+    };
+    mockRepoStatus.mockResolvedValue(withEntries);
+    await store.openTab("C:/repos/alpha");
+    await vi.waitFor(() => {
+      expect(store.tabs[0]?.status).toBe(withEntries);
+    });
+
+    // A watcher rescan that returns equal content as a FRESH object (the
+    // backend always does) must not swap the reference: readers keyed on
+    // status identity (tree, counts cache, badges) would all re-render
+    // and twitch the workspace over data that did not change. Entry
+    // order may also differ between rescans — still the same snapshot.
+    mockRepoStatus.mockResolvedValue({
+      ...status("main", 2, 1),
+      entries: [...withEntries.entries].reverse(),
+    });
+    await store.refreshStatus("repo-1");
+    expect(store.tabs[0]?.status).toBe(withEntries);
+
+    // …but a real change (one entry's kind flips) swaps as before.
+    mockRepoStatus.mockResolvedValue({
+      ...status("main", 2, 1),
+      entries: [
+        { path: "a.ts", old_path: null, index: "unmodified", worktree: "modified" },
+        { path: "b.ts", old_path: null, index: "added", worktree: "modified" },
+      ],
+    });
+    await store.refreshStatus("repo-1");
+    expect(store.tabs[0]?.status).not.toBe(withEntries);
+    expect(store.tabs[0]?.status?.entries[1]?.worktree).toBe("modified");
   });
 
   it("swallows status failures and leaves the previous status intact", async () => {

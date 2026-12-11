@@ -226,8 +226,13 @@ export class PollScheduler {
     const state = untrack(() => this.lanes[key]);
     if (!state || this.#running.has(key)) return;
     this.#running.add(key);
+    // In-place field writes (not a fresh lane object per run): readers
+    // of `erroring`/`backoffMs` (the forge chips) then only re-run when
+    // those fields actually change — a healthy poll previously replaced
+    // the object twice (running ↑, settle ↓) and invalidated every lane
+    // reader both times over values that ended identical.
     untrack(() => {
-      this.lanes[key] = { ...state, running: true };
+      state.running = true;
     });
     let failed = false;
     try {
@@ -240,7 +245,8 @@ export class PollScheduler {
     // The lane may have been replaced or unregistered mid-run: only the
     // still-current task writes state and reschedules.
     if (this.#tasks.get(key) !== task) {
-      if (this.lanes[key]) this.lanes[key] = { ...this.lanes[key], running: false };
+      const current = untrack(() => this.lanes[key]);
+      if (current) current.running = false;
       return;
     }
     if (failed) {
@@ -249,21 +255,22 @@ export class PollScheduler {
         clampInterval(task.intervalMs) * BACKOFF_BASE ** consecutiveErrors,
         BACKOFF_MAX_MS,
       );
-      this.lanes[key] = {
-        running: false,
-        erroring: true,
-        consecutiveErrors,
-        backoffMs,
-      };
+      untrack(() => {
+        state.running = false;
+        state.erroring = true;
+        state.consecutiveErrors = consecutiveErrors;
+        state.backoffMs = backoffMs;
+      });
       this.#schedule(key, backoffMs);
     } else {
-      // Success: reset the lane to its plain cadence.
-      this.lanes[key] = {
-        running: false,
-        erroring: false,
-        consecutiveErrors: 0,
-        backoffMs: 0,
-      };
+      // Success: reset the lane to its plain cadence (in place — see
+      // the running-flag write above for why identity matters).
+      untrack(() => {
+        state.running = false;
+        state.erroring = false;
+        state.consecutiveErrors = 0;
+        state.backoffMs = 0;
+      });
       this.#schedule(key, clampInterval(task.intervalMs));
     }
   }

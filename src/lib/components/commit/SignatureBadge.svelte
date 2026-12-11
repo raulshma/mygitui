@@ -43,8 +43,10 @@
     /**
      * `"badge"` (default) renders the labeled chip; `"icon"` renders a bare
      * status glyph (plan §7.1's one-row meta summary keeps the signature
-     * reachable without spending a chip of width). Same null-when-hidden
-     * contract: unsigned+hide, loading and IPC failure render nothing.
+     * reachable without spending a chip of width). The badge variant
+     * renders nothing when hidden (unsigned+hide, loading, IPC failure);
+     * the icon variant always renders its fixed 14px slot (empty in
+     * those states) so the glyph appearing never shifts its flex row.
      */
     variant?: "badge" | "icon";
   } = $props();
@@ -125,44 +127,58 @@
   }
 </script>
 
-{#if view}
+{#if variant === "icon"}
+  <!-- The icon slot ALWAYS occupies its 14px box (empty while loading /
+       unsigned-hidden / failed): in the detail header flex row, the
+       glyph popping in after the IPC squeezed the summary on every
+       selection change. The badge variant below keeps its
+       render-nothing contract — its width is label-dependent. -->
+  <span
+    class="sig-icon-slot inline-flex size-3.5 flex-none items-center justify-center"
+    aria-hidden={view ? undefined : "true"}
+  >
+    {#if view}
+      <Hint label={view.title}>
+        {#snippet child({ props })}
+          <span
+            {...props}
+            class={"sig-badge sig-icon inline-flex flex-none cursor-help items-center " +
+              (view.tone === "verified"
+                ? "text-[var(--app-added)]"
+                : view.tone === "bad"
+                  ? "text-destructive"
+                  : view.tone === "unverifiable"
+                    ? "text-[var(--app-modified)]"
+                    : "text-muted-foreground")}
+            aria-label={view.title}
+            data-sha={sha}
+          >
+            <Icon
+              icon={view.tone === "verified"
+                ? iconVerified
+                : view.tone === "bad"
+                  ? iconBad
+                  : view.tone === "unverifiable"
+                    ? iconUnverifiable
+                    : iconUnsigned}
+              size={14}
+            />
+          </span>
+        {/snippet}
+      </Hint>
+    {/if}
+  </span>
+{:else if view}
   <Hint label={view.title}>
     {#snippet child({ props })}
-      {#if variant === "icon"}
-        <span
-          {...props}
-          class={"sig-badge sig-icon inline-flex flex-none cursor-help items-center " +
-            (view.tone === "verified"
-              ? "text-[var(--app-added)]"
-              : view.tone === "bad"
-                ? "text-destructive"
-                : view.tone === "unverifiable"
-                  ? "text-[var(--app-modified)]"
-                  : "text-muted-foreground")}
-          aria-label={view.title}
-          data-sha={sha}
-        >
-          <Icon
-            icon={view.tone === "verified"
-              ? iconVerified
-              : view.tone === "bad"
-                ? iconBad
-                : view.tone === "unverifiable"
-                  ? iconUnverifiable
-                  : iconUnsigned}
-            size={14}
-          />
-        </span>
-      {:else}
-        <Badge
-          {...props}
-          aria-label={view.title}
-          variant="outline"
-          class={"sig-badge " + view.tone + " " + TONE_CLASS[view.tone] +
-            " h-auto flex-none items-center gap-1 rounded-full px-2 text-ui-micro leading-[1.5] tracking-[0.02em] whitespace-nowrap select-none"}
-          data-sha={sha}
-        >{view.label}</Badge>
-      {/if}
+      <Badge
+        {...props}
+        aria-label={view.title}
+        variant="outline"
+        class={"sig-badge " + view.tone + " " + TONE_CLASS[view.tone] +
+          " h-auto flex-none items-center gap-1 rounded-full px-2 text-ui-micro leading-[1.5] tracking-[0.02em] whitespace-nowrap select-none"}
+        data-sha={sha}
+      >{view.label}</Badge>
     {/snippet}
   </Hint>
 {/if}

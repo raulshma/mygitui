@@ -367,6 +367,21 @@ export class OpStore {
     const list = this.ops[p.repo_id] ?? [];
     const idx = list.findIndex((op) => op.op_id === p.op_id);
     if (idx === -1) this.#firstSeenAt.set(p.op_id, Date.now());
+    // Unchanged progress (same kind/message/pct/error — the backend
+    // re-emits these during long ops): skip the write entirely so
+    // StatusBar/header deriveds don't re-run on every event tick.
+    // `cancelling` is carried from the existing entry, so it cannot
+    // differ here.
+    const prev = idx === -1 ? undefined : list[idx];
+    if (
+      prev &&
+      prev.kind === p.kind &&
+      prev.message === p.message &&
+      prev.pct === p.pct &&
+      prev.error === p.error
+    ) {
+      return;
+    }
     const entry: ActiveOp = {
       op_id: p.op_id,
       kind: p.kind,

@@ -261,6 +261,54 @@ export interface OverviewRowData {
   refreshedAt: number | null;
 }
 
+/** True when two counts snapshots agree field-by-field. */
+export function overviewCountsEqual(a: OverviewCounts, b: OverviewCounts): boolean {
+  return (
+    a.staged === b.staged &&
+    a.unstaged === b.unstaged &&
+    a.untracked === b.untracked &&
+    a.conflicts === b.conflicts
+  );
+}
+
+/**
+ * True when two status-entry lists carry the same changes (path-keyed;
+ * entry order may differ between rescans). Lets `applySummary` /
+ * `applyLiveStatus` keep the previous `entries` reference when a rescan
+ * found nothing new, so `Object.assign(row, next)` in the data store
+ * writes equal values only and row readers don't re-render over an
+ * unchanged poll — the same no-churn contract as the tab status gate
+ * (`repoStatusEqual` in tabs.svelte.ts, not imported here to keep this
+ * module free of the runes store graph).
+ */
+export function statusEntriesEqual(
+  a: readonly StatusEntry[],
+  b: readonly StatusEntry[],
+): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const same = (x: StatusEntry, y: StatusEntry): boolean =>
+    x.path === y.path &&
+    x.old_path === y.old_path &&
+    x.index === y.index &&
+    x.worktree === y.worktree;
+  let ordered = true;
+  for (let i = 0; i < a.length; i++) {
+    if (!same(a[i]!, b[i]!)) {
+      ordered = false;
+      break;
+    }
+  }
+  if (ordered) return true;
+  const byPath = new Map<string, StatusEntry>();
+  for (const entry of a) byPath.set(entry.path, entry);
+  if (byPath.size !== a.length) return false;
+  for (const entry of b) {
+    const prev = byPath.get(entry.path);
+    if (!prev || !same(prev, entry)) return false;
+  }
+  return true;
+}
+
 /** Builds an empty row skeleton (first paint before any data lands). */
 export function emptyRow(entry: LibraryEntry): OverviewRowData {
   return {
@@ -313,6 +361,7 @@ export function applySummary(
         ? summaryAny.remoteUrl
         : row.remoteUrl;
 
+  const counts = countsFromEntries(summary.entries);
   return {
     ...row,
     loaded: true,
@@ -326,8 +375,11 @@ export function applySummary(
     detached: summary.detached,
     ahead: summary.ahead,
     behind: summary.behind,
-    counts: countsFromEntries(summary.entries),
-    entries: summary.entries,
+    // Preserve identities on equal rescans (see statusEntriesEqual).
+    counts: overviewCountsEqual(row.counts, counts) ? row.counts : counts,
+    entries: statusEntriesEqual(row.entries, summary.entries)
+      ? row.entries
+      : summary.entries,
     lastCommit: summary.last_commit,
     refreshedAt,
   };
@@ -356,6 +408,7 @@ export function applyLiveStatus(
         ? statusAny.remoteUrl
         : row.remoteUrl;
 
+  const counts = countsFromEntries(status.entries);
   return {
     ...row,
     loaded: true,
@@ -369,8 +422,11 @@ export function applyLiveStatus(
     detached: status.detached,
     ahead: status.ahead,
     behind: status.behind,
-    counts: countsFromEntries(status.entries),
-    entries: status.entries,
+    // Preserve identities on equal rescans (see statusEntriesEqual).
+    counts: overviewCountsEqual(row.counts, counts) ? row.counts : counts,
+    entries: statusEntriesEqual(row.entries, status.entries)
+      ? row.entries
+      : status.entries,
     refreshedAt,
   };
 }

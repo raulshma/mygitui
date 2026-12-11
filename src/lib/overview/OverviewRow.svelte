@@ -166,7 +166,7 @@
 >
   <!-- Card Header Line: click toggles expand/collapse -->
   <div
-    class="row-head flex min-h-10 min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-2 text-ui-base select-none transition-colors hover:bg-[color:var(--app-hover)]/60"
+    class="row-head flex min-h-10 min-w-0 flex-nowrap cursor-pointer items-center justify-between gap-x-3 px-3 py-2 text-ui-base select-none transition-colors hover:bg-[color:var(--app-hover)]/60"
     class:expanded={expanded}
     role="button"
     tabindex="0"
@@ -182,7 +182,7 @@
     oncontextmenu={rowMenu}
   >
     <!-- Left Section: Selection checkbox, Expand icon, Provider icon, Repo Name, Badges, Branch -->
-    <div class="flex min-w-0 flex-wrap items-center gap-2">
+    <div class="flex min-w-0 items-center gap-2">
       {#if selectable}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -280,8 +280,13 @@
       {/if}
     </div>
 
-    <!-- Middle Section: Batch status, Sync Status, Changes, PRs, CI -->
-    <div class="flex flex-wrap items-center gap-2">
+    <!-- Middle Section: Batch status, Sync Status, Changes, PRs, CI.
+         min-w-0 + nowrap + hidden: this section absorbs any shrink
+         (badges arriving async — PR pills, CI, count chips — clip at
+         the edge instead of wrapping the header to a second line and
+         shoving every row below it down). The name truncates in the
+         left section; the expanded row shows everything. -->
+    <div class="flex min-w-0 flex-nowrap items-center gap-2 overflow-hidden">
       {#if batchStatus === "running"}
         <span class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-ui-micro font-medium text-primary-ink">
           <Spinner class="size-3" role="presentation" aria-hidden="true" />
@@ -449,7 +454,7 @@
 
       <!-- Updated timestamp -->
       {#if updatedLabel}
-        <span class="flex-none whitespace-nowrap text-ui-micro text-muted-foreground/70">{updatedLabel}</span>
+        <span class="flex-none whitespace-nowrap text-ui-micro text-muted-foreground/70 tabular-nums">{updatedLabel}</span>
       {/if}
 
       <!-- Quick Open button -->
