@@ -186,29 +186,18 @@ describe("TabStrip overflow", () => {
 });
 
 describe("TabStrip status badges", () => {
-  it("reserves invisible badge slots for tabs without a status or a clean one", async () => {
+  it("renders no badge space for tabs without a status or a clean one", async () => {
     tabStore.tabs = [
       tab(1),
       { ...tab(2), status: status({ entries: [] }) },
     ];
     render(TabStrip);
     await tick();
-    // The slots always render (invisible when clean) so a badge appearing
-    // later — dirty on save, behind after a fetch — doesn't resize the
-    // tab and shove its siblings. Invisible + aria-hidden keeps them
-    // out of the accessible tree while they hold the space.
-    const dots = [...document.querySelectorAll<HTMLElement>(".dirty-mark")];
-    expect(dots.length).toBe(2);
-    for (const dot of dots) {
-      expect(dot.className).toContain("opacity-0");
-      expect(dot.getAttribute("aria-hidden")).toBe("true");
-    }
-    const chips = [...document.querySelectorAll<HTMLElement>(".ab-chip")];
-    expect(chips.length).toBe(2);
-    for (const chip of chips) {
-      expect(chip.className).toContain("invisible");
-      expect(chip.getAttribute("aria-hidden")).toBe("true");
-    }
+    // Badges render only when they have something to show: a tab with no
+    // status or a clean, in-sync one gets neither the dirty dot nor the
+    // ahead/behind chip, so its cell hugs the name and more tabs fit.
+    expect(document.querySelectorAll(".dirty-mark").length).toBe(0);
+    expect(document.querySelectorAll(".ab-chip").length).toBe(0);
     // The accessible name keeps its original shape.
     expect(screen.getByLabelText("repo 2 — /repos/2")).toBeTruthy();
   });
@@ -234,10 +223,8 @@ describe("TabStrip status badges", () => {
     expect(dot!.title).toBe("2 changed");
     expect(screen.getByLabelText("2 changed")).toBeTruthy();
     expect(screen.getByLabelText("repo 1 — /repos/1, 2 changed")).toBeTruthy();
-    // No ahead/behind yet: the chip slot stays reserved but invisible.
-    const chip = document.querySelector<HTMLElement>(".ab-chip");
-    expect(chip).not.toBeNull();
-    expect(chip!.className).toContain("invisible");
+    // No ahead/behind yet: no chip at all (and no space reserved for one).
+    expect(document.querySelector(".ab-chip")).toBeNull();
   });
 
   it("renders the ahead/behind chip with only the non-zero halves", async () => {
