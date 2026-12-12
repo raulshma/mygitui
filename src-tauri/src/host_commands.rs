@@ -925,13 +925,17 @@ mod proxy_e2e_tests {
     /// `repo-changed` Tauri event after an external file change.
     #[tokio::test]
     async fn local_proxy_open_commit_and_bridged_event() {
+        // Short component: the daemon socket path (<base>/run/mygitui/host.sock)
+        // must stay under the ~104-char sun_path limit on macOS, whose
+        // temp_dir is a long /var/folders/... prefix.
         let base = std::env::temp_dir().join(format!(
-            "mygitui-proxy-e2e-{}-{}",
+            "mg-proxy-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+                % 1_000_000_000
         ));
         let host_dir = base.join("host");
         let run_dir = base.join("run");
@@ -1098,13 +1102,15 @@ mod invoke_e2e_tests {
     /// daemon watcher event after an external change.
     #[test]
     fn mgp_local_request_invoke_e2e() {
+        // Short component for the macOS sun_path limit (see proxy_e2e_tests).
         let base = std::env::temp_dir().join(format!(
-            "mygitui-invoke-e2e-{}-{}",
+            "mg-invoke-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+                % 1_000_000_000
         ));
         let host_dir = base.join("host");
         let run_dir = base.join("run");
