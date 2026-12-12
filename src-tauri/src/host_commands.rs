@@ -192,7 +192,7 @@ pub struct HostStatusInfo {
     pub autostart: String,
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn hosts_list(state: State<'_, HostConnections>) -> Result<Value, String> {
     let _ = identity(&state)?;
     let mut hosts = load_hosts();
@@ -204,7 +204,7 @@ pub async fn hosts_list(state: State<'_, HostConnections>) -> Result<Value, Stri
     Ok(json!({"hosts": hosts}))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_local_status() -> Result<HostStatusInfo, String> {
     let id = load_host_identity()?;
     Ok(HostStatusInfo {
@@ -221,7 +221,7 @@ pub async fn host_local_status() -> Result<HostStatusInfo, String> {
 
 /// Local Host supervisor (spec 05.4.3): register autostart + ensure the
 /// daemon runs; attach-if-running, never duplicate.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_ensure_local(auto_register: bool) -> Result<Value, String> {
     let autostart_msg = if auto_register {
         crate::host::autostart::enable().unwrap_or_else(|e| format!("autostart: {e}"))
@@ -239,7 +239,7 @@ pub async fn host_ensure_local(auto_register: bool) -> Result<Value, String> {
 
 /// Begin pairing over direct TCP (spec 02.5.1): first-contact cert pin is
 /// captured and returned for out-of-band fingerprint comparison.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_pair_begin_tcp(
     state: State<'_, HostConnections>,
     address: String,
@@ -291,7 +291,7 @@ pub async fn host_pair_begin_tcp(
 
 /// Confirm pairing (user typed the Host-displayed code). On success the
 /// Host record (incl. TLS pin) is persisted Client-side (spec 07.2.3).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_pair_confirm_tcp(
     state: State<'_, HostConnections>,
     address: String,
@@ -348,7 +348,7 @@ pub async fn host_pair_confirm_tcp(
     Ok(json!({"paired": true, "host": host}))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_sessions(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -362,7 +362,7 @@ pub async fn host_sessions(
     Ok(json!({"sessions": sessions, "checkouts": checkouts, "host_id": host_id}))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_open_session(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -374,7 +374,7 @@ pub async fn host_open_session(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_close_session(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -393,7 +393,7 @@ pub async fn host_close_session(
 
 /// Generic MGP op escape hatch for the Hosts surface (editor locks,
 /// approvals, presence, core repo ops against remote Sessions).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn protocol_request(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -489,7 +489,7 @@ async fn forward_buffer_op(
 /// the locally configured mergetool on them, streams result edits back
 /// as version-guarded buffer writes, and on tool exit saves + releases
 /// the Host buffer (daemon writes the worktree file under its guard).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn mgp_editor_open_staged(
     app: tauri::AppHandle,
     _state: State<'_, HostConnections>,
@@ -648,7 +648,7 @@ async fn device_session(
 
 /// Assisted-install probe (spec 05.4.1 steps 1–3): OS/arch + the local
 /// binary's SHA-256 for user confirmation before anything is pushed.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_assisted_probe(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -661,7 +661,7 @@ pub async fn host_assisted_probe(
 
 /// Assisted install (spec 05.4.1 steps 4–5): push + verify + autostart +
 /// start daemon over the Device's existing SSH session.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn host_assisted_install(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
@@ -754,7 +754,7 @@ fn start_event_bridge(
 /// opens+attaches the daemon Session so watcher/terminal events stream
 /// back through the bridge; the mapping repo_id -> session_id lets later
 /// ops carry their session for event routing.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn mgp_local_request<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, HostConnections>,
@@ -837,12 +837,12 @@ pub async fn local_proxy_core(
 
 /// Persisted paired hosts (used by settings export, spec 06.5 — public
 /// keys/endpoints only; sanitization happens in migration.rs).
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn hosts_export_public() -> Result<Value, String> {
     Ok(json!({"hosts": load_hosts()}))
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn hosts_import_public(hosts: Value) -> Result<Value, String> {
     let list: Vec<PairedHost> = serde_json::from_value(hosts).map_err(|e| e.to_string())?;
     let mut existing = load_hosts();
@@ -910,9 +910,9 @@ mod bridge_tests {
     }
 }
 
-// Unix-only: drives the real daemon over the local Unix socket;
-// `connect_local` has no Windows client yet (named-pipe Client is
-// descoped, see host/client.rs), so these cannot run there.
+// Unix-only: drives the real daemon over the local Unix socket (the
+// harness probes the socket file directly); Windows uses the named-pipe
+// client for the same path but this harness is not ported.
 #[cfg(all(test, unix))]
 mod proxy_e2e_tests {
     use super::*;
@@ -1149,7 +1149,10 @@ mod invoke_e2e_tests {
 
         let app = tauri::test::mock_builder()
             .manage(HostConnections::default())
-            .invoke_handler(tauri::generate_handler![mgp_local_request])
+            .invoke_handler(tauri::generate_handler![
+                mgp_local_request,
+                host_ensure_local
+            ])
             .build(tauri::generate_context!("tauri.conf.json", test = true))
             .expect("mock app builds");
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -1167,10 +1170,36 @@ mod invoke_e2e_tests {
             }
         });
 
+        // Regression guard (Windows user report): the frontend sends
+        // snake_case args (`auto_register`, `session_id`)
+        // like every other command in the app, so these commands must
+        // declare `rename_all = "snake_case"` — with Tauri's camelCase
+        // default they failed `missing required key autoRegister`
+        // before ever reaching the daemon. `auto_register: false`
+        // keeps the test off the real autostart registry.
+        let ensured = invoke(
+            &window,
+            "host_ensure_local",
+            json!({"auto_register": false}),
+        )
+        .expect("host_ensure_local invoke (snake_case auto_register)");
+        assert!(
+            ensured["host"]["host_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "host_ensure_local host_id: {ensured}"
+        );
+        assert!(
+            ensured["socket_path"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "host_ensure_local socket_path: {ensured}"
+        );
+
         let info = invoke(
             &window,
             "mgp_local_request",
-            json!({"op": "repo_open", "params": {"path": repo_dir.to_string_lossy()}, "sessionId": null}),
+            json!({"op": "repo_open", "params": {"path": repo_dir.to_string_lossy()}, "session_id": null}),
         )
         .expect("repo_open invoke");
         let repo_id = info["repo_id"].as_str().expect("repo_id").to_string();
@@ -1189,7 +1218,7 @@ mod invoke_e2e_tests {
             let r = invoke(
                 &window,
                 "mgp_local_request",
-                json!({"op": op, "params": params, "sessionId": null}),
+                json!({"op": op, "params": params, "session_id": null}),
             )
             .unwrap_or_else(|e| panic!("{op} invoke: {e}"));
             let _ = r;
@@ -1197,7 +1226,7 @@ mod invoke_e2e_tests {
         let committed = invoke(
             &window,
             "mgp_local_request",
-            json!({"op": "commit", "params": {"repo_id": repo_id, "options": {"message": "init", "amend": false, "no_verify": false, "allow_empty": false}}, "sessionId": null}),
+            json!({"op": "commit", "params": {"repo_id": repo_id, "options": {"message": "init", "amend": false, "no_verify": false, "allow_empty": false}}, "session_id": null}),
         )
         .expect("commit invoke");
         assert!(
@@ -1207,7 +1236,7 @@ mod invoke_e2e_tests {
         let status = invoke(
             &window,
             "mgp_local_request",
-            json!({"op": "repo_status", "params": {"repo_id": repo_id}, "sessionId": null}),
+            json!({"op": "repo_status", "params": {"repo_id": repo_id}, "session_id": null}),
         )
         .expect("status invoke");
         assert!(status["entries"].is_array(), "status: {status}");
@@ -1231,7 +1260,7 @@ mod invoke_e2e_tests {
         let _ = invoke(
             &window,
             "mgp_local_request",
-            json!({"op": "repo_close", "params": {"repo_id": repo_id}, "sessionId": null}),
+            json!({"op": "repo_close", "params": {"repo_id": repo_id}, "session_id": null}),
         );
         let _ = std::fs::remove_dir_all(&base);
     }

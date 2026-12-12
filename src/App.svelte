@@ -769,9 +769,9 @@
       void listen<Record<string, unknown>>("mgp-editor-external-open", (event) => {
         const p = event.payload;
         void invoke("mgp_editor_open_staged", {
-          hostId: p.hostId,
-          sessionId: p.sessionId,
-          bufferId: p.bufferId,
+          host_id: p.hostId,
+          session_id: p.sessionId,
+          buffer_id: p.bufferId,
           path: p.path,
           files: p.files,
         }).catch((err) =>

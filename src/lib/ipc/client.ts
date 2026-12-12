@@ -548,6 +548,24 @@ export function callTauriCommand<T>(
   });
 }
 
+/**
+ * Direct (unproxied) transport invocation with the GitHub gate and error
+ * normalization of {@link call}. The stream fallback uses it to bypass a
+ * second doomed Local-Host proxy attempt after a transport failure.
+ */
+async function callDirect<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  assertGithubAllowed(command);
+  const transport = transportOverride ?? defaultTransport;
+  try {
+    return (await transport(command, args)) as T;
+  } catch (err) {
+    throw toIpcError(command, err);
+  }
+}
+
 /** Runs a command through the active transport, normalizing failures. */
 async function call<T>(
   command: string,
@@ -561,12 +579,7 @@ async function call<T>(
     const proxied = await attemptLocalProxy<T>(command, args);
     if (proxied.proxied) return proxied.value;
   }
-  const transport = transportOverride ?? defaultTransport;
-  try {
-    return (await transport(command, args)) as T;
-  } catch (err) {
-    throw toIpcError(command, err);
-  }
+  return callDirect<T>(command, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -624,19 +637,38 @@ async function runStream<T>(
   }
   if (proxyEligible(command)) {
     // Streaming via the Local Host daemon: the request returns collected
-    // pages (`{pages: [...]}`) which are delivered in order.
-    const result = (await invoke("mgp_local_request", {
-      op: command,
-      params: args,
-      session_id: null,
-    })) as { pages?: T[] } | T;
-    const pages = (result as { pages?: T[] })?.pages;
-    if (Array.isArray(pages)) {
-      for (const page of pages) onPage(page);
-    } else {
-      onPage(result as T);
+    // pages (`{pages: [...]}`) which are delivered in order. On a
+    // transport failure (daemon unreachable — e.g. its local transport
+    // cannot be reached at all on this platform/build) fall back to the
+    // in-process stream exactly like `call`/`attemptLocalProxy` do for
+    // non-stream commands; without this, diff/log/history surfaces fail
+    // outright whenever daemon routing is on but the daemon is down.
+    // A daemon op error (no `mgp-transport:` prefix) is never re-executed
+    // locally — it propagates normalized, mirroring `attemptLocalProxy`.
+    try {
+      const result = (await invoke("mgp_local_request", {
+        op: command,
+        params: args,
+        session_id: null,
+      })) as { pages?: T[] } | T;
+      const pages = (result as { pages?: T[] })?.pages;
+      if (Array.isArray(pages)) {
+        for (const page of pages) onPage(page);
+      } else {
+        onPage(result as T);
+      }
+      return;
+    } catch (err) {
+      if (!isMgpTransportError(err)) throw toIpcError(command, err);
+      const text = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[ipc] Local Host daemon unreachable for ${command} stream; falling back to in-process engine (${text})`,
+      );
+      const factory = channelFactoryOverride ?? defaultChannelFactory;
+      const channel = factory<T>((page) => onPage(page));
+      await callDirect<void>(command, { ...args, on_page: channel });
+      return;
     }
-    return;
   }
   const factory = channelFactoryOverride ?? defaultChannelFactory;
   const channel = factory<T>((page) => onPage(page));

@@ -126,13 +126,26 @@ pub fn enable() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         // Interactive-token logon task: no stored password (spec 05.3).
-        let task_args = format!(
-            "/Create /F /SC ONLOGON /TN {} /TR \"{}\" /RL LIMITED",
-            SERVICE_NAME,
-            daemon_args()
-        );
-        let parts: Vec<&str> = task_args.split_whitespace().collect();
-        run("schtasks.exe", &parts)?;
+        // Pass argv directly (never split a formatted string on
+        // whitespace: the quoted binary path itself contains spaces on
+        // a typical Windows install and would be shredded into bogus
+        // arguments, failing the registration).
+        let task_command = daemon_args();
+        run(
+            "schtasks.exe",
+            &[
+                "/Create",
+                "/F",
+                "/SC",
+                "ONLOGON",
+                "/TN",
+                SERVICE_NAME,
+                "/TR",
+                &task_command,
+                "/RL",
+                "LIMITED",
+            ],
+        )?;
         return Ok("Scheduled Task mygitui-host installed (at logon, interactive token)".into());
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

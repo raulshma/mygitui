@@ -5880,7 +5880,38 @@ fn pid_alive(pid: u32) -> bool {
     {
         unsafe { libc_kill(pid, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // OpenProcess + GetExitCodeProcess == STILL_ACTIVE(259). Without
+        // this a second `host daemon` (autostart task racing the GUI's
+        // ensure-or-spawn) always judged the lockfile pid dead, overwrote
+        // the lock, and ran a second daemon fighting over the pipe/TCP
+        // endpoints with split Session state.
+        #[allow(non_snake_case)]
+        #[link(name = "kernel32")]
+        extern "C" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false

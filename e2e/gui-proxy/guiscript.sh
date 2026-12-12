@@ -71,9 +71,9 @@ print("APP MOUNTED:", v, "URL:", execute("return location.href"))
 
 
 def mgp(op, params):
-    return invoke_async(f"window.__TAURI_INTERNALS__.invoke('mgp_local_request', {{op: {json.dumps(op)}, params: {json.dumps(params)}, sessionId: null}})")
+    return invoke_async(f"window.__TAURI_INTERNALS__.invoke('mgp_local_request', {{op: {json.dumps(op)}, params: {json.dumps(params)}, session_id: null}})")
 
-ensure = invoke_async("window.__TAURI_INTERNALS__.invoke('host_ensure_local', {autoRegister: true})")
+ensure = invoke_async("window.__TAURI_INTERNALS__.invoke('host_ensure_local', {auto_register: true})")
 print("ENSURE LOCAL:", json.dumps(ensure)[:160])
 
 info = mgp("repo_open", {"path": "/tmp/repo"})

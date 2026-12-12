@@ -253,7 +253,9 @@ impl ProtocolConnection {
     }
 }
 
-/// Connect over the machine-local socket (Local Host / Broker-style).
+/// Connect over the machine-local transport (Local Host / Broker-style):
+/// a Unix socket on Unix, a named pipe on Windows (the daemon's
+/// `local_socket_path` names `\\.\pipe\mygitui-host-<user>` there).
 pub async fn connect_local(
     identity: &ClientIdentity,
     host_stub: PairedHost,
@@ -264,47 +266,89 @@ pub async fn connect_local(
         let stream = tokio::net::UnixStream::connect(&sock)
             .await
             .map_err(|e| format!("connect local socket {}: {e}", sock.display()))?;
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<Frame>(256);
-        let (ctx, crx) = mpsc::channel::<Frame>(256);
-        tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if let Ok(bytes) = encode_frame(&frame) {
-                    if wr.write_all(&bytes).await.is_err() {
-                        break;
-                    }
+        connect_over_byte_stream(identity, host_stub, stream).await
+    }
+    #[cfg(windows)]
+    {
+        let pipe_path = super::daemon::local_socket_path();
+        let stream = open_local_pipe(&pipe_path).await?;
+        connect_over_byte_stream(identity, host_stub, stream).await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (identity, host_stub);
+        Err("local socket transport is unsupported on this platform; use TCP".into())
+    }
+}
+
+/// Shared length-prefixed-frame pump for the local byte-stream transports
+/// (Unix socket / Windows named pipe), then the usual Hello handshake in
+/// `local` (same-user auto-pair) mode.
+#[cfg(any(unix, windows))]
+async fn connect_over_byte_stream<S>(
+    identity: &ClientIdentity,
+    host_stub: PairedHost,
+    stream: S,
+) -> Result<ProtocolConnection, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
+    let (ctx, crx) = mpsc::channel::<Frame>(256);
+    tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if let Ok(bytes) = encode_frame(&frame) {
+                if wr.write_all(&bytes).await.is_err() {
+                    break;
                 }
             }
-        });
-        tokio::spawn(async move {
-            let mut dec = FrameDecoder::new();
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                match rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        dec.feed(&buf[..n]);
-                        loop {
-                            match dec.next_frame() {
-                                Ok(Some(frame)) => {
-                                    if ctx.send(frame).await.is_err() {
-                                        return;
-                                    }
+        }
+    });
+    tokio::spawn(async move {
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    dec.feed(&buf[..n]);
+                    loop {
+                        match dec.next_frame() {
+                            Ok(Some(frame)) => {
+                                if ctx.send(frame).await.is_err() {
+                                    return;
                                 }
-                                Ok(None) => break,
-                                Err(_) => return,
                             }
+                            Ok(None) => break,
+                            Err(_) => return,
                         }
                     }
                 }
             }
-        });
-        connect_over_channels(identity, host_stub, tx, crx, "local").await
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (identity, host_stub);
-        Err("local socket transport is Unix-only in this build; use TCP".into())
+        }
+    });
+    connect_over_channels(identity, host_stub, tx, crx, "local").await
+}
+
+/// Open the daemon's named pipe, retrying briefly on ERROR_PIPE_BUSY
+/// (231: the server creates one pipe instance at a time and is
+/// momentarily between instances). Other errors (pipe absent = daemon
+/// not running) fail fast so the caller's transport fallback to the
+/// in-process engine stays responsive.
+#[cfg(windows)]
+async fn open_local_pipe(
+    path: &std::path::Path,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(231) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(format!("connect local pipe {}: {e}", path.display())),
+        }
     }
 }
 
