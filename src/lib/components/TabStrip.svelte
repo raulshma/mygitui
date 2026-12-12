@@ -493,10 +493,13 @@
       {@const abAny = badge.ahead > 0 || badge.behind > 0}
       <!-- Dragover/drop live on the tab cell (label + close area both accept
            a drop); dragstart only from the label — the close button stays a
-           plain click target. -->
+           plain click target. The cell is flex-none (never shrinks): a
+           shrinkable cell lets the strip squeeze every name to an ellipsis
+           instead of scrolling / overflowing (the UnifiedTabStrip ⋯ menu);
+           the name slot truncates only at the max-w-64 cap. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="tab relative flex min-w-0 max-w-64 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
+        class="tab relative flex flex-none max-w-64 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
           ? 'bg-accent text-accent-foreground border-b-primary'
           : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}"
         class:active={isActive}

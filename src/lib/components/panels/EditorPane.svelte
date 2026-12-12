@@ -491,7 +491,7 @@
                   <div
                     {...props}
                     {...cell.triggerProps}
-                    class="dtab flex h-8 max-w-56 cursor-pointer items-center gap-ui-3 border-r border-border py-0 pl-2.5 pr-ui-3 whitespace-nowrap select-none text-ui-meta {cell.active
+                    class="dtab flex h-8 max-w-56 flex-none cursor-pointer items-center gap-ui-3 border-r border-border py-0 pl-2.5 pr-ui-3 whitespace-nowrap select-none text-ui-meta {cell.active
                       ? 'bg-card text-foreground shadow-[inset_0_2px_0_var(--primary)]'
                       : 'text-muted-foreground hover:bg-accent'}"
                     onclick={() => onActivateDiffTab?.(item.id)}
