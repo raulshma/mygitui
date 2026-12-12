@@ -910,7 +910,10 @@ mod bridge_tests {
     }
 }
 
-#[cfg(test)]
+// Unix-only: drives the real daemon over the local Unix socket;
+// `connect_local` has no Windows client yet (named-pipe Client is
+// descoped, see host/client.rs), so these cannot run there.
+#[cfg(all(test, unix))]
 mod proxy_e2e_tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -1058,7 +1061,8 @@ mod proxy_e2e_tests {
     }
 }
 
-#[cfg(test)]
+// Unix-only for the same reason as `proxy_e2e_tests` above.
+#[cfg(all(test, unix))]
 mod invoke_e2e_tests {
     use super::*;
     use std::time::{Duration, Instant};

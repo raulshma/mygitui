@@ -18,6 +18,7 @@ fn binary_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mygitui"))
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn daemon_args() -> String {
     format!("\"{}\" host daemon", binary_path().display())
 }

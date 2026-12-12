@@ -116,6 +116,8 @@ pub fn write_json_atomic(
     let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(not(unix))]
+    let _ = private;
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
