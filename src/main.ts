@@ -305,6 +305,52 @@ window.addEventListener("unhandledrejection", (event) => {
   handleRuntimeError(event.reason, event.reason);
 });
 
+// Browser Client bootstrap (spec 01.5): when the bundle is served by a
+// Host daemon (not Tauri, not a bare vite preview), wire the MGP-over-WSS
+// transport before the app module graph loads. Connection failure falls
+// back to the documented non-Tauri behavior (empty streams, labelled
+// rejections), so plain `npm run dev` previews keep working.
+try {
+  const { isTauri } = await import("$lib/entry/dragdrop");
+  if (isTauri()) {
+    // Local-Host proxy is the default engine path (spec WP1): ensure the
+    // daemon is registered + running and the event bridge is attached
+    // before the app graph loads. Failure is non-fatal: the transport
+    // falls back to the in-process engine per call.
+    try {
+      const { localHostProxyEnabled } = await import("$lib/ipc/client");
+      if (localHostProxyEnabled()) {
+        const { hostEnsureLocal } = await import("$lib/ipc/hosts");
+        void hostEnsureLocal(true).catch(() => null);
+      }
+    } catch {}
+  }
+  if (!isTauri() && location.protocol.startsWith("http")) {
+    const { connectWithPairing, defaultWsUrl, loadBrowserIdentity } =
+      await import("$lib/ipc/wsTransport");
+    const { setTransport } = await import("$lib/ipc/client");
+    const identity = await loadBrowserIdentity();
+    const client = await connectWithPairing(
+      defaultWsUrl(),
+      identity,
+      async () =>
+        window.prompt(
+          "Enter the 6-digit pairing code shown on the Host (mygitui host admin pair-code):",
+        ),
+    );
+    if (client?.ack) {
+      setTransport((command, args) =>
+        client
+          .request(command, args ?? {})
+          .then((v) => v as never),
+      );
+      (window as unknown as Record<string, unknown>).__mygituiWsClient = client;
+    }
+  }
+} catch {
+  // Browser transport is best-effort at boot; the desktop path is primary.
+}
+
 // Dynamic import ON PURPOSE: a static `import App` would evaluate the whole
 // app module graph before the handlers above exist, leaving boot-time
 // evaluation crashes uncaught (black window again). A failed import

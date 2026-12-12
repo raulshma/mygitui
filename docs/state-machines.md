@@ -169,6 +169,17 @@ the canonical encodings for the first three:
 | Per-key parse/store | `unparsed → enveloped {v, data} → migrated → validated (malformed dropped) → debounced last-wins write` | `src/lib/state/persist.ts` (`loadVersioned` + migration registry); `railPins` adopted as the canonical example (legacy lists load as v1 and re-save enveloped) | fixed: no schema versioning existed and the one migration (autofetch's legacy-key heuristic) was a guess — the next shape change migrates instead (2026-11 wave #7) |
 | AI activity history + assistant threads (M13) | enveloped `mygitui.ai.activity` (job records, cap 200; response text capped 20k on every terminal path — cancelled/failed streamed partials included) + `mygitui.ai.chat` (threads keyed by repo root, 60 messages, 20k chars/message, 20 roots each-capped); parse-and-drop validators, text caps on write AND parse so a runaway model cannot wedge storage | `src/lib/ai/jobs.svelte.ts`, `src/lib/ai/chat.svelte.ts` | explicit (tested) |
 
+## Multi-machine (spec: docs/spec/multi-machine/)
+
+| Machine | States | Source of truth | Status |
+|---|---|---|---|
+| Session (Host-owned) | `live ⇄ detached → closed`; daemon restart ⇒ Tier-2 dead, Tier-1 rehydrates on next open | spec 03.2 (daemon SessionManager); ADR 0002/0005 | specified |
+| Event-log resume | `attached(seq) → detached(lastSeq) → replay(seq>lastSeq) → live`; pruned cursor ⇒ `resume_gap` → snapshot | spec 03.4 | specified |
+| Pairing | `unpaired → code-issued(300s, 5-try lockout) → pinned ⇄ revoked` | spec 07.3; ADR 0003 | specified |
+| Transport selection | `TCP → SSH → Relay` try-order, mid-Session switch via Resume on drop | spec 02.4, 01.4 | specified |
+| Editor buffer lock | `free → held(driver) → free` on detach/save-conflict; non-holders read-only live view | spec 03.7; ADR 0005 | specified |
+| Tool approval (multi-Client) | `raised → answered(first Driver wins, attributed) \| session-closed` | spec 03.6, 07.5 | specified |
+
 ---
 
 ## Follow-up backlog

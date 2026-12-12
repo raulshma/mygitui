@@ -47,3 +47,49 @@ _Avoid_: provider (overloaded — means the LLM provider inside a backend)
 **Agent mode**:
 A workspace layout (changes / diff / PR columns) that hosts the assistant chat. It is a layout, not an AI capability — nothing about it is agentic.
 _Avoid_: calling any AI capability "agent mode"
+
+### Multi-machine
+
+**Host**:
+A machine running a **Host daemon**, paired to one or more **Clients**, that owns **Checkouts** and their **Sessions**.
+_Avoid_: device, server, environment
+
+**Local Host**:
+The **Host** running on the same machine as a **Client** itself; that machine's own **Checkouts** are served by its **Host daemon** exactly like any other Host's.
+_Avoid_: local mode, this computer
+
+**Host daemon**:
+The mygitui process running on a **Host**, holding live **Sessions** and executing repository operations on that machine.
+_Avoid_: agent, server
+
+**Client**:
+A mygitui instance — desktop app or browser — attached to a **Host**'s **Session**; disconnecting a Client detaches without ending the Session.
+_Avoid_: frontend, window
+
+**Checkout**:
+One working copy of a repository at a specific path on a specific **Host**.
+_Avoid_: replica, workspace
+
+**Session**:
+The Host-owned live working state bound to a **Checkout** — its tabs, terminals, running jobs, and chats — to which **Clients** attach and detach.
+_Avoid_: local session, tab session
+
+**Device**:
+The legacy term for a client-configured SSH endpoint to a remote machine, superseded by **Host** for paired machines.
+_Avoid_: using "device" for a paired Host
+
+**Pairing**:
+The ceremony by which a **Client** and a **Host** exchange and pin each other's public keys, approved on the Host, granting that Client access to the Host's **Sessions**.
+_Avoid_: login, account linking
+
+**Relay**:
+A self-hostable rendezvous component that forwards end-to-end encrypted traffic between a paired **Client** and **Host**; it sees routing metadata only, never **Session** content.
+_Avoid_: proxy, cloud account
+
+**Driver**:
+An attached **Client** in the role permitted to mutate a **Session** — run operations, answer approvals, and hold editor locks.
+_Avoid_: owner, primary client
+
+**Observer**:
+An attached **Client** in the view-only role: it sees the **Session** live but cannot mutate, approve, or hold editor locks.
+_Avoid_: viewer, spectator

@@ -1,0 +1,5 @@
+# 0007 — Every Checkout served by a Host daemon, including the Local Host
+
+There is exactly one serving architecture: every **Checkout** is served by a **Host daemon** speaking the Client↔Host protocol — including Checkouts on the Client's own machine, which sit on its **Local Host** (auto-paired with itself, reached over a machine-local socket, lifecycle managed by the desktop app). The git/file engine runs inside the daemon component; the in-process libgit2 path in the Client is retired.
+
+Why: one engine, one protocol, and one parity matrix instead of institutionalising today's dual implementation (in-process libgit2 locally, porcelain-parsing CLI engine remotely) with every feature landing twice. Unification also makes roaming total: a Session started at your own desk through the Local Host is attachable from another Client when you walk away, which a Client-side engine could never offer. Considered and rejected: keeping the in-process local engine for this-machine Checkouts only (less work now, permanently more work, and roaming silently stops at the machine you are sitting on).

@@ -1,0 +1,57 @@
+# Multi-machine specification — 00 Overview
+
+Status: normative design specification implementing [ADR 0002](../../adr/0002-paired-host-daemon-owns-sessions.md)–[ADR 0008](../../adr/0008-single-multi-mode-binary.md) and the terms in [GLOSSARY.md](../../../GLOSSARY.md). Where this spec and `docs/contracts.md` both speak, `contracts.md` remains the registry of existing operation payloads; this spec defines the transport, session, and trust machinery around them.
+
+## 1. Purpose
+
+mygitui becomes usable across machines T3-Code-style: repository execution and live working state live on the machine that holds the Checkout (its **Host**), and any paired **Client** — desktop app or browser — attaches to that **Session**, detaches, and reattaches from another machine without losing tabs, terminals, jobs, chats, or unsaved editor buffers. One release, no phased tiers: desktop + browser Clients; SSH-carried, direct-TCP, and Relay transports; Windows/macOS/Linux Hosts; assisted and manual daemon installation; LAN discovery. Explicitly out: native mobile apps, a vendor-operated cloud/account system, push infrastructure, per-user RBAC on Hosts, replica sync of clones.
+
+## 2. Vocabulary (binding)
+
+Host, Local Host, Host daemon, Client, Checkout, Session, Device (legacy SSH endpoint), Pairing, Relay, Driver, Observer — as defined in `GLOSSARY.md` §Multi-machine. Additional spec-only terms:
+
+- **Endpoint**: one way to reach a Host — `{transport: "local" | "ssh" | "tcp" | "relay", address fields…}`. A paired Host may expose several; a Client tries them in the order TCP → SSH → Relay (Local always first on its own machine).
+- **Broker**: the short-lived process an SSH exec channel runs on the Host (`mygitui host broker`); it ensures the daemon is running and proxies stdio frames to the daemon's machine-local socket.
+- **Event log**: per-Session append-only sequenced record (§03) used for resume, notifications, and presence.
+
+## 3. Identity model (summary; §07 normative)
+
+| Identity | Minted by | Form | Stored |
+|---|---|---|---|
+| HostId | Host daemon, first run | UUIDv4 (`host_<uuid>`) | daemon data dir |
+| Host identity key | Host daemon | Ed25519 (signing/pairing) + ECDSA P-256 (TLS) | daemon data dir, `0600` |
+| Host fingerprint | derived | SHA-256(SPKI of Ed25519 key), hex, grouped `XXXX-XXXX-…` (16 hex chars shown) | shown at pairing, pinned by Client |
+| ClientId | each Client install/browser profile | UUIDv4 | desktop: OS keyring (fallback app-data file `0600`); browser: IndexedDB (non-extractable WebCrypto key) |
+| SessionId | Host daemon | UUIDv4 | daemon Session store |
+| CheckoutId | Host daemon, per canonical path | UUIDv4 in daemon Checkout registry | daemon data dir |
+| RepoHandle id | daemon, per connection | existing ephemeral `<millis>-<pid>-<counter>` | memory only; never crosses the wire as identity |
+
+Clients address Checkouts as `CheckoutRef { hostId, hostFingerprint, checkoutId }`; paths travel inside Session-open requests, never as cross-Host identity. This replaces today's `ssh://<device-uuid>/<path>` root-as-identity scheme.
+
+## 4. Component map
+
+One multi-mode binary (`mygitui`, ADR 0008) plus the web frontend bundle:
+
+- **Desktop app** (Tauri): unchanged entry (`src/main.rs` → `lib::run()`), gains subcommand parsing before Tauri init for `host …` / `relay serve` modes. Its Rust process contains a **protocol Client** (§01) that proxies all repo operations to Host daemons; the Svelte frontend keeps using Tauri `invoke` (plus new host/session commands).
+- **Host daemon** (`mygitui host daemon`): headless server process running as the Host user (ADR 0004). Owns Checkouts, Sessions, event logs, PTYs, job queue, watcher, opencode server, forge, and stores. Serves: machine-local socket, TCP/WSS listener, Broker stdio; announces mDNS.
+- **Broker** (`mygitui host broker`): per-SSH-connection proxy (§02.5).
+- **Relay** (`mygitui relay serve`): standalone rendezvous server (§02.6, §07.4). Self-hosted by the user on a public VPS; dumb pipe.
+- **Browser Client**: the same Svelte frontend built as a web bundle, served by the daemon over its WSS endpoint (§01.3), speaking the protocol directly from TypeScript.
+
+## 5. Constants (defaults; §05 covers OS variance)
+
+| Constant | Value |
+|---|---|
+| Protocol | `MGP/1` (`major=1, minor=0` at first release) |
+| Direct TCP/WSS port | `9410` (configurable; `0` disables listener) |
+| mDNS service | `_mygitui._tcp` |
+| Pairing code | 6 digits, TTL 300 s, single-use, lockout after 5 failed attempts |
+| Control frame max | 16 MiB; stream data chunk 256 KiB |
+| Event log retention | 20,000 events or 64 MiB per Session, whichever first (§03.4) |
+| Terminal scrollback retained | 512 KiB per terminal |
+| Approval prompt expiry | none (persists in Session until answered or Session closed) |
+| Protocol acceptance | peer major ∈ {N, N−1}; minor via capability negotiation (§02.3) |
+
+## 6. Reading order
+
+01 architecture/processes → 02 wire protocol/transports/pairing flows → 03 Sessions/event log/presence/editors → 04 parity matrix (release gate) → 05 platform lifecycle/install/packaging → 06 migration from Devices → 07 security normative → 08 implementation work packages & test gates. Implementation order in §08 is engineering sequence only; the release ships only when §04's matrix is green in full.

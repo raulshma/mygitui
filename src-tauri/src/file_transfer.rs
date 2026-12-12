@@ -159,7 +159,7 @@ impl FileTransferRegistry {
 // Progress reporting
 // ---------------------------------------------------------------------------
 
-type ProgressSink = Arc<dyn Fn(&FileTransferProgress) + Send + Sync>;
+pub(crate) type ProgressSink = Arc<dyn Fn(&FileTransferProgress) + Send + Sync>;
 
 fn app_sink(app: tauri::AppHandle) -> ProgressSink {
     Arc::new(move |event: &FileTransferProgress| {

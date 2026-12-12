@@ -430,12 +430,93 @@ export function resetTransport(): void {
   transportOverride = null;
 }
 
+/**
+ * Local-Host proxy mode (spec 01.1 desktop shim): when enabled, repo
+ * commands route through the Local Host daemon (`mgp_local_request`)
+ * instead of the in-process engine; daemon Session events are bridged
+ * back as the usual Tauri events. Toggled from the Hosts panel.
+ */
+const LOCAL_HOST_PROXY_KEY = "mygitui.localHostProxy";
+
+export function localHostProxyEnabled(): boolean {
+  // Default ON (spec WP1: the Local Host daemon is the default engine
+  // path); opt out with localStorage mygitui.localHostProxy = "0".
+  try {
+    return localStorage.getItem(LOCAL_HOST_PROXY_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+/** Commands that stay Client-local even in proxy mode (spec 04 C/F):
+ * OS clipboard integration, popouts, updater, perf, keyring secrets,
+ * legacy Device/rshell surface — never proxied to the daemon. */
+const LOCAL_ONLY_COMMANDS = new Set([
+  "secrets_get",
+  "secrets_set",
+  "secrets_delete",
+  "updater_check",
+  "updater_download_and_install",
+  "updater_relaunch",
+  "perf_config_get",
+  "perf_config_set",
+  "perf_trim_memory",
+  "perf_relaunch",
+  "open_popout",
+  "clipboard_read_files",
+  "clipboard_write_files",
+  "cli_args_initial",
+  "os_accent_color",
+  "export_text",
+  "remote_repo_open",
+  "remote_poll_set_paused",
+]);
+
+function isLocalOnlyCommand(command: string): boolean {
+  return (
+    LOCAL_ONLY_COMMANDS.has(command) ||
+    command.startsWith("device_") ||
+    command.startsWith("rshell_")
+  );
+}
+
+function proxyEligible(command: string): boolean {
+  return (
+    transportOverride === null &&
+    isTauri() &&
+    localHostProxyEnabled() &&
+    !isLocalOnlyCommand(command)
+  );
+}
+
 /** Runs a command through the active transport, normalizing failures. */
 async function call<T>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  if (proxyEligible(command)) {
+    try {
+      const sessionId =
+        typeof args?.session_id === "string" ? args.session_id : null;
+      return (await invoke("mgp_local_request", {
+        op: command,
+        params: args ?? {},
+        session_id: sessionId,
+      })) as T;
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (!text.includes("mgp-transport:")) {
+        // Daemon answered with an op error: surface it, never re-execute.
+        throw toIpcError(command, err);
+      }
+      // Transport failure (daemon unreachable): fall back to the
+      // in-process engine for this call and warn once per command.
+      console.warn(
+        `[ipc] Local Host daemon unreachable for ${command}; falling back to in-process engine (${text})`,
+      );
+    }
+  }
   const transport = transportOverride ?? defaultTransport;
   try {
     return (await transport(command, args)) as T;
@@ -495,6 +576,22 @@ async function runStream<T>(
     transportOverride === null && channelFactoryOverride === null;
   if (usingDefaults && !isTauri()) {
     onPage(emptyPage);
+    return;
+  }
+  if (proxyEligible(command)) {
+    // Streaming via the Local Host daemon: the request returns collected
+    // pages (`{pages: [...]}`) which are delivered in order.
+    const result = (await invoke("mgp_local_request", {
+      op: command,
+      params: args,
+      session_id: null,
+    })) as { pages?: T[] } | T;
+    const pages = (result as { pages?: T[] })?.pages;
+    if (Array.isArray(pages)) {
+      for (const page of pages) onPage(page);
+    } else {
+      onPage(result as T);
+    }
     return;
   }
   const factory = channelFactoryOverride ?? defaultChannelFactory;
@@ -2236,6 +2333,28 @@ async function callForge<T>(
   args: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  if (proxyEligible(command)) {
+    try {
+      const sessionId =
+        typeof args?.session_id === "string" ? args.session_id : null;
+      return (await invoke("mgp_local_request", {
+        op: command,
+        params: args ?? {},
+        session_id: sessionId,
+      })) as T;
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (!text.includes("mgp-transport:")) {
+        // Daemon answered with an op error: surface it, never re-execute.
+        throw toIpcError(command, err);
+      }
+      // Transport failure (daemon unreachable): fall back to the
+      // in-process engine for this call and warn once per command.
+      console.warn(
+        `[ipc] Local Host daemon unreachable for ${command}; falling back to in-process engine (${text})`,
+      );
+    }
+  }
   const transport = transportOverride ?? defaultTransport;
   try {
     return (await transport(command, args)) as T;

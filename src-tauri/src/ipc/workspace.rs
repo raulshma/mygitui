@@ -210,7 +210,7 @@ pub fn gitignore_templates_list() -> Vec<GitignoreTemplate> {
 /// Append `pattern` to the repo-root `.gitignore` (creating the file when
 /// missing). Idempotent: an existing exact line match is left untouched.
 /// Validation: the pattern must be non-empty and a single line.
-fn gitignore_add_sync(root: &Path, pattern: &str) -> Result<(), String> {
+pub(crate) fn gitignore_add_sync(root: &Path, pattern: &str) -> Result<(), String> {
     if pattern.contains('\n') || pattern.contains('\r') {
         return Err("gitignore pattern must be a single line".to_string());
     }
@@ -261,7 +261,10 @@ pub async fn gitignore_add(
 
 /// Synchronous body of [`gitignore_apply_template`]: appends every unseen line
 /// of `template` under a `# <name>` header in a single write.
-fn gitignore_apply_template_sync(root: &Path, template: &GitignoreTemplate) -> Result<(), String> {
+pub(crate) fn gitignore_apply_template_sync(
+    root: &Path,
+    template: &GitignoreTemplate,
+) -> Result<(), String> {
     let file = root.join(".gitignore");
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     let mut updated = existing.clone();

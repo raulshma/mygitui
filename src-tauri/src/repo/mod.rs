@@ -381,6 +381,47 @@ impl RepoHandle {
         self.watcher.lock().as_ref().map(|w| w.mode())
     }
 
+    /// Start the FS watcher with caller-provided callbacks (daemon use:
+    /// the Host daemon has no Tauri AppHandle, so [`RepoManager::open`]'s
+    /// emit-to-app wiring cannot apply). Status-cache bookkeeping
+    /// (`note_watcher_batch`) runs before `on_batch`, exactly like the
+    /// app path. Idempotent: a live watcher is kept; a dead one (restart
+    /// budget + poll fallback exhausted) is replaced and the revival is
+    /// announced through `on_state`.
+    pub fn ensure_watcher<F, G>(self: &Arc<Self>, on_batch: F, on_state: G)
+    where
+        F: Fn(&watcher::WatcherBatch) + Send + Sync + 'static,
+        G: Fn(&watcher::RepoWatchStateEvent) + Send + Sync + 'static,
+    {
+        let mut slot = self.watcher.lock();
+        if slot.as_ref().is_none_or(|w| w.is_dead()) {
+            let revived = slot.as_ref().is_some_and(|w| w.is_dead());
+            let handle = self.clone();
+            let on_state = std::sync::Arc::new(on_state);
+            let on_state2 = {
+                let on_state = on_state.clone();
+                move |state: watcher::RepoWatchStateEvent| on_state(&state)
+            };
+            *slot = Some(watcher::RepoWatcher::start(
+                self.id.clone(),
+                self.root.clone(),
+                self.generation_shared(),
+                move |batch: watcher::WatcherBatch| {
+                    handle.note_watcher_batch(&batch);
+                    on_batch(&batch);
+                },
+                on_state2,
+            ));
+            if revived {
+                on_state(&watcher::RepoWatchStateEvent {
+                    repo_id: self.id.clone(),
+                    alive: true,
+                    mode: watcher::WatchMode::Recommended,
+                });
+            }
+        }
+    }
+
     /// Register a stream token for `(kind, consumer)`, cancelling the
     /// previous token of the SAME consumer only (new view wins within a
     /// consumer; other consumers are unaffected). When the per-kind cap

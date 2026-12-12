@@ -78,6 +78,8 @@
   import UpdateChip from "$lib/components/UpdateChip.svelte";
   import { updater } from "$lib/stores/updater.svelte";
   import DeviceBrowser from "$lib/components/DeviceBrowser.svelte";
+  import HostsPanel from "$lib/components/HostsPanel.svelte";
+  import { hostAssistedInstall, hostAssistedProbe } from "$lib/ipc/hosts";
   import type { DeviceProfile } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
   import type { SectionId } from "$lib/components/settings/SettingsDialog.svelte";
@@ -319,6 +321,33 @@
   $effect(() => {
     autoConnectDraft = deviceDetail?.profile.auto_connect ?? false;
   });
+
+  /** Upgrade-to-Host assisted install (spec 05.4.1/06.2): probe shows the
+   * binary checksum for confirmation, then installs + registers autostart
+   * + starts the daemon over the device's SSH session. */
+  async function upgradeDeviceToHost(deviceId: string, deviceName: string): Promise<void> {
+    try {
+      const probe = await hostAssistedProbe(deviceId);
+      const ok = window.confirm(
+        `Install the mygitui Host daemon on ${deviceName}?\n\n` +
+          `OS/arch: ${probe.os}/${probe.arch}\n` +
+          `Binary SHA-256: ${probe.local_sha256}\n` +
+          `Destination: ${probe.install_path}\n\n` +
+          (probe.already_installed
+            ? "A mygitui binary was detected there; it will be verified/upgraded."
+            : "The binary will be pushed over SSH, checksum-verified, and autostart registered."),
+      );
+      if (!ok) return;
+      toast(`Installing Host daemon on ${deviceName}…`);
+      const result = await hostAssistedInstall(deviceId, probe.local_sha256);
+      toast(
+        `Host daemon installed on ${deviceName} (fingerprint ${result.fingerprint}). ` +
+          `Pair it from the Hosts panel below.`,
+      );
+    } catch (err) {
+      toast(describeError(err), { kind: "error" });
+    }
+  }
 
   function openDeviceDetail(deviceId: string): void {
     deviceDetailId = deviceId;
@@ -1242,6 +1271,17 @@
                           {device.profile.auth.kind === "key_file" ? "key file" : "password"}
                           {#if device.profile.auto_connect}· auto-connect on launch{/if}
                         </span>
+                        <span class="text-muted-foreground">host daemon</span>
+                        <span class="text-foreground">
+                          SSH fallback (legacy)
+                          <button
+                            type="button"
+                            class="ml-2 underline"
+                            onclick={() => void upgradeDeviceToHost(device.profile.id, device.profile.name)}
+                          >
+                            Upgrade to Host…
+                          </button>
+                        </span>
                         <span class="text-muted-foreground">open repos</span>
                         <span class="text-foreground tabular-nums">
                           {tabStore.tabs.filter((tab) => tab.deviceId === device.profile.id).length}
@@ -1255,6 +1295,11 @@
                   </li>
                 {/each}
               </ul>
+            {/if}
+            <!-- Multi-machine paired Hosts (spec 01.4): daemon-backed
+                 Sessions that survive disconnects/machine switches. -->
+            {#if !deviceDetail}
+              <HostsPanel />
             {/if}
           </section>
           </OverviewView>

@@ -787,7 +787,7 @@ fn wait_for_exit(
 }
 
 /// Shared per-run state for the reader/waiter threads.
-pub(crate) struct RunContext {
+pub struct RunContext {
     run_id: String,
     repo_id: String,
     name: String,

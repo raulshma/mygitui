@@ -1144,3 +1144,59 @@ All six stream where the UI wants it, land in the activity log, and
 respect the master + per-feature switches. `CompareResult` gains optional
 `commits` (row multi-selections only; plain two-ref compares hide the
 release-notes button rather than send an empty commit list).
+
+---
+
+## Multi-machine (MGP/1) — operation registry
+
+The multi-machine design (paired Host daemon owns Checkout Sessions; desktop +
+browser Clients; SSH/direct-TCP/Relay transports) is specified in
+`docs/spec/multi-machine/` (00 overview · 01 architecture · 02 wire protocol ·
+03 sessions · 04 parity matrix · 05 platform lifecycle · 06 migration ·
+07 security · 08 implementation plan), under ADRs 0002–0008. All commands
+above (M1–M13 payloads) carry over unchanged as MGP `op` invocations
+(spec 02.5); the "remote devices" section above describes the legacy SSH
+fallback surface, which remains supported and labelled legacy (spec 04.7,
+06.4).
+
+**Registry (generated):** `src-tauri/src/mgp_ops.rs` lists every op name
+(233 today), regenerated from the Tauri invoke_handler by
+`scripts/gen-mgp-ops.sh`. The daemon dispatcher
+(`src-tauri/src/host/daemon.rs::dispatch_engine_op` +
+`dispatch_engine_op2`) serves every D-class op in the registry — repo
+core (status/diff/blame/log, branches/tags/remotes/submodules, merge/
+rebase/bisect sequencers, stash/worktrees, checkpoints, notes, stats),
+workspace file ops + transfers, clone, health/maintenance/sparse/LFS,
+forge/PRs/issues/workflows/notifications, actions/PTY/project-detect,
+opencode serve management, and editor detection — plus the full
+host/session surface below. Client-local ops (spec 04 classes C/F:
+clipboard OS integration, popouts, updater, perf, keyring secrets,
+legacy Device/rshell surface, desktop-shim host commands) answer
+`capability_missing` with `detail.class="client-local"` and are never
+proxied:
+
+| op | params → result |
+|---|---|
+| `host.info` | — → host identity, endpoints, capabilities |
+| `host.listSessions` / `host.listCheckouts` | → live Sessions / Checkout registry |
+| `host.rename` | `{displayName}` → persisted Host name |
+| `host.listDir` | `{path}` → in-app Host path-picker entries (spec 04.1.1) |
+| `pair.begin` / `pair.confirm` / `pair.status` / `pair.revoke` | spec 07.3 ceremony |
+| `host.assisted` (Tauri-only) | `host_assisted_probe` / `host_assisted_install` commands (spec 05.4.1) |
+| `session.open` / `session.attach` / `session.detach` / `session.close` / `session.resume` | spec 03 lifecycle + event replay |
+| `session.updateTier1` | `{sessionId, tier1}` → persisted UI/chat state patch |
+| `presence.set` | `{sessionId, role?, focusedPath?}` (Driver/Observer, spec 03.5) |
+| `approval.respond` | `{sessionId, approvalId, decision}` first-Driver-wins audit |
+| `editor.acquireLock` / `editor.releaseLock` / `editor.writeBuffer` / `editor.saveBuffer` | spec 03.7 buffers + SHA-256 guard |
+| `creds.promptAnswer` | `{requestId, value}` credential-prompt answers (spec 07.5) |
+
+Stream commands (`repo_log_stream`, `repo_file_history`,
+`repo_diff_stream`) answer as request ops with `{"pages": [...]}` for
+non-Tauri transports. The desktop app can route its Local-Host traffic
+through the daemon (`mgp_local_request` Tauri command, toggled in the
+Hosts panel; daemon events are bridged back as the usual Tauri events).
+The daemon serves the browser bundle embedded at build time
+(`build.rs` copies the frontend `dist/` into `$OUT_DIR/web`; filesystem
+`<data>/web` and `./dist` remain dev overrides). Streams (`terminal`,
+`log.pages`, `transfer`) ride
+StreamOpen/StreamData/StreamClose frames (spec 02.4).

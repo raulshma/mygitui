@@ -1,0 +1,432 @@
+/**
+ * Browser MGP transport (spec 01.5): the same Svelte frontend speaking
+ * MGP/1 directly over WSS to the daemon that served this bundle. This is
+ * the ONLY browser transport — Relay and SSH are labelled exclusions
+ * (ADR 0003 consequence, spec 04.6).
+ *
+ * Framing over WebSocket: each binary message is one frame body
+ * (`kind‖u64le id‖payload`, no length prefix) — mirrors `mgp.rs`.
+ */
+
+export const FRAME = {
+  HELLO: 0x01,
+  REQUEST: 0x02,
+  RESPONSE: 0x03,
+  EVENT: 0x04,
+  STREAM_OPEN: 0x05,
+  STREAM_DATA: 0x06,
+  STREAM_CLOSE: 0x07,
+  PING: 0x08,
+  PONG: 0x09,
+  RESUME: 0x0a,
+} as const;
+
+export interface MgpFrame {
+  kind: number;
+  id: number;
+  payload: Uint8Array;
+}
+
+export function encodeFrame(kind: number, id: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(9 + payload.length);
+  out[0] = kind;
+  const view = new DataView(out.buffer);
+  view.setBigUint64(1, BigInt(id), true);
+  out.set(payload, 9);
+  return out;
+}
+
+export function decodeFrame(body: Uint8Array): MgpFrame {
+  if (body.length < 9) throw new Error("truncated mgp frame");
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const id = Number(view.getBigUint64(1, true));
+  return { kind: body[0], id, payload: body.slice(9) };
+}
+
+export interface HelloAck {
+  protocol: { major: number; minor: number };
+  hostId: string;
+  fingerprint: string;
+  daemonVersion: string;
+  displayName: string;
+  capabilities: string[];
+  auth_challenge?: string;
+}
+
+export interface MgpEvent {
+  seq: number;
+  ts: string;
+  kind: string;
+  sessionId?: string;
+  data: unknown;
+}
+
+/** Browser-degraded capabilities (spec 04.6): unavailable in browser, each
+ * labelled at point of use. */
+export const BROWSER_DEGRADED: Record<string, string> = {
+  popout: "Popout windows are desktop-only (browser-degraded).",
+  externalEditor: "External editors/mergetool launch on the desktop Client; the built-in editor is used here.",
+  osFileDialog: "OS file dialogs are desktop-only; use the in-app Host path picker.",
+  clipboardFiles: "OS clipboard file lists are desktop-only; use in-app transfers.",
+  deepLink: "mygitui:// deep links are desktop-only.",
+  updater: "Updates arrive with the next daemon bundle (no in-browser updater).",
+  relayTransport: "Relay transport requires the desktop Client (browser × Relay excluded).",
+  sshTransport: "SSH transport requires the desktop Client (browser × SSH excluded).",
+};
+
+export function degradationLabel(feature: string): string | null {
+  return BROWSER_DEGRADED[feature] ?? null;
+}
+
+export interface BrowserIdentity {
+  clientId: string;
+  clientName: string;
+  /** base64 raw Ed25519 public key (for pair.begin). */
+  pubkeyB64?: string;
+  /** Ed25519 sign over the host nonce (hex). Absent when WebCrypto
+   * Ed25519 is unavailable — pairing-mode fallback stays available. */
+  signHex?: (nonce: Uint8Array) => Promise<string>;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function unhex(s: string): Uint8Array {
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Loads (or mints) the browser Client identity. Key material lives in
+ * IndexedDB as a non-extractable WebCrypto key (spec 07.2.2); clearing
+ * site data = new ClientId = re-pair (labelled).
+ */
+interface StoredIdentity {
+  clientId: string;
+  pubkeyB64: string;
+  keyPair: CryptoKeyPair;
+}
+
+function idbOpen(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("mygitui-browser-identity", 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("keys");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbGet(db: IDBDatabase): Promise<StoredIdentity | undefined> {
+  return new Promise((resolve, reject) => {
+    const req = db.transaction("keys", "readonly").objectStore("keys").get("identity");
+    req.onsuccess = () => resolve(req.result as StoredIdentity | undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbPut(db: IDBDatabase, value: StoredIdentity): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const req = db.transaction("keys", "readwrite").objectStore("keys").put(value, "identity");
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function b64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/**
+ * Loads (or mints) the browser Client identity, persisted in IndexedDB
+ * as a non-extractable WebCrypto keypair (structured-cloneable into IDB;
+ * spec 07.2.2) so the pairing record survives reloads. Clearing site
+ * data = new ClientId = re-pair (labelled).
+ */
+export async function loadBrowserIdentity(): Promise<BrowserIdentity> {
+  const subtle = globalThis.crypto?.subtle;
+  try {
+    const db = await idbOpen();
+    const stored = await idbGet(db);
+    if (stored) {
+      return identityFromStored(stored);
+    }
+    if (subtle && "generateKey" in subtle) {
+      const keyPair = (await subtle.generateKey({ name: "Ed25519" }, false, [
+        "sign",
+        "verify",
+      ])) as CryptoKeyPair;
+      const rawPub = new Uint8Array(
+        await subtle.exportKey("raw", keyPair.publicKey),
+      );
+      const fresh: StoredIdentity = {
+        clientId: `client_${crypto.randomUUID()}`,
+        pubkeyB64: b64(rawPub),
+        keyPair,
+      };
+      await idbPut(db, fresh);
+      return identityFromStored(fresh);
+    }
+  } catch {
+    // IndexedDB unavailable (private mode): fall through to ephemeral.
+  }
+  const identity: BrowserIdentity = {
+    clientId: await getOrMintClientId(),
+    clientName: `browser-${navigator.userAgent.slice(0, 24)}`,
+  };
+  try {
+    if (subtle && "generateKey" in subtle) {
+      const keyPair = (await subtle.generateKey({ name: "Ed25519" }, false, [
+        "sign",
+        "verify",
+      ])) as CryptoKeyPair;
+      const rawPub = new Uint8Array(await subtle.exportKey("raw", keyPair.publicKey));
+      identity.pubkeyB64 = b64(rawPub);
+      identity.signHex = async (nonce: Uint8Array): Promise<string> => {
+        const sig = await subtle.sign(
+          { name: "Ed25519" },
+          keyPair.privateKey,
+          nonce as BufferSource,
+        );
+        return hex(new Uint8Array(sig));
+      };
+    }
+  } catch {
+    // WebCrypto Ed25519 unavailable: pairing-mode only, labelled.
+  }
+  return identity;
+}
+
+function identityFromStored(stored: StoredIdentity): BrowserIdentity {
+  const subtle = globalThis.crypto!.subtle;
+  return {
+    clientId: stored.clientId,
+    clientName: `browser-${navigator.userAgent.slice(0, 24)}`,
+    pubkeyB64: stored.pubkeyB64,
+    signHex: async (nonce: Uint8Array): Promise<string> => {
+      const sig = await subtle.sign(
+        { name: "Ed25519" },
+        stored.keyPair.privateKey,
+        nonce as BufferSource,
+      );
+      return hex(new Uint8Array(sig));
+    },
+  };
+}
+
+async function getOrMintClientId(): Promise<string> {
+  const KEY = "mygitui.browser.clientId";
+  try {
+    const existing = localStorage.getItem(KEY);
+    if (existing) return existing;
+    const minted = `client_${crypto.randomUUID()}`;
+    localStorage.setItem(KEY, minted);
+    return minted;
+  } catch {
+    return `client_${crypto.randomUUID()}`;
+  }
+}
+
+type Pending = {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+};
+
+export class MgpWsClient {
+  private ws: WebSocket | null = null;
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+  private eventHandlers = new Set<(event: MgpEvent) => void>();
+  ack: HelloAck | null = null;
+  readonly url: string;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  hasCapability(cap: string): boolean {
+    return this.ack?.capabilities.includes(cap) ?? false;
+  }
+
+  onEvent(handler: (event: MgpEvent) => void): () => void {
+    this.eventHandlers.add(handler);
+    return () => this.eventHandlers.delete(handler);
+  }
+
+  async connect(identity: BrowserIdentity, authMode: "paired" | "pairing" = "paired"): Promise<HelloAck> {
+    const ws = new WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error(`websocket connect failed: ${this.url}`));
+    });
+    ws.onmessage = (ev) => this.onMessage(ev);
+    ws.onclose = () => {
+      for (const [, p] of this.pending) p.reject(new Error("connection closed"));
+      this.pending.clear();
+    };
+    const hello = {
+      protocol: { major: 1, minor: 0 },
+      client_id: identity.clientId,
+      client_name: identity.clientName,
+      auth_mode: authMode,
+      ...(identity.pubkeyB64 ? { pubkey_ed25519: identity.pubkeyB64 } : {}),
+    };
+    const ack = await this.sendHello(hello);
+    if (ack.auth_challenge && identity.signHex) {
+      const signature = await identity.signHex(unhex(ack.auth_challenge));
+      const ack2 = await this.sendHello({ ...hello, signature });
+      this.ack = ack2;
+      return ack2;
+    }
+    this.ack = ack;
+    return ack;
+  }
+
+  private sendHello(hello: Record<string, unknown>): Promise<HelloAck> {
+    const payload = new TextEncoder().encode(JSON.stringify(hello));
+    this.ws?.send(encodeFrame(FRAME.HELLO, 0, payload));
+    return new Promise((resolve, reject) => {
+      const onAck = (frame: MgpFrame) => {
+        if (frame.kind === FRAME.HELLO) {
+          this.helloWaiters.delete(onAck);
+          resolve(JSON.parse(new TextDecoder().decode(frame.payload)) as HelloAck);
+        } else if (frame.kind === FRAME.RESPONSE) {
+          this.helloWaiters.delete(onAck);
+          const err = JSON.parse(new TextDecoder().decode(frame.payload)) as {
+            error?: { message?: string };
+          };
+          reject(new Error(err.error?.message ?? "hello refused"));
+        }
+      };
+      this.helloWaiters.add(onAck);
+      setTimeout(() => {
+        this.helloWaiters.delete(onAck);
+        reject(new Error("handshake timeout"));
+      }, 10_000);
+    });
+  }
+
+  private helloWaiters = new Set<(frame: MgpFrame) => void>();
+
+  private onMessage(ev: MessageEvent): void {
+    if (!(ev.data instanceof ArrayBuffer)) return;
+    let frame: MgpFrame;
+    try {
+      frame = decodeFrame(new Uint8Array(ev.data));
+    } catch {
+      return;
+    }
+    for (const waiter of [...this.helloWaiters]) waiter(frame);
+    if (frame.kind === FRAME.RESPONSE) {
+      const pending = this.pending.get(frame.id);
+      if (!pending) return;
+      this.pending.delete(frame.id);
+      const body = JSON.parse(new TextDecoder().decode(frame.payload)) as {
+        ok: boolean;
+        result?: unknown;
+        error?: { code: string; message: string };
+      };
+      if (body.ok) pending.resolve(body.result);
+      else pending.reject(new Error(`${body.error?.code ?? "engine"}: ${body.error?.message ?? "error"}`));
+    } else if (frame.kind === FRAME.EVENT) {
+      const event = JSON.parse(new TextDecoder().decode(frame.payload)) as MgpEvent;
+      for (const h of this.eventHandlers) h(event);
+    }
+  }
+
+  async request(op: string, params: unknown = {}, sessionId?: string): Promise<unknown> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("mgp websocket not connected");
+    }
+    const id = this.nextId++;
+    const payload = new TextEncoder().encode(
+      JSON.stringify(sessionId ? { op, sessionId, params } : { op, params }),
+    );
+    const result = new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+    this.ws.send(encodeFrame(FRAME.REQUEST, id, payload));
+    return result;
+  }
+
+  /** Resume a Session event stream after `afterSeq` (spec 03.4). Resolves
+   * with replayed events, or rejects with code `resume_gap` when the
+   * cursor was pruned (caller then requests a fresh snapshot). */
+  async resume(sessionId: string, afterSeq: number): Promise<MgpEvent[]> {
+    const result = (await this.request("session.resume", { sessionId, afterSeq })) as {
+      events?: MgpEvent[];
+    };
+    return result.events ?? [];
+  }
+
+  close(): void {
+    this.ws?.close();
+    this.ws = null;
+  }
+}
+
+/**
+ * Connect paired, falling back to the pairing ceremony (spec 07.3):
+ * pair.begin → user-supplied code (via `promptCode`) → pair.confirm →
+ * reconnect paired. Returns the connected client, or null when the Host
+ * is unreachable / pairing is declined.
+ */
+export async function connectWithPairing(
+  url: string,
+  identity: BrowserIdentity,
+  promptCode: () => Promise<string | null>,
+): Promise<MgpWsClient | null> {
+  const first = new MgpWsClient(url);
+  try {
+    await first.connect(identity, "paired");
+    await first.request("host.info", {});
+    return first;
+  } catch {
+    first.close();
+  }
+  if (!identity.pubkeyB64) return null;
+  const pairing = new MgpWsClient(url);
+  try {
+    await pairing.connect(identity, "pairing");
+    await pairing.request("pair.begin", {
+      clientId: identity.clientId,
+      clientName: identity.clientName,
+      pubkeyEd25519: identity.pubkeyB64,
+      transport: "tcp",
+    });
+    const code = await promptCode();
+    if (!code) {
+      pairing.close();
+      return null;
+    }
+    await pairing.request("pair.confirm", { code });
+  } catch {
+    pairing.close();
+    return null;
+  }
+  pairing.close();
+  const paired = new MgpWsClient(url);
+  try {
+    await paired.connect(identity, "paired");
+    return paired;
+  } catch {
+    paired.close();
+    return null;
+  }
+}
+
+/** Default daemon endpoint for a bundle served by the daemon itself. */
+export function defaultWsUrl(): string {
+  const { protocol, host } = globalThis.location;
+  const scheme = protocol === "https:" ? "wss:" : "ws:";
+  return `${scheme}//${host}/mgp`;
+}

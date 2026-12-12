@@ -53,7 +53,20 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri-plugin-dialog = "2.8.1"
 tauri-plugin-window-state = "2"
-tokio = { version = "1.53.2", features = ["rt", "sync", "macros", "net", "io-util", "time", "fs"] }
+tokio = { version = "1.53.2", features = ["rt", "sync", "macros", "net", "io-util", "time", "fs", "process", "signal", "io-std"] }
+# Multi-machine (docs/spec/multi-machine): Ed25519 identity + ECDSA TLS via
+# ring/rustls, Noise XX relay tunnel (snow), WebSocket direct-TCP transport,
+# self-signed daemon certs (rcgen), LAN discovery (mdns-sd).
+ring = "0.17"
+sha2 = "0.10"
+snow = { version = "0.10", features = ["ring-accelerated", "use-aes-gcm", "use-sha2", "use-curve25519"] }
+curve25519-dalek = "5"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rcgen = "0.13"
+mdns-sd = "0.13"
+include_dir = "0.7"
 portable-pty = "0.9.0"
 uuid = { version = "1.27.0", features = ["v4"] }
 ts-rs = { version = "12.0.1", features = ["serde-compat"] }
@@ -79,6 +92,7 @@ opt-level = 3
 strip = true
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 criterion = "0.8.2"
 git2 = "0.21.0"
 proptest = "1"

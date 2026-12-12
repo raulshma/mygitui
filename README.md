@@ -65,6 +65,15 @@ generated output — do not commit it.
 
 ## Features
 
+- **Multi-machine hosts**: run repositories on one machine and drive them
+  from others — a paired **Host daemon** (`mygitui host daemon`) owns each
+  Checkout's Session (tabs, terminals, AI chat, editor buffers), so work
+  survives disconnects and machine switches. Desktop and browser Clients
+  connect over SSH-carried, direct-TCP (pinned TLS), or a self-hosted
+  E2E-encrypted Relay; pairing is mutual Ed25519 pinning with a 6-digit
+  Host-side code. Legacy SSH Devices keep working as a labelled fallback.
+  See `docs/spec/multi-machine/` and the Hosts panel in-app.
+
 - **Working copy**: status tree, whole-file + hunk + line-granular staging,
   discard (checkpoint-backed), `.gitignore` quick-add and template gallery
 - **Commits**: amend, author override, signing-aware (GPG/SSH via the git

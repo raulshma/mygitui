@@ -1,5 +1,10 @@
 pub mod engine;
 pub mod graph;
+pub mod host;
+mod host_commands;
+pub mod mgp;
+pub mod mgp_ops;
+pub mod services;
 
 use tauri::{webview::PageLoadEvent, Emitter, Manager};
 use tauri_plugin_window_state::StateFlags;
@@ -52,6 +57,60 @@ pub struct CliArgs(pub parking_lot::Mutex<Vec<String>>);
 /// The L1 lane adds `keyring_store` (secret storage for AI provider keys).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Multi-machine binary modes (ADR 0008, spec 05.1): `host daemon|broker|admin`
+    // and `relay serve` run headless and never open a window.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() > 1 {
+        match argv[1].as_str() {
+            "host" => {
+                let sub = argv.get(2).map(|s| s.as_str()).unwrap_or("daemon");
+                let rest: Vec<String> = argv.iter().skip(3).cloned().collect();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                crate::host::daemon::init_headless_logging();
+                let result = rt.block_on(async move {
+                    match sub {
+                        "daemon" => crate::host::daemon::daemon_main(&rest).await,
+                        "broker" => crate::host::daemon::broker_main().await,
+                        "admin" => crate::host::admin::admin_main(&rest).await,
+                        other => Err(format!(
+                            "unknown host subcommand: {other} (daemon|broker|admin)"
+                        )),
+                    }
+                });
+                match result {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if e.starts_with("already-running:") {
+                            eprintln!(
+                                "mygitui host daemon already running (pid {})",
+                                e.trim_start_matches("already-running:")
+                            );
+                            return;
+                        }
+                        eprintln!("mygitui host {sub}: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "relay" if argv.get(2).map(|s| s.as_str()) == Some("serve") => {
+                let rest: Vec<String> = argv.iter().skip(3).cloned().collect();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                let result = rt.block_on(crate::host::relay::serve_cli(&rest));
+                if let Err(e) = result {
+                    eprintln!("mygitui relay serve: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     // M12: first-launch `mygitui <path>` — previously argv was only read on
     // the second-instance path, so the first launch silently ignored it.
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
@@ -171,6 +230,7 @@ pub fn run() {
             Ok(())
         })
         .manage(CliArgs::default())
+        .manage(host_commands::HostConnections::default())
         .manage(repo::RepoManager::new())
         // M4: custom action runs (action_run/action_cancel + action-output
         // events) track their live children here.
@@ -407,6 +467,20 @@ pub fn run() {
             remote::term::rshell_write,
             remote::term::rshell_resize,
             remote::term::rshell_kill,
+            host_commands::hosts_list,
+            host_commands::host_local_status,
+            host_commands::host_ensure_local,
+            host_commands::host_pair_begin_tcp,
+            host_commands::host_pair_confirm_tcp,
+            host_commands::host_sessions,
+            host_commands::host_open_session,
+            host_commands::host_close_session,
+            host_commands::protocol_request,
+            host_commands::mgp_local_request,
+            host_commands::host_assisted_probe,
+            host_commands::host_assisted_install,
+            host_commands::hosts_export_public,
+            host_commands::hosts_import_public,
             updater::updater_check,
             updater::updater_download_and_install,
             updater::updater_relaunch,

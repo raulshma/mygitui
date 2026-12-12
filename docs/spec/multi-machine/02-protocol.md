@@ -1,0 +1,117 @@
+# Multi-machine specification — 02 Wire protocol (MGP/1)
+
+## 1. Framing
+
+All transports carry one framed protocol. Over byte streams (local socket, SSH stdio, Noise tunnel):
+
+```
+u32le payload_len ‖ u8 kind ‖ u64 id ‖ payload[payload_len]
+```
+
+`payload_len` excludes itself, includes kind+id+payload; max 16 MiB (violation = protocol error, close). Over WebSocket (direct TCP, Relay control-adjacent data plane), each binary message is exactly one frame body (`kind‖id‖payload`, no length prefix).
+
+| kind | name | payload | direction |
+|---|---|---|---|
+| 0x01 | Hello | JSON handshake (§2.1) | Client → Host, first frame |
+| 0x02 | Request | JSON `{op, sessionId?, params}` | Client → Host |
+| 0x03 | Response | JSON `{ok:true,result} \| {ok:false,error:{code,message}}` | Host → Client, `id` echoes Request |
+| 0x04 | Event | JSON `{seq, sessionId?, kind, data}` (§03.3) | Host → Client(s) |
+| 0x05 | StreamOpen | JSON `{streamKind, params}`; `id` = streamId | Client → Host |
+| 0x06 | StreamData | raw bytes, ≤256 KiB | bidirectional |
+| 0x07 | StreamClose | JSON `{reason}` | bidirectional |
+| 0x08/0x09 | Ping/Pong | JSON `{nonce}` | either |
+| 0x0A | Resume | JSON `{sessionId, afterSeq}` (§03.4) | Client → Host |
+
+JSON payloads are UTF-8, serde DTOs identical to `docs/contracts.md` types. Responses may stream progress via `Event`s on the same connection; long ops today modelled as Tauri `Channel`s become Streams (§2.4).
+
+## 2. Connection lifecycle
+
+### 2.1 Hello & negotiation
+
+First frame from Client: `{protocol:{major,minor}, clientId, clientName, auth:{mode}}`, modes: `paired` (signed challenge, §07.3), `pairing` (code flow, §07.3), `local` (machine-local socket: OS perms are the auth; still sends clientId). Host replies HelloAck `{protocol, hostId, fingerprint, daemonVersion, capabilities[]}` or closes with `error.code=protocol_version` / `auth_required`. Acceptance window: peer major ∈ {local, local−1}; outside ⇒ refusal with upgrade guidance (Client: app update; Host: assisted upgrade §05.3). After HelloAck in `paired`/`local` mode the connection is authenticated; in `pairing` mode only §2.2's pairing ops are permitted until pairing completes, then the connection upgrades in place.
+
+### 2.2 Operation allowlist pre-auth
+
+`host.info` (fingerprint, version, displayName), `pair.begin`, `pair.confirm`, `pair.status`. Everything else ⇒ `error.code=unauthenticated`.
+
+### 2.3 Capabilities
+
+HelloAck `capabilities[]` strings, e.g. `streams.terminal.v1`, `editor.stream.v1`, `ai.agentic.v1`, `mdns.v1`, `relay.v1`. Clients gate features on presence and label absence (§04); unknown capabilities ignored.
+
+### 2.4 Streams
+
+Stream kinds: `terminal` (PTY), `action` (custom command run), `op.progress` (long op output, replaces Channel), `log.pages` (commit log/file-history paging), `forge.log` (workflow log tail), `transfer` (file import/export/copy bytes with progress/cancel). `StreamOpen{id}` → Host `StreamData*` → `StreamClose{reason: eof|cancelled|error}`. Client cancel = StreamClose; Host aborts underlying work (PTY SIGHUP today-equivalent, exec channel drop, generation-token check between pages as in the current remote log lane commentary — now daemon-side so cancellation actually reaches the work).
+
+### 2.5 Operation catalog (new surface; existing ops reused)
+
+All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values with identical params/results (mapping table is an implementation artifact generated from the Tauri command registry; parity §04). New ops defined here:
+
+| op | params | result / notes |
+|---|---|---|
+| `host.info` | — | `{hostId, displayName, fingerprint, daemonVersion, protocol, endpoints[], capabilities[]}` |
+| `host.listSessions` | `{includeDetached:true}` | live Sessions w/ presence summary (§03.5) |
+| `host.listCheckouts` | — | registered Checkouts `{checkoutId, path, displayName, lastOpened}` |
+| `pair.begin` | `{clientId, clientName, pubkeyEd25519, transport}` | starts code ceremony (§07.3); Host displays code |
+| `pair.confirm` | `{code}` | `{paired:true}` + Host signs pairing record |
+| `pair.revoke` | `{clientId}` | paired driver only; self-revocation allowed |
+| `host.rename` | `{displayName}` | driver only |
+| `session.open` | `{path}` or `{checkoutId}` | creates-or-attaches Session; `{sessionId, checkoutId, snapshot}` (§03.2) |
+| `session.attach` | `{sessionId, rolePreference}` | joins presence; `{role, snapshot, afterSeq}` |
+| `session.detach` | `{sessionId}` | leaves presence; Session persists |
+| `session.close` | `{sessionId, force}` | explicit Close (§03.2); refuses if running work and `!force` → `error.code=session_busy` listing blockers |
+| `session.resume` | `{sessionId, afterSeq}` | event replay (§03.4) |
+| `presence.set` | `{sessionId, name?, role?, focusedPath?}` | updates roster (§03.5) |
+| `approval.respond` | `{approvalId, decision}` | `allow-once \| allow-always-repo \| deny` (existing tool-policy vocabulary) |
+| `editor.acquireLock` / `editor.releaseLock` | `{bufferId}` | §03.7 |
+| `editor.writeBuffer` | `{bufferId, contentB64, baseVersion}` | version-guarded save |
+| `creds.promptAnswer` | `{requestId, kind, value?}` | answers daemon-raised credential prompts (§07.5) |
+
+## 3. Errors
+
+Existing `contracts.md` error-code registry is reused verbatim inside `Response.error.code`; protocol/transport additions: `protocol_version`, `unauthenticated`, `pairing_expired`, `pairing_locked`, `session_busy`, `session_not_found`, `resume_gap` (event cursor pruned ⇒ snapshot required), `editor_locked` (with holder name), `buffer_conflict` (with current file version), `capability_missing`.
+
+## 4. Transports
+
+### 4.1 Local socket
+
+Unix socket `$XDG_RUNTIME_DIR/mygitui/host.sock` fallback `<dataDir>/run/host.sock` (`0600`); Windows named pipe `\\.\pipe\mygitui-host-<userTag>`. Framing §1 direct. Used by Broker and Local Host shim.
+
+### 4.2 Direct TCP/WSS
+
+Daemon binds configured interface (default: all interfaces; recommended LAN/VPN) port 9410, TLS 1.3 via rustls, self-signed ECDSA cert generated first run (SPKI fingerprint = pairing fingerprint companion, §07.2). HTTP upgrade to WebSocket at `/mgp`; `/` serves the web bundle (§01.5); all other paths 404. Desktop Client: tokio WebSocket client verifying pinned SPKI (TOFU at pairing, hard-fail on change until re-pair). Browser: OS trust store + user-accepted exception on first load; fingerprint compared out-of-band during pairing (§07.3 step note). Heartbeat Ping/Pong 30 s.
+
+### 4.3 SSH-carried (Broker)
+
+Client opens russh exec channel: `<brokerPath> host broker` (absolute path recorded at install/pairing; fallback `mygitui`/`mygitui-host` on PATH probe). Broker: connects local socket; if connect fails, spawns daemon detached (`setsid`/`nohup`-equivalent, stdio redirected to log file, double-fork so SSH exit ≠ daemon death), waits ≤5 s for socket, then proxies stdio⇄socket until EOF. SSH layer provides server authentication (existing known-hosts TOFU) and user auth (existing keyring/password/agent-agnostic russh flows); MGP Hello mode `paired` still required — pairing keys authenticate the Client application identity inside the SSH channel (§07.3 note). If broker/binary absent ⇒ Client offers legacy Device fallback (§06.4) — never silently.
+
+### 4.4 Relay data plane
+
+Client connects WSS to Relay `wss://<relay>/v1` (control, §4.5), Host maintains one outbound control connection per configured Relay. After introduction, both sides run Noise XX (§07.4) over Relay-forwarded binary messages (opaque, ≤1 MiB), then MGP frames inside Noise transport messages (chunked ≤65,535 B). Desktop Clients only.
+
+### 4.5 Relay control plane (Relay↔endpoint, not E2E)
+
+JSON over WSS, Relay is untrusted for content but links identities to rendezvous IDs:
+
+```
+→ {t:"register", role:"host", rendezvousId, proto:1}
+→ {t:"join",     role:"client", rendezvousId, clientId}
+Relay → both: {t:"introduce", connId}
+then: opaque binary relaying between the two sockets of connId
+```
+
+Relay verifies only: rendezvousId format, one live Host per ID (new registration replaces stale), rate limits. It cannot verify pinned keys — endpoints do, in the Noise handshake (impersonation fails signature checks). Relay stores nothing beyond live registrations (§07.4).
+
+### 4.6 Discovery (mDNS)
+
+Daemon announces `_mygitui._tcp` TXT `{hostId, fp=<fingerprint16>, v=<major.minor>, name=<displayName>}` port 9410. Clients browse on Add-Host screens; unpaired entries show name+fingerprint for user recognition. Disable-able daemon setting (`announce=false`), default on. Discovery never auto-pairs.
+
+## 5. Pairing flows (summary; normative crypto §07.3)
+
+1. **Direct TCP**: Client connects WSS (accepts/cert-pins TLS on first use after fingerprint check), `pair.begin` → Host displays 6-digit code (GUI if host has mygitui app, else `mygitui host admin pair-code` CLI / daemon log) → user enters code in Client → `pair.confirm` → exchange+pin keys, sign pairing records both sides. Browser variant: code also shown in browser cert-exception guidance; the fingerprint the user must compare is printed by Host admin commands.
+2. **SSH**: over Broker channel as above; code display identical. (SSH credentials alone never pair — §07.3.)
+3. **Relay**: Host already online at Relay with rendezvousId (§07.4); Client enters Relay URL + Host fingerprint (from Host admin output or prior knowledge) + pair code obtained from Host; `pair.begin/confirm` ride the Noise tunnel once the Client has the fingerprint to validate the Host's static key in-handshake.
+4. **Local Host**: automatic — same-user socket trust; ClientId registered without code (recorded `mode:"local"`), revocable like any pairing.
+
+## 6. Versioning of this document
+
+MGP major increments only on breaking frame/handshake changes. `minor` adds ops/capabilities/events additively. Daemon and Client ship in the same binary release (ADR 0008) but negotiate independently (§2.1); Relay protocol (`/v1`) versions independently and tolerates any MGP version (§4.5 opacity).
