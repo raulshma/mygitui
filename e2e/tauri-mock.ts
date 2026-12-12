@@ -367,6 +367,21 @@ export async function openPanel(page: Page, name: string): Promise<void> {
 
 /** The init-script body — runs in the page BEFORE the app bundle. */
 function BOOTSTRAP(options: TauriMockOptions): void {
+  // The Local Host proxy (default ON in the app) routes every repo command
+  // through `mgp_local_request`, which this mock would answer with the
+  // generic null fallback — every typed reply (status lists, diffs, …)
+  // would come back null and panels crash on `.filter` of null. The mock
+  // models the in-process engine, so default the proxy OFF (a spec can
+  // still opt in by seeding `mygitui.localHostProxy` to another value
+  // BEFORE this bootstrap runs — init scripts run in registration order).
+  try {
+    if (localStorage.getItem("mygitui.localHostProxy") === null) {
+      localStorage.setItem("mygitui.localHostProxy", "0");
+    }
+  } catch {
+    // Storage can be unavailable in hardened webviews; the app treats a
+    // missing key as proxy-on, and such a context cannot seed either.
+  }
   // The real backend mints a fresh repo_id per process launch (see
   // `repo::RepoManager::next_repo_id` — timestamp + pid + counter). A
   // relaunch therefore presents a DIFFERENT id for the same repo. Tests

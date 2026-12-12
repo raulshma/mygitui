@@ -2064,44 +2064,54 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   $effect(() => {
     void repoId;
     void root;
-    // Capture the outgoing repo's dirty buffers while their editors are
-    // still mounted (the wipe below unmounts them). Plain-variable read:
-    // the capture API must not become an effect dependency.
-    const previousRoot = lastSessionRoot;
-    lastSessionRoot = root;
-    const capture = workspaceCapture;
-    if (previousRoot !== null && previousRoot !== root && capture !== null) {
-      for (const [path, text] of Object.entries(capture.dirtyDocs())) {
-        workspaceSession.setBuffer(previousRoot, path, text);
+    // The wipe runs untracked: incidental reads inside it (cancelDiffStream
+    // reads `diffRepoId`, the capture's dirtyDocs reads the file workspace's
+    // props) must not become dependencies — a later diff open changes
+    // `diffRepoId` and would re-run the wipe, clearing `hasSubmodules` the
+    // StatusPanel just resolved (the submodule accordion collapses to the
+    // flat list until a manual refresh) and cancelling the very stream the
+    // click just started, so the diff never opens. Only the two prop reads
+    // above (repoId/root) may re-trigger a switch.
+    untrack(() => {
+      // Capture the outgoing repo's dirty buffers while their editors are
+      // still mounted (the wipe below unmounts them). Plain-variable read:
+      // the capture API must not become an effect dependency.
+      const previousRoot = lastSessionRoot;
+      lastSessionRoot = root;
+      const capture = workspaceCapture;
+      if (previousRoot !== null && previousRoot !== root && capture !== null) {
+        for (const [path, text] of Object.entries(capture.dirtyDocs())) {
+          workspaceSession.setBuffer(previousRoot, path, text);
+        }
       }
-    }
-    selected = [];
-    cancelDiffStream();
-    center = EMPTY_PANE;
-    diffFiles = [];
-    diffLoading = false;
-    diffError = null;
-    historyActions = null;
-    pendingHistorySha = null;
-    conflictEditorOpen = false;
-    issuesReturnPane = null;
-    issuesReturnDiffRepoId = null;
-    issuesReturnDiffRoot = null;
-    issuesReturnDiffRepoName = null;
-    issuesRuntimeCommentId = undefined;
-    // Status-derived flags are repo-scoped too: a stale `hasSubmodules`
-    // from repo A would render repo A's submodule accordions against repo
-    // B's state until the next status snapshot landed.
-    hasSubmodules = false;
-    openFiles = [];
-    activeFile = null;
-    pendingDiffRestore = null;
-    diffScrollSeed = null;
-    diffRowSeed = null;
-    editorSeed = null;
-    // Untracked: the restore reads reactive state (status, openFiles) whose
-    // changes must not re-trigger this wipe.
-    untrack(() => void restoreWorkspaceSession(root));
+      selected = [];
+      cancelDiffStream();
+      center = EMPTY_PANE;
+      diffFiles = [];
+      diffLoading = false;
+      diffError = null;
+      historyActions = null;
+      pendingHistorySha = null;
+      conflictEditorOpen = false;
+      issuesReturnPane = null;
+      issuesReturnDiffRepoId = null;
+      issuesReturnDiffRoot = null;
+      issuesReturnDiffRepoName = null;
+      issuesRuntimeCommentId = undefined;
+      // Status-derived flags are repo-scoped too: a stale `hasSubmodules`
+      // from repo A would render repo A's submodule accordions against repo
+      // B's state until the next status snapshot landed.
+      hasSubmodules = false;
+      openFiles = [];
+      activeFile = null;
+      pendingDiffRestore = null;
+      diffScrollSeed = null;
+      diffRowSeed = null;
+      editorSeed = null;
+      // The restore reads reactive state (status, openFiles) whose changes
+      // must not re-trigger this wipe either.
+      void restoreWorkspaceSession(root);
+    });
   });
 
   /**
@@ -2414,7 +2424,22 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     /** Restore-only extras (a workspace session putting this diff back). */
     opts?: { initialScroll?: number; initialRow?: number },
   ): Promise<void> {
-    const existing = center.kind === "diff" ? center.tabs : [];
+    // One diff stream serves ONE repository: tabs carry no repo identity
+    // (path is the tab key), so opening a diff for a different repo than
+    // the currently-streamed one (a submodule file while a main-repo diff —
+    // auto-opened at boot, say — is on screen) must not append to that tab
+    // set: every open path would be requested from the new repo, main-repo
+    // paths matching nothing there (or worse, a same-named submodule file).
+    // Cross-repo opens start a fresh tab set.
+    const targetId = targetRepoId ?? repoId;
+    const existing =
+      center.kind === "diff" &&
+      diffRepoId !== null &&
+      diffRepoId !== targetId
+        ? []
+        : center.kind === "diff"
+          ? center.tabs
+          : [];
     await streamDiffTabs(
       upsertDiffTab(existing, entry, scope),
       entry.path,

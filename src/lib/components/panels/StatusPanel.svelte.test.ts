@@ -283,6 +283,63 @@ describe("StatusPanel", () => {
     expect(document.activeElement).toBe(lastSubRow);
   });
 
+  it("clicking a submodule change routes the diff to the submodule repo and keeps the accordion", async () => {
+    const onOpenDiff = vi.fn();
+    mocks.submodules.mockResolvedValue([makeSubmodule("child")]);
+    mocks.openRepo.mockResolvedValue({ repo_id: "sub-repo-1" });
+    mocks.repoStatus.mockResolvedValue(
+      makeStatus([makeEntry("src/sub.ts")], "sub-main"),
+    );
+
+    const { container } = render(StatusPanel, {
+      props: {
+        repoId: "repo-super",
+        root: "/repo-super",
+        repoName: "repo-super",
+        // The superproject reports the dirty submodule gitlink itself.
+        status: makeStatus([makeEntry("child")]),
+        selected: [],
+        onOpenDiff,
+      },
+    });
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-row-key="child:changes:src/sub.ts"]'),
+      ).toBeTruthy();
+    });
+    await tick();
+
+    const subRow = container.querySelector<HTMLElement>(
+      '[data-row-key="child:changes:src/sub.ts"]',
+    )!;
+    await fireEvent.click(subRow);
+    await tick();
+
+    // The diff is requested against the SUBMODULE's repo/root, unstaged scope.
+    expect(onOpenDiff).toHaveBeenCalledTimes(1);
+    const [entry, targetRepoId, targetRoot, , scope] =
+      onOpenDiff.mock.calls[0] as [
+        StatusEntry,
+        string,
+        string,
+        string,
+        string,
+      ];
+    expect(entry.path).toBe("src/sub.ts");
+    expect(targetRepoId).toBe("sub-repo-1");
+    expect(targetRoot).toBe("/repo-super/child");
+    expect(scope).toBe("unstaged");
+
+    // The submodule accordion and its rows survive the click (the reported
+    // bug: the submodule changes UI vanished until a manual refresh).
+    expect(container.querySelector(".multi-repo-tree")).toBeTruthy();
+    expect(
+      container.querySelector('[data-row-key="child:changes:src/sub.ts"]'),
+    ).toBeTruthy();
+    expect(container.textContent).toContain("child");
+  });
+
   it("re-renders virtualized staged rows immediately after scroll, collapse, and expand", async () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
