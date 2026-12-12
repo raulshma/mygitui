@@ -31,8 +31,11 @@
    * Status badges (`tabBadge.ts`, the status bar's derivation): a dirty
    * repository shows a small dot after its name (tooltip "N changed") and a
    * branch that is ahead of / behind its upstream shows a compact ↑n ↓n chip
-   * (tooltip "N ahead / N behind"). Both stay out of the way when zero, and
-   * counts cap at "99+" so a huge number cannot widen the tab.
+   * (tooltip "N ahead / N behind"). Both render ONLY when non-zero — a clean,
+   * in-sync tab occupies no badge space at all, so its cell hugs the name and
+   * more repositories fit in the row (the price is a badge appearing later
+   * widening that one tab). Counts cap at "99+" so a huge number cannot
+   * widen the tab unboundedly.
    *
    * Drag-to-reorder (mouse only, HTML5 dnd — the RebasePlanner idiom, no
    * libraries): the tab label is `draggable`; dragging it over another tab
@@ -411,17 +414,16 @@
             </span>
           {/if}
           <span class="name block min-w-0 truncate">{activeTab.name}</span>
-          <!-- Slot always rendered (invisible when clean) — same
-               anti-shift reservation as the tab cells. -->
+          <!-- Dot only when dirty — same no-space-when-clean rule as the
+               tab cells. -->
           {@const activeChanged = tabBadge(activeTab.status).changed}
-          <span
-            class="dirty-mark inline-block size-1.5 flex-none rounded-full {activeChanged > 0
-              ? 'bg-primary'
-              : 'opacity-0'}"
-            role={activeChanged > 0 ? "img" : undefined}
-            aria-hidden={activeChanged > 0 ? undefined : "true"}
-            aria-label={activeChanged > 0 ? changedLabel(activeChanged) : undefined}
-          ></span>
+          {#if activeChanged > 0}
+            <span
+              class="dirty-mark inline-block size-1.5 flex-none rounded-full bg-primary"
+              role="img"
+              aria-label={changedLabel(activeChanged)}
+            ></span>
+          {/if}
           {@render repoAttentionBadge(activeTab.id)}
         {:else}
           <span class="name block min-w-0 truncate">Repositories</span>
@@ -555,44 +557,38 @@
               {/if}
               <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
               <!-- Dirty mark: dot only (a count would resize the strip);
-                   the number lives in the tooltip / accessible name. The
-                   slot ALWAYS renders (invisible when clean) so the dot
-                   appearing on save/stage doesn't widen the tab and push
-                   every sibling sideways. -->
-              <span
-                class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full {badge.changed >
-                0
-                  ? isActive
+                   the number lives in the tooltip / accessible name. Renders
+                   ONLY when dirty — a clean tab takes no badge space, so
+                   more repositories fit in the row (a dot appearing on
+                   save/stage widens this tab; that shift is accepted). -->
+              {#if badge.changed > 0}
+                <span
+                  class="dirty-mark ml-0.5 inline-block size-1.5 flex-none rounded-full {isActive
                     ? 'bg-accent-foreground'
-                    : 'bg-primary'
-                  : 'opacity-0'}"
-                role={badge.changed > 0 ? "img" : undefined}
-                aria-hidden={badge.changed > 0 ? undefined : "true"}
-                aria-label={badge.changed > 0 ? changedLabel(badge.changed) : undefined}
-                title={badge.changed > 0 ? changedLabel(badge.changed) : undefined}
-              ></span>
-              <!-- Ahead/behind chip: halves render only when non-zero, but
-                   the chip slot always reserves its width (invisible
-                   placeholder at zero) so an auto-fetch flipping
-                   behind 0→n doesn't resize the tab either. -->
-              <span
-                class="ab-chip ml-0.5 inline-flex min-w-7 flex-none items-center justify-center gap-0.5 text-ui-micro leading-none tabular-nums {abAny
-                  ? isActive
+                    : 'bg-primary'}"
+                  role="img"
+                  aria-label={changedLabel(badge.changed)}
+                  title={changedLabel(badge.changed)}
+                ></span>
+              {/if}
+              <!-- Ahead/behind chip: renders ONLY when ahead or behind is
+                   non-zero, hugging its content (no reserved minimum width)
+                   so an in-sync tab takes no chip space either. An
+                   auto-fetch flipping behind 0→n widens this tab; accepted
+                   over permanently wasting the width on every tab. -->
+              {#if abAny}
+                <span
+                  class="ab-chip ml-0.5 inline-flex flex-none items-center justify-center gap-0.5 text-ui-micro leading-none tabular-nums {isActive
                     ? 'text-accent-foreground/80'
-                    : 'text-muted-foreground'
-                  : 'invisible'}"
-                role={abAny ? "img" : undefined}
-                aria-hidden={abAny ? undefined : "true"}
-                aria-label={abAny ? aheadBehindLabel(badge.ahead, badge.behind) : undefined}
-                title={abAny ? aheadBehindLabel(badge.ahead, badge.behind) : undefined}
-              >
-                {#if abAny}
+                    : 'text-muted-foreground'}"
+                  role="img"
+                  aria-label={aheadBehindLabel(badge.ahead, badge.behind)}
+                  title={aheadBehindLabel(badge.ahead, badge.behind)}
+                >
                   {#if badge.ahead > 0}<span class="ab-ahead">↑{badgeCount(badge.ahead)}</span>{/if}
                   {#if badge.behind > 0}<span class="ab-behind">↓{badgeCount(badge.behind)}</span>{/if}
-                {:else}
-                  <span>↑0↓0</span>
-                {/if}
-              </span>
+                </span>
+              {/if}
               {@render repoAttentionBadge(item.id)}
             </button>
           {/snippet}
