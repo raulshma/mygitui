@@ -21,13 +21,17 @@ export const FRAME = {
   RESUME: 0x0a,
 } as const;
 
+/** MGP frame kind (mirrors `mgp.rs::kind`); the wire byte stays a
+ * number, the typed union keeps call sites honest. */
+export type MgpFrameKind = (typeof FRAME)[keyof typeof FRAME];
+
 export interface MgpFrame {
-  kind: number;
+  kind: MgpFrameKind;
   id: number;
   payload: Uint8Array;
 }
 
-export function encodeFrame(kind: number, id: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+export function encodeFrame(kind: MgpFrameKind, id: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(9 + payload.length);
   out[0] = kind;
   const view = new DataView(out.buffer);
@@ -40,7 +44,7 @@ export function decodeFrame(body: Uint8Array): MgpFrame {
   if (body.length < 9) throw new Error("truncated mgp frame");
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const id = Number(view.getBigUint64(1, true));
-  return { kind: body[0], id, payload: body.slice(9) };
+  return { kind: body[0] as MgpFrameKind, id, payload: body.slice(9) };
 }
 
 export interface HelloAck {
@@ -66,6 +70,7 @@ export interface MgpEvent {
 export const BROWSER_DEGRADED: Record<string, string> = {
   popout: "Popout windows are desktop-only (browser-degraded).",
   externalEditor: "External editors/mergetool launch on the desktop Client; the built-in editor is used here.",
+  mergetool: "External mergetool streams to the desktop Client; use the built-in merge editor here.",
   osFileDialog: "OS file dialogs are desktop-only; use the in-app Host path picker.",
   clipboardFiles: "OS clipboard file lists are desktop-only; use in-app transfers.",
   deepLink: "mygitui:// deep links are desktop-only.",
@@ -343,19 +348,46 @@ export class MgpWsClient {
     }
   }
 
+  /** repo_id -> SessionId, captured on repo_open (mirrors the desktop
+   * Local-Host proxy): later ops for that repo carry their Session so
+   * the daemon's Driver gate + event routing apply in the browser too. */
+  private repoSessions = new Map<string, string>();
+
   async request(op: string, params: unknown = {}, sessionId?: string): Promise<unknown> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("mgp websocket not connected");
     }
+    const p = (params ?? {}) as Record<string, unknown>;
+    const injected =
+      sessionId ??
+      (typeof p.repo_id === "string" ? this.repoSessions.get(p.repo_id) : undefined);
     const id = this.nextId++;
     const payload = new TextEncoder().encode(
-      JSON.stringify(sessionId ? { op, sessionId, params } : { op, params }),
+      JSON.stringify(injected ? { op, sessionId: injected, params } : { op, params }),
     );
     const result = new Promise<unknown>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
     });
     this.ws.send(encodeFrame(FRAME.REQUEST, id, payload));
-    return result;
+    const value = await result;
+    if (op === "repo_open" && value && typeof value === "object") {
+      const repoId = (value as { repo_id?: unknown }).repo_id;
+      const path = p.path;
+      if (typeof repoId === "string" && typeof path === "string") {
+        try {
+          const sess = (await this.request("session.open", { path })) as {
+            sessionId?: unknown;
+          };
+          if (typeof sess?.sessionId === "string") {
+            this.repoSessions.set(repoId, sess.sessionId);
+          }
+        } catch {
+          // Session attach is best-effort here; ops still work via the
+          // daemon's repo mapping, just without Driver-gated routing.
+        }
+      }
+    }
+    return value;
   }
 
   /** Resume a Session event stream after `afterSeq` (spec 03.4). Resolves

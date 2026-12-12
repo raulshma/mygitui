@@ -105,6 +105,8 @@ pub const ALL_OPS: &[&str] = &[
     "merge_branch",
     "mergetool_info",
     "mergetool_run",
+    "mgp_editor_open_staged",
+    "mgp_local_request",
     "note_add",
     "note_remove",
     "notification_mark_read",
@@ -236,3 +238,19 @@ pub const ALL_OPS: &[&str] = &[
     "worktree_unlock",
     "worktrees",
 ];
+
+#[cfg(test)]
+mod tests {
+    /// Drift guard: every op the daemon deliberately refuses as
+    /// client-local must exist in the generated registry (which is
+    /// regenerated from the invoke handler by scripts/gen-mgp-ops.sh).
+    #[test]
+    fn client_local_ops_are_registered() {
+        for op in crate::host::daemon::CLIENT_LOCAL_OPS {
+            assert!(
+                super::ALL_OPS.contains(op),
+                "{op} missing from ALL_OPS — rerun scripts/gen-mgp-ops.sh"
+            );
+        }
+    }
+}

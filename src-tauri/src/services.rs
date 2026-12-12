@@ -2,9 +2,6 @@
 //! daemon adapter, the desktop shim, and (behind the legacy fallback) the
 //! SSH engine all sit behind.
 //!
-//! - [`EngineService`] — git read/mutation surface over an opened repo
-//!   handle (wraps the existing `GitEngine`/`GitEngineM3`/`GitEngineM12`
-//!   trait objects in `repo::RepoHandle`).
 //! - [`WorkspaceService`] — filesystem surface over a Checkout root
 //!   (wraps `workspace::*_impl`).
 //! - [`ForgeService`] — `gh` surface with a Host-local [`ForgeRepo`]
@@ -12,92 +9,15 @@
 //!   legacy fallback adapter ([`LegacyFallbackAdapter`]).
 //!
 //! The Tauri IPC handlers remain the desktop shim for the in-process path
-//! today; the daemon (`host::daemon`) dispatches MGP ops through
-//! [`LocalServices`]. New code must go through these traits, not call
-//! engine/workspace/forge internals directly.
+//! today; the daemon (`host::daemon`) dispatches MGP ops through the
+//! `Local*Service` bundles above. New code must go through these traits,
+//! not call engine/workspace/forge internals directly.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::forge::ForgeRepo;
-use crate::repo::{RepoHandle, RepoManager};
 use crate::workspace;
 use crate::workspace::{DirListing, FileIndex, FileMeta, NewEntryKind};
-
-// ---------------------------------------------------------------------------
-// EngineService
-// ---------------------------------------------------------------------------
-
-/// The engine bundle for one opened repository, transport-free. Implementors
-/// are the existing trait objects; this trait exists so the daemon can hold
-/// `Arc<dyn EngineService>` without knowing about Tauri or SSH.
-pub trait EngineService: Send + Sync {
-    fn handle(&self) -> &Arc<RepoHandle>;
-    fn root(&self) -> &Path;
-    fn git_dir(&self) -> &Path;
-}
-
-pub struct LocalEngineService {
-    handle: Arc<RepoHandle>,
-}
-
-impl LocalEngineService {
-    pub fn new(handle: Arc<RepoHandle>) -> Self {
-        Self { handle }
-    }
-}
-
-impl EngineService for LocalEngineService {
-    fn handle(&self) -> &Arc<RepoHandle> {
-        &self.handle
-    }
-    fn root(&self) -> &Path {
-        &self.handle.root
-    }
-    fn git_dir(&self) -> &Path {
-        &self.handle.git_dir
-    }
-}
-
-/// Opens repositories for the daemon (no watcher AppHandle coupling: the
-/// daemon drives its own watcher broadcast off `RepoManager` generation
-/// bumps is out of scope here — `open_unwatched` + explicit status calls).
-pub struct EngineServiceFactory {
-    manager: Arc<RepoManager>,
-}
-
-impl EngineServiceFactory {
-    pub fn new(manager: Arc<RepoManager>) -> Self {
-        Self { manager }
-    }
-    pub fn manager(&self) -> &Arc<RepoManager> {
-        &self.manager
-    }
-    pub fn open(&self, path: &Path) -> Result<Arc<dyn EngineService>, String> {
-        let info = self
-            .manager
-            .open_unwatched(path)
-            .map_err(|e| e.to_string())?;
-        let handle = self
-            .manager
-            .get(&info.repo_id)
-            .ok_or_else(|| "repo vanished after open".to_string())?;
-        Ok(Arc::new(LocalEngineService::new(handle)))
-    }
-    pub fn get(&self, root: &Path) -> Option<Arc<dyn EngineService>> {
-        // RepoManager keys by ephemeral RepoId; the daemon keeps its own
-        // root → handle map in SessionManager checkouts, so lookup by id
-        // goes through `manager.get`. This helper is for callers that
-        // already hold the RepoId.
-        let _ = root;
-        None
-    }
-    pub fn by_id(&self, id: &crate::engine::types::RepoId) -> Option<Arc<dyn EngineService>> {
-        self.manager
-            .get(id)
-            .map(|h| Arc::new(LocalEngineService::new(h)) as Arc<dyn EngineService>)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // WorkspaceService
@@ -281,23 +201,6 @@ impl LegacyFallbackAdapter {
 }
 
 /// The bundle the daemon adapter holds per Checkout.
-pub struct LocalServices {
-    pub engine: Arc<dyn EngineService>,
-    pub workspace: Arc<dyn WorkspaceService>,
-    pub forge: Arc<dyn ForgeService>,
-}
-
-impl LocalServices {
-    pub fn for_handle(handle: Arc<RepoHandle>) -> Self {
-        let root = handle.root.clone();
-        Self {
-            workspace: Arc::new(LocalWorkspaceService::new(root.clone())),
-            forge: Arc::new(LocalForgeService::new(root)),
-            engine: Arc::new(LocalEngineService::new(handle)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -173,12 +173,12 @@ the canonical encodings for the first three:
 
 | Machine | States | Source of truth | Status |
 |---|---|---|---|
-| Session (Host-owned) | `live ⇄ detached → closed`; daemon restart ⇒ Tier-2 dead, Tier-1 rehydrates on next open | spec 03.2 (daemon SessionManager); ADR 0002/0005 | specified |
-| Event-log resume | `attached(seq) → detached(lastSeq) → replay(seq>lastSeq) → live`; pruned cursor ⇒ `resume_gap` → snapshot | spec 03.4 | specified |
-| Pairing | `unpaired → code-issued(300s, 5-try lockout) → pinned ⇄ revoked` | spec 07.3; ADR 0003 | specified |
-| Transport selection | `TCP → SSH → Relay` try-order, mid-Session switch via Resume on drop | spec 02.4, 01.4 | specified |
-| Editor buffer lock | `free → held(driver) → free` on detach/save-conflict; non-holders read-only live view | spec 03.7; ADR 0005 | specified |
-| Tool approval (multi-Client) | `raised → answered(first Driver wins, attributed) \| session-closed` | spec 03.6, 07.5 | specified |
+| Session (Host-owned) | `live ⇄ detached → closed`; daemon restart ⇒ Tier-2 dead, Tier-1 rehydrates on next open | `src-tauri/src/host/sessions.rs` (SessionManager; spec 03.2, ADR 0002/0005) | implemented |
+| Event-log resume | `attached(seq) → detached(lastSeq) → replay(seq>lastSeq) → live`; pruned cursor ⇒ `resume_gap` → snapshot | `sessions.rs` resume + daemon RESUME frame (authenticated); spec 03.4 | implemented |
+| Pairing | `unpaired → code-issued(300s, 5-try lockout) → pinned ⇄ revoked` | `src-tauri/src/host/pairing.rs`, daemon `handle_hello`; spec 07.3, ADR 0003 | implemented |
+| Transport selection | `TCP → SSH → Relay` try-order, mid-Session switch via Resume on drop | `src-tauri/src/host/client.rs` `connect_host` + `host_commands.rs` eviction/reconnect-resume; spec 02.4, 01.4 | implemented |
+| Editor buffer lock | `free → held(driver) → free` on detach/save-conflict; non-holders read-only live view | `sessions.rs` `acquire_lock`/`write_buffer` (SHA-256 guard); spec 03.7, ADR 0005 | implemented |
+| Tool approval (multi-Client) | `raised → answered(first Driver wins, attributed) \| session-closed` | `sessions.rs` `ApprovalStatus`/`respond_approval` (Driver-only); spec 03.6, 07.5 | implemented |
 
 ---
 

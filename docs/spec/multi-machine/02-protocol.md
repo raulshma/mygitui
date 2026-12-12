@@ -64,6 +64,13 @@ All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values wit
 | `approval.respond` | `{approvalId, decision}` | `allow-once \| allow-always-repo \| deny` (existing tool-policy vocabulary) |
 | `editor.acquireLock` / `editor.releaseLock` | `{bufferId}` | §03.7 |
 | `editor.writeBuffer` | `{bufferId, contentB64, baseVersion}` | version-guarded save |
+| `editor.saveBuffer` | `{sessionId, path}` | explicit Save: lock-holder-only, on-disk SHA-256 must match buffer base version else `buffer_conflict` (§03.7) |
+| `session.updateTier1` | `{sessionId, tier1}` | Client patches UI-owned Tier-1 slices only (`ui`/`autofetch`/`bookmarks`); `chat`/`ai` keys are stripped (daemon-owned) |
+| `ai.chat.append` | `{sessionId, message}` | appends **user-role** messages only; `assistant`/`system` entries are daemon/opencode-produced (§03.6) |
+| `ai.job.start` | `{sessionId, runId?, feature}` | creates a `queued` job record |
+| `ai.job.update` | `{sessionId, runId, status, detail}` | Clients may set non-terminal status (`queued`/`running`) + detail only; terminal statuses are daemon-owned (`ai.job.run`) |
+| `ai.job.run` / `ai.job.cancel` / `ai.context` | (§03.6) | daemon-hosted execution against the daemon-managed opencode serve |
+| `host.listDir` | `{path}` | in-app Host path picker listing (§04.1.1) |
 | `creds.promptAnswer` | `{requestId, kind, value?}` | answers daemon-raised credential prompts (§07.5) |
 
 ## 3. Errors

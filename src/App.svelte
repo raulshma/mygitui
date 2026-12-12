@@ -8,6 +8,7 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
+  import { invoke } from "@tauri-apps/api/core";
   import { initTheme } from "$lib/theme";
   import { appearance } from "$lib/theme/appearance.svelte";
   import { startMenuColor } from "$lib/theme/menu-color";
@@ -79,7 +80,7 @@
   import { updater } from "$lib/stores/updater.svelte";
   import DeviceBrowser from "$lib/components/DeviceBrowser.svelte";
   import HostsPanel from "$lib/components/HostsPanel.svelte";
-  import { hostAssistedInstall, hostAssistedProbe } from "$lib/ipc/hosts";
+  import { hostAssistedInstall, hostAssistedProbe, type AssistedProbe } from "$lib/ipc/hosts";
   import type { DeviceProfile } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
   import type { SectionId } from "$lib/components/settings/SettingsDialog.svelte";
@@ -211,6 +212,10 @@
     () => import("$lib/components/safety/ConfirmDialog.svelte"),
     () => removeDeviceOpen,
   );
+  const upgradeConfirmOverlay = lazyOverlay(
+    () => import("$lib/components/safety/ConfirmDialog.svelte"),
+    () => upgradeConfirmOpen,
+  );
   const appearanceOverlay = lazyOverlay(
     () => import("$lib/components/AppearanceDialog.svelte"),
     () => appearanceOpen,
@@ -295,6 +300,12 @@
   );
   /** Delete-device confirmation. */
   let removeDeviceOpen = $state(false);
+  let upgradeConfirmOpen = $state(false);
+  let upgradePending = $state<{
+    deviceId: string;
+    deviceName: string;
+    probe: AssistedProbe;
+  } | null>(null);
   /**
    * Draft of the detail view's poll-interval field (seconds; blank = the
    * global default — parsed through `parsePollSecs`, 2–300 clamped).
@@ -328,20 +339,22 @@
   async function upgradeDeviceToHost(deviceId: string, deviceName: string): Promise<void> {
     try {
       const probe = await hostAssistedProbe(deviceId);
-      const ok = window.confirm(
-        `Install the mygitui Host daemon on ${deviceName}?\n\n` +
-          `OS/arch: ${probe.os}/${probe.arch}\n` +
-          `Binary SHA-256: ${probe.local_sha256}\n` +
-          `Destination: ${probe.install_path}\n\n` +
-          (probe.already_installed
-            ? "A mygitui binary was detected there; it will be verified/upgraded."
-            : "The binary will be pushed over SSH, checksum-verified, and autostart registered."),
-      );
-      if (!ok) return;
-      toast(`Installing Host daemon on ${deviceName}…`);
-      const result = await hostAssistedInstall(deviceId, probe.local_sha256);
+      upgradePending = { deviceId, deviceName, probe };
+      upgradeConfirmOpen = true;
+    } catch (err) {
+      toast(describeError(err), { kind: "error" });
+    }
+  }
+
+  async function confirmUpgradeDevice(): Promise<void> {
+    const pending = upgradePending;
+    upgradePending = null;
+    if (!pending) return;
+    try {
+      toast(`Installing Host daemon on ${pending.deviceName}…`);
+      const result = await hostAssistedInstall(pending.deviceId, pending.probe.local_sha256);
       toast(
-        `Host daemon installed on ${deviceName} (fingerprint ${result.fingerprint}). ` +
+        `Host daemon installed on ${pending.deviceName} (fingerprint ${result.fingerprint}). ` +
           `Pair it from the Hosts panel below.`,
       );
     } catch (err) {
@@ -748,6 +761,38 @@
         .then((unlisten) => cleanups.push(unlisten))
         .catch((err) =>
           console.error("[mygitui] cli-args listener failed:", err),
+        );
+
+      // ADR 0006: a remote Host streams mergetool base/ours/theirs/result
+      // copies to this desktop Client; the staged bridge command runs
+      // the locally configured tool and writes the result back.
+      void listen<Record<string, unknown>>("mgp-editor-external-open", (event) => {
+        const p = event.payload;
+        void invoke("mgp_editor_open_staged", {
+          hostId: p.hostId,
+          sessionId: p.sessionId,
+          bufferId: p.bufferId,
+          path: p.path,
+          files: p.files,
+        }).catch((err) =>
+          toast(describeError(err), { kind: "error" }),
+        );
+      })
+        .then((unlisten) => cleanups.push(unlisten))
+        .catch((err) =>
+          console.error("[mygitui] mgp-editor listener failed:", err),
+        );
+      void listen<{ ok: boolean; error?: string | null }>("mgp-editor-done", (event) => {
+        if (!event.payload.ok) {
+          toast(
+            describeError(event.payload.error ?? "mergetool write-back failed"),
+            { kind: "error" },
+          );
+        }
+      })
+        .then((unlisten) => cleanups.push(unlisten))
+        .catch((err) =>
+          console.error("[mygitui] mgp-editor-done listener failed:", err),
         );
     }
 
@@ -1379,6 +1424,25 @@
       confirmLabel="Delete device"
       danger
       onConfirm={() => void removeDevice()}
+    />
+  {/await}
+{/if}
+
+{#snippet upgradeConfirmMessage()}
+  <span class="whitespace-pre-wrap">{`Install the mygitui Host daemon on ${upgradePending?.deviceName ?? ""}?\n\nOS/arch: ${upgradePending?.probe.os ?? ""}/${upgradePending?.probe.arch ?? ""}\nBinary SHA-256: ${upgradePending?.probe.local_sha256 ?? ""}\nDestination: ${upgradePending?.probe.install_path ?? ""}\n\n${upgradePending?.probe.already_installed ? "A mygitui binary was detected there; it will be verified/upgraded." : "The binary will be pushed over SSH, checksum-verified, and autostart registered."}`}</span>
+{/snippet}
+
+{#if upgradeConfirmOpen || upgradeConfirmOverlay.landed}
+  {#await upgradeConfirmOverlay.chunk() then ConfirmDialogModule}
+    <ConfirmDialogModule.default
+      bind:open={upgradeConfirmOpen}
+      title="Install Host daemon"
+      message={upgradeConfirmMessage}
+      confirmLabel="Install"
+      onConfirm={() => void confirmUpgradeDevice()}
+      onCancel={() => {
+        upgradePending = null;
+      }}
     />
   {/await}
 {/if}

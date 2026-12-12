@@ -477,6 +477,7 @@ pub fn run() {
             host_commands::host_close_session,
             host_commands::protocol_request,
             host_commands::mgp_local_request,
+            host_commands::mgp_editor_open_staged,
             host_commands::host_assisted_probe,
             host_commands::host_assisted_install,
             host_commands::hosts_export_public,

@@ -489,33 +489,77 @@ function proxyEligible(command: string): boolean {
   );
 }
 
+/**
+ * Single classification site for Local-Host transport failures
+ * (state-machine archetype 2): the Rust proxy prefixes transport errors
+ * with `mgp-transport:` (minted in one place, host_commands
+ * `transport_error`); op errors the daemon answered never carry it.
+ */
+export function isMgpTransportError(err: unknown): boolean {
+  const text = err instanceof Error ? err.message : String(err);
+  return text.includes("mgp-transport:");
+}
+
+type ProxyAttempt<T> = { proxied: true; value: T } | { proxied: false };
+
+/**
+ * One Local-Host proxy attempt shared by `call`/`callForge`: resolves
+ * `{proxied:true}` on a daemon answer, throws `IpcError` on a daemon op
+ * error (never re-executed locally), and resolves `{proxied:false}` on
+ * transport failure so the caller falls back to the in-process engine.
+ */
+async function attemptLocalProxy<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<ProxyAttempt<T>> {
+  if (!proxyEligible(command)) return { proxied: false };
+  try {
+    const sessionId =
+      typeof args?.session_id === "string" ? args.session_id : null;
+    const value = (await invoke("mgp_local_request", {
+      op: command,
+      params: args ?? {},
+      session_id: sessionId,
+    })) as T;
+    return { proxied: true, value };
+  } catch (err) {
+    if (!isMgpTransportError(err)) {
+      throw toIpcError(command, err);
+    }
+    const text = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[ipc] Local Host daemon unreachable for ${command}; falling back to in-process engine (${text})`,
+    );
+    return { proxied: false };
+  }
+}
+
+/**
+ * Direct Tauri invoke gateway for desktop-only command surfaces whose
+ * commands are not MGP ops (the Hosts panel): same error normalization
+ * as every other command, instead of a bespoke `invoke` + raw rejection.
+ */
+export function callTauriCommand<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return invoke<T>(command, args).catch((err) => {
+    throw toIpcError(command, err);
+  });
+}
+
 /** Runs a command through the active transport, normalizing failures. */
 async function call<T>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  // Eligibility checked inline first: when not proxying, the transport
+  // is invoked in the same tick as before (stream tests script exact
+  // tick counts); attemptLocalProxy re-checks harmlessly.
   if (proxyEligible(command)) {
-    try {
-      const sessionId =
-        typeof args?.session_id === "string" ? args.session_id : null;
-      return (await invoke("mgp_local_request", {
-        op: command,
-        params: args ?? {},
-        session_id: sessionId,
-      })) as T;
-    } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      if (!text.includes("mgp-transport:")) {
-        // Daemon answered with an op error: surface it, never re-execute.
-        throw toIpcError(command, err);
-      }
-      // Transport failure (daemon unreachable): fall back to the
-      // in-process engine for this call and warn once per command.
-      console.warn(
-        `[ipc] Local Host daemon unreachable for ${command}; falling back to in-process engine (${text})`,
-      );
-    }
+    const proxied = await attemptLocalProxy<T>(command, args);
+    if (proxied.proxied) return proxied.value;
   }
   const transport = transportOverride ?? defaultTransport;
   try {
@@ -1422,15 +1466,27 @@ export function mergetoolInfo(repoId: RepoId): Promise<MergetoolInfo> {
   return call<MergetoolInfo>("mergetool_info", { repo_id: repoId });
 }
 
-/** Launches `git mergetool` for one conflicted path. */
+/** Launches `git mergetool` for one conflicted path. Same-machine runs
+ * launch on the Host (labelled `hostRun`, ADR 0006); remote runs stream
+ * copies to this Client's local tool (`streamed` + bufferId). */
 export function mergetoolRun(
   repoId: RepoId,
   path: string,
   tool?: string,
-): Promise<MergetoolResult> {
+): Promise<{
+  hostRun?: boolean;
+  streamed?: boolean;
+  bufferId?: string;
+  result?: MergetoolResult;
+}> {
   const args: Record<string, unknown> = { repo_id: repoId, path };
   if (tool !== undefined && tool !== "") args.tool = tool;
-  return call<MergetoolResult>("mergetool_run", args);
+  return call<{
+    hostRun?: boolean;
+    streamed?: boolean;
+    bufferId?: string;
+    result?: MergetoolResult;
+  }>("mergetool_run", args);
 }
 
 /**
@@ -2333,27 +2389,12 @@ async function callForge<T>(
   args: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  // Eligibility checked inline first: when not proxying, the transport
+  // is invoked in the same tick as before (stream tests script exact
+  // tick counts); attemptLocalProxy re-checks harmlessly.
   if (proxyEligible(command)) {
-    try {
-      const sessionId =
-        typeof args?.session_id === "string" ? args.session_id : null;
-      return (await invoke("mgp_local_request", {
-        op: command,
-        params: args ?? {},
-        session_id: sessionId,
-      })) as T;
-    } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      if (!text.includes("mgp-transport:")) {
-        // Daemon answered with an op error: surface it, never re-execute.
-        throw toIpcError(command, err);
-      }
-      // Transport failure (daemon unreachable): fall back to the
-      // in-process engine for this call and warn once per command.
-      console.warn(
-        `[ipc] Local Host daemon unreachable for ${command}; falling back to in-process engine (${text})`,
-      );
-    }
+    const proxied = await attemptLocalProxy<T>(command, args);
+    if (proxied.proxied) return proxied.value;
   }
   const transport = transportOverride ?? defaultTransport;
   try {

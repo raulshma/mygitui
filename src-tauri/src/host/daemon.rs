@@ -104,6 +104,9 @@ pub struct Daemon {
     pub stream_cancels: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
     /// Cancellation tokens for daemon-hosted AI jobs (run id -> flag).
     pub ai_job_cancels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Staged external-editor/mergetool copies (bufferId -> staging dir
+    /// under <data>/editor-staging); removed on lock release (ADR 0006).
+    pub editor_staging: Mutex<HashMap<String, PathBuf>>,
     /// Cancellation tokens for in-flight dispatched ops (op id -> flag).
     pub op_cancels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// creds prompt answers waiting (requestId -> value)
@@ -171,6 +174,7 @@ impl Daemon {
             op_cancels: Mutex::new(HashMap::new()),
             next_op_id: std::sync::atomic::AtomicU64::new(1),
             ai_job_cancels: Mutex::new(HashMap::new()),
+            editor_staging: Mutex::new(HashMap::new()),
             stream_cancels: Mutex::new(HashMap::new()),
             display_name,
         }))
@@ -475,10 +479,16 @@ pub async fn handle_connection(
                 handle_stream_open(daemon.clone(), &state, frame, tx.clone()).await;
             }
             k if k == crate::mgp::kind::STREAM_DATA => {
+                if !state.authenticated {
+                    continue;
+                }
                 // Terminal input: payload is (terminalId is the stream id).
                 write_terminal_input(&daemon, frame.id, &frame.payload);
             }
             k if k == crate::mgp::kind::STREAM_CLOSE => {
+                if !state.authenticated {
+                    continue;
+                }
                 if let Some(flag) = daemon.stream_cancels.lock().get(&frame.id) {
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -493,6 +503,15 @@ pub async fn handle_connection(
                 let _ = tx.send(pong).await;
             }
             k if k == crate::mgp::kind::RESUME => {
+                if !state.authenticated {
+                    let _ = send_response(
+                        &tx,
+                        frame.id,
+                        Response::err("unauthenticated", "pairing required"),
+                    )
+                    .await;
+                    continue;
+                }
                 let params: crate::mgp::ResumeParams = match parse_json(&frame) {
                     Ok(p) => p,
                     Err(e) => {
@@ -590,15 +609,21 @@ async fn handle_hello(
     state.auth_mode = hello.auth_mode.clone();
     match hello.auth_mode.as_str() {
         "local" => {
-            if state.transport != "local" && state.transport != "ssh" {
+            // Auto-pair is SAME-USER socket trust only: the direct local
+            // endpoint. Broker-proxied (SSH) connections arrive labelled
+            // "broker" and must complete paired challenge-response —
+            // SSH credentials alone never drive the daemon API (spec
+            // 02 §4.3, 07 §3a).
+            if state.transport != "local" {
                 return Err("unauthenticated");
             }
-            // Same-user socket trust (07.3 note c): auto-pair.
-            daemon.pairing.ensure_local(
-                &hello.client_id,
-                &hello.client_name,
-                hello.pubkey_ed25519.as_deref().unwrap_or(""),
-            );
+            let pubkey = hello.pubkey_ed25519.as_deref().unwrap_or("");
+            if !super::pairing::pubkey_is_valid_b64(pubkey) {
+                return Err("unauthenticated");
+            }
+            daemon
+                .pairing
+                .ensure_local(&hello.client_id, &hello.client_name, pubkey);
             state.authenticated = true;
             state.nonce_hex = None;
             let ack = daemon.hello_ack(None);
@@ -1147,8 +1172,8 @@ fn session_for_repo(daemon: &Daemon, repo_id: &Value) -> Option<String> {
         .sessions
         .list_sessions()
         .into_iter()
-        .find(|s| s["checkoutId"] == checkout_id && s["closed"] == false)
-        .and_then(|s| s["sessionId"].as_str().map(str::to_string))
+        .find(|s| s.checkout_id == checkout_id && !s.closed)
+        .map(|s| s.session_id)
 }
 
 async fn dispatch(
@@ -1159,12 +1184,33 @@ async fn dispatch(
 ) -> Response {
     let p = &req.params;
     let client_id = state.client_id.clone().unwrap_or_default();
-    // Observer gate: mutating ops on an attached session.
-    if let Some(sid) = &req.session_id {
-        if is_mutating_op(&req.op) {
-            if let Err(e) = daemon.sessions.assert_can_mutate(sid, &client_id) {
-                return err_response(&e);
+    // Observer gate (spec 03.5), fail closed: mutating Session ops from
+    // non-local connections require an attached Driver. The Session is
+    // resolved from the frame or the params (older Clients omit the frame
+    // field); a mutating op with no resolvable Session is refused —
+    // except pair.revoke, whose arm enforces local-or-self. Same-machine
+    // `mode=local` Clients (owner GUI / host admin on the direct socket)
+    // are trusted without presence.
+    if state.auth_mode != "local"
+        && is_mutating_op(&req.op)
+        && !PREAUTH_OPS.contains(&req.op.as_str())
+    {
+        let sid = req.session_id.clone().or_else(|| {
+            p["sessionId"]
+                .as_str()
+                .or_else(|| p["session_id"].as_str())
+                .map(str::to_string)
+        });
+        match &sid {
+            Some(sid) => {
+                if let Err(e) = daemon.sessions.assert_can_mutate(sid, &client_id) {
+                    return err_response(&e);
+                }
             }
+            None if req.op != "pair.revoke" => {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            None => {}
         }
     }
     match req.op.as_str() {
@@ -1229,6 +1275,12 @@ async fn dispatch(
                 return Response::err("unauthenticated", "pairing required");
             }
             let target = p["clientId"].as_str().unwrap_or("");
+            // Paired-driver only (spec 02 §2.5): the same-machine owner
+            // Client (mode=local), or a Client revoking itself. A remote
+            // paired Client cannot revoke other Clients.
+            if state.auth_mode != "local" && target != client_id {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
             let removed = daemon.pairing.revoke(target);
             Response::ok(json!({"revoked": removed}))
         }
@@ -1261,6 +1313,23 @@ async fn dispatch(
             let force = p["force"].as_bool().unwrap_or(false);
             match daemon.sessions.close_session(sid, force) {
                 Ok(()) => {
+                    // Close kills work (spec 03 §2): PTY children owned by
+                    // this Session are killed and its running AI jobs are
+                    // cancelled via their tokens.
+                    for tid in daemon.sessions.terminal_ids(sid) {
+                        kill_terminal(daemon, &tid);
+                    }
+                    if let Some(tier1) = daemon.sessions.tier1(sid) {
+                        if let Some(jobs) = tier1.ai.get("jobs").and_then(|j| j.as_object()) {
+                            for (run_id, job) in jobs {
+                                if matches!(job["status"].as_str(), Some("running" | "queued")) {
+                                    if let Some(flag) = daemon.ai_job_cancels.lock().get(run_id) {
+                                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     daemon.stop_autofetch(sid);
                     Response::ok(json!({"closed": true}))
                 }
@@ -1279,7 +1348,12 @@ async fn dispatch(
         }
         "session.updateTier1" => {
             let sid = p["sessionId"].as_str().unwrap_or("");
-            let patch = p["tier1"].clone();
+            // Clients may patch UI-owned slices only; chat/ai state is
+            // daemon-owned (written via the ai.* ops / job runner).
+            let mut patch = p["tier1"].clone();
+            if let Some(obj) = patch.as_object_mut() {
+                obj.retain(|k, _| matches!(k.as_str(), "ui" | "autofetch" | "bookmarks"));
+            }
             match daemon.sessions.update_tier1(sid, patch) {
                 Ok(t) => {
                     daemon.start_autofetch(sid);
@@ -1326,6 +1400,25 @@ async fn dispatch(
             let sid = p["sessionId"].as_str().unwrap_or("");
             let aid = p["approvalId"].as_str().unwrap_or("");
             let decision = p["decision"].as_str().unwrap_or("");
+            // Drivers only (enforced in respond_approval). A same-machine
+            // local Client answering an approval reattaches as Driver
+            // first (its presence does not survive a daemon restart).
+            if state.auth_mode == "local" && daemon.sessions.role_of(sid, &client_id).is_none() {
+                let _ = daemon.sessions.attach(
+                    sid,
+                    super::sessions::PresenceEntry {
+                        client_id: client_id.clone(),
+                        client_name: state
+                            .client_name
+                            .clone()
+                            .unwrap_or_else(|| client_id.clone()),
+                        role: Role::Driver,
+                        attached_at: utc_now_iso(),
+                        focused_path: None,
+                        transport: display_transport(&state.transport),
+                    },
+                );
+            }
             match daemon
                 .sessions
                 .respond_approval(sid, aid, &client_id, decision)
@@ -1351,12 +1444,18 @@ async fn dispatch(
                 .as_ref()
                 .and_then(|root| file_sha256(&root.join(path)).ok())
                 .unwrap_or_else(|| sha256_hex(b""));
+            let disk_content_b64 = checkout_path
+                .as_ref()
+                .and_then(|root| std::fs::read(root.join(path)).ok())
+                .map(|bytes| super::identity::b64(&bytes))
+                .unwrap_or_default();
             match daemon.sessions.acquire_lock(
                 sid,
                 path,
                 &client_id,
                 state.client_name.as_deref().unwrap_or(&client_id),
                 &disk_sha,
+                &disk_content_b64,
             ) {
                 Ok(buf) => {
                     let _ = daemon.emit_event(
@@ -1376,6 +1475,9 @@ async fn dispatch(
             let sid = p["sessionId"].as_str().unwrap_or("");
             let bid = p["bufferId"].as_str().unwrap_or("");
             let _ = daemon.sessions.release_lock(sid, bid, &client_id);
+            if let Some(dir) = daemon.editor_staging.lock().remove(bid) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             let _ = daemon.emit_event(sid, "buffer.lock", json!({"bufferId": bid, "holder": null}));
             Response::ok(json!({"released": true}))
         }
@@ -1423,6 +1525,28 @@ async fn dispatch(
             let Some(root) = checkout_root_for_session(daemon, sid) else {
                 return Response::err("session_not_found", "checkout not found");
             };
+            // SHA-256 guard (spec 03.7): only the lock holder may save,
+            // and only when the on-disk file still matches the buffer's
+            // base version — a stale save is a buffer_conflict, never a
+            // silent overwrite.
+            if buf.lock_holder.as_deref() != Some(client_id.as_str()) {
+                return Response::err_detail(
+                    "editor_locked",
+                    "buffer lock held by another client",
+                    json!({"holder": buf.lock_holder, "holderName": buf.lock_holder_name}),
+                );
+            }
+            let disk_sha = file_sha256(&root.join(path)).unwrap_or_else(|_| sha256_hex(b""));
+            if disk_sha != buf.base_sha256 {
+                return Response::err_detail(
+                    "buffer_conflict",
+                    "on-disk file changed since the buffer's base version",
+                    json!({
+                        "bufferId": buf.buffer_id, "path": path,
+                        "baseSha256": buf.base_sha256, "diskSha256": disk_sha,
+                    }),
+                );
+            }
             let content = super::identity::unb64(&buf.content_b64).unwrap_or_default();
             let ws = LocalWorkspaceService::new(root);
             match ws.write_file(path, &content, None) {
@@ -1452,11 +1576,11 @@ async fn dispatch(
             // Checkouts.
             let sid = p["sessionId"].as_str().unwrap_or("");
             let message = p["message"].clone();
-            if !matches!(
-                message["role"].as_str(),
-                Some("user" | "assistant" | "system")
-            ) {
-                return Response::err("invalid", "message.role must be user|assistant|system");
+            // Clients may only append USER messages: assistant/system
+            // entries are daemon/opencode-produced (spec 03.6) — a Client
+            // must not be able to forge them into Tier-1 chat.
+            if message["role"].as_str() != Some("user") {
+                return Response::err("invalid", "clients may only append user-role chat messages");
             }
             let Some(mut tier1) = daemon.sessions.tier1(sid) else {
                 return Response::err("session_not_found", "unknown session");
@@ -1499,6 +1623,11 @@ async fn dispatch(
             let status = sp(p, "status");
             if run_id.is_empty() || status.is_empty() {
                 return Response::err("invalid", "runId and status required");
+            }
+            // Terminal statuses are daemon-owned (set by ai.job.run):
+            // Clients may only move jobs to queued/running + set detail.
+            if matches!(status.as_str(), "done" | "failed" | "cancelled") {
+                return Response::err("invalid", "terminal job statuses are daemon-owned");
             }
             ai_job_update(
                 daemon,
@@ -1605,6 +1734,11 @@ async fn dispatch(
                 req.session_id.clone(),
                 token.clone(),
                 op_id.clone(),
+                &DispatchCaller {
+                    client_id: &client_id,
+                    client_name: state.client_name.as_deref(),
+                    auth_mode: &state.auth_mode,
+                },
             )
             .await;
             daemon.unregister_op(&op_id);
@@ -1673,6 +1807,123 @@ fn is_mutating_op(op: &str) -> bool {
     )
 }
 
+/// Client-facing transport label for presence records: Broker-proxied
+/// connections present as their underlying SSH transport (spec 02.4
+/// names transports local|tcp|ssh|relay; "broker" is internal).
+fn display_transport(transport: &str) -> String {
+    if transport == "broker" {
+        "ssh".to_string()
+    } else {
+        transport.to_string()
+    }
+}
+
+struct StageContents {
+    base: Vec<u8>,
+    ours: Vec<u8>,
+    theirs: Vec<u8>,
+}
+
+/// Index-stage contents for a conflicted path (1=base, 2=ours, 3=theirs)
+/// for mergetool staging (ADR 0006). Missing stages read as empty.
+fn mergetool_stage_contents(root: &Path, path: &str) -> Result<StageContents, String> {
+    let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+    let index = repo.index().map_err(|e| e.to_string())?;
+    let get = |stage: i32| -> Vec<u8> {
+        index
+            .get_path(Path::new(path), stage)
+            .and_then(|entry| repo.find_blob(entry.id).ok())
+            .map(|blob| blob.content().to_vec())
+            .unwrap_or_default()
+    };
+    Ok(StageContents {
+        base: get(1),
+        ours: get(2),
+        theirs: get(3),
+    })
+}
+
+/// Stage a remote mergetool run (ADR 0006): lock the conflicted path's
+/// buffer (seeded with the result copy = ours), keep Host-side staging
+/// copies, and emit `editor.externalOpen` with all four copies for the
+/// desktop Client's local tool.
+#[allow(clippy::too_many_arguments)]
+fn stage_mergetool_stream(
+    daemon: &Daemon,
+    client_id: &str,
+    client_name: Option<&str>,
+    sid: &str,
+    root: &Path,
+    path: &str,
+    tool: Option<&str>,
+) -> Response {
+    if sid.is_empty() {
+        return Response::err(
+            "invalid",
+            "mergetool_run from a remote Client requires a session",
+        );
+    }
+    let StageContents { base, ours, theirs } = match mergetool_stage_contents(root, path) {
+        Ok(v) => v,
+        Err(e) => return Response::err("engine", e),
+    };
+    const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+    if [base.len(), ours.len(), theirs.len()]
+        .iter()
+        .any(|n| *n > MAX_STREAM_BYTES)
+    {
+        return Response::err("too_large", "conflict file too large to stream");
+    }
+    let disk_sha = file_sha256(&root.join(path)).unwrap_or_else(|_| sha256_hex(b""));
+    let buf = match daemon.sessions.acquire_lock(
+        sid,
+        path,
+        client_id,
+        client_name.unwrap_or(client_id),
+        &disk_sha,
+        &super::identity::b64(&ours),
+    ) {
+        Ok(b) => b,
+        Err(e) => return err_response(&e),
+    };
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let dir = daemon.data_dir.join("editor-staging").join(&buf.buffer_id);
+    let _ = std::fs::create_dir_all(&dir);
+    for (name, bytes) in [
+        ("base", &base),
+        ("ours", &ours),
+        ("theirs", &theirs),
+        ("result", &ours),
+    ] {
+        let _ = std::fs::write(dir.join(format!("{name}{ext}")), bytes);
+    }
+    daemon
+        .editor_staging
+        .lock()
+        .insert(buf.buffer_id.clone(), dir);
+    let _ = daemon.emit_event(
+        sid,
+        "editor.externalOpen",
+        json!({
+            "bufferId": buf.buffer_id,
+            "path": path,
+            "kind": "mergetool",
+            "tool": tool,
+            "files": {
+                "base": {"name": format!("base{ext}"), "contentB64": super::identity::b64(&base)},
+                "ours": {"name": format!("ours{ext}"), "contentB64": super::identity::b64(&ours)},
+                "theirs": {"name": format!("theirs{ext}"), "contentB64": super::identity::b64(&theirs)},
+                "result": {"name": format!("result{ext}"), "contentB64": super::identity::b64(&ours)},
+            },
+        }),
+    );
+    Response::ok(json!({"streamed": true, "bufferId": buf.buffer_id}))
+}
+
 fn checkout_root_for_session(daemon: &Daemon, session_id: &str) -> Option<PathBuf> {
     let tier1 = daemon.sessions.tier1(session_id)?;
     let rec = daemon.sessions.checkout_by_id(&tier1.checkout_id)?;
@@ -1716,7 +1967,7 @@ async fn session_open(
         role,
         attached_at: utc_now_iso(),
         focused_path: None,
-        transport: state.transport.clone(),
+        transport: display_transport(&state.transport),
     };
     if let Err(e) = daemon.sessions.attach(&tier1.session_id, entry) {
         return err_response(&e);
@@ -1764,7 +2015,7 @@ async fn session_attach(
         role,
         attached_at: utc_now_iso(),
         focused_path: None,
-        transport: state.transport.clone(),
+        transport: display_transport(&state.transport),
     };
     match daemon.sessions.attach(sid, entry) {
         Ok(entry) => {
@@ -1963,7 +2214,7 @@ macro_rules! read_arm {
 
 /// Client-local / legacy-fallback ops (spec 04 classes C/F): never proxied
 /// to a daemon; labelled capability_missing with the class.
-const CLIENT_LOCAL_OPS: &[&str] = &[
+pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "cli_args_initial",
     "os_accent_color",
     "clipboard_read_files",
@@ -2053,6 +2304,7 @@ async fn dispatch_engine_op2(
     p: &Value,
     session_id: Option<String>,
     token: Arc<std::sync::atomic::AtomicBool>,
+    caller: &DispatchCaller<'_>,
 ) -> Option<Response> {
     // ---- Merge / rebase / bisect / sequencer (M3 trait) ----
     match op {
@@ -2752,9 +3004,6 @@ async fn dispatch_engine_op2(
             )
         }
         "mergetool_run" => {
-            // Host-run variant (H, labelled in result): external tools run
-            // on the Host user's desktop. The streamed-to-Client path is
-            // transfer download + editor.saveBuffer write-back (spec 04.1).
             let handle = match repo_handle(daemon, p) {
                 Ok(h) => h,
                 Err(r) => return Some(r),
@@ -2762,15 +3011,34 @@ async fn dispatch_engine_op2(
             let root = handle.root.clone();
             let path = sp(p, "path");
             let tool = sp_opt(p, "tool");
-            Some(
-                match run_blocking(move || {
-                    crate::mergetool::mergetool_run(&root, &path, tool.as_deref())
-                        .map_err(|e| e.to_string())
-                }) {
-                    Ok(v) => Response::ok(json!({"hostRun": true, "result": v})),
-                    Err(e) => Response::err("engine", e),
-                },
-            )
+            // Same-machine Client (mode=local): the Host launch edits the
+            // real worktree files on this machine — correct and direct
+            // (labelled H path, ADR 0006).
+            if caller.auth_mode == "local" {
+                return Some(
+                    match run_blocking(move || {
+                        crate::mergetool::mergetool_run(&root, &path, tool.as_deref())
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(v) => Response::ok(json!({"hostRun": true, "result": v})),
+                        Err(e) => Response::err("engine", e),
+                    },
+                );
+            }
+            // Remote Client (ADR 0006): stage base/ours/theirs/result
+            // copies, stream them to the Client's locally configured
+            // mergetool, and write the result copy back under the buffer
+            // version guard (editor.saveBuffer).
+            let sid = session_id.clone().unwrap_or_default();
+            Some(stage_mergetool_stream(
+                daemon,
+                caller.client_id,
+                caller.client_name,
+                &sid,
+                &root,
+                &path,
+                tool.as_deref(),
+            ))
         }
         // ---- Notes / stats (maintenance + M12) ----
         "commit_notes" => {
@@ -4008,7 +4276,10 @@ async fn dispatch_engine_op2(
             Some(match found {
                 Some(entry) => {
                     match crate::editors::open_path_with(&entry, std::path::Path::new(&root)) {
-                        Ok(()) => Response::ok(json!({"hostRun": true})),
+                        Ok(()) => Response::ok(json!({
+                            "hostRun": true,
+                            "note": "editor launched on the Host (labelled H path, ADR 0006)",
+                        })),
                         Err(e) => Response::err("engine", e),
                     }
                 }
@@ -4020,7 +4291,10 @@ async fn dispatch_engine_op2(
             let command = sp(p, "command");
             Some(
                 match crate::editors::open_custom_with(&command, std::path::Path::new(&root)) {
-                    Ok(()) => Response::ok(json!({"hostRun": true})),
+                    Ok(()) => Response::ok(json!({
+                        "hostRun": true,
+                        "note": "editor launched on the Host (labelled H path, ADR 0006)",
+                    })),
                     Err(e) => Response::err("engine", e),
                 },
             )
@@ -4812,6 +5086,14 @@ fn emit_op_log(
     }
 }
 
+/// Caller identity threaded into engine dispatch (presence gates,
+/// mergetool staging): one bundle instead of three loose params.
+struct DispatchCaller<'a> {
+    client_id: &'a str,
+    client_name: Option<&'a str>,
+    auth_mode: &'a str,
+}
+
 async fn dispatch_engine_op(
     daemon: &Arc<Daemon>,
     op: &str,
@@ -4819,6 +5101,7 @@ async fn dispatch_engine_op(
     session_id: Option<String>,
     token: Arc<std::sync::atomic::AtomicBool>,
     op_id: String,
+    caller: &DispatchCaller<'_>,
 ) -> Response {
     // Core read/mutation surface through the transport-free EngineService
     // bundle on RepoHandle. Ops not listed here return capability_missing
@@ -5155,7 +5438,16 @@ async fn dispatch_engine_op(
             };
             net_op_run(daemon, &handle, NetKind::Push(opts), session_id.clone(), token.clone(), op_id.clone())
         }
-        _ => match dispatch_engine_op2(daemon, op, p, session_id, token.clone()).await {
+        _ => match dispatch_engine_op2(
+            daemon,
+            op,
+            p,
+            session_id,
+            token.clone(),
+            caller,
+        )
+        .await
+        {
             Some(resp) => resp,
             None => Response::err_detail(
             "capability_missing",
@@ -5546,6 +5838,25 @@ pub fn local_socket_path() -> PathBuf {
     }
 }
 
+/// Broker socket (spec 02.4.3): a SEPARATE local endpoint from the direct
+/// GUI socket so the daemon can label Broker-proxied connections
+/// `transport="broker"` — Hello mode `local` (auto-pair) is then refused
+/// on Broker connections and `paired` challenge-response is required
+/// (spec 02 §4.3 / 07 §3a: SSH credentials alone cannot drive the API).
+pub fn broker_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        super::host_run_dir().join("broker.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\mygitui-host-{}-broker",
+            super::identity::user_tag()
+        ))
+    }
+}
+
 fn acquire_lockfile(data_dir: &Path) -> Result<PathBuf, String> {
     let run = super::host_run_dir();
     std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
@@ -5642,7 +5953,7 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
                         if let Ok((stream, _)) = listener.accept().await {
                             let d2 = d.clone();
                             tokio::spawn(async move {
-                                serve_unix_stream(d2, stream).await;
+                                serve_unix_stream(d2, stream, "local").await;
                             });
                         }
                     }
@@ -5650,6 +5961,37 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
                 tracing::info!("local socket listening at {}", sock.display());
             }
             Err(e) => tracing::error!("local socket bind failed: {e}"),
+        }
+        // Broker endpoint: SSH-spawned `host broker` proxies here; the
+        // "broker" transport label refuses Hello mode `local` (paired
+        // challenge-response required, spec 02 §4.3).
+        let bsock = broker_socket_path();
+        if let Some(parent) = bsock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&bsock);
+        match tokio::net::UnixListener::bind(&bsock) {
+            Ok(listener) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&bsock, std::fs::Permissions::from_mode(0o600));
+                }
+                let d = daemon.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        if let Ok((stream, _)) = listener.accept().await {
+                            let d2 = d.clone();
+                            tokio::spawn(async move {
+                                serve_unix_stream(d2, stream, "broker").await;
+                            });
+                        }
+                    }
+                }));
+                tracing::info!("broker socket listening at {}", bsock.display());
+            }
+            Err(e) => tracing::error!("broker socket bind failed: {e}"),
         }
     }
     #[cfg(windows)]
@@ -5682,6 +6024,32 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
             }
         }));
         tracing::info!("named pipe listening at {}", pipe_path.display());
+        // Broker pipe (paired-mode required, see broker_socket_path).
+        let bpipe_path = broker_socket_path();
+        let bpipe_inner = bpipe_path.clone();
+        let d = daemon.clone();
+        handles.push(tokio::spawn(async move {
+            let pipe_path = bpipe_inner;
+            loop {
+                let server = match tokio::net::windows::named_pipe::ServerOptions::new()
+                    .create(&pipe_path)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!("broker pipe create failed: {e}");
+                        break;
+                    }
+                };
+                if server.connect().await.is_err() {
+                    continue;
+                }
+                let d2 = d.clone();
+                tokio::spawn(async move {
+                    serve_bidirectional_stream(d2, server, "broker").await;
+                });
+            }
+        }));
+        tracing::info!("broker pipe listening at {}", bpipe_path.display());
     }
     // Direct TCP/WSS surface.
     if config.tcp_port != 0 {
@@ -5766,8 +6134,12 @@ fn announce_mdns(daemon: &Daemon, port: u16) -> Option<()> {
 }
 
 #[cfg(unix)]
-async fn serve_unix_stream(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
-    serve_bidirectional_stream(daemon, stream, "local").await;
+async fn serve_unix_stream(
+    daemon: Arc<Daemon>,
+    stream: tokio::net::UnixStream,
+    transport: &'static str,
+) {
+    serve_bidirectional_stream(daemon, stream, transport).await;
 }
 
 /// Shared pump for byte-stream transports (Unix socket, Windows named
@@ -5818,7 +6190,12 @@ where
     });
     handle_connection(daemon, crx, tx, transport, None).await;
     reader.abort();
-    writer.abort();
+    // Grace-drain the writer: a Hello refusal queues its RESPONSE frame
+    // and returns immediately; aborting here would drop that frame (and
+    // any final events) before it reaches the socket. All senders are
+    // dropped once handle_connection returns, so the writer exits after
+    // flushing the queue; the timeout bounds a stuck write.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), writer).await;
 }
 
 async fn serve_tcp_ws(daemon: Arc<Daemon>, port: u16) -> Result<(), String> {
@@ -6121,7 +6498,7 @@ pub async fn broker_main() -> Result<(), String> {
     ensure_daemon_running().await;
     #[cfg(unix)]
     {
-        let sock_path = local_socket_path();
+        let sock_path = broker_socket_path();
         let stream = tokio::net::UnixStream::connect(&sock_path)
             .await
             .map_err(|e| format!("broker connect {}: {e}", sock_path.display()))?;
@@ -6163,7 +6540,7 @@ pub async fn broker_main() -> Result<(), String> {
     }
     #[cfg(all(not(unix), windows))]
     {
-        let pipe_path = local_socket_path();
+        let pipe_path = broker_socket_path();
         let stream = tokio::net::windows::named_pipe::ClientOptions::new()
             .open(&pipe_path)
             .map_err(|e| format!("broker connect {}: {e}", pipe_path.display()))?;
@@ -6723,6 +7100,90 @@ mod e2e_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+    /// Security gates (spec review): a Broker-labelled connection cannot
+    /// use Hello mode `local` (auto-pair bypass), and RESUME from an
+    /// unauthenticated connection is refused instead of replaying the
+    /// event log.
+    #[tokio::test]
+    async fn broker_local_hello_and_unauthenticated_resume_refused() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-sec-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        let daemon = Daemon::new(&config).unwrap();
+
+        // 1) Broker transport + Hello mode=local → refused, never paired.
+        let (client_tx, server_rx) = mpsc::channel::<Frame>(16);
+        let (server_tx, mut client_rx) = mpsc::channel::<Frame>(16);
+        let server = tokio::spawn(handle_connection(
+            daemon.clone(),
+            server_rx,
+            server_tx,
+            "broker",
+            None,
+        ));
+        let hello = json!({
+            "protocol": {"major": 1, "minor": 0},
+            "client_id": "broker-attacker",
+            "client_name": "attacker",
+            "auth_mode": "local",
+            "signature": null,
+            "pubkey_ed25519": crate::host::identity::b64(&[7u8; 32]),
+        });
+        client_tx
+            .send(crate::mgp::frame_json(crate::mgp::kind::HELLO, 0, &hello).unwrap())
+            .await
+            .unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), client_rx.recv())
+            .await
+            .expect("hello response")
+            .expect("response frame");
+        let body: Value = serde_json::from_slice(&resp.payload).unwrap();
+        assert_eq!(body["error"]["code"], "unauthenticated");
+        assert!(
+            !daemon.pairing.is_paired("broker-attacker"),
+            "broker local hello must not auto-pair"
+        );
+        let _ = server.await;
+        drop(client_tx);
+
+        // 2) RESUME without an authenticated Hello → refused, no replay.
+        let (client_tx, server_rx) = mpsc::channel::<Frame>(16);
+        let (server_tx, mut client_rx) = mpsc::channel::<Frame>(16);
+        let server = tokio::spawn(handle_connection(
+            daemon.clone(),
+            server_rx,
+            server_tx,
+            "tcp",
+            None,
+        ));
+        let resume = json!({"session_id": "whatever", "after_seq": 0});
+        client_tx
+            .send(crate::mgp::frame_json(crate::mgp::kind::RESUME, 9, &resume).unwrap())
+            .await
+            .unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), client_rx.recv())
+            .await
+            .expect("resume response")
+            .expect("response frame");
+        let body: Value = serde_json::from_slice(&resp.payload).unwrap();
+        assert_eq!(body["error"]["code"], "unauthenticated");
+        drop(client_tx);
+        let _ = server.await;
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[tokio::test]
     async fn extended_dispatch_ops_e2e() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -7130,6 +7591,11 @@ mod netop_cancel_tests {
             None,
             token,
             "dop-cancel-test".into(),
+            &DispatchCaller {
+                client_id: "test-client",
+                client_name: None,
+                auth_mode: "local",
+            },
         ));
         assert!(!resp.ok, "preset-cancel fetch should fail: {resp:?}");
         assert_eq!(resp.error.unwrap().code, "cancelled");
@@ -7143,6 +7609,11 @@ mod netop_cancel_tests {
             None,
             token2,
             "dop-ok-test".into(),
+            &DispatchCaller {
+                client_id: "test-client",
+                client_name: None,
+                auth_mode: "local",
+            },
         ));
         assert!(resp2.ok, "fetch should succeed: {:?}", resp2.error);
 

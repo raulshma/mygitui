@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use ts_rs::TS;
 
 use super::daemon::Daemon;
 use super::identity::host_data_dir_client;
@@ -24,8 +25,33 @@ use crate::mgp::{
     HelloAck, Request, Response, PROTOCOL_MAJOR, PROTOCOL_MINOR,
 };
 
+/// Endpoint transport kind (spec 02.4). Serializes lowercase on the wire
+/// and in persisted `hosts.json` — identical strings to the previous
+/// free-form field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportKind {
+    Local,
+    Tcp,
+    Ssh,
+    Relay,
+}
+
+impl TransportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Tcp => "tcp",
+            Self::Ssh => "ssh",
+            Self::Relay => "relay",
+        }
+    }
+}
+
 /// Paired Host record persisted Client-side (`hosts.json`, spec 07.2.3).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct PairedHost {
     pub host_id: String,
     pub display_name: String,
@@ -39,9 +65,10 @@ pub struct PairedHost {
     pub relay_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct Endpoint {
-    pub transport: String, // local | tcp | ssh | relay
+    pub transport: TransportKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,17 +89,16 @@ impl PairedHost {
     /// Endpoint try-order (spec 00.2): Local first on own machine, then
     /// TCP → SSH → Relay.
     pub fn ordered_endpoints(&self, is_local_host: bool) -> Vec<Endpoint> {
-        let rank = |t: &str| match t {
-            "local" => 0,
-            "tcp" => 1,
-            "ssh" => 2,
-            "relay" => 3,
-            _ => 4,
+        let rank = |t: TransportKind| match t {
+            TransportKind::Local => 0,
+            TransportKind::Tcp => 1,
+            TransportKind::Ssh => 2,
+            TransportKind::Relay => 3,
         };
         let mut eps: Vec<Endpoint> = self.endpoints.clone();
-        eps.sort_by_key(|e| rank(&e.transport));
+        eps.sort_by_key(|e| rank(e.transport));
         if !is_local_host {
-            eps.retain(|e| e.transport != "local");
+            eps.retain(|e| e.transport != TransportKind::Local);
         }
         eps
     }
@@ -178,6 +204,30 @@ impl ProtocolConnection {
             params,
         };
         let frame = frame_json(crate::mgp::kind::REQUEST, id, &req).map_err(|e| e.to_string())?;
+        self.tx
+            .send(frame)
+            .await
+            .map_err(|_| "connection closed".to_string())?;
+        let resp = resp_rx
+            .await
+            .map_err(|_| "connection dropped mid-request".to_string())??;
+        Ok(resp)
+    }
+
+    /// RESUME frame (spec 03.4): replay events with seq > `after_seq`.
+    /// Replayed EVENT frames arrive on the event channel in order; the
+    /// RESPONSE resolves with `{replayed: n}`.
+    pub async fn resume(&self, session_id: &str, after_seq: u64) -> Result<Value, String> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.pending.lock().insert(id, resp_tx);
+        let params = crate::mgp::ResumeParams {
+            session_id: session_id.to_string(),
+            after_seq,
+        };
+        let frame = frame_json(crate::mgp::kind::RESUME, id, &params).map_err(|e| e.to_string())?;
         self.tx
             .send(frame)
             .await
@@ -516,16 +566,18 @@ pub async fn connect_host(
 ) -> Result<ProtocolConnection, String> {
     let mut last_err = String::new();
     for ep in host.ordered_endpoints(false) {
-        let attempt = match ep.transport.as_str() {
-            "local" => connect_local(identity, host.clone()).await,
-            "tcp" => {
+        let attempt = match ep.transport {
+            TransportKind::Local => connect_local(identity, host.clone()).await,
+            TransportKind::Tcp => {
                 let addr = ep.address.clone().unwrap_or_else(|| "127.0.0.1".into());
                 let port = ep.port.unwrap_or(crate::host::daemon::DEFAULT_TCP_PORT);
-                connect_tcp_ws(identity, host.clone(), &addr, port, None).await
+                // SPKI pin hard-fail when a pin was captured at pairing
+                // (spec 02 §4.2/07 §6); capture-only on first contact.
+                let (cfg, _captured) = pinned_client_config(host.tls_spki_pin.clone());
+                connect_tcp_ws(identity, host.clone(), &addr, port, Some(cfg)).await
             }
-            "ssh" => connect_ssh_broker(identity, host.clone(), &ep).await,
-            "relay" => connect_relay(identity, host.clone()).await,
-            other => Err(format!("unknown transport: {other}")),
+            TransportKind::Ssh => connect_ssh_broker(identity, host.clone(), &ep).await,
+            TransportKind::Relay => connect_relay(identity, host.clone()).await,
         };
         match attempt {
             Ok(conn) => return Ok(conn),
@@ -1186,7 +1238,7 @@ mod tests {
             fingerprint: "F".into(),
             endpoints: vec![
                 Endpoint {
-                    transport: "relay".into(),
+                    transport: TransportKind::Relay,
                     address: None,
                     port: None,
                     socket_path: None,
@@ -1196,7 +1248,7 @@ mod tests {
                     ssh_alias: None,
                 },
                 Endpoint {
-                    transport: "ssh".into(),
+                    transport: TransportKind::Ssh,
                     address: None,
                     port: None,
                     socket_path: None,
@@ -1206,7 +1258,7 @@ mod tests {
                     ssh_alias: None,
                 },
                 Endpoint {
-                    transport: "tcp".into(),
+                    transport: TransportKind::Tcp,
                     address: Some("192.0.2.10".into()),
                     port: Some(9410),
                     socket_path: None,
@@ -1216,7 +1268,7 @@ mod tests {
                     ssh_alias: None,
                 },
                 Endpoint {
-                    transport: "local".into(),
+                    transport: TransportKind::Local,
                     address: None,
                     port: None,
                     socket_path: Some("/run/host.sock".into()),
@@ -1231,18 +1283,29 @@ mod tests {
             paired_at: crate::mgp::utc_now_iso(),
             relay_url: None,
         };
-        let ordered: Vec<String> = host
+        let ordered: Vec<TransportKind> = host
             .ordered_endpoints(true)
             .iter()
-            .map(|e| e.transport.clone())
+            .map(|e| e.transport)
             .collect();
-        assert_eq!(ordered, vec!["local", "tcp", "ssh", "relay"]);
-        let remote: Vec<String> = host
+        assert_eq!(
+            ordered,
+            vec![
+                TransportKind::Local,
+                TransportKind::Tcp,
+                TransportKind::Ssh,
+                TransportKind::Relay
+            ]
+        );
+        let remote: Vec<TransportKind> = host
             .ordered_endpoints(false)
             .iter()
-            .map(|e| e.transport.clone())
+            .map(|e| e.transport)
             .collect();
-        assert_eq!(remote, vec!["tcp", "ssh", "relay"]);
+        assert_eq!(
+            remote,
+            vec![TransportKind::Tcp, TransportKind::Ssh, TransportKind::Relay]
+        );
     }
 }
 

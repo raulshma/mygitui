@@ -67,23 +67,27 @@ test.describe("browser client against daemon", () => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
 
-    // Answer the pairing prompt with the code the Host displays.
-    page.on("dialog", async (dialog) => {
-      const displayFile = join(dataDir, "pairing", "pending.display");
-      const deadline = Date.now() + 15_000;
-      let code = "";
-      while (Date.now() < deadline) {
-        try {
-          const text = readFileSync(displayFile, "utf8");
-          code = text.split(":").slice(1).join(":").trim();
-          if (/^\d{6}$/.test(code)) break;
-        } catch {}
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      await dialog.accept(code);
-    });
-
     await page.goto(`https://127.0.0.1:${PORT}/`);
+
+    // Answer the pairing PromptDialog (pre-mount, docs/contracts.md
+    // dialog rule) with the code the Host displays.
+    const displayFile = join(dataDir, "pairing", "pending.display");
+    let code = "";
+    const deadline = Date.now() + 20_000;
+    while (!code && Date.now() < deadline) {
+      try {
+        const text = readFileSync(displayFile, "utf8");
+        const candidate = text.split(":").slice(1).join(":").trim();
+        if (/^\d{6}$/.test(candidate)) code = candidate;
+      } catch {}
+      if (!code) await new Promise((r) => setTimeout(r, 200));
+    }
+    expect(code, "pairing code displayed host-side").toBeTruthy();
+    const codeBox = page.getByRole("textbox").first();
+    await expect(codeBox).toBeVisible({ timeout: 10_000 });
+    await codeBox.fill(code);
+    await page.getByRole("button", { name: "Pair" }).click();
+
     // The app shell mounts (splash replaced by the real UI).
     await expect(page.getByText(/mygitui/i).first()).toBeVisible({ timeout: 20_000 });
 

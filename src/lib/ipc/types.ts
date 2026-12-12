@@ -327,3 +327,27 @@ export type { UpdateProgress } from "./gen/UpdateProgress";
 export type { GpuMode } from "./gen/GpuMode";
 export type { PerformanceConfig } from "./gen/PerformanceConfig";
 export type { PerformanceStatePayload } from "./gen/PerformanceStatePayload";
+
+// ---------------------------------------------------------------------------
+// Multi-machine Hosts (Rust: src-tauri/src/host/client.rs,
+// src-tauri/src/host/sessions.rs, src-tauri/src/host_commands.rs)
+// ---------------------------------------------------------------------------
+
+/** One paired Host record (persisted `hosts.json`). */
+export type { PairedHost } from "./gen/PairedHost";
+/** One connection endpoint of a paired Host. */
+export type { Endpoint } from "./gen/Endpoint";
+/** Endpoint transport kind (spec 02.4). */
+export type { TransportKind } from "./gen/TransportKind";
+/** Local Host identity/status for the Hosts panel. */
+export type { HostStatusInfo } from "./gen/HostStatusInfo";
+/** Wire summary of one Host Session (`host.listSessions`). */
+export type { SessionSummary } from "./gen/SessionSummary";
+/** One registered Checkout on a Host. */
+export type { CheckoutRecord } from "./gen/CheckoutRecord";
+/** One Client's presence in a Session. */
+export type { PresenceEntry } from "./gen/PresenceEntry";
+/** Driver/Observer Session role (spec 03.5). */
+export type { Role } from "./gen/Role";
+/** Tool-approval lifecycle state (spec 03.6). */
+export type { ApprovalStatus } from "./gen/ApprovalStatus";

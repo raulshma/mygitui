@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use super::identity::sha256_hex;
 use super::{read_json, write_json_atomic};
@@ -22,14 +23,16 @@ pub const TERMINAL_SCROLLBACK_BYTES: usize = 512 * 1024;
 pub const MAX_TERMINALS_PER_SESSION: usize = 8;
 pub const CLOSED_SESSION_RETENTION_DAYS: u64 = 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Driver,
     Observer,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct PresenceEntry {
     pub client_id: String,
     pub client_name: String,
@@ -41,7 +44,8 @@ pub struct PresenceEntry {
     pub transport: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct CheckoutRecord {
     pub checkout_id: String,
     pub path: String,
@@ -70,6 +74,28 @@ pub struct Tier1State {
     pub bookmarks: serde_json::Value,
 }
 
+impl Tier1State {
+    /// Single classification site for Session closed-ness (state-machine
+    /// archetype 2): `closed_at` is the stored fact, this is the read.
+    pub fn is_closed(&self) -> bool {
+        self.closed_at.is_some()
+    }
+}
+
+/// Wire summary of one Session for `host.listSessions` (snake_case wire
+/// convention, docs/contracts.md; TS single-sourced via ts-rs).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub checkout_id: String,
+    pub closed: bool,
+    pub presence: Vec<PresenceEntry>,
+    pub terminals: usize,
+    pub running_ops: usize,
+    pub last_seq: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferRecord {
     pub buffer_id: String,
@@ -85,6 +111,35 @@ pub struct BufferRecord {
     pub lock_holder_name: Option<String>,
 }
 
+/// Approval lifecycle (spec 03.6): raised pending, answered once by a
+/// Driver. Serializes kebab-case on the wire (`pending`, `allow-once`,
+/// `allow-always-repo`, `deny`) — the same strings persisted Tier-1 data
+/// has always carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalStatus {
+    Pending,
+    AllowOnce,
+    AllowAlwaysRepo,
+    Deny,
+}
+
+impl ApprovalStatus {
+    pub fn from_decision(decision: &str) -> Result<Self, SessionError> {
+        match decision {
+            "allow-once" => Ok(Self::AllowOnce),
+            "allow-always-repo" => Ok(Self::AllowAlwaysRepo),
+            "deny" => Ok(Self::Deny),
+            other => Err(SessionError::Invalid(format!("bad decision: {other}"))),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        *self == Self::Pending
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRecord {
     pub approval_id: String,
@@ -92,7 +147,7 @@ pub struct ApprovalRecord {
     pub run_id: String,
     pub tool: String,
     pub detail: serde_json::Value,
-    pub status: String, // pending | allow-once | allow-always-repo | deny
+    pub status: ApprovalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,7 +283,7 @@ impl SessionManager {
         let mut sessions = self.sessions.lock();
         if let Some(sid) = Self::find_by_checkout_locked(&sessions, checkout_id) {
             let inner = sessions.get(&sid).expect("found");
-            if inner.tier1.closed_at.is_none() {
+            if !inner.tier1.is_closed() {
                 return Ok(inner.tier1.clone());
             }
             // Closed within retention → resurrect Tier-1 as a fresh live run.
@@ -311,7 +366,7 @@ impl SessionManager {
             let session_json = entry.path().join("session.json");
             if let Ok(v) = read_json(&session_json) {
                 if let Ok(t) = serde_json::from_value::<Tier1State>(v) {
-                    if t.checkout_id == checkout_id && t.closed_at.is_none() {
+                    if t.checkout_id == checkout_id && !t.is_closed() {
                         return Some(t);
                     }
                 }
@@ -415,7 +470,7 @@ impl SessionManager {
         let pending = inner
             .approvals
             .values()
-            .filter(|a| a.status == "pending")
+            .filter(|a| a.status.is_pending())
             .count();
         if pending > 0 {
             blockers.push(format!("pending_approvals:{pending}"));
@@ -458,20 +513,18 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn list_sessions(&self) -> Vec<serde_json::Value> {
+    pub fn list_sessions(&self) -> Vec<SessionSummary> {
         let sessions = self.sessions.lock();
         sessions
             .values()
-            .map(|s| {
-                serde_json::json!({
-                    "sessionId": s.tier1.session_id,
-                    "checkoutId": s.tier1.checkout_id,
-                    "closed": s.tier1.closed_at.is_some(),
-                    "presence": s.presence.values().collect::<Vec<_>>(),
-                    "terminals": s.terminals.len(),
-                    "runningOps": s.running_ops.len(),
-                    "lastSeq": s.next_seq.saturating_sub(1),
-                })
+            .map(|s| SessionSummary {
+                session_id: s.tier1.session_id.clone(),
+                checkout_id: s.tier1.checkout_id.clone(),
+                closed: s.tier1.is_closed(),
+                presence: s.presence.values().cloned().collect(),
+                terminals: s.terminals.len(),
+                running_ops: s.running_ops.len(),
+                last_seq: s.next_seq.saturating_sub(1),
             })
             .collect()
     }
@@ -590,7 +643,7 @@ impl SessionManager {
     ) -> Result<PresenceEntry, SessionError> {
         let mut sessions = self.sessions.lock();
         let inner = sessions.get_mut(session_id).ok_or(SessionError::NotFound)?;
-        if inner.tier1.closed_at.is_some() {
+        if inner.tier1.is_closed() {
             return Err(SessionError::Closed);
         }
         inner
@@ -620,6 +673,16 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
+    /// Live terminal keys (`stream-{id}`) registered for a Session —
+    /// used by session close to kill its PTY children (spec 03 §2).
+    pub fn terminal_ids(&self, session_id: &str) -> Vec<String> {
+        self.sessions
+            .lock()
+            .get(session_id)
+            .map(|s| s.terminals.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn role_of(&self, session_id: &str, client_id: &str) -> Option<Role> {
         self.sessions
             .lock()
@@ -632,9 +695,12 @@ impl SessionManager {
     /// callers (ops before attach) pass; the daemon calls this for mutating
     /// ops once the client is attached as Observer.
     pub fn assert_can_mutate(&self, session_id: &str, client_id: &str) -> Result<(), SessionError> {
+        // Fail closed (spec 03.5): only an attached Driver may mutate.
+        // Unattached callers are NOT implicitly trusted; the dispatch
+        // gate exempts same-machine `mode=local` connections explicitly.
         match self.role_of(session_id, client_id) {
-            Some(Role::Observer) => Err(SessionError::ForbiddenRole),
-            _ => Ok(()),
+            Some(Role::Driver) => Ok(()),
+            _ => Err(SessionError::ForbiddenRole),
         }
     }
 
@@ -727,7 +793,9 @@ impl SessionManager {
     }
 
     /// Acquire the exclusive edit lock for a buffer (created on first use
-    /// with the current on-disk content's hash as the base version).
+    /// seeded with the current on-disk content + its hash as the base
+    /// version, so a save without prior edits rewrites identical bytes
+    /// rather than truncating the file).
     pub fn acquire_lock(
         &self,
         session_id: &str,
@@ -735,6 +803,7 @@ impl SessionManager {
         client_id: &str,
         client_name: &str,
         on_disk_sha256: &str,
+        initial_content_b64: &str,
     ) -> Result<BufferRecord, SessionError> {
         let mut sessions = self.sessions.lock();
         let inner = sessions.get_mut(session_id).ok_or(SessionError::NotFound)?;
@@ -748,7 +817,7 @@ impl SessionManager {
                     BufferRecord {
                         buffer_id: id.clone(),
                         path: path.to_string(),
-                        content_b64: String::new(),
+                        content_b64: initial_content_b64.to_string(),
                         base_sha256: on_disk_sha256.to_string(),
                         updated_by: client_id.to_string(),
                         updated_at: crate::mgp::utc_now_iso(),
@@ -871,7 +940,7 @@ impl SessionManager {
             run_id: run_id.to_string(),
             tool: tool.to_string(),
             detail,
-            status: "pending".to_string(),
+            status: ApprovalStatus::Pending,
             decided_by: None,
             decided_at: None,
         };
@@ -897,25 +966,24 @@ impl SessionManager {
         client_id: &str,
         decision: &str,
     ) -> Result<ApprovalRecord, SessionError> {
-        if !matches!(decision, "allow-once" | "allow-always-repo" | "deny") {
-            return Err(SessionError::Invalid(format!("bad decision: {decision}")));
-        }
+        let decision_status = ApprovalStatus::from_decision(decision)?;
         let mut sessions = self.sessions.lock();
         let inner = sessions.get_mut(session_id).ok_or(SessionError::NotFound)?;
-        if let Some(entry) = inner.presence.get(client_id) {
-            if entry.role == Role::Observer {
-                return Err(SessionError::ForbiddenRole);
-            }
+        // Approvals are answered by Drivers only (spec 03.6/07.5);
+        // unattached callers cannot answer either (fail closed).
+        match inner.presence.get(client_id).map(|e| e.role) {
+            Some(Role::Driver) => {}
+            _ => return Err(SessionError::ForbiddenRole),
         }
         let out = {
             let rec = inner
                 .approvals
                 .get_mut(approval_id)
                 .ok_or(SessionError::NotFound)?;
-            if rec.status != "pending" {
+            if !rec.status.is_pending() {
                 return Ok(rec.clone());
             }
-            rec.status = decision.to_string();
+            rec.status = decision_status;
             rec.decided_by = Some(client_id.to_string());
             rec.decided_at = Some(crate::mgp::utc_now_iso());
             rec.clone()
@@ -931,7 +999,7 @@ impl SessionManager {
             .map(|s| {
                 s.approvals
                     .values()
-                    .filter(|a| a.status == "pending")
+                    .filter(|a| a.status.is_pending())
                     .cloned()
                     .collect()
             })
@@ -1099,7 +1167,7 @@ mod tests {
         let decided = m
             .respond_approval(&s.session_id, &ap.approval_id, "drv", "deny")
             .unwrap();
-        assert_eq!(decided.status, "deny");
+        assert_eq!(decided.status, ApprovalStatus::Deny);
         assert_eq!(decided.decided_by.as_deref(), Some("drv"));
         // First answer wins: a later Driver answer does not change it.
         m.attach(&s.session_id, presence("drv2", Role::Driver))
@@ -1107,7 +1175,22 @@ mod tests {
         let again = m
             .respond_approval(&s.session_id, &ap.approval_id, "drv2", "allow-once")
             .unwrap();
-        assert_eq!(again.status, "deny");
+        assert_eq!(again.status, ApprovalStatus::Deny);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sessions_wire_is_snake_case() {
+        let (m, dir) = manager("summary");
+        let co = m.register_checkout(Path::new("/tmp/repo-s"));
+        let s = m.open_session(&co.checkout_id).unwrap();
+        let list = m.list_sessions();
+        assert_eq!(list.len(), 1);
+        let v = serde_json::to_value(&list[0]).unwrap();
+        assert_eq!(v["session_id"], s.session_id);
+        assert_eq!(v["checkout_id"], co.checkout_id);
+        assert_eq!(v["closed"], false);
+        assert!(v.get("sessionId").is_none(), "wire keys stay snake_case");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1117,11 +1200,26 @@ mod tests {
         let co = m.register_checkout(Path::new("/tmp/repo-e"));
         let s = m.open_session(&co.checkout_id).unwrap();
         let buf = m
-            .acquire_lock(&s.session_id, "src/main.rs", "drv", "Laptop", "hash-v1")
+            .acquire_lock(
+                &s.session_id,
+                "src/main.rs",
+                "drv",
+                "Laptop",
+                "hash-v1",
+                "eA==",
+            )
             .unwrap();
+        assert_eq!(buf.content_b64, "eA==");
         // Second driver is refused with the holder named.
         let err = m
-            .acquire_lock(&s.session_id, "src/main.rs", "drv2", "Other", "hash-v1")
+            .acquire_lock(
+                &s.session_id,
+                "src/main.rs",
+                "drv2",
+                "Other",
+                "hash-v1",
+                "eA==",
+            )
             .unwrap_err();
         assert_eq!(err.code(), "editor_locked");
         // Stale base version conflicts (someone else saved meanwhile).
@@ -1148,7 +1246,14 @@ mod tests {
         .unwrap();
         m.detach(&s.session_id, "drv");
         let buf2 = m
-            .acquire_lock(&s.session_id, "src/main.rs", "drv2", "Other", "hash-v2")
+            .acquire_lock(
+                &s.session_id,
+                "src/main.rs",
+                "drv2",
+                "Other",
+                "hash-v2",
+                "eA==",
+            )
             .unwrap();
         assert_eq!(buf2.lock_holder.as_deref(), Some("drv2"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1166,7 +1271,7 @@ mod tests {
         // Reopen resurrects Tier-1 (same session id, closed_at cleared).
         let again = m.open_session(&co.checkout_id).unwrap();
         assert_eq!(again.session_id, s.session_id);
-        assert!(again.closed_at.is_none());
+        assert!(!again.is_closed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

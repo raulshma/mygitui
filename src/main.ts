@@ -1,4 +1,4 @@
-import { mount } from "svelte";
+import { mount, unmount } from "svelte";
 import "./app.css";
 import { describeError } from "$lib/errors";
 
@@ -305,6 +305,40 @@ window.addEventListener("unhandledrejection", (event) => {
   handleRuntimeError(event.reason, event.reason);
 });
 
+/**
+ * Pairing-code prompt via the accessible PromptDialog (replaces
+ * `window.prompt`, docs/contracts.md): this runs BEFORE the app graph
+ * mounts, so the dialog is mounted imperatively into a throwaway root
+ * and unmounted on submit/cancel. Resolves the trimmed code, or null
+ * when the user cancels (pairing declined).
+ */
+async function promptPairingCode(): Promise<string | null> {
+  const { default: PromptDialog } =
+    await import("$lib/components/safety/PromptDialog.svelte");
+  return new Promise((resolve) => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    let app: ReturnType<typeof mount> | undefined;
+    const finish = (value: string | null) => {
+      if (app) void unmount(app).catch(() => null);
+      target.remove();
+      resolve(value);
+    };
+    app = mount(PromptDialog, {
+      target,
+      props: {
+        open: true,
+        title: "Pair with Host",
+        message:
+          "Enter the 6-digit pairing code shown on the Host (mygitui host admin pair-code):",
+        confirmLabel: "Pair",
+        onSubmit: (value: string) => finish(value),
+        onCancel: () => finish(null),
+      },
+    });
+  });
+}
+
 // Browser Client bootstrap (spec 01.5): when the bundle is served by a
 // Host daemon (not Tauri, not a bare vite preview), wire the MGP-over-WSS
 // transport before the app module graph loads. Connection failure falls
@@ -333,10 +367,7 @@ try {
     const client = await connectWithPairing(
       defaultWsUrl(),
       identity,
-      async () =>
-        window.prompt(
-          "Enter the 6-digit pairing code shown on the Host (mygitui host admin pair-code):",
-        ),
+      promptPairingCode,
     );
     if (client?.ack) {
       setTransport((command, args) =>

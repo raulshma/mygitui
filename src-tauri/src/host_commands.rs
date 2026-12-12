@@ -14,10 +14,11 @@ use tauri::{Manager, State};
 
 use crate::host::client::{
     connect_host, connect_tcp_ws_pinned, load_hosts, save_hosts, upsert_host, ClientIdentity,
-    Endpoint, PairedHost, ProtocolConnection,
+    Endpoint, PairedHost, ProtocolConnection, TransportKind,
 };
 use crate::host::daemon::{ensure_local_daemon, DEFAULT_TCP_PORT};
 use crate::host::identity::load_host_identity;
+use ts_rs::TS;
 
 #[derive(Default)]
 pub struct HostConnections {
@@ -27,6 +28,12 @@ pub struct HostConnections {
     pub bridged: Mutex<std::collections::HashSet<String>>,
     /// Local-Host proxy: daemon RepoId -> SessionId (set on repo_open).
     pub repo_sessions: Mutex<HashMap<String, String>>,
+    /// Highest event seq seen per Session (event bridge), for RESUME
+    /// after a reconnect (spec 03.4).
+    pub session_seqs: std::sync::Arc<Mutex<HashMap<String, u64>>>,
+    /// Sessions known per Host (opened through the proxy / protocol
+    /// requests): reattached + resumed on a fresh connection.
+    pub host_sessions: std::sync::Arc<Mutex<HashMap<String, std::collections::HashSet<String>>>>,
 }
 
 fn identity(state: &HostConnections) -> Result<Arc<ClientIdentity>, String> {
@@ -50,7 +57,7 @@ fn local_host_stub() -> Result<PairedHost, String> {
             .unwrap_or_default(),
         fingerprint: id.fingerprint(),
         endpoints: vec![Endpoint {
-            transport: "local".into(),
+            transport: TransportKind::Local,
             address: None,
             port: None,
             socket_path: Some(
@@ -105,7 +112,11 @@ async fn connection_for_with_emitter(
         .cloned()
         .or_else(|| local.filter(|l| l.host_id == host_id))
         .ok_or_else(|| format!("unknown host: {host_id}"))?;
-    let conn = if host.endpoints.iter().any(|e| e.transport == "local") {
+    let conn = if host
+        .endpoints
+        .iter()
+        .any(|e| e.transport == TransportKind::Local)
+    {
         crate::host::client::connect_local(&identity, host).await?
     } else {
         connect_host(&identity, &host).await?
@@ -113,10 +124,66 @@ async fn connection_for_with_emitter(
     let arc = Arc::new(conn);
     state.map.lock().insert(host_id.to_string(), arc.clone());
     start_event_bridge(state, host_id, &arc, emitter);
+    // Mid-Session transport switch (spec 01.4): a fresh connection
+    // reattaches known Sessions and RESUMEs each from its last seen seq.
+    let known: Vec<String> = state
+        .host_sessions
+        .lock()
+        .get(host_id)
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    if !known.is_empty() {
+        let arc2 = arc.clone();
+        let seqs = state.session_seqs.clone();
+        tauri::async_runtime::spawn(async move {
+            for sid in known {
+                let _ = arc2
+                    .request(
+                        "session.attach",
+                        Some(&sid),
+                        serde_json::json!({"sessionId": sid}),
+                    )
+                    .await;
+                let after = seqs.lock().get(&sid).copied().unwrap_or(0);
+                if after > 0 {
+                    let _ = arc2.resume(&sid, after).await;
+                }
+            }
+        });
+    }
     Ok(arc)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Drop a cached connection after a transport failure so the next call
+/// redials (possibly over another endpoint — spec 01.4 switching).
+fn evict_connection(state: &HostConnections, host_id: &str) {
+    state.map.lock().remove(host_id);
+    state.bridged.lock().remove(host_id);
+}
+
+fn is_transport_failure(error: &str) -> bool {
+    error.starts_with("connection closed") || error.starts_with("connection dropped")
+}
+
+/// Single mint site for the transport-failure sentinel the frontend
+/// classifies on (`isMgpTransportError` in client.ts): a `mgp-transport:`
+/// prefixed error means "daemon unreachable — fall back", anything else
+/// is an op error the daemon answered.
+fn transport_error(e: impl std::fmt::Display) -> String {
+    format!("mgp-transport: {e}")
+}
+
+fn note_host_session(state: &HostConnections, host_id: &str, session_id: &str) {
+    state
+        .host_sessions
+        .lock()
+        .entry(host_id.to_string())
+        .or_default()
+        .insert(session_id.to_string());
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct HostStatusInfo {
     pub host_id: String,
     pub display_name: String,
@@ -164,7 +231,7 @@ pub async fn host_ensure_local(auto_register: bool) -> Result<Value, String> {
     let socket = ensure_local_daemon().await?;
     let local = local_host_stub()?;
     Ok(json!({
-        "socketPath": socket.display().to_string(),
+        "socket_path": socket.display().to_string(),
         "host": local,
         "autostart": autostart_msg,
     }))
@@ -215,10 +282,10 @@ pub async fn host_pair_begin_tcp(
     // the pending slot over a fresh paired-mode connection below.
     Ok(json!({
         "started": started,
-        "hostId": ack.host_id,
+        "host_id": ack.host_id,
         "fingerprint": ack.fingerprint,
-        "displayName": ack.display_name,
-        "tlsPin": pin,
+        "display_name": ack.display_name,
+        "tls_pin": pin,
     }))
 }
 
@@ -262,7 +329,7 @@ pub async fn host_pair_confirm_tcp(
         display_name: ack.display_name.clone(),
         fingerprint: ack.fingerprint.clone(),
         endpoints: vec![Endpoint {
-            transport: "tcp".into(),
+            transport: TransportKind::Tcp,
             address: Some(address),
             port: Some(port),
             socket_path: None,
@@ -292,7 +359,7 @@ pub async fn host_sessions(
         .request("host.listSessions", None, json!({"includeDetached": true}))
         .await?;
     let checkouts = conn.request("host.listCheckouts", None, json!({})).await?;
-    Ok(json!({"sessions": sessions, "checkouts": checkouts, "hostId": host_id}))
+    Ok(json!({"sessions": sessions, "checkouts": checkouts, "host_id": host_id}))
 }
 
 #[tauri::command]
@@ -336,7 +403,226 @@ pub async fn protocol_request(
     params: Value,
 ) -> Result<Value, String> {
     let conn = connection_for(&app, &state, &host_id).await?;
-    conn.request(&op, session_id.as_deref(), params).await
+    if let Some(sid) = &session_id {
+        note_host_session(&state, &host_id, sid);
+    }
+    match conn.request(&op, session_id.as_deref(), params).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if is_transport_failure(&e) {
+                evict_connection(&state, &host_id);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn local_git_config_get(key: &str) -> Option<String> {
+    let mut cmd = crate::process::command("git");
+    cmd.args(["config", "--get", key]);
+    crate::cli::apply_sanitized_env(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// The Client machine's configured mergetool command template
+/// (`mergetool.<tool>.cmd`, else `.path` + file args), resolved from
+/// local git config — the desktop counterpart of ADR 0006 staging.
+fn local_mergetool_template() -> Result<String, String> {
+    let tool = local_git_config_get("merge.guitool")
+        .or_else(|| local_git_config_get("merge.tool"))
+        .ok_or_else(|| {
+            "no local mergetool configured (merge.tool / merge.guitool unset)".to_string()
+        })?;
+    if let Some(cmd) = local_git_config_get(&format!("mergetool.{tool}.cmd")) {
+        return Ok(cmd);
+    }
+    if let Some(p) = local_git_config_get(&format!("mergetool.{tool}.path")) {
+        return Ok(format!("{} %base %ours %theirs %result", shell_quote(&p)));
+    }
+    Err(format!(
+        "local mergetool '{tool}' has no mergetool.{tool}.cmd/.path configured"
+    ))
+}
+
+fn file_hash(path: &std::path::Path) -> String {
+    use sha2::Digest;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let digest = sha2::Sha256::digest(&bytes);
+            crate::host::identity::hex(&digest)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+async fn forward_buffer_op(
+    app: &tauri::AppHandle,
+    host_id: &str,
+    session_id: &str,
+    op: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let state = app.state::<HostConnections>();
+    let conn = connection_for_with_emitter(state.inner(), host_id, app_emitter(app)).await?;
+    conn.request(op, Some(session_id), params).await
+}
+
+/// Desktop Client side of ADR 0006 mergetool streaming: writes the
+/// staged base/ours/theirs/result copies to a Client temp dir, launches
+/// the locally configured mergetool on them, streams result edits back
+/// as version-guarded buffer writes, and on tool exit saves + releases
+/// the Host buffer (daemon writes the worktree file under its guard).
+#[tauri::command]
+pub async fn mgp_editor_open_staged(
+    app: tauri::AppHandle,
+    _state: State<'_, HostConnections>,
+    host_id: String,
+    session_id: String,
+    buffer_id: String,
+    path: String,
+    files: Value,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    let template = local_mergetool_template()?;
+    let dir = std::env::temp_dir()
+        .join("mygitui-mergetool")
+        .join(&buffer_id);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut paths: HashMap<String, std::path::PathBuf> = HashMap::new();
+    for role in ["base", "ours", "theirs", "result"] {
+        let name = files[role]["name"].as_str().unwrap_or(role);
+        let safe = std::path::Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(role)
+            .to_string();
+        let bytes = files[role]["contentB64"]
+            .as_str()
+            .and_then(|s| crate::host::identity::unb64(s).ok())
+            .unwrap_or_default();
+        let file_path = dir.join(&safe);
+        std::fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
+        paths.insert(role.to_string(), file_path);
+    }
+    let mut cmdline = template.clone();
+    for (token, role) in [
+        ("%base", "base"),
+        ("%ours", "ours"),
+        ("%theirs", "theirs"),
+        ("%result", "result"),
+        ("$BASE", "base"),
+        ("$LOCAL", "ours"),
+        ("$REMOTE", "theirs"),
+        ("$MERGED", "result"),
+    ] {
+        let quoted = shell_quote(&paths[role].to_string_lossy());
+        cmdline = cmdline.replace(token, &quoted);
+    }
+    let (shell, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    };
+    let mut cmd = crate::process::command(shell);
+    cmd.arg(flag).arg(&cmdline);
+    crate::cli::apply_sanitized_env(&mut cmd);
+    crate::shell_env::apply_resolved(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn local mergetool: {e}"))?;
+    let result_path = paths["result"].clone();
+    let app2 = app.clone();
+    let dir2 = dir.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last = file_hash(&result_path);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            let now = file_hash(&result_path);
+            if now != last {
+                last = now;
+                if let Ok(bytes) = std::fs::read(&result_path) {
+                    let _ = forward_buffer_op(
+                        &app2,
+                        &host_id,
+                        &session_id,
+                        "editor.writeBuffer",
+                        json!({
+                            "sessionId": session_id,
+                            "bufferId": buffer_id,
+                            "path": path,
+                            "contentB64": crate::host::identity::b64(&bytes),
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+        let mut save_err: Option<String> = None;
+        if let Ok(bytes) = std::fs::read(&result_path) {
+            save_err = forward_buffer_op(
+                &app2,
+                &host_id,
+                &session_id,
+                "editor.writeBuffer",
+                json!({
+                    "sessionId": session_id,
+                    "bufferId": buffer_id,
+                    "path": path,
+                    "contentB64": crate::host::identity::b64(&bytes),
+                }),
+            )
+            .await
+            .err();
+            if save_err.is_none() {
+                save_err = forward_buffer_op(
+                    &app2,
+                    &host_id,
+                    &session_id,
+                    "editor.saveBuffer",
+                    json!({"sessionId": session_id, "path": path}),
+                )
+                .await
+                .err();
+            }
+        }
+        let _ = forward_buffer_op(
+            &app2,
+            &host_id,
+            &session_id,
+            "editor.releaseLock",
+            json!({"sessionId": session_id, "bufferId": buffer_id}),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir2);
+        let ok = save_err.is_none();
+        let _ = app2.emit(
+            "mgp-editor-done",
+            json!({"bufferId": buffer_id, "ok": ok, "error": save_err}),
+        );
+    });
+    Ok(())
 }
 
 async fn device_session(
@@ -417,6 +703,7 @@ pub fn map_daemon_event(event: &crate::mgp::Event) -> Option<(String, Value)> {
         }
         "action.output" => Some(("action-output".into(), event.data.clone())),
         "op.progress" => Some(("op-progress".into(), event.data.clone())),
+        "editor.externalOpen" => Some(("mgp-editor-external-open".into(), event.data.clone())),
         "approval.raised" => Some(("ai-approval-raised".into(), event.data.clone())),
         "approval.resolved" => Some(("ai-approval-resolved".into(), event.data.clone())),
         "error.raised" => Some(("mgp-error".into(), event.data.clone())),
@@ -438,9 +725,24 @@ fn start_event_bridge(
     let Some(mut rx) = conn.take_events() else {
         return;
     };
+    let seqs = state.session_seqs.clone();
+    let host_id_owned = host_id.to_string();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
-            if let Some((name, payload)) = map_daemon_event(&event) {
+            if let Some(sid) = &event.session_id {
+                let mut guard = seqs.lock();
+                let entry = guard.entry(sid.clone()).or_insert(0);
+                if event.seq > *entry {
+                    *entry = event.seq;
+                }
+            }
+            if let Some((name, mut payload)) = map_daemon_event(&event) {
+                if name == "mgp-editor-external-open" {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("hostId".into(), json!(host_id_owned));
+                        obj.insert("sessionId".into(), json!(event.session_id));
+                    }
+                }
                 emitter(name, payload);
             }
         }
@@ -477,9 +779,16 @@ pub async fn local_proxy_core(
     let local = local_host_stub()?;
     let conn = connection_for_with_emitter(state, &local.host_id, emitter)
         .await
-        .map_err(|e| format!("mgp-transport: {e}"))?;
+        .map_err(transport_error)?;
     if op == "repo_open" {
-        let info = conn.request(&op, None, params.clone()).await?;
+        let info = conn.request(&op, None, params.clone()).await.map_err(|e| {
+            if is_transport_failure(&e) {
+                evict_connection(state, &local.host_id);
+                transport_error(e)
+            } else {
+                e
+            }
+        })?;
         if let (Some(path), Some(repo_id)) = (
             params["path"].as_str(),
             info["repo_id"].as_str().map(str::to_string),
@@ -490,6 +799,7 @@ pub async fn local_proxy_core(
             {
                 if let Some(sid) = sess["sessionId"].as_str() {
                     state.repo_sessions.lock().insert(repo_id, sid.to_string());
+                    note_host_session(state, &local.host_id, sid);
                 }
             }
         }
@@ -510,11 +820,15 @@ pub async fn local_proxy_core(
             .as_str()
             .and_then(|rid| state.repo_sessions.lock().get(rid).cloned())
     });
+    if let Some(sid) = &sid {
+        note_host_session(state, &local.host_id, sid);
+    }
     conn.request(&op, sid.as_deref(), params)
         .await
         .map_err(|e| {
-            if e.starts_with("connection closed") || e.starts_with("connection dropped") {
-                format!("mgp-transport: {e}")
+            if is_transport_failure(&e) {
+                evict_connection(state, &local.host_id);
+                transport_error(e)
             } else {
                 e
             }

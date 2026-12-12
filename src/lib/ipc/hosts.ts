@@ -6,74 +6,42 @@
  * op names over MGP).
  */
 
-import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "$lib/entry/dragdrop";
+import { callTauriCommand } from "./client";
+import { degradationLabel } from "./wsTransport";
+import type {
+  PairedHost,
+  Endpoint,
+  HostStatusInfo,
+  SessionSummary,
+  CheckoutRecord,
+  Role,
+} from "./types";
 
-export interface HostEndpoint {
-  transport: "local" | "tcp" | "ssh" | "relay";
-  address?: string;
-  port?: number;
-  socket_path?: string;
-  ssh_host?: string;
-  ssh_user?: string;
-  broker_path?: string;
-  ssh_alias?: string;
-}
-
-export interface PairedHost {
-  hostId: string;
-  displayName: string;
-  fingerprint: string;
-  endpoints: HostEndpoint[];
-  hostPubkeyB64: string;
-  tlsSpkiPin?: string;
-  pairedAt: string;
-  relayUrl?: string;
-}
-
-export interface HostLocalStatus {
-  host_id: string;
-  display_name: string;
-  fingerprint: string;
-  local: boolean;
-  autostart: string;
-}
+// Wire shapes are single-sourced from Rust via ts-rs (see ./types.ts);
+// snake_case field names end to end (docs/contracts.md).
+export type { PairedHost, SessionSummary, CheckoutRecord, Role };
+export type HostEndpoint = Endpoint;
+export type HostLocalStatus = HostStatusInfo;
+export type CheckoutSummary = CheckoutRecord;
+/** Role in a Session (spec 03.5). */
+export type SessionRole = Role;
 
 export interface HostsListResult {
   hosts: PairedHost[];
 }
 
-export interface SessionSummary {
-  sessionId: string;
-  checkoutId: string;
-  closed: boolean;
-  presence: { clientId: string; clientName: string; role: string }[];
-  terminals: number;
-  runningOps: number;
-  lastSeq: number;
-}
-
-export interface CheckoutSummary {
-  checkoutId: string;
-  path: string;
-  displayName: string;
-  lastOpened: string;
-}
-
 export interface HostSessionsResult {
   sessions: SessionSummary[];
-  checkouts: CheckoutSummary[];
-  hostId: string;
+  checkouts: CheckoutRecord[];
+  host_id: string;
 }
-
-/** Role in a Session (spec 03.5). */
-export type SessionRole = "driver" | "observer";
 
 function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri()) {
     return Promise.reject(new Error("Hosts require the desktop Client or a daemon-served browser bundle"));
   }
-  return invoke<T>(command, args);
+  return callTauriCommand<T>(command, args);
 }
 
 export function hostsList(): Promise<HostsListResult> {
@@ -85,7 +53,7 @@ export function hostLocalStatus(): Promise<HostLocalStatus> {
 }
 
 export function hostEnsureLocal(autoRegister: boolean): Promise<{
-  socketPath: string;
+  socket_path: string;
   host: PairedHost;
   autostart: string;
 }> {
@@ -94,10 +62,10 @@ export function hostEnsureLocal(autoRegister: boolean): Promise<{
 
 export function hostPairBeginTcp(address: string, port?: number): Promise<{
   started: unknown;
-  hostId: string;
+  host_id: string;
   fingerprint: string;
-  displayName: string;
-  tlsPin: string | null;
+  display_name: string;
+  tls_pin: string | null;
 }> {
   return call("host_pair_begin_tcp", { address, port });
 }
@@ -144,14 +112,9 @@ export function protocolRequest(
  * desktop gets full parity; browser gets labelled degradations. */
 export function parityLabel(feature: string): string | null {
   if (isTauri()) return null;
-  // Browser: everything Host-executed is D; only Client-local surfaces degrade.
-  const degraded: Record<string, string> = {
-    externalEditor: "Browser-degraded: built-in editor only (spec 04.2).",
-    mergetool: "Browser-degraded: built-in merge editor only (spec 04.1).",
-    popout: "Browser-degraded: popouts are desktop-only (spec 04.6).",
-    deepLink: "Browser-degraded: deep links are desktop-only (spec 04.6).",
-  };
-  return degraded[feature] ?? null;
+  // Browser: everything Host-executed is D; only Client-local surfaces
+  // degrade — single-sourced label map lives with the browser transport.
+  return degradationLabel(feature);
 }
 
 /** Assisted-install probe (spec 05.4.1): OS/arch + binary SHA-256 shown

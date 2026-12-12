@@ -83,9 +83,9 @@
     try {
       const started = await hostPairBeginTcp(pairAddress, Number(pairPort) || undefined);
       pairFingerprint = started.fingerprint;
-      pairTlsPin = started.tlsPin;
+      pairTlsPin = started.tls_pin;
       pairStep = "await-code";
-      toast(`Host ${started.displayName} (${started.fingerprint.slice(0, 9)}…) — read the 6-digit code on the Host and enter it below.`);
+      toast(`Host ${started.display_name} (${started.fingerprint.slice(0, 9)}…) — read the 6-digit code on the Host and enter it below.`);
     } catch (err) {
       toast(describeError(err), { kind: "error" });
     } finally {
@@ -201,36 +201,36 @@
     <p class="meta">No paired hosts yet. Pair over the LAN below, or upgrade a legacy SSH Device.</p>
   {/if}
 
-  {#each hosts as host (host.hostId)}
-    {@const data = sessionsByHost[host.hostId]}
+  {#each hosts as host (host.host_id)}
+    {@const data = sessionsByHost[host.host_id]}
     <article class="host-card">
       <header>
-        <strong>{host.displayName || host.hostId}</strong>
+        <strong>{host.display_name || host.host_id}</strong>
         <span class="fp">{host.fingerprint}</span>
         <span class="meta">
           {host.endpoints.map((e) => e.transport).join(" · ") || "no endpoints"}
         </span>
-        <Button size="sm" variant="ghost" disabled={busy} onclick={() => void refreshSessions(host.hostId)}>
+        <Button size="sm" variant="ghost" disabled={busy} onclick={() => void refreshSessions(host.host_id)}>
           Sessions
         </Button>
       </header>
       {#if data}
         {#if data.checkouts.length > 0}
-          <p class="meta">Checkouts: {data.checkouts.map((c) => c.displayName).join(", ")}</p>
+          <p class="meta">Checkouts: {data.checkouts.map((c) => c.display_name).join(", ")}</p>
         {/if}
-        {#each data.sessions as session (session.sessionId)}
+        {#each data.sessions as session (session.session_id)}
           <div class="session-row">
             <span>
-              Session {session.sessionId.slice(0, 18)}…
+              Session {session.session_id.slice(0, 18)}…
               · {session.closed ? "closed" : "live"}
               · terminals {session.terminals}
-              · seq {session.lastSeq}
+              · seq {session.last_seq}
               {#each session.presence as p}
-                <span class="presence">{p.clientName} ({p.role})</span>
+                <span class="presence">{p.client_name} ({p.role})</span>
               {/each}
             </span>
             {#if !session.closed}
-              <Button size="sm" variant="ghost" disabled={busy} onclick={() => void closeSession(host.hostId, session.sessionId)}>
+              <Button size="sm" variant="ghost" disabled={busy} onclick={() => void closeSession(host.host_id, session.session_id)}>
                 Close
               </Button>
             {/if}
@@ -242,10 +242,10 @@
       <div class="open-row">
         <Input
           placeholder="Repository path on this Host, e.g. /home/you/repo"
-          bind:value={openPathByHost[host.hostId]}
-          onkeydown={(e: KeyboardEvent) => e.key === "Enter" && void openSession(host.hostId)}
+          bind:value={openPathByHost[host.host_id]}
+          onkeydown={(e: KeyboardEvent) => e.key === "Enter" && void openSession(host.host_id)}
         />
-        <Button size="sm" disabled={busy} onclick={() => void openSession(host.hostId)}>Open session</Button>
+        <Button size="sm" disabled={busy} onclick={() => void openSession(host.host_id)}>Open session</Button>
       </div>
     </article>
   {/each}
