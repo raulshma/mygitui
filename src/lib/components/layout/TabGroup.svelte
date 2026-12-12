@@ -398,6 +398,10 @@ import {
         ondragstart={(e) => onTabDragStart(e, activePanel)}
         ondragend={onTabDragEnd}
         onauxclick={(e) => onAuxClick(e, activePanel)}
+        onmousedown={(e) => {
+          // Middle only: suppress autoscroll (same guard as the panel tabs).
+          if (e.button === 1) e.preventDefault();
+        }}
       >
         <svg
           class="tab-icon h-3 w-3 flex-none text-muted-foreground"

@@ -388,7 +388,16 @@
               class:active={isActive}
               onclick={() => onActivate(file.path)}
               onauxclick={(event) => {
-                if (event.button === 1) requestClose(file.path);
+                if (event.button === 1) {
+                  event.preventDefault();
+                  requestClose(file.path);
+                }
+              }}
+              onmousedown={(event) => {
+                // Middle only: suppress the browser's autoscroll (which
+                // starts on the overflowing strip and swallows the
+                // auxclick above). Primary keeps its default.
+                if (event.button === 1) event.preventDefault();
               }}
               oncontextmenu={(event) => tabMenu(event, file.path)}
             >

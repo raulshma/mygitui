@@ -47,8 +47,11 @@
    *   activate the tab they land on;
    * - horizontal scroll chrome: vertical wheel translated to horizontal
    *   scroll (trackpad gestures untouched), edge fades tracking where more
-   *   strip hides (`edgeFades`), and the active tab scrolled back into view
-   *   whenever activation or membership changes;
+   *   strip hides (`edgeFades`), the active tab scrolled back into view
+   *   whenever activation or membership changes, and middle-button
+   *   autoscroll suppression on the scroll container (a middle mousedown
+   *   on an overflowing strip starts the webview's native autoscroll,
+   *   which swallows the `auxclick` the surfaces close tabs on);
    * - the "⋯" overflow menu listing the tabs currently hidden by the strip
    *   width (measured per tab against the tablist rect); picking one
    *   activates it and the reveal effect scrolls it into view. Hidden for
@@ -313,6 +316,18 @@
     syncOverflow();
   });
 
+  /**
+   * Middle button only: suppress the webview's native autoscroll. On an
+   * overflowing strip a middle mousedown otherwise starts autoscroll (the
+   * circular scroll cursor) and swallows the `auxclick` the surfaces close
+   * tabs on — reported as "middle-click does nothing once the strip
+   * scrolls". Primary/right keep their defaults (activation,
+   * drag-to-reorder, context menus).
+   */
+  function onStripMouseDown(event: MouseEvent): void {
+    if (event.button === 1) event.preventDefault();
+  }
+
   $effect(() => {
     const node = stripEl;
     if (!node) return;
@@ -349,6 +364,7 @@
     tabindex="-1"
     bind:this={stripEl}
     style:mask-image={stripMask}
+    onmousedown={onStripMouseDown}
     onkeydown={onStripKeydown}
     oncontextmenu={onStripContextMenu}
   >
