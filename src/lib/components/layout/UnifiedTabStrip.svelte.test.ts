@@ -150,6 +150,33 @@ describe("UnifiedTabStrip triggerProps contract", () => {
   });
 });
 
+describe("UnifiedTabStrip middle-button autoscroll suppression", () => {
+  function mouseDown(target: Element, button: number): MouseEvent {
+    const event = new MouseEvent("mousedown", {
+      button,
+      bubbles: true,
+      cancelable: true,
+    });
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  it("preventDefaults middle-button mousedown on tabs and the strip background", async () => {
+    render(Host, { tabs: TABS, activeId: "a" });
+    await tick();
+
+    // On a tab: without this the webview starts native autoscroll (the
+    // circular scroll cursor) and swallows the auxclick surfaces close on.
+    expect(mouseDown(tabButtons()[1]!, 1).defaultPrevented).toBe(true);
+    // On the strip background between tabs: same scroll container, same guard.
+    expect(mouseDown(stripEl(), 1).defaultPrevented).toBe(true);
+    // Primary/right buttons keep their defaults (activation, drags, menus).
+    expect(mouseDown(tabButtons()[1]!, 0).defaultPrevented).toBe(false);
+    expect(mouseDown(tabButtons()[1]!, 2).defaultPrevented).toBe(false);
+    expect(mouseDown(stripEl(), 0).defaultPrevented).toBe(false);
+  });
+});
+
 describe("UnifiedTabStrip overflow menu", () => {
   it("shows no ⋯ trigger when the strip has no layout (jsdom default)", async () => {
     render(Host, { tabs: TABS, activeId: "a" });

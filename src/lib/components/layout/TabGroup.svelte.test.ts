@@ -84,6 +84,27 @@ describe("TabGroup middle-click", () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
+  it("preventDefaults middle-button mousedown on the compact head (no autoscroll)", async () => {
+    render(TabGroup, groupProps({ hideTabs: true }));
+
+    const head = document.querySelector(".panel-head")!;
+    const middle = new MouseEvent("mousedown", {
+      button: 1,
+      bubbles: true,
+      cancelable: true,
+    });
+    head.dispatchEvent(middle);
+    expect(middle.defaultPrevented).toBe(true);
+
+    const primary = new MouseEvent("mousedown", {
+      button: 0,
+      bubbles: true,
+      cancelable: true,
+    });
+    head.dispatchEvent(primary);
+    expect(primary.defaultPrevented).toBe(false);
+  });
+
   it("hides the active panel from the compact panel head", async () => {
     const onAction = vi.fn();
     render(TabGroup, groupProps({ onAction, hideTabs: true }));
