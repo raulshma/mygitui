@@ -99,7 +99,7 @@ pub(crate) fn normalize_absolute(path: &str) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for comp in p.components() {
         match comp {
-            Component::RootDir => out.push(Path::new("/")),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
             Component::Prefix(prefix) => out.push(prefix.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
