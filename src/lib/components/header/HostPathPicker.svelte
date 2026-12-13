@@ -6,13 +6,15 @@
    * picked where they will be created, not typed blind. Inline panel
    * (not a modal) so it can live inside the clone dialog's form.
    *
-   * Starts at the parent of `startPath`; unreadable/missing levels
-   * walk up toward the root instead of dead-ending. "Use this folder"
-   * resolves the picked directory + the editable relative suffix
-   * (initialized from `leafName`; multi-segment suffixes create their
-   * intermediate folders at clone time) into the full destination (a
-   * directory already ending in the suffix's single segment is used
-   * as-is).
+   * Starts at the parent of `startPath` (inside it for
+   * `existing-folder` mode); unreadable/missing levels walk up toward
+   * the root instead of dead-ending. "Use this folder" resolves per
+   * {@link HostDestinationSuffixMode}: picked directory + editable
+   * relative suffix (initialized from `leafName`; multi-segment
+   * suffixes create their intermediate folders at clone/worktree
+   * time; a directory already ending in the suffix's single segment
+   * is used as-is), or — in `existing-folder` mode — the picked
+   * directory itself, which must already exist.
    */
   import { onMount } from "svelte";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -27,28 +29,34 @@
     parentHostPath,
     relativeSuffixSegments,
   } from "$lib/stores/hostClone";
+  import type { HostDestinationSuffixMode } from "$lib/stores/exportDestination.svelte";
 
   let {
     hostId,
     targetLabel,
     startPath,
     leafName,
-    singleSegmentSuffix = false,
+    suffixMode = "folder-path",
     onPick,
     onCancel,
   }: {
     hostId: string;
     targetLabel: string;
-    /** Full destination to start from (its parent is listed first). */
+    /**
+     * Full destination to start from (its parent is listed first,
+     * except in `existing-folder` mode where it is opened directly).
+     */
     startPath: string;
     /** Initial relative suffix (clone folder leaf) under the picked directory. */
     leafName: string;
     /**
-     * Restrict the suffix to ONE segment (a plain file name): for
-     * export destinations the daemon writes a file, it does not
-     * create intermediate folders (unlike clone).
+     * Suffix behavior (see {@link HostDestinationSuffixMode}):
+     * `"file-name"` restricts the suffix to ONE segment (export
+     * files — the daemon writes a file, creating no folders);
+     * `"existing-folder"` hides the suffix row and resolves the
+     * picked directory itself.
      */
-    singleSegmentSuffix?: boolean;
+    suffixMode?: HostDestinationSuffixMode;
     onPick: (destination: string) => void;
     onCancel: () => void;
   } = $props();
@@ -68,11 +76,18 @@
   const parent = $derived(currentPath ? parentHostPath(currentPath) : null);
   const suffixSegments = $derived(relativeSuffixSegments(suffix));
   const suffixValid = $derived(
-    suffixSegments !== null &&
-      (!singleSegmentSuffix || suffixSegments.length === 1),
+    suffixMode === "existing-folder" ||
+      (suffixSegments !== null &&
+        (suffixMode === "folder-path" || suffixSegments.length === 1)),
   );
   const preview = $derived(
-    currentPath && suffixValid ? destinationFromPickedDir(currentPath, suffix) : "",
+    !currentPath
+      ? ""
+      : suffixMode === "existing-folder"
+        ? currentPath
+        : suffixValid
+          ? destinationFromPickedDir(currentPath, suffix)
+          : "",
   );
 
   async function load(path: string): Promise<void> {
@@ -106,7 +121,13 @@
 
   onMount(() => {
     const start = startPath.trim();
-    void load(parentHostPath(start) ?? (start || "/"));
+    // Existing-folder destinations already exist: open inside the
+    // suggested folder (the walk-up fallback covers it missing).
+    void load(
+      suffixMode === "existing-folder"
+        ? start || "/"
+        : (parentHostPath(start) ?? (start || "/")),
+    );
   });
 </script>
 
@@ -187,20 +208,22 @@
     {/if}
   </div>
 
-  <div class="flex items-center gap-2">
-    <span class="shrink-0 text-xs text-muted-foreground">Folder path under picked folder</span>
-    <Input
-      class="min-w-0 flex-1 font-mono"
-      type="text"
-      autocomplete="off"
-      spellcheck="false"
-      bind:value={suffix}
-      aria-label="Relative folder path"
-    />
-  </div>
+  {#if suffixMode !== "existing-folder"}
+    <div class="flex items-center gap-2">
+      <span class="shrink-0 text-xs text-muted-foreground">Folder path under picked folder</span>
+      <Input
+        class="min-w-0 flex-1 font-mono"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        bind:value={suffix}
+        aria-label="Relative folder path"
+      />
+    </div>
+  {/if}
   {#if !suffixValid}
     <p class="text-xs text-destructive">
-      {#if singleSegmentSuffix}
+      {#if suffixMode === "file-name"}
         Use a plain file name without folders.
       {:else}
         Use a relative path without <code>..</code> or <code>.git</code> segments.

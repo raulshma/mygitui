@@ -92,7 +92,7 @@ const copyEntriesMock = vi.fn(async () => ({
 const cancelFileTransferMock = vi.fn(async () => true);
 const clipboardReadFilesMock = vi.fn(async () => [] as string[]);
 const clipboardWriteFilesMock = vi.fn(async () => true);
-const pickFolderMock = vi.fn(async () => "/tmp/downloads" as string | null);
+const pickFolderMock = vi.fn(async (_title?: string) => "/tmp/downloads" as string | null);
 const pickFilesMock = vi.fn(async () => [] as string[]);
 let transferProgressCb: ((ev: FileTransferProgress) => void) | null = null;
 
@@ -114,6 +114,14 @@ vi.mock("$lib/ipc/client", () => ({
     clipboardWriteFilesMock(...(args as [])),
   pickFolder: (...args: unknown[]) => pickFolderMock(...(args as [])),
   pickFiles: (...args: unknown[]) => pickFilesMock(...(args as [])),
+}));
+
+vi.mock("$lib/stores/hostClone", () => ({
+  // The destination helper's own Host/native routing is covered in
+  // hostClone.test.ts; delegate to the native-picker mock so this
+  // suite keeps exercising the transfer call with the picked folder.
+  pickExistingFolderDestination: (args: { repoId: string; title: string }) =>
+    pickFolderMock(args.title),
 }));
 
 vi.mock("$lib/events/repoEvents", () => ({
@@ -277,6 +285,14 @@ describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () =>
       await flush();
     }
     expect(pickFolderMock).toHaveBeenCalled();
+    // Conflict check routes via the source repo with absolute-dest
+    // semantics so it stats the destination on the right machine.
+    expect(checkTransferConflictsMock).toHaveBeenCalledWith(
+      null,
+      "/tmp/downloads",
+      ["app"],
+      { absoluteDestDir: true, routingRepoId: "remote-1" },
+    );
     expect(exportEntriesMock).toHaveBeenCalledWith(
       "remote-1",
       ["app"],

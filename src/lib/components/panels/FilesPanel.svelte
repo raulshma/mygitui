@@ -66,6 +66,7 @@
     type FlatRow,
   } from "./fileTreeModel";
   import { fileTreePrefs } from "./fileTreePrefs.svelte";
+  import { pickExistingFolderDestination } from "$lib/stores/hostClone";
   import VirtualList from "$lib/components/layout/VirtualList.svelte";
   import PanelHeader from "$lib/components/layout/PanelHeader.svelte";
   import OverflowMenu from "$lib/components/layout/OverflowMenu.svelte";
@@ -696,10 +697,17 @@
     destDir: string,
     names: string[],
     run: (policy: ConflictPolicy) => Promise<void>,
+    // Machine-destination transfers (`destRepoId === null`) route the
+    // conflict check through this repo so it stats the destination on
+    // the same machine the export writes to (paired-Host tabs).
+    routeRepoId?: string,
   ): Promise<void> {
     let conflicts: string[] = [];
     try {
-      conflicts = await checkTransferConflicts(destRepoId, destDir, names);
+      conflicts = await checkTransferConflicts(destRepoId, destDir, names, {
+        absoluteDestDir: destRepoId === null,
+        routingRepoId: routeRepoId ?? null,
+      });
     } catch {
       conflicts = [];
     }
@@ -854,7 +862,12 @@
 
   async function exportNodeToMachine(node: FileNode): Promise<void> {
     if (node.kind === "submodule") return;
-    const destDir = await pickFolder("Choose destination folder on your machine");
+    // Paired-Host tabs pick the folder on the Host (the daemon export
+    // lane writes there); local/Device tabs keep the native picker.
+    const destDir = await pickExistingFolderDestination({
+      repoId,
+      title: "Choose destination folder",
+    });
     if (!destDir) return;
     await confirmOverwriteIfNeeded(null, destDir, [node.name], async (policy) => {
       const transferId = nextTransferId();
@@ -882,7 +895,7 @@
       } finally {
         fileTransferStore.finishTransfer(repoId, transferId);
       }
-    });
+    }, repoId);
   }
 
   function isExternalFileDrag(event: DragEvent): boolean {

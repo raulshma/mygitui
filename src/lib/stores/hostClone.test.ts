@@ -21,6 +21,7 @@ import {
   isRelayBasename,
   isValidRelativeSuffix,
   parentHostPath,
+  pickExistingFolderDestination,
   pickExportDestination,
   pickWorktreeDestination,
   relativeSuffixSegments,
@@ -372,7 +373,7 @@ describe("pickExportDestination", () => {
       label: "minipc",
       suggestedPath: "/home/u/archive.zip",
       title: "Export archive",
-      singleSegmentSuffix: true,
+      suffixMode: "file-name",
     });
     expect(mockPickSaveFile).not.toHaveBeenCalled();
 
@@ -455,7 +456,7 @@ describe("pickWorktreeDestination", () => {
       label: "minipc",
       suggestedPath: "/home/u/feature",
       title: "Worktree folder",
-      singleSegmentSuffix: false,
+      suffixMode: "folder-path",
     });
     expect(mockPickFolder).not.toHaveBeenCalled();
 
@@ -504,6 +505,64 @@ describe("pickWorktreeDestination", () => {
       pickWorktreeDestination({ repoId: "repo-gone", leafName: "feature" }),
     ).resolves.toBe("/tmp/picked-wt");
     expect(mockPickFolder).toHaveBeenCalledTimes(3);
+    expect(exportDestination.request).toBeNull();
+  });
+});
+
+describe("pickExistingFolderDestination", () => {
+  it("opens the Host picker in existing-folder mode for a paired-Host tab (no native dialog)", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-host",
+      root: "host://host_a/home/u/jellyplay",
+      hostId: "host_a",
+      checkoutId: "co-a",
+      checkoutPath: "/home/u/jellyplay",
+    });
+    hostCheckouts.labels = { host_a: "minipc" };
+
+    const pending = pickExistingFolderDestination({
+      repoId: "repo-host",
+      title: "Choose destination folder",
+    });
+
+    // Suggested folder is the Checkout's parent (exists on the Host);
+    // existing-folder mode opens inside it.
+    expect(exportDestination.request).toEqual({
+      hostId: "host_a",
+      label: "minipc",
+      suggestedPath: "/home/u",
+      title: "Choose destination folder",
+      suffixMode: "existing-folder",
+    });
+    expect(mockPickFolder).not.toHaveBeenCalled();
+
+    exportDestination.settle("/home/u/downloads");
+    await expect(pending).resolves.toBe("/home/u/downloads");
+    expect(exportDestination.request).toBeNull();
+  });
+
+  it("uses the native folder picker (with the caller's title) for local, Device and unknown tabs", async () => {
+    (tabStore.tabs as unknown[]).push(
+      { id: "repo-1", root: "/home/u/jellyplay", hostId: null },
+      {
+        id: "repo-dev",
+        root: "ssh://dev-1/home/u/jellyplay",
+        hostId: null,
+        deviceId: "dev-1",
+      },
+    );
+    mockPickFolder.mockResolvedValue("/tmp/downloads");
+
+    for (const repoId of ["repo-1", "repo-dev", "repo-gone"]) {
+      await expect(
+        pickExistingFolderDestination({
+          repoId,
+          title: "Choose destination folder",
+        }),
+      ).resolves.toBe("/tmp/downloads");
+    }
+    expect(mockPickFolder).toHaveBeenCalledTimes(3);
+    expect(mockPickFolder).toHaveBeenCalledWith("Choose destination folder");
     expect(exportDestination.request).toBeNull();
   });
 });

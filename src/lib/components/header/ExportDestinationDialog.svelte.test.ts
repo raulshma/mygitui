@@ -99,7 +99,7 @@ describe("ExportDestinationDialog", () => {
       label: "minipc",
       suggestedPath: "/home/u/feature-wt",
       title: "Worktree folder",
-      singleSegmentSuffix: false,
+      suffixMode: "folder-path",
     });
     render(ExportDestinationDialog);
     await tick();
@@ -116,6 +116,29 @@ describe("ExportDestinationDialog", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
     await expect(pending).resolves.toBe("/home/u/deep/feature");
+    expect(exportDestination.request).toBeNull();
+  });
+
+  it("existing-folder mode opens inside the suggested folder and resolves it as-is", async () => {
+    const pending = exportDestination.pick({
+      hostId: "host_a",
+      label: "minipc",
+      suggestedPath: "/home/u/projects",
+      title: "Choose destination folder",
+      suffixMode: "existing-folder",
+    });
+    render(ExportDestinationDialog);
+    await tick();
+
+    // Opens inside /home/u/projects (not its parent) and shows no
+    // suffix row — the picked directory itself is the destination.
+    await waitFor(() => expect(screen.getByText("web")).toBeTruthy());
+    expect(hostListDirMock).toHaveBeenCalledWith("host_a", "/home/u/projects");
+    expect(screen.queryByLabelText("Relative folder path")).toBeNull();
+    expect(screen.getByText("/home/u/projects")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    await expect(pending).resolves.toBe("/home/u/projects");
     expect(exportDestination.request).toBeNull();
   });
 

@@ -156,4 +156,28 @@ describe("HostPathPicker", () => {
     );
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("existing-folder mode opens inside the start folder and resolves it without a suffix row", async () => {
+    const onPick = vi.fn();
+    render(HostPathPicker, {
+      hostId: "host_b",
+      targetLabel: "laptop",
+      startPath: "/home/u/projects",
+      leafName: "projects",
+      suffixMode: "existing-folder",
+      onPick,
+      onCancel: vi.fn(),
+    });
+    await tick();
+
+    // Opens INSIDE the start folder (not its parent) and offers no
+    // suffix: the picked directory itself is the destination.
+    await waitFor(() => expect(screen.getByText("web")).toBeTruthy());
+    expect(hostListDirMock).toHaveBeenCalledWith("host_b", "/home/u/projects");
+    expect(screen.queryByLabelText("Relative folder path")).toBeNull();
+    await waitFor(() => expect(screen.getByText("/home/u/projects")).toBeTruthy());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect(onPick).toHaveBeenCalledWith("/home/u/projects");
+  });
 });

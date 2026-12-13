@@ -2110,16 +2110,25 @@ export function clipboardWriteFiles(paths: string[]): Promise<boolean> {
 /**
  * Checks which entry names already exist in `destDir` (either inside `repoId`,
  * local or remote, or on the user's local machine when `repoId` is `null`).
+ *
+ * `absoluteDestDir` marks `destDir` as an absolute machine path
+ * (copy-to-machine): both backends then stat it directly instead of
+ * validating it as repo-relative. `routingRepoId` rides along only so
+ * the call routes to the tab's Host when `repoId` is `null` — the
+ * backends ignore it in absolute mode, but the check must run on the
+ * same machine the export will write to.
  */
 export function checkTransferConflicts(
   repoId: string | null,
   destDir: string,
   names: string[],
+  options?: { absoluteDestDir?: boolean; routingRepoId?: string | null },
 ): Promise<string[]> {
   return call<string[]>("repo_check_transfer_conflicts", {
-    repo_id: repoId,
+    repo_id: repoId ?? options?.routingRepoId ?? null,
     dest_dir: destDir,
     names,
+    absolute_dest_dir: options?.absoluteDestDir ?? false,
   });
 }
 

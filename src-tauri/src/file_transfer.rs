@@ -2077,50 +2077,55 @@ fn bump_generation(handle: &RepoHandle) {
 
 /// Check which candidate entry names already exist in the target directory.
 /// When `repo_id` is `Some`, checks inside that repository (local or remote);
-/// when `None`, checks the local filesystem path `dest_dir`.
+/// when `None`, checks the local filesystem path `dest_dir`. With
+/// `absolute_dest_dir`, `dest_dir` is statted directly even when
+/// `repo_id` is present (it then only routed the call here).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn repo_check_transfer_conflicts(
     repo_id: Option<RepoId>,
     dest_dir: String,
     names: Vec<String>,
+    absolute_dest_dir: Option<bool>,
     state: State<'_, RepoManager>,
 ) -> Result<Vec<String>, String> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(id) = repo_id {
-        let handle = get_handle(&state, &id)?;
-        if let Some(remote) = handle.remote() {
-            let (_rel, dest_abs) = validate_remote_dest_dir(&remote.root, &dest_dir)?;
-            let sftp = remote.session.sftp().await.inspect_err(|_| {
-                remote.session.sftp_invalidate();
-            })?;
-            if let Some(existing) = sftp_read_dir_names(&sftp, &dest_abs).await {
-                let conflicts = names
-                    .into_iter()
-                    .filter(|name| existing.contains(name))
-                    .collect();
+    if absolute_dest_dir != Some(true) {
+        if let Some(id) = repo_id {
+            let handle = get_handle(&state, &id)?;
+            if let Some(remote) = handle.remote() {
+                let (_rel, dest_abs) = validate_remote_dest_dir(&remote.root, &dest_dir)?;
+                let sftp = remote.session.sftp().await.inspect_err(|_| {
+                    remote.session.sftp_invalidate();
+                })?;
+                if let Some(existing) = sftp_read_dir_names(&sftp, &dest_abs).await {
+                    let conflicts = names
+                        .into_iter()
+                        .filter(|name| existing.contains(name))
+                        .collect();
+                    return Ok(conflicts);
+                }
+                let mut conflicts = Vec::new();
+                for name in names {
+                    let candidate = posix_join(&dest_abs, &name);
+                    if sftp_exists(&sftp, &candidate).await {
+                        conflicts.push(name);
+                    }
+                }
                 return Ok(conflicts);
             }
-            let mut conflicts = Vec::new();
-            for name in names {
-                let candidate = posix_join(&dest_abs, &name);
-                if sftp_exists(&sftp, &candidate).await {
-                    conflicts.push(name);
-                }
-            }
-            return Ok(conflicts);
+            let root = handle.root.clone();
+            let dest = validate_local_dest_dir(&root, &dest_dir)?;
+            return tauri::async_runtime::spawn_blocking(move || {
+                Ok(names
+                    .into_iter()
+                    .filter(|name| dest.join(name).exists())
+                    .collect())
+            })
+            .await
+            .map_err(|e| format!("conflict check failed: {e}"))?;
         }
-        let root = handle.root.clone();
-        let dest = validate_local_dest_dir(&root, &dest_dir)?;
-        return tauri::async_runtime::spawn_blocking(move || {
-            Ok(names
-                .into_iter()
-                .filter(|name| dest.join(name).exists())
-                .collect())
-        })
-        .await
-        .map_err(|e| format!("conflict check failed: {e}"))?;
     }
     let dest = PathBuf::from(dest_dir);
     tauri::async_runtime::spawn_blocking(move || {

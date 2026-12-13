@@ -1,12 +1,13 @@
 <script lang="ts">
   /**
    * ExportDestinationDialog — the App-mounted host for
-   * {@link exportDestination} requests: shows the Host path picker
-   * (single-segment suffix = plain file name for export files, whose
-   * daemon writers create files not intermediate folders;
-   * multi-segment folder suffixes for worktree destinations) and
-   * settles the pending promise with the picked absolute path on the
-   * Host, or `null` on cancel.
+   * {@link exportDestination} requests: shows the Host path picker in
+   * the request's suffix mode (plain file name for export files,
+   * whose daemon writers create files not intermediate folders;
+   * multi-segment folder suffixes for worktree destinations; the
+   * picked existing folder itself for copy-to-machine) and settles
+   * the pending promise with the picked absolute path on the Host,
+   * or `null` on cancel.
    */
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import HostPathPicker from "$lib/components/header/HostPathPicker.svelte";
@@ -65,7 +66,7 @@
         targetLabel={request.label}
         startPath={request.suggestedPath}
         leafName={basenameOfHostPath(request.suggestedPath)}
-        singleSegmentSuffix={request.singleSegmentSuffix ?? true}
+        suffixMode={request.suffixMode ?? "file-name"}
         onPick={(path) => exportDestination.settle(path)}
         onCancel={cancel}
       />

@@ -296,7 +296,7 @@ export async function pickExportDestination(args: {
       label: hostCheckouts.labelFor(tab.hostId),
       suggestedPath: joinPath(parentDirOf(sourcePath), args.defaultFilename),
       title: args.title,
-      singleSegmentSuffix: true,
+      suffixMode: "file-name",
     });
   }
   return pickSaveFile(args.title, args.defaultFilename, args.filters);
@@ -327,8 +327,36 @@ export async function pickWorktreeDestination(args: {
       label: hostCheckouts.labelFor(tab.hostId),
       suggestedPath: joinPath(parentDirOf(sourcePath), leaf),
       title: "Worktree folder",
-      singleSegmentSuffix: false,
+      suffixMode: "folder-path",
     });
   }
   return pickFolder();
+}
+
+/**
+ * Picks an existing destination folder for copy-to-machine transfers
+ * from the repo identified by `repoId` (ADR 0009 Phase 3 follow-up;
+ * spec 04 §1.1): the daemon export lane copies files to `dest_dir`
+ * on the Host, so a paired-Host tab picks an existing folder on the
+ * Host via the in-app picker (opened beside the tab's Checkout).
+ * Local tabs use the native folder picker, as do legacy Device tabs
+ * (their lane streams bytes back and writes the Client-local folder).
+ * Resolves `null` when the user cancels.
+ */
+export async function pickExistingFolderDestination(args: {
+  repoId: string;
+  title: string;
+}): Promise<string | null> {
+  const tab = tabStore.tabs.find((entry) => entry.id === args.repoId);
+  if (tab?.hostId) {
+    const sourcePath = tab.checkoutPath ?? tab.root;
+    return exportDestination.pick({
+      hostId: tab.hostId,
+      label: hostCheckouts.labelFor(tab.hostId),
+      suggestedPath: parentDirOf(sourcePath),
+      title: args.title,
+      suffixMode: "existing-folder",
+    });
+  }
+  return pickFolder(args.title);
 }

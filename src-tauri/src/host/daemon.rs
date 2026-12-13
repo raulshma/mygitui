@@ -5303,28 +5303,94 @@ fn daemon_repos_get(
 fn transfer_conflicts_op(daemon: &Daemon, p: &Value) -> Response {
     let dest_dir = sp(p, "dest_dir");
     let names = vstr(p, "names");
-    let dest = match p["repo_id"].as_str() {
-        Some(repo_id) => {
-            let handle = match daemon_repos_get(daemon, repo_id) {
-                Ok(h) => h,
-                Err(e) => return Response::err("engine", e),
-            };
-            if dest_dir.is_empty() {
-                handle.root.clone()
-            } else {
-                match crate::workspace::validate_rel_path(&handle.root, &dest_dir) {
-                    Ok(d) => d,
-                    Err(e) => return Response::err("invalid", e),
+    // `absolute_dest_dir`: `dest_dir` is an absolute path on this
+    // machine (copy-to-machine). `repo_id`, when present, only routed
+    // the request here — it must not trigger repo-relative validation
+    // or a repo lookup.
+    let dest = if p["absolute_dest_dir"].as_bool() == Some(true) {
+        std::path::PathBuf::from(&dest_dir)
+    } else {
+        match p["repo_id"].as_str() {
+            Some(repo_id) => {
+                let handle = match daemon_repos_get(daemon, repo_id) {
+                    Ok(h) => h,
+                    Err(e) => return Response::err("engine", e),
+                };
+                if dest_dir.is_empty() {
+                    handle.root.clone()
+                } else {
+                    match crate::workspace::validate_rel_path(&handle.root, &dest_dir) {
+                        Ok(d) => d,
+                        Err(e) => return Response::err("invalid", e),
+                    }
                 }
             }
+            None => std::path::PathBuf::from(&dest_dir),
         }
-        None => std::path::PathBuf::from(&dest_dir),
     };
     let conflicts: Vec<String> = names
         .into_iter()
         .filter(|name| dest.join(name).exists())
         .collect();
     Response::ok(json!(conflicts))
+}
+
+#[cfg(test)]
+mod transfer_conflicts_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_dest_dir_skips_repo_lookup_and_validation() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-conflicts-data-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let daemon = Daemon::new(&DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        })
+        .unwrap();
+
+        let dest = std::env::temp_dir().join(format!(
+            "mygitui-conflicts-dest-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("app"), b"x").unwrap();
+
+        // A repo_id that does not exist + an absolute dest outside any
+        // repo: only the absolute flag lets this resolve (copy-to-machine
+        // sends the tab id purely for routing).
+        let resp = transfer_conflicts_op(
+            &daemon,
+            &json!({
+                "repo_id": "repo-that-does-not-exist",
+                "dest_dir": dest.to_string_lossy(),
+                "names": ["app", "missing"],
+                "absolute_dest_dir": true,
+            }),
+        );
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.result, Some(json!(["app"])));
+
+        // Control: without the flag the unknown repo_id errors.
+        let control = transfer_conflicts_op(
+            &daemon,
+            &json!({
+                "repo_id": "repo-that-does-not-exist",
+                "dest_dir": dest.to_string_lossy(),
+                "names": ["app"],
+            }),
+        );
+        assert!(!control.ok, "{control:?}");
+
+        std::fs::remove_dir_all(&dest).ok();
+        std::fs::remove_dir_all(&data_dir).ok();
+    }
 }
 
 fn diagnostics_op(daemon: &Daemon, p: &Value) -> Response {
