@@ -26,12 +26,14 @@
   import { isCancellationError } from "$lib/stores/ops.svelte";
   import { switchTabHost, tabStore } from "$lib/stores/tabs.svelte";
   import {
+    basenameOfHostPath,
     detectRelayCandidates,
     readRelayFiles,
     RELAY_MAX_BYTES,
     RELAY_MAX_FILES,
     type CloneSourceTab,
   } from "$lib/stores/hostClone";
+  import HostPathPicker from "$lib/components/header/HostPathPicker.svelte";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
   import { toast } from "$lib/toast";
 
@@ -60,6 +62,8 @@
 
   // svelte-ignore state_referenced_locally -- remounted per open by the caller (#key), so the initial suggestion is the value.
   let destination = $state(suggestedDestination);
+  /** Inline Host folder browser (spec 04 §1.1) open under the field. */
+  let browseOpen = $state(false);
   let relayOn = $state(true);
   /** Relay candidates; `null` while detection is in flight. */
   let candidates = $state<string[] | null>(null);
@@ -258,7 +262,7 @@
       }}
     />
     <Dialog.Content
-      class="dialog w-[min(32rem,calc(100vw-2rem))] max-w-none sm:max-w-none"
+      class="dialog max-h-[92vh] w-[min(32rem,calc(100vw-2rem))] max-w-none overflow-y-auto sm:max-w-none"
       role="dialog"
       aria-modal="true"
       aria-labelledby="clone-target-title"
@@ -289,17 +293,42 @@
           <span class="field-label text-xs font-medium text-muted-foreground">
             Destination on {targetLabel}
           </span>
-          <Input
-            class="input flex-1 min-w-0 font-mono"
-            type="text"
-            placeholder={suggestedDestination}
-            autocomplete="off"
-            spellcheck="false"
-            bind:value={destination}
-            disabled={cloning}
-            aria-label={`Destination on ${targetLabel}`}
-          />
+          <span class="dest-row flex gap-2">
+            <Input
+              class="input flex-1 min-w-0 font-mono"
+              type="text"
+              placeholder={suggestedDestination}
+              autocomplete="off"
+              spellcheck="false"
+              bind:value={destination}
+              disabled={cloning}
+              aria-label={`Destination on ${targetLabel}`}
+            />
+            <Button
+              class="secondary shrink-0"
+              variant="outline"
+              type="button"
+              disabled={cloning}
+              onclick={() => (browseOpen = !browseOpen)}
+            >
+              Browse…
+            </Button>
+          </span>
         </Label>
+
+        {#if browseOpen}
+          <HostPathPicker
+            hostId={targetHostId}
+            {targetLabel}
+            startPath={destination.trim() || suggestedDestination}
+            leafName={basenameOfHostPath(suggestedDestination)}
+            onPick={(path) => {
+              destination = path;
+              browseOpen = false;
+            }}
+            onCancel={() => (browseOpen = false)}
+          />
+        {/if}
         <p class="hint text-xs text-muted-foreground">
           If a clone of this repository already sits there, it is adopted
           instead; unrelated folders are refused.

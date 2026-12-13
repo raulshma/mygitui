@@ -175,6 +175,30 @@ export async function hostCloneCancel(
   return result?.cancelled === true;
 }
 
+/** One `host.listDir` entry (daemon absolute paths). */
+export interface HostListDirEntry {
+  path: string;
+  isDir: boolean;
+}
+
+/**
+ * Lists an absolute directory on a paired Host (spec 04 §1.1 in-app
+ * Host path picker backing op; sessionless read). Entries arrive
+ * directories-first from the daemon.
+ */
+export async function hostListDir(
+  hostId: string,
+  path: string,
+): Promise<{ path: string; entries: HostListDirEntry[] }> {
+  const result = (await protocolRequest(hostId, "host.listDir", {
+    path,
+  })) as { path: string; entries: HostListDirEntry[] } | null;
+  return {
+    path: result?.path ?? path,
+    entries: Array.isArray(result?.entries) ? result.entries : [],
+  };
+}
+
 /** Parity-matrix label for a feature in the current Client (spec 04):
  * desktop gets full parity; browser gets labelled degradations. */
 export function parityLabel(feature: string): string | null {

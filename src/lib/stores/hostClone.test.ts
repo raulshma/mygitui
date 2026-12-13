@@ -13,8 +13,11 @@ import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.sve
 import {
   RELAY_MAX_BYTES,
   RELAY_MAX_FILES,
+  basenameOfHostPath,
   detectRelayCandidates,
+  destinationFromPickedDir,
   isRelayBasename,
+  parentHostPath,
   readRelayFiles,
   relayCandidatesFromStatus,
   sourceRemoteUrlForTab,
@@ -221,6 +224,40 @@ describe("sourceRemoteUrlForTab", () => {
 
   it("returns null when nothing is cached", () => {
     expect(sourceRemoteUrlForTab(baseTab)).toBeNull();
+  });
+});
+
+describe("Host path picker helpers", () => {
+  it("basenameOfHostPath handles both separators and roots", () => {
+    expect(basenameOfHostPath("/home/u/jellyplay")).toBe("jellyplay");
+    expect(basenameOfHostPath("/home/u/jellyplay/")).toBe("jellyplay");
+    expect(basenameOfHostPath("C:\\repos\\jellyplay")).toBe("jellyplay");
+    expect(basenameOfHostPath("/")).toBe("");
+    expect(basenameOfHostPath("C:\\")).toBe("C:");
+  });
+
+  it("parentHostPath walks to the root then stops", () => {
+    expect(parentHostPath("/home/u/jellyplay")).toBe("/home/u");
+    expect(parentHostPath("/jellyplay")).toBe("/");
+    expect(parentHostPath("/")).toBeNull();
+    expect(parentHostPath("C:\\repos\\jellyplay")).toBe("C:\\repos");
+    expect(parentHostPath("C:\\repos")).toBe("C:\\");
+    expect(parentHostPath("C:\\")).toBeNull();
+    expect(parentHostPath("relative/path")).toBe("relative");
+  });
+
+  it("destinationFromPickedDir appends the leaf unless already there", () => {
+    expect(destinationFromPickedDir("/home/u/projects", "jellyplay")).toBe(
+      "/home/u/projects/jellyplay",
+    );
+    expect(destinationFromPickedDir("/home/u/jellyplay", "jellyplay")).toBe(
+      "/home/u/jellyplay",
+    );
+    expect(destinationFromPickedDir("C:\\repos", "jellyplay")).toBe(
+      "C:\\repos\\jellyplay",
+    );
+    expect(destinationFromPickedDir("/", "jellyplay")).toBe("/jellyplay");
+    expect(destinationFromPickedDir("/home/u", "")).toBe("/home/u");
   });
 });
 

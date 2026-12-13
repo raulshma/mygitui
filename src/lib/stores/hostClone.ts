@@ -182,6 +182,43 @@ function joinPath(dir: string, name: string): string {
   return `${dir.replace(/[\\/]+$/, "")}${sep}${name}`;
 }
 
+/** Final segment of a Host path (either separator style); `""` at a root. */
+export function basenameOfHostPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+/**
+ * Parent of a Host path, or `null` at a filesystem root (`/`, `C:\`).
+ * `/repos/x` → `/repos`, `/x` → `/`, `C:\repos\x` → `C:\repos`,
+ * `C:\repos` → `C:\`.
+ */
+export function parentHostPath(path: string): string | null {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (idx < 0) return null;
+  if (idx === 0) return trimmed.slice(0, 1);
+  const parent = trimmed.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
+/** Joins a directory and a leaf name with the directory's separator style. */
+export function joinHostPath(dir: string, name: string): string {
+  return joinPath(dir, name);
+}
+
+/**
+ * The destination a picker choice produces: the picked directory with
+ * the leaf folder appended, unless the picked directory already IS
+ * the leaf (the user navigated into the would-be clone folder).
+ */
+export function destinationFromPickedDir(dir: string, leafName: string): string {
+  if (!leafName || basenameOfHostPath(dir) === leafName) return dir;
+  return joinPath(dir, leafName);
+}
+
 /**
  * Suggested clone destination on the target Host: beside the target's
  * first known Checkout, else beside the source Checkout — always

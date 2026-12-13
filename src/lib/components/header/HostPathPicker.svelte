@@ -1,0 +1,192 @@
+<script lang="ts">
+  /**
+   * HostPathPicker — in-app destination browser for a paired Host
+   * (spec 04 §1.1): lists directories on the target machine over the
+   * sessionless `host.listDir` op so daemon-context destinations are
+   * picked where they will be created, not typed blind. Inline panel
+   * (not a modal) so it can live inside the clone dialog's form.
+   *
+   * Starts at the parent of `startPath`; unreadable/missing levels
+   * walk up toward the root instead of dead-ending. "Use this folder"
+   * resolves the picked directory + `leafName` into the full
+   * destination (a directory already ending in the leaf is used
+   * as-is).
+   */
+  import { onMount } from "svelte";
+  import { Button } from "$lib/components/ui/button/index.js";
+  import { Input } from "$lib/components/ui/input/index.js";
+  import Icon from "$lib/components/icons/Icon.svelte";
+  import { appIcon } from "$lib/components/icons/library.svelte";
+  import { describeError } from "$lib/errors";
+  import { hostListDir, type HostListDirEntry } from "$lib/ipc/hosts";
+  import {
+    basenameOfHostPath,
+    destinationFromPickedDir,
+    parentHostPath,
+  } from "$lib/stores/hostClone";
+
+  let {
+    hostId,
+    targetLabel,
+    startPath,
+    leafName,
+    onPick,
+    onCancel,
+  }: {
+    hostId: string;
+    targetLabel: string;
+    /** Full destination to start from (its parent is listed first). */
+    startPath: string;
+    /** Clone folder leaf appended to the picked directory. */
+    leafName: string;
+    onPick: (destination: string) => void;
+    onCancel: () => void;
+  } = $props();
+
+  const iconFolder = $derived(appIcon("folder-code")!);
+
+  let currentPath = $state("");
+  let pathInput = $state("");
+  let entries = $state<HostListDirEntry[]>([]);
+  let loading = $state(true);
+  let error = $state("");
+  /** Bumps per navigation so a slow earlier listing can't clobber a later one. */
+  let navGen = 0;
+
+  const parent = $derived(currentPath ? parentHostPath(currentPath) : null);
+  const preview = $derived(
+    currentPath ? destinationFromPickedDir(currentPath, leafName) : "",
+  );
+
+  async function load(path: string): Promise<void> {
+    const gen = ++navGen;
+    loading = true;
+    error = "";
+    try {
+      const listing = await hostListDir(hostId, path);
+      if (gen !== navGen) return;
+      currentPath = listing.path;
+      pathInput = listing.path;
+      entries = listing.entries;
+      loading = false;
+    } catch (err) {
+      if (gen !== navGen) return;
+      const up = parentHostPath(path);
+      if (up !== null && up !== path) {
+        await load(up);
+        return;
+      }
+      error = describeError(err);
+      entries = [];
+      loading = false;
+    }
+  }
+
+  function goToInput(): void {
+    const target = pathInput.trim();
+    if (target) void load(target);
+  }
+
+  onMount(() => {
+    const start = startPath.trim();
+    void load(parentHostPath(start) ?? (start || "/"));
+  });
+</script>
+
+<div
+  class="host-path-picker flex flex-col gap-2 rounded-md border border-border bg-muted/30 p-2"
+  aria-label={`Choose destination on ${targetLabel}`}
+>
+  <div class="flex items-center gap-2">
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      class="shrink-0"
+      aria-label="Up one folder"
+      disabled={loading || parent === null}
+      onclick={() => parent && void load(parent)}
+    >
+      Up
+    </Button>
+    <Input
+      class="min-w-0 flex-1 font-mono"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      bind:value={pathInput}
+      aria-label={`Folder path on ${targetLabel}`}
+      onkeydown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          goToInput();
+        }
+      }}
+    />
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      class="shrink-0"
+      disabled={loading}
+      onclick={goToInput}
+    >
+      Go
+    </Button>
+  </div>
+
+  {#if error}
+    <p class="text-xs text-destructive" role="alert">{error}</p>
+  {/if}
+
+  <div class="max-h-56 overflow-y-auto" role="listbox" aria-label="Folders">
+    {#if loading}
+      <p class="text-xs text-muted-foreground" role="status">
+        Listing {targetLabel}…
+      </p>
+    {:else if entries.length === 0}
+      <p class="text-xs text-muted-foreground">This folder is empty.</p>
+    {:else}
+      {#each entries as entry (entry.path)}
+        {#if entry.isDir}
+          <button
+            type="button"
+            class="flex w-full min-w-0 items-center gap-2 rounded-sm px-1.5 py-1 text-left text-sm hover:bg-accent"
+            onclick={() => void load(entry.path)}
+          >
+            <Icon icon={iconFolder} size={14} />
+            <span class="truncate">{basenameOfHostPath(entry.path)}</span>
+          </button>
+        {:else}
+          <div
+            class="flex min-w-0 items-center gap-2 px-1.5 py-1 text-sm text-muted-foreground/60"
+            aria-hidden="true"
+          >
+            <span class="w-3.5 shrink-0"></span>
+            <span class="truncate">{basenameOfHostPath(entry.path)}</span>
+          </div>
+        {/if}
+      {/each}
+    {/if}
+  </div>
+
+  {#if preview}
+    <p class="text-xs text-muted-foreground">
+      Clone to <span class="font-mono text-foreground">{preview}</span>
+    </p>
+  {/if}
+
+  <div class="flex justify-end gap-2">
+    <Button type="button" variant="outline" size="sm" onclick={onCancel}>
+      Cancel
+    </Button>
+    <Button
+      type="button"
+      size="sm"
+      disabled={loading || !currentPath}
+      onclick={() => onPick(preview)}
+    >
+      Use this folder
+    </Button>
+  </div>
+</div>
