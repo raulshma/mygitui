@@ -244,6 +244,27 @@
         </Badge>
       {/if}
 
+      <!-- ADR 0009: every Host holding this Repository; click opens that member -->
+      {#each row.hostBadges ?? [] as badge (badge.root)}
+        <button
+          type="button"
+          class="inline-flex flex-none items-center gap-1 rounded-full border px-2 py-0.5 text-ui-micro font-medium {badge.current
+            ? 'border-primary/40 bg-primary/10 text-primary-ink'
+            : 'border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted'} {badge.online ? '' : 'opacity-50'}"
+          title={badge.current
+            ? `Open on ${badge.label}`
+            : `Open on ${badge.label}${badge.online ? '' : ' (offline — last seen earlier)'}`}
+          disabled={badge.current}
+          onclick={(e) => {
+            e.stopPropagation();
+            onOpen(badge.root);
+          }}
+        >
+          <Icon icon={iconDevice} size={11} />
+          {badge.label}
+        </button>
+      {/each}
+
       <!-- Provider Type Badge -->
       {#if provider === "github"}
         <span class="inline-flex flex-none items-center rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-ui-micro font-medium text-muted-foreground">

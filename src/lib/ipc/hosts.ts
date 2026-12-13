@@ -13,6 +13,7 @@ import type {
   PairedHost,
   Endpoint,
   HostStatusInfo,
+  RepoInfo,
   SessionSummary,
   CheckoutRecord,
   Role,
@@ -90,8 +91,20 @@ export function hostSessions(hostId: string): Promise<HostSessionsResult> {
   return call<HostSessionsResult>("host_sessions", { host_id: hostId });
 }
 
-export function hostOpenSession(hostId: string, path: string): Promise<Record<string, unknown>> {
-  return call("host_open_session", { host_id: hostId, path });
+/** `session.open` response (daemon `session_open`): the Session, its
+ * Checkout record (with repository identity, ADR 0009), the Tier-1
+ * snapshot, and the engine-opened repo handle info. */
+export interface HostSessionOpenResult {
+  sessionId: string;
+  checkoutId: string;
+  checkout: CheckoutRecord;
+  repoInfo: RepoInfo;
+  lastSeq?: number;
+  presence?: unknown;
+}
+
+export function hostOpenSession(hostId: string, path: string): Promise<HostSessionOpenResult> {
+  return call<HostSessionOpenResult>("host_open_session", { host_id: hostId, path });
 }
 
 export function hostCloseSession(hostId: string, sessionId: string, force: boolean): Promise<unknown> {

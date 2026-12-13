@@ -47,6 +47,7 @@
   import { copyText } from "$lib/clipboard";
   import { floating } from "$lib/components/overlay/floating";
   import BranchSwitcher from "$lib/components/header/BranchSwitcher.svelte";
+  import HostSwitcher from "$lib/components/header/HostSwitcher.svelte";
   import RepoQuickActions from "$lib/components/header/RepoQuickActions.svelte";
   import CustomAppsDialog from "$lib/components/openWith/CustomAppsDialog.svelte";
   import { repoActionPins } from "$lib/stores/repoActionPins.svelte";
@@ -410,6 +411,7 @@
       {/snippet}
     </Hint>
     <BranchSwitcher {repoId} {status} onMutated={onMutated} />
+    <HostSwitcher {repoId} />
     <RepoQuickActions {repoId} {status} onMutated={onMutated} />
     <Hint label={pathInfoHint}>
       {#snippet child({ props })}

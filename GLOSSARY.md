@@ -48,6 +48,10 @@ _Avoid_: provider (overloaded — means the LLM provider inside a backend)
 A workspace layout (changes / diff / PR columns) that hosts the assistant chat. It is a layout, not an AI capability — nothing about it is agentic.
 _Avoid_: calling any AI capability "agent mode"
 
+**Tab**:
+A Client view onto one **Repository**, attached to one **Session** of its active **Checkout**; switching the active **Host** reattaches the tab to another **Checkout**'s **Session** without closing either.
+_Avoid_: per-host tab, repo window
+
 ### Multi-machine
 
 **Host**:
@@ -66,8 +70,12 @@ _Avoid_: agent, server
 A mygitui instance — desktop app or browser — attached to a **Host**'s **Session**; disconnecting a Client detaches without ending the Session.
 _Avoid_: frontend, window
 
+**Repository**:
+A logical git repository identified by its canonical remote, realized as one **Checkout** on each **Host** that holds a working copy of it.
+_Avoid_: project, environment
+
 **Checkout**:
-One working copy of a repository at a specific path on a specific **Host**.
+One working copy of a **Repository** at a specific path on a specific **Host**.
 _Avoid_: replica, workspace
 
 **Session**:

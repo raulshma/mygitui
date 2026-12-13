@@ -32,11 +32,14 @@ import {
   tabStore,
   TabStore,
 } from "$lib/stores/tabs.svelte";
+import { hostOpenSession, protocolRequest } from "$lib/ipc/hosts";
 
 vi.mock("$lib/ipc/client", () => ({
   openRepo: vi.fn(),
   closeRepo: vi.fn(),
   repoStatus: vi.fn(),
+  repoSummary: vi.fn(),
+  setRemoteRoutingResolver: vi.fn(),
   remoteRepoOpen: vi.fn(),
   onRepoChanged: vi.fn(),
   // $lib/events/repoEvents (imported by tabs.svelte) pulls the other event
@@ -55,6 +58,11 @@ vi.mock("$lib/ipc/client", () => ({
   commitActivity: vi.fn(),
   contributorStats: vi.fn(),
   projectDetect: vi.fn(),
+}));
+
+vi.mock("$lib/ipc/hosts", () => ({
+  hostOpenSession: vi.fn(),
+  protocolRequest: vi.fn(),
 }));
 
 const mockOpenRepo = vi.mocked(openRepo);
@@ -1678,6 +1686,137 @@ describe("Tab.status raw reactivity & batched restoreSession", () => {
     expect(mockRepoStatus).toHaveBeenCalledTimes(2);
     expect(mockRepoStatus).toHaveBeenLastCalledWith("repo-1", ["b.ts", "c.ts"], {
       includeIgnored: false,
+    });
+  });
+});
+
+// -- Paired-Host tabs (ADR 0009) ---------------------------------------------
+
+const mockHostOpenSession = vi.mocked(hostOpenSession);
+const mockProtocolRequest = vi.mocked(protocolRequest);
+
+function hostOpenResult() {
+  return {
+    sessionId: "sess-1",
+    checkoutId: "checkout_1",
+    checkout: {
+      checkout_id: "checkout_1",
+      path: "/home/u/jellyplay",
+      display_name: "jellyplay",
+      last_opened: "2026-01-01T00:00:00Z",
+      identity: {
+        canonical_key: "github.com/acme/jellyplay",
+        display_name: "acme/jellyplay",
+      },
+    },
+    repoInfo: {
+      repo_id: "repo-host-1",
+      root: "/home/u/jellyplay",
+      name: "jellyplay",
+      bare: false,
+      git_dir: "/home/u/jellyplay/.git",
+      device_id: null,
+    },
+  };
+}
+
+describe("paired-Host tabs (ADR 0009)", () => {
+  beforeEach(() => {
+    mockHostOpenSession.mockReset();
+    mockProtocolRequest.mockReset();
+    mockProtocolRequest.mockResolvedValue({ detached: true });
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+  });
+
+  it("opens a Host tab bound to the Session with its repository identity", async () => {
+    const store = freshStore();
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+
+    const tab = await store.openHostTab("host_1", "/home/u/jellyplay");
+
+    expect(tab.id).toBe("repo-host-1");
+    expect(tab.root).toBe("host://host_1/home/u/jellyplay");
+    expect(tab.hostId).toBe("host_1");
+    expect(tab.checkoutId).toBe("checkout_1");
+    expect(tab.sessionId).toBe("sess-1");
+    expect(tab.repositoryKey).toBe("github.com/acme/jellyplay");
+    expect(tab.repositoryDisplayName).toBe("acme/jellyplay");
+    expect(tab.checkoutPath).toBe("/home/u/jellyplay");
+    expect(store.tabs).toHaveLength(1);
+  });
+
+  it("dedupes into the existing Repository tab instead of opening a second", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const local = await store.openTab(ALPHA.root, {
+      repositoryKey: "github.com/acme/jellyplay",
+    });
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+
+    const tab = await store.openHostTab("host_1", "/home/u/jellyplay");
+
+    expect(store.tabs).toHaveLength(1);
+    expect(tab.id).toBe(local.id === "repo-1" ? "repo-host-1" : tab.id);
+    expect(tab.hostId).toBe("host_1");
+    expect(tab.root).toBe("host://host_1/home/u/jellyplay");
+  });
+
+  it("failed Host open yields a retryable offline tab, retry upgrades it", async () => {
+    const store = freshStore();
+    mockHostOpenSession.mockRejectedValueOnce(new Error("unreachable"));
+
+    const tab = await store.openHostTab("host_1", "/home/u/jellyplay");
+    expect(tab.openError).toContain("unreachable");
+    expect(tab.hostId).toBe("host_1");
+    expect(store.tabs).toHaveLength(1);
+
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+    await store.retryHostTab(tab.root);
+
+    expect(store.tabs).toHaveLength(1);
+    expect(store.tabs[0]!.openError).toBeNull();
+    expect(store.tabs[0]!.hostId).toBe("host_1");
+    expect(store.tabs[0]!.id).toBe("repo-host-1");
+  });
+
+  it("failed switch is attach-first: the tab is left exactly as it was", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+    mockHostOpenSession.mockRejectedValue(new Error("host down"));
+
+    await expect(
+      store.switchTabHost(tab.id, { hostId: "host_1", path: "/home/u/jellyplay" }),
+    ).rejects.toThrow("host down");
+
+    expect(tab.id).toBe("repo-1");
+    expect(tab.root).toBe(ALPHA.root);
+    expect(tab.hostId).toBeNull();
+    expect(store.tabs).toHaveLength(1);
+  });
+
+  it("switches to a Host and back to local, detaching the old Session", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+
+    const switched = await store.switchTabHost(tab.id, {
+      hostId: "host_1",
+      path: "/home/u/jellyplay",
+    });
+    expect(switched.hostId).toBe("host_1");
+    expect(switched.id).toBe("repo-host-1");
+
+    const back = await store.switchTabHost(switched.id, {
+      hostId: null,
+      path: ALPHA.root,
+    });
+    expect(back.hostId).toBeNull();
+    expect(back.id).toBe("repo-1");
+    expect(back.root).toBe(ALPHA.root);
+    expect(mockProtocolRequest).toHaveBeenCalledWith("host_1", "session.detach", {
+      sessionId: "sess-1",
     });
   });
 });

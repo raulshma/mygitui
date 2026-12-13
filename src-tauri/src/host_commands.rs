@@ -359,6 +359,10 @@ pub async fn host_sessions(
         .request("host.listSessions", None, json!({"includeDetached": true}))
         .await?;
     let checkouts = conn.request("host.listCheckouts", None, json!({})).await?;
+    // The daemon answers `{sessions: [...]}` / `{checkouts: [...]}`;
+    // the TS contract (`HostSessionsResult`) carries the bare arrays.
+    let sessions = sessions.get("sessions").cloned().unwrap_or(sessions);
+    let checkouts = checkouts.get("checkouts").cloned().unwrap_or(checkouts);
     Ok(json!({"sessions": sessions, "checkouts": checkouts, "host_id": host_id}))
 }
 

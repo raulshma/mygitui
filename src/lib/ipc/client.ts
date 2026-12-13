@@ -480,6 +480,42 @@ function isLocalOnlyCommand(command: string): boolean {
   );
 }
 
+/**
+ * Remote-Host routing (ADR 0009): when the repository a command targets
+ * (`args.repo_id`) is open as a tab attached to a *paired* Host's
+ * Session, the command executes on that Host via `protocol_request`
+ * with the Session frame attached — the desktop counterpart of the
+ * browser WS transport. The tab store registers the resolver; without
+ * one (or for local tabs) routing is exactly as before. Transport
+ * failures surface as errors — a remote repository can never silently
+ * fall back to the in-process engine, which does not hold it.
+ */
+export interface RemoteRouteTarget {
+  hostId: string;
+  sessionId: string;
+  repoId: string;
+}
+
+export type RemoteRoutingResolver = (
+  command: string,
+  args?: Record<string, unknown>,
+) => RemoteRouteTarget | null;
+
+let remoteRoutingResolver: RemoteRoutingResolver | null = null;
+
+/** Registers the tab store's remote-route resolver (`null` clears it). */
+export function setRemoteRoutingResolver(resolver: RemoteRoutingResolver | null): void {
+  remoteRoutingResolver = resolver;
+}
+
+function remoteRouteFor(
+  command: string,
+  args?: Record<string, unknown>,
+): RemoteRouteTarget | null {
+  if (transportOverride !== null || !isTauri() || isLocalOnlyCommand(command)) return null;
+  return remoteRoutingResolver?.(command, args) ?? null;
+}
+
 function proxyEligible(command: string): boolean {
   return (
     transportOverride === null &&
@@ -572,6 +608,20 @@ async function call<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  // Remote paired-Host tab (ADR 0009): route to that Host's Session.
+  const remote = remoteRouteFor(command, args);
+  if (remote) {
+    try {
+      return (await invoke("protocol_request", {
+        host_id: remote.hostId,
+        op: command,
+        session_id: remote.sessionId,
+        params: args ?? {},
+      })) as T;
+    } catch (err) {
+      throw toIpcError(command, err);
+    }
+  }
   // Eligibility checked inline first: when not proxying, the transport
   // is invoked in the same tick as before (stream tests script exact
   // tick counts); attemptLocalProxy re-checks harmlessly. The direct path
@@ -643,6 +693,29 @@ async function runStream<T>(
   if (usingDefaults && !isTauri()) {
     onPage(emptyPage);
     return;
+  }
+  // Remote paired-Host tab (ADR 0009): the daemon collects stream pages
+  // and returns them in one envelope, mirroring the Local-Host proxy
+  // path below. No in-process fallback — the repo lives on that Host.
+  const remote = remoteRouteFor(command, args);
+  if (remote) {
+    try {
+      const result = (await invoke("protocol_request", {
+        host_id: remote.hostId,
+        op: command,
+        session_id: remote.sessionId,
+        params: args,
+      })) as { pages?: T[] } | T;
+      const pages = (result as { pages?: T[] })?.pages;
+      if (Array.isArray(pages)) {
+        for (const page of pages) onPage(page);
+      } else {
+        onPage(result as T);
+      }
+      return;
+    } catch (err) {
+      throw toIpcError(command, err);
+    }
   }
   if (proxyEligible(command)) {
     // Streaming via the Local Host daemon: the request returns collected

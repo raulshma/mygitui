@@ -43,15 +43,36 @@ import {
   isGithubFeatureEnabled,
 } from "$lib/state/githubGate";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
-import { parseSshUri, recentRepos, refreshStatus, tabStore } from "$lib/stores/tabs.svelte";
+import {
+  parseHostUri,
+  parseSshUri,
+  recentRepos,
+  refreshStatus,
+  tabStore,
+  type Tab,
+} from "$lib/stores/tabs.svelte";
+import { hostsList } from "$lib/ipc/hosts";
+import {
+  hostCheckouts,
+  type HostCheckoutsStore,
+} from "$lib/stores/hostCheckouts.svelte";
+import type { PairedHost, RepositoryIdentity } from "$lib/ipc/types";
+import {
+  buildRepositoryGroups,
+  type RepositoryGroup,
+  type RepositoryMember,
+} from "./repositoryGrouping";
 import {
   applyLiveStatus,
   applySummary,
   buildLibrary,
   emptyRow,
+  type LibraryEntry,
   markMissing,
   matchesFilter,
   type OverviewRowData,
+  repoKey,
+  repoName,
   rowFailingChecks,
   sortRows,
   totalsOf,
@@ -282,11 +303,17 @@ export interface OverviewDataOptions {
   warmer?: OverviewWarmer;
   /** Wall-clock seam (stamp determinism). */
   now?: () => number;
+  /** Paired-Host list seam (tests inject fakes; null disables enumeration). */
+  hostsList?: (() => Promise<PairedHost[]>) | null;
+  /** Host checkout cache seam (ADR 0009 grouping source). */
+  cache?: HostCheckoutsStore;
 }
 
 export class OverviewData {
   /** Rows in library order (unfiltered, unsorted — the view derives). */
   rows = $state<OverviewRowData[]>([]);
+  /** Paired Hosts incl. the Local Host stub (ADR 0009 enumeration). */
+  hosts: PairedHost[] = $state([]);
   /** True while a summary scan is in flight. */
   scanning = $state(false);
   /** Wall-clock of the last full refresh pass ("Refreshed Xs ago"). */
@@ -298,6 +325,12 @@ export class OverviewData {
   readonly #onChange: typeof onRepoChanged | null;
   readonly #warmer: OverviewWarmer;
   readonly #now: () => number;
+  readonly #hostsList: (() => Promise<PairedHost[]>) | null;
+  readonly #cache: HostCheckoutsStore;
+  /** Wall-clock of the last completed Host enumeration (0 = never). */
+  #lastEnumeratedAt = 0;
+  /** In-flight Host enumeration, coalesced. */
+  #enumerating: Promise<void> | null = null;
   /** Unlisten for the warmed repos' repo-changed events (while active). */
   #unlisten: (() => void) | null = null;
   /** True between activate() and deactivate(); checked after awaits so an
@@ -322,6 +355,11 @@ export class OverviewData {
     this.#status = options.status ?? repoStatus;
     this.#onChange = options.onChange ?? null;
     this.#warmer = options.warmer ?? new OverviewWarmer();
+    this.#hostsList =
+      options.hostsList === undefined
+        ? async () => (await hostsList()).hosts
+        : options.hostsList;
+    this.#cache = options.cache ?? hostCheckouts;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -332,6 +370,76 @@ export class OverviewData {
 
   rowFor(root: string): OverviewRowData | null {
     return this.rows.find((row) => row.root === root) ?? null;
+  }
+
+  /** Host id of the Local Host stub (first `local` endpoint), if known. */
+  get localHostId(): string | null {
+    const local = this.hosts.find((h) => h.endpoints?.some((e) => e.transport === "local"));
+    return local?.host_id ?? this.hosts[0]?.host_id ?? null;
+  }
+
+  /**
+   * ADR 0009 background Host enumeration: refreshes the paired-Host
+   * list and every Host's Checkout cache (coalesced; skipped when the
+   * last enumeration is fresher than a minute unless forced), then
+   * re-syncs rows so Host-only repositories appear grouped. Failures
+   * keep the previous cache — enumeration never blocks the Overview.
+   */
+  async enumerateHosts(force = false): Promise<void> {
+    if (this.#hostsList === null) return;
+    if (this.#enumerating) return this.#enumerating;
+    if (!force && this.#lastEnumeratedAt > 0 && this.#now() - this.#lastEnumeratedAt < 60_000) {
+      return;
+    }
+    const listHosts = this.#hostsList;
+    this.#enumerating = (async () => {
+      try {
+        const hosts = await listHosts();
+        this.hosts = hosts;
+        await this.#cache.refreshAll(hosts);
+        this.#lastEnumeratedAt = this.#now();
+        this.sync();
+      } catch {
+        // Offline shell / no daemon: rows keep the persisted cache.
+      } finally {
+        this.#enumerating = null;
+      }
+    })();
+    return this.#enumerating;
+  }
+
+  /** Adapts one library entry (+ its cache/tab facts) to a group member. */
+  #entryMember(
+    entry: LibraryEntry,
+    cached: RepositoryMember | undefined,
+    tab: Tab | undefined,
+  ): RepositoryMember {
+    const identity: RepositoryIdentity | null =
+      cached?.identity ??
+      (tab?.repositoryKey
+        ? {
+            canonical_key: tab.repositoryKey,
+            display_name: tab.repositoryDisplayName ?? entry.name,
+          }
+        : null);
+    const hostLabel = tab?.hostId
+      ? (this.hosts.find((h) => h.host_id === tab.hostId)?.display_name ?? tab.hostId)
+      : undefined;
+    return {
+      root: entry.root,
+      source: cached?.source ?? (tab?.deviceId ? "device" : tab?.hostId ? "host" : "local"),
+      hostId: cached?.hostId ?? tab?.hostId ?? null,
+      deviceId: tab?.deviceId ?? null,
+      checkoutId: cached?.checkoutId ?? tab?.checkoutId ?? null,
+      path: cached?.path ?? tab?.checkoutPath ?? entry.root,
+      label: cached?.label ?? hostLabel ?? "this machine",
+      identity,
+      lastOpened: entry.lastOpened,
+      online: cached?.online,
+      pinned: entry.pinned,
+      favorite: entry.favorite,
+      open: entry.open,
+    };
   }
 
   /**
@@ -346,8 +454,46 @@ export class OverviewData {
       [...tabsByRoot.keys()],
       favoriteRepos.favorites,
     );
+    // ADR 0009: Host-cache Checkouts that were never opened here still
+    // join the library (synthetic entries), then — grouping on — the
+    // library collapses to one representative entry per Repository.
+    const cacheMembers = this.#cache.members(this.hosts, this.localHostId);
+    const knownRoots = new Set(library.map((e) => repoKey(e.root)));
+    for (const member of cacheMembers) {
+      if (knownRoots.has(repoKey(member.root))) continue;
+      library.push({
+        root: member.root,
+        name: member.identity?.display_name ?? repoName(member.path),
+        pinned: false,
+        favorite: false,
+        lastOpened: member.lastOpened ?? 0,
+        open: false,
+      });
+      knownRoots.add(repoKey(member.root));
+    }
+    let display: { entry: LibraryEntry; group: RepositoryGroup | null }[] = library.map(
+      (entry) => ({ entry, group: null }),
+    );
+    if (this.#cache.groupingEnabled) {
+      const memberByRoot = new Map(cacheMembers.map((m) => [m.root, m] as const));
+      const lastUsedByKey = new Map<string, string>();
+      for (const tab of tabStore.tabs) {
+        if (tab.repositoryKey) lastUsedByKey.set(tab.repositoryKey, tab.root);
+      }
+      const groups = buildRepositoryGroups(
+        library.map((entry) =>
+          this.#entryMember(entry, memberByRoot.get(entry.root), tabsByRoot.get(entry.root)),
+        ),
+        { localHostId: this.localHostId, lastUsedRootByKey: lastUsedByKey },
+      );
+      const entryByRoot = new Map(library.map((e) => [e.root, e] as const));
+      display = groups.map((group) => ({
+        entry: entryByRoot.get(group.representative.root)!,
+        group,
+      }));
+    }
     const previous = new Map(this.rows.map((row) => [row.root, row]));
-    this.rows = library.map((entry) => {
+    this.rows = display.map(({ entry, group }) => {
       const old = previous.get(entry.root);
       const row = old ? { ...old } : emptyRow(entry);
       // Provenance flags follow the live library (pins/favorites change).
@@ -358,6 +504,31 @@ export class OverviewData {
 
       const tab = tabsByRoot.get(entry.root);
       row.isRemoteDevice = Boolean(tab?.deviceId || entry.root.startsWith("ssh://"));
+      row.isRemoteHost = entry.root.startsWith("host://") || Boolean(tab?.hostId);
+      // ADR 0009 grouping facts: merged provenance + Host badges.
+      if (group) {
+        row.pinned = group.members.some((m) => m.pinned) || entry.pinned;
+        row.favorite = group.members.some((m) => m.favorite) || entry.favorite;
+        row.lastOpened = Math.max(
+          entry.lastOpened,
+          ...group.members.map((m) => m.lastOpened ?? 0),
+        );
+        const hasIdentity = group.members.some((m) => m.identity);
+        row.repositoryKey = hasIdentity ? group.key : null;
+        if (hasIdentity) row.name = group.displayName;
+        row.hostBadges =
+          group.members.length > 1
+            ? group.members.map((m) => ({
+                root: m.root,
+                label: m.label,
+                online: m.online !== false,
+                current: m.root === entry.root,
+              }))
+            : [];
+      } else {
+        row.repositoryKey = null;
+        row.hostBadges = [];
+      }
 
       if (old) {
         row.hasRemote = old.hasRemote;
@@ -417,6 +588,10 @@ export class OverviewData {
         row.open === old.open &&
         row.lastOpened === old.lastOpened &&
         row.isRemoteDevice === old.isRemoteDevice &&
+        row.isRemoteHost === old.isRemoteHost &&
+        row.repositoryKey === old.repositoryKey &&
+        row.name === old.name &&
+        JSON.stringify(row.hostBadges) === JSON.stringify(old.hostBadges) &&
         row.hasRemote === old.hasRemote &&
         row.remoteUrl === old.remoteUrl &&
         row.repoId === old.repoId
@@ -435,6 +610,8 @@ export class OverviewData {
   async activate(): Promise<void> {
     this.#active = true;
     this.sync();
+    // ADR 0009: background Host enumeration (coalesced, 60s freshness).
+    void this.enumerateHosts();
     if (this.#unlisten !== null) return;
     const handleChange = (change: RepoChangedEvent): void => {
       const row = this.rows.find(
@@ -606,6 +783,9 @@ export class OverviewData {
     if (row.isRemoteDevice || row.root.startsWith("ssh://")) {
       return;
     }
+    // Paired-Host rows have no local summary scan (Phase 1): an open
+    // tab supplies live data; unopened ones stay skeleton until opened.
+    if (parseHostUri(root)) return;
     row.refreshing = true;
     try {
       const summary = await this.#summarize(root);
@@ -622,6 +802,8 @@ export class OverviewData {
    * status. Resolves the warmed repo id, or null when the open failed.
    */
   async warmRow(root: string): Promise<RepoId | null> {
+    // Paired-Host Checkouts open as real tabs (openHostTab), never warmed.
+    if (parseHostUri(root)) return null;
     if (this.rowFor(root) === null) this.sync();
     const repoId = await this.#warmer.warm(root);
     if (repoId === null) return null;
@@ -739,6 +921,12 @@ export class OverviewData {
       if (row.isRemoteDevice || row.root.startsWith("ssh://")) {
         row.refreshing = true;
         this.#enqueueBackgroundWarm(row.root, gen);
+        continue;
+      }
+      if (parseHostUri(row.root)) {
+        // No local summary tier for paired-Host Checkouts (ADR 0009
+        // Phase 1); mark settled so the row doesn't spin forever.
+        row.loaded = true;
         continue;
       }
       pending.push(row.root);

@@ -11,12 +11,15 @@
  */
 
 import {
+  hostUri,
   openTab,
   recentRepos,
   setActive,
   tabStore,
   type Tab,
 } from "$lib/stores/tabs.svelte";
+import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import type { RecentRepo } from "$lib/entry/recentRepos";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
 
@@ -62,9 +65,29 @@ export function toggleSwitcher(): void {
  * right now (snapshot of open tabs + favorites + recents).
  */
 export function switcherSnapshot(): { open: boolean; items: SwitcherItem[] } {
+  // ADR 0009: root → repository grouping key from open tabs + the Host
+  // checkout cache, so a favorite/recent on another Host dedupes into
+  // the Repository tab that is already open.
+  const rootKeys = new Map<string, string>();
+  for (const tab of tabStore.tabs) {
+    if (tab.repositoryKey) rootKeys.set(tab.root, tab.repositoryKey);
+  }
+  for (const [hostId, entry] of Object.entries(hostCheckouts.entries)) {
+    for (const checkout of entry.checkouts) {
+      const key = groupingKeyOf(checkout.identity);
+      if (!key) continue;
+      rootKeys.set(hostUri(hostId, checkout.path), key);
+      rootKeys.set(checkout.path, key);
+    }
+  }
   return {
     open,
-    items: buildSwitcherItems(recentRepos.list(), tabStore.tabs, favoriteRepos.favorites),
+    items: buildSwitcherItems(
+      recentRepos.list(),
+      tabStore.tabs,
+      favoriteRepos.favorites,
+      rootKeys,
+    ),
   };
 }
 
@@ -92,6 +115,7 @@ export function buildSwitcherItems(
   recents: readonly RecentRepo[],
   tabs: readonly Tab[],
   favorites: readonly string[] = [],
+  rootKeys?: ReadonlyMap<string, string>,
 ): SwitcherItem[] {
   const items: SwitcherItem[] = tabs.map((tab) => ({
     id: `tab:${tab.id}`,
@@ -101,8 +125,19 @@ export function buildSwitcherItems(
     target: tab.id,
   }));
   const openRoots = new Set(tabs.map((tab) => normalizeRepoPath(tab.root)));
+  // ADR 0009: a favorite/recent whose Repository already has an open
+  // tab (on any Host) is that tab's duplicate — skip it.
+  const openKeys = new Set(
+    tabs.map((tab) => tab.repositoryKey).filter((k): k is string => Boolean(k)),
+  );
+  const seenKeys = new Set<string>();
+  const keyFor = (root: string): string | null =>
+    rootKeys?.get(root) ?? tabs.find((t) => t.root === root)?.repositoryKey ?? null;
   for (const favorite of favorites) {
     if (openRoots.has(normalizeRepoPath(favorite))) continue;
+    const key = keyFor(favorite);
+    if (key && (openKeys.has(key) || seenKeys.has(key))) continue;
+    if (key) seenKeys.add(key);
     openRoots.add(normalizeRepoPath(favorite));
     items.push({
       id: `favorite:${favorite}`,
@@ -114,6 +149,9 @@ export function buildSwitcherItems(
   }
   for (const recent of recents) {
     if (openRoots.has(normalizeRepoPath(recent.path))) continue;
+    const key = keyFor(recent.path);
+    if (key && (openKeys.has(key) || seenKeys.has(key))) continue;
+    if (key) seenKeys.add(key);
     items.push({
       id: `recent:${recent.path}`,
       kind: "recent",

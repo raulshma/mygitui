@@ -10,6 +10,7 @@ pub mod identity;
 pub mod migration;
 pub mod pairing;
 pub mod relay;
+pub mod repository_identity;
 pub mod sessions;
 
 use std::path::PathBuf;

@@ -17,7 +17,12 @@ import {
   remoteRepoOpen,
   repoStatus,
 } from "$lib/ipc/client";
+// `repoSummary`/`setRemoteRoutingResolver` are resolved dynamically at
+// their (few) call sites: many suites mock `$lib/ipc/client` with a
+// factory that predates them, and a missing static named import would
+// fail those suites at module load rather than degrading gracefully.
 import type { RepoId, RepoStatus, StatusEntry } from "$lib/ipc/types";
+import { groupingKeyOf, normalizeGitRemote } from "$lib/overview/repositoryGrouping";
 import { onRepoChange } from "$lib/events/repoEvents";
 import { RecentRepoStore } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
@@ -62,6 +67,52 @@ export interface Tab {
    * shell renders an offline view with a Retry affordance; `null` once open.
    */
   openError: string | null;
+  /**
+   * Paired Host this tab is attached to (ADR 0009), `null` for local and
+   * legacy-Device tabs. Remote-host tabs execute through this Host's
+   * Session (see the routing resolver in `$lib/ipc/client`).
+   */
+  hostId?: string | null;
+  /** Daemon Checkout id on that Host (`null` unless `hostId` is set). */
+  checkoutId?: string | null;
+  /** Host Session id this Client is attached to as Driver. */
+  sessionId?: string | null;
+  /**
+   * Canonical repository grouping key (ADR 0009), when known: one Tab
+   * per Repository — opening the same repository on another Host
+   * switches this tab instead of creating a second one.
+   */
+  repositoryKey?: string | null;
+  /** Repository identity display name (`owner/repo`), when known. */
+  repositoryDisplayName?: string | null;
+  /**
+   * Backend path of the active Checkout. Equals `root` for local tabs;
+   * for `host://`/`ssh://` tabs `root` is the URI and this is the path
+   * on that machine.
+   */
+  checkoutPath?: string | null;
+}
+
+/** Target Checkout for {@link TabStore.switchTabHost} (ADR 0009). */
+export interface HostSwitchTarget {
+  /** Paired Host id, or `null` for the Local Host / this machine. */
+  hostId: string | null;
+  /** Absolute Checkout path on that machine. */
+  path: string;
+}
+
+/** Active-Checkout binding a tab can be retargeted to (ADR 0009). */
+interface TabCheckoutFields {
+  id: RepoId;
+  root: string;
+  name: string;
+  deviceId: string | null;
+  hostId: string | null;
+  checkoutId: string | null;
+  sessionId: string | null;
+  checkoutPath: string | null;
+  repositoryKey: string | null;
+  repositoryDisplayName: string | null;
 }
 
 /**
@@ -87,6 +138,12 @@ class TabEntry implements Tab {
   name: string;
   root: string;
   deviceId: string | null;
+  hostId: string | null = null;
+  checkoutId: string | null = null;
+  sessionId: string | null = null;
+  repositoryKey: string | null = null;
+  repositoryDisplayName: string | null = null;
+  checkoutPath: string | null = null;
   declare status: RepoStatus | null;
   declare statusError: string | null;
   declare generation: number;
@@ -106,6 +163,12 @@ class TabEntry implements Tab {
     this.#statusError = init.statusError;
     this.#generation = init.generation;
     this.#openError = init.openError;
+    this.hostId = init.hostId ?? null;
+    this.checkoutId = init.checkoutId ?? null;
+    this.sessionId = init.sessionId ?? null;
+    this.repositoryKey = init.repositoryKey ?? null;
+    this.repositoryDisplayName = init.repositoryDisplayName ?? null;
+    this.checkoutPath = init.checkoutPath ?? null;
 
     Object.defineProperties(this, {
       status: {
@@ -234,6 +297,30 @@ export function parseSshUri(
   return deviceId !== "" && path !== "" ? { deviceId, path } : null;
 }
 
+/** URI scheme that prefixes paired-Host tab roots / recents entries. */
+export const HOST_SCHEME = "host://";
+
+/** Builds the canonical `host://<host-id>/<absolute-path>` URI. */
+export function hostUri(hostId: string, path: string): string {
+  return `${HOST_SCHEME}${hostId}/${path.replace(/^\/+/, "")}`;
+}
+
+/** Parses a `host://` tab root; `null` for anything else. */
+export function parseHostUri(
+  uri: string,
+): { hostId: string; path: string } | null {
+  if (!uri.startsWith(HOST_SCHEME)) return null;
+  const rest = uri.slice(HOST_SCHEME.length);
+  const slash = rest.indexOf("/");
+  if (slash <= 0) return null;
+  const hostId = rest.slice(0, slash);
+  const tail = rest.slice(slash + 1);
+  if (hostId === "" || tail === "") return null;
+  // POSIX host paths re-gain their leading slash; Windows (`C:/…`) don't.
+  const path = /^[a-zA-Z]:\//.test(tail) ? tail : `/${tail}`;
+  return { hostId, path };
+}
+
 /** Last `/`-segment of a device path (remote tab display names). */
 function remoteRepoName(path: string): string {
   const segments = path.split("/").filter(Boolean);
@@ -281,6 +368,13 @@ export interface OpenTabOptions {
    * passes `false` and persists once when the batch settles.
    */
   persist?: boolean;
+  /**
+   * Canonical repository grouping key when the caller already knows it
+   * (Overview member, Hosts panel): dedupes into the existing Tab for
+   * that Repository — switching its Host — instead of opening a new Tab
+   * (ADR 0009 one-tab-per-Repository).
+   */
+  repositoryKey?: string | null;
 }
 
 /** Returns `localStorage` when available, else `null` (never throws). */
@@ -379,6 +473,118 @@ export class TabStore {
   /** Canonical root for a tab id (`undefined` when not open). */
   rootFor(id: string): string | undefined {
     return this.tabs.find((tab) => tab.id === id)?.root;
+  }
+
+  /**
+   * Re-points `tab` at another Checkout of the same Repository (ADR
+   * 0009 Host switching / duplicate merge): swaps the backend identity
+   * (repo id, root, Host/Session binding), evicts the old repo id's
+   * per-repo caches + terminals, resets status, and bumps generation
+   * so every reader re-derives. The caller has already attached to the
+   * target (attach-first) — this never touches the target backend.
+   */
+  #retargetTab(tab: Tab, next: TabCheckoutFields): void {
+    const entry = tab as TabEntry;
+    const oldId = entry.id;
+    const oldRoot = entry.root;
+    if (oldId !== next.id) {
+      runRepoEvictors(oldId);
+      terminals.dispose(oldId);
+      opStore.clearLogs(oldId);
+      opStore.clearHistory(oldId);
+      opStore.clearUndo(oldId);
+      evictFileIndex(oldId);
+      workspaceSession.forget(oldRoot);
+      hiddenPending.delete(oldId);
+      this.#statusRefresh.delete(oldId);
+      if (this.activeId === oldId) this.activeId = next.id;
+    }
+    entry.id = next.id;
+    entry.root = next.root;
+    entry.name = next.name;
+    entry.deviceId = next.deviceId;
+    entry.hostId = next.hostId;
+    entry.checkoutId = next.checkoutId;
+    entry.sessionId = next.sessionId;
+    entry.checkoutPath = next.checkoutPath;
+    entry.repositoryKey = next.repositoryKey;
+    entry.repositoryDisplayName = next.repositoryDisplayName;
+    entry.status = null;
+    entry.statusError = null;
+    entry.openError = null;
+    entry.generation++;
+  }
+
+  /** Snapshot of a tab's active-Checkout fields for retargeting. */
+  #fieldsOf(tab: Tab): TabCheckoutFields {
+    return {
+      id: tab.id,
+      root: tab.root,
+      name: tab.name,
+      deviceId: tab.deviceId ?? null,
+      hostId: tab.hostId ?? null,
+      checkoutId: tab.checkoutId ?? null,
+      sessionId: tab.sessionId ?? null,
+      checkoutPath: tab.checkoutPath ?? null,
+      repositoryKey: tab.repositoryKey ?? null,
+      repositoryDisplayName: tab.repositoryDisplayName ?? null,
+    };
+  }
+
+  /**
+   * Removes a tab record without closing its backend repo (the repo
+   * ownership moved to another tab during a merge/switch). With
+   * `disposeRepo`, the tab's own repo caches + terminals are torn down.
+   */
+  #removeTabRecord(tab: Tab, disposeRepo: boolean): void {
+    if (disposeRepo) {
+      hiddenPending.delete(tab.id);
+      runRepoEvictors(tab.id);
+      terminals.dispose(tab.id);
+      opStore.clearLogs(tab.id);
+      opStore.clearHistory(tab.id);
+      opStore.clearUndo(tab.id);
+      evictFileIndex(tab.id);
+      workspaceSession.forget(tab.root);
+    }
+    const index = this.tabs.indexOf(tab);
+    if (index >= 0) this.tabs.splice(index, 1);
+    if (this.activeId === tab.id) this.activeId = null;
+  }
+
+  /**
+   * Best-effort repository-identity attach for local/device tabs
+   * (ADR 0009): derives the grouping key from the summary's remote URL
+   * and, when another open tab already carries that key, merges —
+   * switching the older tab to this tab's Checkout and dropping this
+   * record (its repo id transfers). Host tabs need nothing (identity
+   * arrives with `session.open`). Never throws.
+   */
+  async #attachRepositoryIdentity(tab: Tab): Promise<void> {
+    if (tab.repositoryKey || tab.hostId) return;
+    try {
+      const path = tab.deviceId
+        ? (parseSshUri(tab.root)?.path ?? tab.root)
+        : (tab.checkoutPath ?? tab.root);
+      const { repoSummary } = await import("$lib/ipc/client");
+      if (typeof repoSummary !== "function") return;
+      const summary = await repoSummary(path);
+      const normalized = normalizeGitRemote(summary.remote_url);
+      if (!normalized || tab.repositoryKey || !this.tabs.includes(tab)) return;
+      tab.repositoryKey = normalized.canonicalKey;
+      tab.repositoryDisplayName = normalized.displayName;
+      const dup = this.tabs.find(
+        (t) => t !== tab && t.repositoryKey === normalized.canonicalKey && t.openError === null,
+      );
+      if (dup) {
+        this.#retargetTab(dup, this.#fieldsOf(tab));
+        this.#removeTabRecord(tab, false);
+        this.#persistSession();
+        void this.refreshStatus(dup.id);
+      }
+    } catch {
+      // Grouping identity is best-effort; the tab works ungrouped.
+    }
   }
 
   /** Writes the current open-tab roots + focused root to storage. */
@@ -493,8 +699,25 @@ export class TabStore {
   async openTab(path: string, options: OpenTabOptions = {}): Promise<Tab> {
     const remote = parseSshUri(path);
     if (remote) return this.openRemoteTab(remote.deviceId, remote.path, options);
+    const host = parseHostUri(path);
+    if (host) return this.openHostTab(host.hostId, host.path, options);
     const activate = options.activate ?? true;
     const persist = options.persist ?? true;
+    // One tab per Repository (ADR 0009): a caller that already knows the
+    // grouping key switches the existing tab to this (local) Checkout.
+    if (options.repositoryKey) {
+      const existing = this.tabs.find(
+        (t) => t.repositoryKey === options.repositoryKey && t.openError === null,
+      );
+      if (existing) {
+        const switched = await this.switchTabHost(existing.id, { hostId: null, path });
+        if (activate) {
+          this.activeId = switched.id;
+          this.#leaveOverview();
+        }
+        return switched;
+      }
+    }
     const byPath = this.tabs.find((tab) => tab.root === path);
     if (byPath) {
       if (activate) {
@@ -532,6 +755,8 @@ export class TabStore {
       generation: 0,
       deviceId: null,
       openError: null,
+      checkoutPath: info.root,
+      repositoryKey: options.repositoryKey ?? null,
     });
     const at = Math.min(options.index ?? this.tabs.length, this.tabs.length);
     this.tabs.splice(at, 0, tab);
@@ -547,6 +772,7 @@ export class TabStore {
     // Populate the status stub in the background; failures are non-fatal
     // (logged inside, and `refreshStatus` never throws).
     void this.refreshStatus(tab.id);
+    void this.#attachRepositoryIdentity(tab);
     return tab;
   }
 
@@ -629,6 +855,7 @@ export class TabStore {
         this.#persistSession();
       }
       void this.refreshStatus(tab.id);
+      void this.#attachRepositoryIdentity(tab);
       return tab;
     } catch (err) {
       const message = describeError(err);
@@ -689,6 +916,231 @@ export class TabStore {
   }
 
   /**
+   * Opens a Checkout on a paired Host as a normal tab (ADR 0009):
+   * `session.open` on that Host (dynamic import — the hosts surface is
+   * desktop-only and must not load in mocked-tab suites), then a tab
+   * bound to the returned Session. Commands for this tab route to the
+   * Host via the resolver registered below. One tab per Repository: if
+   * the Checkout's identity matches an existing tab's repository key,
+   * that tab is retargeted to this Host instead of a new tab opening.
+   *
+   * Like {@link openRemoteTab}, failures never throw: an unreachable
+   * Host opens an offline tab (`openError`, `id` = the `host://` URI)
+   * that {@link retryHostTab} re-runs.
+   */
+  async openHostTab(
+    hostId: string,
+    path: string,
+    options: OpenTabOptions = {},
+  ): Promise<Tab> {
+    const activate = options.activate ?? true;
+    const persist = options.persist ?? true;
+    const uri = hostUri(hostId, path);
+    const byUri = this.tabs.find((tab) => tab.root === uri);
+    if (byUri && byUri.openError === null) {
+      if (activate) {
+        this.activeId = byUri.id;
+        this.#leaveOverview();
+      }
+      if (persist) {
+        this.#recents.add(uri);
+        this.#persistSession();
+      }
+      return byUri;
+    }
+
+    const activateTab = (tab: Tab): void => {
+      if (activate) {
+        this.activeId = tab.id;
+        this.#leaveOverview();
+      }
+      if (persist) {
+        this.#recents.add(uri);
+        this.#persistSession();
+      }
+    };
+
+    try {
+      const { hostOpenSession } = await import("$lib/ipc/hosts");
+      const opened = await hostOpenSession(hostId, path);
+      const checkout = opened.checkout;
+      const identity = checkout.identity ?? null;
+      const repositoryKey =
+        groupingKeyOf(identity) ?? options.repositoryKey ?? null;
+      const fields: TabCheckoutFields = {
+        id: opened.repoInfo.repo_id,
+        root: uri,
+        name: identity?.display_name ?? opened.repoInfo.name,
+        deviceId: null,
+        hostId,
+        checkoutId: checkout.checkout_id,
+        sessionId: opened.sessionId,
+        checkoutPath: checkout.path,
+        repositoryKey,
+        repositoryDisplayName: identity?.display_name ?? null,
+      };
+      const dup = repositoryKey
+        ? this.tabs.find(
+            (t) => t.repositoryKey === repositoryKey && t.openError === null,
+          )
+        : undefined;
+      if (dup) {
+        this.#retargetTab(dup, fields);
+        activateTab(dup);
+        void this.refreshStatus(dup.id);
+        return dup;
+      }
+      const tab: Tab = new TabEntry({
+        ...fields,
+        status: null,
+        statusError: null,
+        generation: 0,
+        openError: null,
+      });
+      if (byUri) {
+        this.tabs.splice(this.tabs.indexOf(byUri), 1, tab);
+      } else {
+        const at = Math.min(options.index ?? this.tabs.length, this.tabs.length);
+        this.tabs.splice(at, 0, tab);
+      }
+      activateTab(tab);
+      void this.refreshStatus(tab.id);
+      return tab;
+    } catch (err) {
+      const tab: Tab = new TabEntry({
+        id: uri,
+        name: remoteRepoName(path),
+        root: uri,
+        status: null,
+        statusError: null,
+        generation: 0,
+        deviceId: null,
+        openError: describeError(err),
+        hostId,
+        checkoutPath: path,
+        repositoryKey: options.repositoryKey ?? null,
+      });
+      const existing = this.tabs.find((t) => t.root === uri);
+      if (existing && existing.openError === null) {
+        activateTab(existing);
+        return existing;
+      }
+      if (existing) {
+        this.tabs.splice(this.tabs.indexOf(existing), 1, tab);
+      } else {
+        const at = Math.min(options.index ?? this.tabs.length, this.tabs.length);
+        this.tabs.splice(at, 0, tab);
+      }
+      activateTab(tab);
+      return tab;
+    }
+  }
+
+  /** Re-runs the Host open for an offline `host://` tab. */
+  async retryHostTab(uri: string): Promise<void> {
+    const parsed = parseHostUri(uri);
+    if (!parsed) return;
+    const tab = this.tabs.find((entry) => entry.root === uri);
+    if (!tab || tab.openError === null) return;
+    await this.openHostTab(parsed.hostId, parsed.path);
+  }
+
+  /**
+   * Switches a tab to another machine's Checkout of the same
+   * Repository (ADR 0009 "Run on"): attach-first — the target
+   * `session.open` (or local `repo_open`) must succeed before the tab
+   * is retargeted, so a failure leaves the tab exactly as it was. The
+   * previous Host Session is detached best-effort afterwards (it lives
+   * on Host-side either way). `target.hostId === null` means the Local
+   * Host / this machine's own engine.
+   */
+  async switchTabHost(id: RepoId, target: HostSwitchTarget): Promise<Tab> {
+    const tab = this.tabs.find((entry) => entry.id === id);
+    if (!tab) throw new Error("tab not open");
+    const currentPath =
+      tab.checkoutPath ??
+      (tab.deviceId ? (parseSshUri(tab.root)?.path ?? tab.root) : tab.root);
+    if (tab.hostId === target.hostId && currentPath === target.path) return tab;
+
+    const oldHostId = tab.hostId ?? null;
+    const oldSessionId = tab.sessionId ?? null;
+    const detachOld = async (): Promise<void> => {
+      if (!oldHostId || !oldSessionId) return;
+      try {
+        const { protocolRequest } = await import("$lib/ipc/hosts");
+        await protocolRequest(oldHostId, "session.detach", {
+          sessionId: oldSessionId,
+        });
+      } catch {
+        // Presence cleanup is best-effort; the Session lives Host-side.
+      }
+    };
+
+    if (target.hostId === null) {
+      const info = await openRepo(target.path);
+      const other = this.tabs.find((t) => t !== tab && t.root === info.root);
+      if (other) {
+        await detachOld();
+        this.#removeTabRecord(tab, true);
+        this.activeId = other.id;
+        this.#leaveOverview();
+        this.#recents.add(info.root);
+        this.#persistSession();
+        void this.refreshStatus(other.id);
+        return other;
+      }
+      this.#retargetTab(tab, {
+        id: info.repo_id,
+        root: info.root,
+        name: tab.repositoryDisplayName ?? info.name,
+        deviceId: null,
+        hostId: null,
+        checkoutId: null,
+        sessionId: null,
+        checkoutPath: info.root,
+        repositoryKey: tab.repositoryKey ?? null,
+        repositoryDisplayName: tab.repositoryDisplayName ?? null,
+      });
+      await detachOld();
+      this.#recents.add(info.root);
+    } else {
+      const { hostOpenSession } = await import("$lib/ipc/hosts");
+      const opened = await hostOpenSession(target.hostId, target.path);
+      const identity = opened.checkout.identity ?? null;
+      const uri = hostUri(target.hostId, opened.checkout.path);
+      const other = this.tabs.find(
+        (t) => t !== tab && t.root === uri && t.openError === null,
+      );
+      if (other) {
+        await detachOld();
+        this.#removeTabRecord(tab, true);
+        this.activeId = other.id;
+        this.#leaveOverview();
+        this.#recents.add(uri);
+        this.#persistSession();
+        return other;
+      }
+      this.#retargetTab(tab, {
+        id: opened.repoInfo.repo_id,
+        root: uri,
+        name: identity?.display_name ?? opened.repoInfo.name,
+        deviceId: null,
+        hostId: target.hostId,
+        checkoutId: opened.checkout.checkout_id,
+        sessionId: opened.sessionId,
+        checkoutPath: opened.checkout.path,
+        repositoryKey: groupingKeyOf(identity) ?? tab.repositoryKey ?? null,
+        repositoryDisplayName: identity?.display_name ?? tab.repositoryDisplayName ?? null,
+      });
+      await detachOld();
+      this.#recents.add(uri);
+    }
+    this.#persistSession();
+    void this.refreshStatus(tab.id);
+    return tab;
+  }
+
+  /**
    * Closes a tab: notifies the backend, removes the tab, and — when the
    * closed tab was active — activates its neighbor (left preferred, then
    * right, else nothing). Backend close failures still remove the tab.
@@ -714,6 +1166,18 @@ export class TabStore {
     if (this.tabs.every((tab) => tab.id !== id)) return;
     // Root lookup before any splice, for the root-keyed evictions below.
     const closing = this.tabs.find((tab) => tab.id === id)!;
+    // Paired-Host tab: leave the Host Session cleanly (best-effort —
+    // the Session itself lives on Host-side regardless, ADR 0009).
+    if (closing.hostId && closing.sessionId) {
+      try {
+        const { protocolRequest } = await import("$lib/ipc/hosts");
+        await protocolRequest(closing.hostId, "session.detach", {
+          sessionId: closing.sessionId,
+        });
+      } catch {
+        // Detach is presence cleanup only; never block the close.
+      }
+    }
     hiddenPending.delete(id);
     runRepoEvictors(id);
     // Ordering-sensitive (the M5 pty_kill contract) — kept special-cased,
@@ -909,6 +1373,23 @@ export class TabStore {
 /** The application-wide tab store. */
 export const tabStore = new TabStore();
 
+// Remote routing (ADR 0009): commands whose `repo_id` belongs to a tab
+// attached to a paired Host execute on that Host's Session. Registered
+// once against the singleton; isolated test stores never activate it
+// (routing also requires the real Tauri transport in client.ts).
+// Dynamic import for the same partial-mock reason as above.
+void import("$lib/ipc/client")
+  .then(({ setRemoteRoutingResolver }) => {
+    if (typeof setRemoteRoutingResolver !== "function") return;
+    setRemoteRoutingResolver((_command, args) => {
+      if (typeof args?.repo_id !== "string") return null;
+      const tab = tabStore.tabs.find((entry) => entry.id === args.repo_id);
+      if (!tab?.hostId || !tab.sessionId) return null;
+      return { hostId: tab.hostId, sessionId: tab.sessionId, repoId: tab.id };
+    });
+  })
+  .catch(() => undefined);
+
 // Standalone function API over the singleton (what components import). --
 
 export function getTabs(): Tab[] {
@@ -940,6 +1421,25 @@ export function openRemoteTab(
 /** Re-runs a failed remote open (see {@link TabStore.retryRemoteTab}). */
 export function retryRemoteTab(uri: string): Promise<void> {
   return tabStore.retryRemoteTab(uri);
+}
+
+/** Opens a paired-Host Checkout tab (see {@link TabStore.openHostTab}). */
+export function openHostTab(
+  hostId: string,
+  path: string,
+  options: OpenTabOptions = {},
+): Promise<Tab> {
+  return tabStore.openHostTab(hostId, path, options);
+}
+
+/** Re-runs a failed Host open (see {@link TabStore.retryHostTab}). */
+export function retryHostTab(uri: string): Promise<void> {
+  return tabStore.retryHostTab(uri);
+}
+
+/** Switches a tab to another Host's Checkout (see {@link TabStore.switchTabHost}). */
+export function switchTabHost(id: RepoId, target: HostSwitchTarget): Promise<Tab> {
+  return tabStore.switchTabHost(id, target);
 }
 
 export function closeTab(id: RepoId): Promise<void> {

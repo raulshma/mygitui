@@ -76,6 +76,8 @@
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
   import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
+  import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+  import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
   import { isTauri } from "$lib/entry/dragdrop";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import { describeError } from "$lib/errors";
@@ -111,6 +113,7 @@
 
   const iconHome = $derived(appIcon("home-rounded")!);
   const iconCloud = $derived(appIcon("cloud")!);
+  const iconHost = $derived(appIcon("devices")!);
   const iconChevron = $derived(appIcon("chevron-down")!);
 
   // -- §10 Stacked (<800): the strip collapses to a repo dropdown ----------
@@ -137,7 +140,18 @@
    * every tab cell over fields nobody displays. Picking the rendered
    * fields keeps the strip inert until a badge-relevant value moves.
    */
-  type RepoStripTab = Pick<Tab, "id" | "name" | "root" | "deviceId" | "status"> & {
+  type RepoStripTab = Pick<
+    Tab,
+    | "id"
+    | "name"
+    | "root"
+    | "deviceId"
+    | "status"
+    | "hostId"
+    | "checkoutId"
+    | "checkoutPath"
+    | "repositoryKey"
+  > & {
     label: string;
   };
   const stripTabs: RepoStripTab[] = $derived(
@@ -147,8 +161,48 @@
       root: entry.root,
       deviceId: entry.deviceId,
       status: entry.status,
+      hostId: entry.hostId ?? null,
+      checkoutId: entry.checkoutId ?? null,
+      checkoutPath: entry.checkoutPath ?? null,
+      repositoryKey: entry.repositoryKey ?? null,
       label: entry.name,
     })),
+  );
+
+  /**
+   * Paired-Host identity (ADR 0009): the Host name chip reads the
+   * enumeration labels; the activity count sums running ops/terminals
+   * on *other* Hosts' Sessions of the same Repository (silent while
+   * detached — no toasts, the dot accumulates until switch-back).
+   */
+  function hostLabelFor(hostId: string | null): string | null {
+    return hostId ? hostCheckouts.labelFor(hostId) : null;
+  }
+
+  const inactiveHostActivity: Record<string, { count: number; title: string }> = $derived.by(
+    () => {
+      const map: Record<string, { count: number; title: string }> = {};
+      for (const tab of tabStore.tabs) {
+        if (!tab.repositoryKey) continue;
+        let count = 0;
+        const parts: string[] = [];
+        for (const [hostId, entry] of Object.entries(hostCheckouts.entries)) {
+          if (hostId === (tab.hostId ?? null)) continue;
+          for (const checkout of entry.checkouts) {
+            if (groupingKeyOf(checkout.identity) !== tab.repositoryKey) continue;
+            const session = entry.sessions.find((s) => s.checkout_id === checkout.checkout_id);
+            if (!session || session.closed) continue;
+            const n = session.running_ops + session.terminals;
+            if (n > 0) {
+              count += n;
+              parts.push(`${n} running on ${hostCheckouts.labelFor(hostId)}`);
+            }
+          }
+        }
+        if (count > 0) map[tab.id] = { count, title: parts.join("; ") };
+      }
+      return map;
+    },
   );
 
   // -- remote-device identity (name + host/IP, custom icon color) -------------
@@ -177,8 +231,12 @@
 
   /** Tooltip body of a tab button: device identity + status over the root. */
   function tabTooltip(
-    tab: Pick<Tab, "root" | "deviceId">,
+    tab: Pick<Tab, "root" | "deviceId" | "hostId" | "checkoutPath">,
   ): string {
+    const hostLabel = hostLabelFor(tab.hostId ?? null);
+    if (hostLabel !== null) {
+      return `${hostLabel}\n${tab.checkoutPath ?? tab.root}`;
+    }
     if (tab.deviceId === null) return tab.root;
     const title = deviceTitleFor(tab.deviceId);
     if (title === null) return tab.root;
@@ -187,9 +245,13 @@
 
   /** Accessible name of a tab button (label-in-name: device identity in). */
   function tabAriaLabel(
-    tab: Pick<Tab, "name" | "root" | "deviceId">,
+    tab: Pick<Tab, "name" | "root" | "deviceId" | "hostId">,
     suffix: string,
   ): string {
+    const hostLabel = hostLabelFor(tab.hostId ?? null);
+    if (hostLabel !== null) {
+      return `${tab.name} — ${hostLabel} — ${tab.root}${suffix}`;
+    }
     const title = tab.deviceId !== null ? deviceTitleFor(tab.deviceId) : null;
     return title !== null
       ? `${tab.name} — ${title} — ${tab.root}${suffix}`
@@ -643,6 +705,26 @@
                 )}
               {/if}
               <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
+              <!-- Paired-Host chip (ADR 0009): which Host this tab is
+                   attached to, plus the silent activity count from the
+                   same Repository's Sessions on other Hosts. -->
+              {#if item.hostId}
+                {@const hostActivity = inactiveHostActivity[item.id]}
+                <span
+                  class="host-chip ml-0.5 inline-flex max-w-24 flex-none items-center gap-0.5 truncate rounded-full border border-border/70 px-1.5 py-px text-[10px] leading-[1.5] font-medium tabular-nums {isActive
+                    ? 'text-accent-foreground/80'
+                    : 'text-muted-foreground'}"
+                  role="img"
+                  aria-label={`On ${hostLabelFor(item.hostId)}${hostActivity ? ` — ${hostActivity.title}` : ""}`}
+                  title={`On ${hostLabelFor(item.hostId)}${hostActivity ? `\n${hostActivity.title}` : ""}`}
+                >
+                  <Icon icon={iconHost} size={10} />
+                  <span class="truncate">{hostLabelFor(item.hostId)}</span>
+                  {#if hostActivity}
+                    <span class="flex-none text-primary">●{hostActivity.count}</span>
+                  {/if}
+                </span>
+              {/if}
               <!-- Dirty mark: dot only (a count would resize the strip);
                    the number lives in the tooltip / accessible name. Renders
                    ONLY when dirty — a clean tab takes no badge space, so

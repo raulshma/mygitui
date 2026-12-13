@@ -51,6 +51,11 @@ pub struct CheckoutRecord {
     pub path: String,
     pub display_name: String,
     pub last_opened: String,
+    /// Repository identity (ADR 0009), computed by the daemon from the
+    /// Checkout's git remotes; `None` for non-git folders and for
+    /// records persisted before identity existed (filled lazily).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<super::repository_identity::RepositoryIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +248,7 @@ impl SessionManager {
             path: key.clone(),
             display_name: display,
             last_opened: crate::mgp::utc_now_iso(),
+            identity: super::repository_identity::compute_identity(canonical_path),
         };
         self.checkouts.lock().insert(key, rec.clone());
         self.checkout_by_id
@@ -256,7 +262,64 @@ impl SessionManager {
         self.checkout_by_id.lock().get(checkout_id).cloned()
     }
 
+    /// Recomputes one Checkout's repository identity from its current
+    /// git remotes (ADR 0009: identity refreshes on `session.open`, so a
+    /// remote-URL change re-groups the Checkout on the Client). Persists
+    /// only when the identity actually changed.
+    pub fn refresh_checkout_identity(&self, checkout_id: &str) -> Option<CheckoutRecord> {
+        let path = {
+            let by_id = self.checkout_by_id.lock();
+            by_id.get(checkout_id).map(|rec| rec.path.clone())?
+        };
+        let identity = super::repository_identity::compute_identity(Path::new(&path));
+        let changed = {
+            let mut by_id = self.checkout_by_id.lock();
+            let rec = by_id.get_mut(checkout_id)?;
+            if rec.identity != identity {
+                rec.identity = identity.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let mut by_path = self.checkouts.lock();
+            if let Some(rec) = self.checkout_by_id.lock().get(checkout_id).cloned() {
+                by_path.insert(rec.path.clone(), rec);
+            }
+            self.persist_checkouts();
+        }
+        self.checkout_by_id.lock().get(checkout_id).cloned()
+    }
+
     pub fn list_checkouts(&self) -> Vec<CheckoutRecord> {
+        // Records persisted before identity existed (or still missing
+        // one) get a lazy fill so pre-upgrade checkouts group too; the
+        // git2 reads are local and the registry is small.
+        let missing: Vec<(String, String)> = {
+            let by_id = self.checkout_by_id.lock();
+            by_id
+                .values()
+                .filter(|rec| rec.identity.is_none())
+                .map(|rec| (rec.checkout_id.clone(), rec.path.clone()))
+                .collect()
+        };
+        for (checkout_id, path) in missing {
+            if let Some(identity) = super::repository_identity::compute_identity(Path::new(&path)) {
+                let mut by_path = self.checkouts.lock();
+                let mut by_id = self.checkout_by_id.lock();
+                if let Some(rec) = by_id.get_mut(&checkout_id) {
+                    if rec.identity.is_none() {
+                        rec.identity = Some(identity);
+                    }
+                    let updated = rec.clone();
+                    by_path.insert(updated.path.clone(), updated);
+                }
+                drop(by_id);
+                drop(by_path);
+                self.persist_checkouts();
+            }
+        }
         self.checkout_by_id.lock().values().cloned().collect()
     }
 

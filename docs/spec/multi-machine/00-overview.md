@@ -8,7 +8,7 @@ mygitui becomes usable across machines T3-Code-style: repository execution and l
 
 ## 2. Vocabulary (binding)
 
-Host, Local Host, Host daemon, Client, Checkout, Session, Device (legacy SSH endpoint), Pairing, Relay, Driver, Observer — as defined in `GLOSSARY.md` §Multi-machine. Additional spec-only terms:
+Host, Local Host, Host daemon, Client, Repository, Tab, Checkout, Session, Device (legacy SSH endpoint), Pairing, Relay, Driver, Observer — as defined in `GLOSSARY.md` (Multi-machine and UI sections). Additional spec-only terms:
 
 - **Endpoint**: one way to reach a Host — `{transport: "local" | "ssh" | "tcp" | "relay", address fields…}`. A paired Host may expose several; a Client tries them in the order TCP → SSH → Relay (Local always first on its own machine).
 - **Broker**: the short-lived process an SSH exec channel runs on the Host (`mygitui host broker`); it ensures the daemon is running and proxies stdio frames to the daemon's machine-local socket.
@@ -26,7 +26,7 @@ Host, Local Host, Host daemon, Client, Checkout, Session, Device (legacy SSH end
 | CheckoutId | Host daemon, per canonical path | UUIDv4 in daemon Checkout registry | daemon data dir |
 | RepoHandle id | daemon, per connection | existing ephemeral `<millis>-<pid>-<counter>` | memory only; never crosses the wire as identity |
 
-Clients address Checkouts as `CheckoutRef { hostId, hostFingerprint, checkoutId }`; paths travel inside Session-open requests, never as cross-Host identity. This replaces today's `ssh://<device-uuid>/<path>` root-as-identity scheme.
+Clients address a Checkout by the scoped ref `{ hostId, checkoutId }` (legacy Devices: `{ deviceId, path }`); the Host fingerprint lives in the Client's pinned `PairedHost` record, rechecked at connect, not in the ref. Above the ref sits the **Repository** key — the normalized canonical remote (`host/owner/repo`) computed by the Host daemon per Checkout (ADR 0009) — by which Clients group the same repository's Checkouts across Hosts into one entry and one Tab. Paths travel inside Session-open requests, never as cross-Host identity. This replaces today's `ssh://<device-uuid>/<path>` root-as-identity scheme (and supersedes the earlier `CheckoutRef { hostId, hostFingerprint, checkoutId }` form).
 
 ## 4. Component map
 

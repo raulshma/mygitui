@@ -222,6 +222,16 @@ export interface OverviewSnapshot {
   entries: StatusEntry[];
 }
 
+/** One Host holding this Repository (ADR 0009 group badge). */
+export interface RepositoryHostBadge {
+  /** Member root (`host://…` or local path) — clicking opens it. */
+  root: string;
+  label: string;
+  online: boolean;
+  /** The member the row currently represents. */
+  current: boolean;
+}
+
 /** Everything an Overview row renders, whatever tier produced it. */
 export interface OverviewRowData {
   root: string;
@@ -236,6 +246,12 @@ export interface OverviewRowData {
   remoteUrl: string | null;
   /** True if root starts with "ssh://" or the open tab has a deviceId. */
   isRemoteDevice: boolean;
+  /** True when the representative Checkout lives on a paired Host. */
+  isRemoteHost: boolean;
+  /** Canonical repository grouping key (ADR 0009), null when ungrouped. */
+  repositoryKey: string | null;
+  /** Every Host holding this Repository (empty unless grouped). */
+  hostBadges: RepositoryHostBadge[];
   /** The root has an open tab (live tab-style data). */
   open: boolean;
   /** Repo id backing live reads (tab id, or the warmed session's id). */
@@ -321,6 +337,9 @@ export function emptyRow(entry: LibraryEntry): OverviewRowData {
     hasRemote: false,
     remoteUrl: null,
     isRemoteDevice: entry.root.startsWith("ssh://"),
+    isRemoteHost: entry.root.startsWith("host://"),
+    repositoryKey: null,
+    hostBadges: [],
     repoId: null,
     missing: false,
     refreshing: false,
@@ -543,7 +562,7 @@ export type RepoProvider =
  */
 export function repoProvider(row: OverviewRowData): RepoProvider {
   if (row.isRemoteDevice) return "remote-device";
-  if (!row.hasRemote) return "local";
+  if (!row.hasRemote && !row.isRemoteHost) return "local";
   const url = (row.remoteUrl ?? "").toLowerCase();
   if (url.includes("github.com") || url.includes("github")) return "github";
   if (url.includes("gitlab.com") || url.includes("gitlab")) return "gitlab";

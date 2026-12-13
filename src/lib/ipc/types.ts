@@ -345,6 +345,8 @@ export type { HostStatusInfo } from "./gen/HostStatusInfo";
 export type { SessionSummary } from "./gen/SessionSummary";
 /** One registered Checkout on a Host. */
 export type { CheckoutRecord } from "./gen/CheckoutRecord";
+/** One Checkout's repository identity (ADR 0009 grouping key source). */
+export type { RepositoryIdentity } from "./gen/RepositoryIdentity";
 /** One Client's presence in a Session. */
 export type { PresenceEntry } from "./gen/PresenceEntry";
 /** Driver/Observer Session role (spec 03.5). */

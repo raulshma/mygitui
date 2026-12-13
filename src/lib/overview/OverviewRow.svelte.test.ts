@@ -133,6 +133,9 @@ function row(patch: Partial<OverviewRowData> = {}): OverviewRowData {
     hasRemote: true,
     remoteUrl: "https://github.com/acme/alpha.git",
     isRemoteDevice: false,
+    isRemoteHost: false,
+    repositoryKey: null,
+    hostBadges: [],
     ...patch,
   };
 }

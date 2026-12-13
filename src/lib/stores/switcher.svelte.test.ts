@@ -25,6 +25,8 @@ vi.mock("$lib/ipc/client", () => ({
   openRepo: vi.fn(),
   closeRepo: vi.fn(),
   repoStatus: vi.fn(),
+  repoSummary: vi.fn(),
+  setRemoteRoutingResolver: vi.fn(),
   onRepoChanged: vi.fn(),
   // $lib/events/repoEvents (imported by tabs.svelte) pulls the other event
   // seams in transitively; they are never called in this suite.

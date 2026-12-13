@@ -1947,6 +1947,12 @@ async fn session_open(
     } else {
         return Response::err("invalid", "session.open needs path or checkoutId");
     };
+    // ADR 0009: identity recomputes on open so a remote-URL change
+    // re-groups this Checkout in Clients on their next derivation.
+    let checkout = daemon
+        .sessions
+        .refresh_checkout_identity(&checkout.checkout_id)
+        .unwrap_or(checkout);
     let tier1 = match daemon.sessions.open_session(&checkout.checkout_id) {
         Ok(t) => t,
         Err(e) => return err_response(&e),

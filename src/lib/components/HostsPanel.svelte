@@ -11,7 +11,6 @@
     hostCloseSession,
     hostEnsureLocal,
     hostLocalStatus,
-    hostOpenSession,
     hostPairBeginTcp,
     hostPairConfirmTcp,
     hostSessions,
@@ -21,6 +20,8 @@
   } from "$lib/ipc/hosts";
   import { describeError } from "$lib/errors";
   import { toast } from "$lib/toast";
+  import { openHostTab } from "$lib/stores/tabs.svelte";
+  import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
 
@@ -52,6 +53,8 @@
       localFp = local.fingerprint;
       localHostId = local.host_id;
       autostartLabel = local.autostart;
+      // ADR 0009: background enumeration feeds Overview grouping/cache.
+      void hostCheckouts.refreshAll(list.hosts);
     } catch (err) {
       loadError = describeError(err);
     }
@@ -118,8 +121,25 @@
     if (!path) return;
     busy = true;
     try {
-      await hostOpenSession(hostId, path);
-      toast(`Session opened on ${hostId} for ${path}.`);
+      // ADR 0009: a Host session opens as a real Repository tab
+      // (one tab per Repository; failures land as retryable tabs).
+      const tab = await openHostTab(hostId, path);
+      if (tab.openError !== null) {
+        toast(tab.openError, { kind: "error" });
+      }
+      await refreshSessions(hostId);
+    } catch (err) {
+      toast(describeError(err), { kind: "error" });
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function openCheckout(hostId: string, path: string): Promise<void> {
+    busy = true;
+    try {
+      const tab = await openHostTab(hostId, path);
+      if (tab.openError !== null) toast(tab.openError, { kind: "error" });
       await refreshSessions(hostId);
     } catch (err) {
       toast(describeError(err), { kind: "error" });
@@ -194,6 +214,14 @@
       <Button size="sm" variant={proxyOn ? "default" : "outline"} disabled={busy} onclick={() => void toggleProxy()}>
         {proxyOn ? "Daemon routing: ON" : "Route repos via Local Host"}
       </Button>
+      <Button
+        size="sm"
+        variant={hostCheckouts.groupingEnabled ? "default" : "outline"}
+        disabled={busy}
+        onclick={() => hostCheckouts.setGroupingEnabled(!hostCheckouts.groupingEnabled)}
+      >
+        {hostCheckouts.groupingEnabled ? "Group repos across hosts: ON" : "Group repos across hosts: OFF"}
+      </Button>
     </div>
   </div>
 
@@ -216,7 +244,20 @@
       </header>
       {#if data}
         {#if data.checkouts.length > 0}
-          <p class="meta">Checkouts: {data.checkouts.map((c) => c.display_name).join(", ")}</p>
+          <p class="meta">
+            Checkouts:
+            {#each data.checkouts as checkout (checkout.checkout_id)}
+              <button
+                type="button"
+                class="checkout-link"
+                disabled={busy}
+                title={checkout.path}
+                onclick={() => void openCheckout(host.host_id, checkout.path)}
+              >
+                {checkout.display_name}
+              </button>{checkout === data.checkouts[data.checkouts.length - 1] ? "" : ", "}
+            {/each}
+          </p>
         {/if}
         {#each data.sessions as session (session.session_id)}
           <div class="session-row">
@@ -298,4 +339,6 @@
   .host-card header { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
   .session-row, .open-row, .pair-row { display: flex; gap: 0.5rem; align-items: center; }
   .presence { margin-left: 0.25rem; padding: 0.0625rem 0.375rem; border: 1px solid var(--border, #333); border-radius: 999px; font-size: 0.75rem; }
+  .checkout-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; background: none; border: none; padding: 0; font: inherit; }
+  .checkout-link:hover { opacity: 1; }
 </style>
