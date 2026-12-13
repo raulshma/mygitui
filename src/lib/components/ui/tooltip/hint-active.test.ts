@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, vi } from "vitest";
 import { test } from "vitest";
-import { claimActiveHint, releaseActiveHint } from "./hint-active.js";
+import {
+	claimActiveHint,
+	hasAncestorHintCandidate,
+	registerHintCandidate,
+	releaseActiveHint,
+	unregisterHintCandidate,
+} from "./hint-active.js";
 
 /** Registry semantics: one open slot app-wide, idempotent close/release. */
 describe("hint-active", () => {
@@ -23,6 +29,34 @@ describe("hint-active", () => {
 		claimActiveHint(close);
 		expect(close).not.toHaveBeenCalled();
 		releaseActiveHint(close);
+	});
+
+	test("a registered ancestor candidate suppresses only its descendants", () => {
+		const outer = document.createElement("div");
+		const inner = document.createElement("span");
+		const sibling = document.createElement("span");
+		outer.append(inner, sibling);
+		document.body.append(outer);
+		const outerToken = {};
+		const innerToken = {};
+		try {
+			registerHintCandidate(outerToken, outer);
+			// Descendant of a registered ancestor → suppressed.
+			expect(hasAncestorHintCandidate(innerToken, inner)).toBe(true);
+			// The ancestor itself is never suppressed by its own entry,
+			// and a descendant candidate never suppresses the ancestor.
+			registerHintCandidate(innerToken, inner);
+			expect(hasAncestorHintCandidate(outerToken, outer)).toBe(false);
+			// Null element (focus path) is never suppressed.
+			expect(hasAncestorHintCandidate(innerToken, null)).toBe(false);
+			// Unregistering the ancestor lifts the suppression.
+			unregisterHintCandidate(outerToken);
+			expect(hasAncestorHintCandidate(innerToken, inner)).toBe(false);
+		} finally {
+			unregisterHintCandidate(outerToken);
+			unregisterHintCandidate(innerToken);
+			outer.remove();
+		}
 	});
 
 	test("release is a no-op when someone else holds the slot", () => {

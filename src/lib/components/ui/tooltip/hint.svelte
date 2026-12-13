@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from "svelte";
 	import type { Snippet } from "svelte";
 	import { Tooltip as TooltipPrimitive } from "bits-ui";
 	import Provider from "./tooltip-provider.svelte";
@@ -6,9 +7,12 @@
 	import {
 		claimActiveHint,
 		deferWhilePressed,
+		hasAncestorHintCandidate,
 		isPressInFlight,
 		recentlyScrolled,
+		registerHintCandidate,
 		releaseActiveHint,
+		unregisterHintCandidate,
 	} from "./hint-active.js";
 
 	/**
@@ -58,7 +62,11 @@
 	 * pill is open a sweep guard closes it on scroll, wheel, pointer
 	 * movement outside the trigger, pointerdown outside the trigger,
 	 * window blur and window exit — covering the swaps and scrolls where
-	 * `pointerleave` never arrives.
+	 * `pointerleave` never arrives. Nested hints (a hint inside another
+	 * hint's trigger) stand down while the ancestor hint dwells: both arm
+	 * on the same bubbling pointermove, and mounting the inner pill only
+	 * to have the ancestor's claim close it an instant later is a visible
+	 * flash (see `hasAncestorHintCandidate` in hint-active.ts).
 	 */
 	let {
 		label,
@@ -113,6 +121,8 @@
 	let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 	let unarmTimer: ReturnType<typeof setTimeout> | null = null;
 	let hoverEl: Element | null = null;
+	/** This instance's nested-hint candidate token (see hint-active.ts). */
+	const candidateToken = {};
 
 	function clearHoverTimer(): void {
 		if (hoverTimer !== null) {
@@ -240,12 +250,27 @@
 			return;
 		}
 		if (hoverTimer === null) {
+			registerHintCandidate(candidateToken, hoverEl);
 			hoverTimer = setTimeout(() => {
 				hoverTimer = null;
 				// The row may have scrolled away mid-dwell; a detached trigger
 				// has nowhere to anchor the pill. `null` is the focus path
 				// (no element to detach).
-				if (hoverEl === null || hoverEl.isConnected) activate();
+				if (hoverEl !== null && !hoverEl.isConnected) return;
+				// Nested hint: an ancestor hint is dwelling on the same
+				// pointer rest (its trigger contains ours). Standing down
+				// avoids mounting a pill the ancestor's claim would close
+				// an instant later — the visible inner-pill flash. The
+				// ancestor shows instead; a later move re-arms us once it
+				// has gone.
+				if (
+					hoverEl !== null &&
+					hasAncestorHintCandidate(candidateToken, hoverEl)
+				) {
+					unregisterHintCandidate(candidateToken);
+					return;
+				}
+				activate();
 			}, HOVER_DELAY_MS);
 		}
 	}
@@ -272,6 +297,7 @@
 	function disarm(): void {
 		hoverEl = null;
 		clearHoverTimer();
+		unregisterHintCandidate(candidateToken);
 		// An eager trigger stays mounted, but the next entry must dwell
 		// again just like the lazy one does after unarming.
 		dwelled = false;
@@ -387,6 +413,14 @@
 			if (swapArtifact(event)) return;
 			disarm();
 		},
+	});
+
+	// A hint unmounting mid-dwell (virtualized row recycling) must not
+	// leave a stale candidate suppressing its replacement's ancestors.
+	onDestroy(() => {
+		unregisterHintCandidate(candidateToken);
+		clearHoverTimer();
+		if (unarmTimer !== null) clearTimeout(unarmTimer);
 	});
 
 	const guardedChildProps = (props: Record<string, unknown>) => ({

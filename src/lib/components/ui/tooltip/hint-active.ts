@@ -28,6 +28,46 @@ export function releaseActiveHint(close: () => void): void {
 }
 
 /**
+ * Nested-hint arbitration: a Hint whose trigger sits INSIDE another Hint's
+ * trigger (a status row's outer hint wrapping a path-segment hint, say).
+ * A `pointermove` bubbles through both, so both dwell timers arm in the
+ * same event — the inner one, armed microseconds earlier, fires first and
+ * mounts a pill that the outer hint's claim closes moments later: a
+ * visible flash of the inner pill. The inner pill could never survive
+ * anyway (the single-pill slot above always hands it to the outer), so
+ * the inner hint stands down instead: while an ANCESTOR hint is a
+ * candidate (dwelling or already dwelled), the inner dwell timer does
+ * not mount. Candidates register their trigger element from arm time
+ * until disarm/unmount; containment is strict (an element never
+ * suppresses itself, and a descendant candidate never suppresses its
+ * ancestor).
+ */
+const hintCandidates = new Map<object, Element | null>();
+
+/** Registers a hint as a dwell candidate (arm time → disarm/unmount). */
+export function registerHintCandidate(token: object, el: Element | null): void {
+	hintCandidates.set(token, el);
+}
+
+/** Drops a hint's candidate registration. */
+export function unregisterHintCandidate(token: object): void {
+	hintCandidates.delete(token);
+}
+
+/**
+ * True when a DIFFERENT registered candidate's element strictly contains
+ * `el` (the candidate is an ancestor hint still in play).
+ */
+export function hasAncestorHintCandidate(token: object, el: Element | null): boolean {
+	if (el === null) return false;
+	for (const [otherToken, otherEl] of hintCandidates) {
+		if (otherToken === token || otherEl === null || otherEl === el) continue;
+		if (otherEl.contains(el)) return true;
+	}
+	return false;
+}
+
+/**
  * Arming grace after a scroll, covering the browser's hover recompute
  * waves: when a scroll (or the virtualizer's follow-up row replacement)
  * moves elements under a stationary pointer, the browser re-sends
