@@ -35,8 +35,8 @@ function showErrorFallback(message: string): void {
   errorShown = true;
   console.error("[mygitui] unhandled error:", message);
 
-  const background = themeVar("--background", "#0a0a0a");
-  const foreground = themeVar("--foreground", "#fafafa");
+  const background = themeVar("--background", "#000000");
+  const foreground = themeVar("--foreground", "#f5f5f5");
 
   const overlay = document.createElement("div");
   overlay.style.cssText = [
@@ -137,7 +137,7 @@ function showErrorBanner(message: string, details: string): void {
       "border: 1px solid color-mix(in srgb, var(--destructive, #dc2626) 35%, transparent)",
       "border-radius: var(--radius, 8px)",
       "background: var(--popover, var(--card, #fff))",
-      "color: var(--foreground, #0a0a0a)",
+      "color: var(--foreground, #18181b)",
       "font: 13px/1.45 Inter, system-ui, sans-serif",
       "box-shadow: var(--shadow-overlay, 0 8px 24px rgba(0, 0, 0, 0.35))",
     ].join(";");
@@ -189,7 +189,7 @@ function showErrorBanner(message: string, details: string): void {
     ].join(";");
     copy.onmouseenter = () =>
       (copy.style.background =
-        "color-mix(in srgb, var(--foreground, #0a0a0a) 6%, transparent)");
+        "color-mix(in srgb, var(--foreground, #18181b) 6%, transparent)");
     copy.onmouseleave = () => (copy.style.background = "transparent");
     copy.onclick = () => {
       navigator.clipboard
@@ -219,7 +219,7 @@ function showErrorBanner(message: string, details: string): void {
     ].join(";");
     dismiss.onmouseenter = () =>
       (dismiss.style.background =
-        "color-mix(in srgb, var(--foreground, #0a0a0a) 6%, transparent)");
+        "color-mix(in srgb, var(--foreground, #18181b) 6%, transparent)");
     dismiss.onmouseleave = () => (dismiss.style.background = "transparent");
     dismiss.onclick = () => bar!.remove();
 
@@ -236,7 +236,7 @@ function showErrorBanner(message: string, details: string): void {
       "overflow: auto",
       "padding: 6px 8px",
       "border-radius: calc(var(--radius, 8px) - 2px)",
-      "background: color-mix(in srgb, var(--foreground, #0a0a0a) 4%, transparent)",
+      "background: color-mix(in srgb, var(--foreground, #18181b) 4%, transparent)",
       "color: var(--muted-foreground, #737373)",
       "font: 12px/1.5 var(--app-font-mono, ui-monospace, monospace)",
       "white-space: pre-wrap",

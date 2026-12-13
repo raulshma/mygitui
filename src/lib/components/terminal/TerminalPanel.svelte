@@ -32,7 +32,7 @@
   terminals.setFactory((): TerminalHandle => {
     const term = new Terminal({
       fontFamily:
-        'ui-monospace, Consolas, "Cascadia Mono", "Courier New", monospace',
+        'ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace',
       fontSize: terminalFontSize(),
       scrollback: 5000,
       theme: activeTerminalTheme() as ITheme,

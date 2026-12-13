@@ -10,8 +10,10 @@
 
 import { registerRepoEvictor } from "$lib/state/repoEvictors";
 
-/** Must match the row text style in DiffRow.svelte (font + tab-size). */
-const MONO_FONT = '12px ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace';
+/** Must match the row text style in DiffRow.svelte (font + tab-size) —
+ * i.e. the T3-matching --font-mono-static stack in src/app.css. */
+const MONO_FONT =
+  '12px ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
 const TAB_SIZE = 8;
 
 /** Fallback advance per column when no canvas exists (≈ 12px monospace). */

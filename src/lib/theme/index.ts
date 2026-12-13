@@ -218,8 +218,24 @@ export function disposeTheme(): void {
   stopWatching = () => {};
 }
 
-/** The scheme currently applied ("light" before init). */
-let current: ColorScheme = "light";
+/**
+ * The scheme currently applied. Seeded from the pre-paint boot stamp in
+ * index.html (`data-theme` on <html>) so scheme readers (Shiki, the graph
+ * palette) agree with the painted frame even before `initTheme()` runs;
+ * "light" when there is no stamp (tests, workers).
+ */
+let current: ColorScheme = bootStampedScheme();
+
+function bootStampedScheme(): ColorScheme {
+  try {
+    return typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark"
+      ? "dark"
+      : "light";
+  } catch {
+    return "light";
+  }
+}
 
 /** The scheme whose tokens are currently applied ("light" before init). */
 export function currentScheme(): ColorScheme {

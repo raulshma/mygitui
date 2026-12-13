@@ -134,4 +134,5 @@ export function buildFontVars(config: {
 	};
 }
 
-const FALLBACK_SANS = "'Inter Variable', sans-serif";
+const FALLBACK_SANS =
+	'-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif';

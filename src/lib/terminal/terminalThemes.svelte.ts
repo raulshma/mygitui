@@ -13,8 +13,8 @@
  * precomputed `mixColors` blends, ANSI-16 per the `ANSI16` role table), but
  * hardcode per-mode values so xterm never depends on live CSS state:
  * - scheme-token slots use the app's default neutral token values converted
- *   oklch → sRGB hex (background `#171717`/`#ffffff`, foreground
- *   `#fafafa`/`#0a0a0a`, primary cursor, …);
+ *   oklch → sRGB hex (background `#111111`/`#ffffff`, foreground
+ *   `#f5f5f5`/`#18181b`, primary cursor, …);
  * - chromatic slots reuse the repo's static per-scheme git colors
  *   (`--app-added`/`--app-modified`/`--app-renamed`/`--destructive`) and,
  *   for the hues the repo doesn't define (blue, cyan, grays), the GitHub
@@ -57,16 +57,16 @@ export const TERMINAL_THEME_TITLES: Record<TerminalThemePreference, string> = {
  * (`--app-*`, `--destructive`) with GitHub dark for the undefined hues.
  */
 export const TERMINAL_THEME_DARK: TerminalTheme = {
-  background: "#171717", // dark --card (oklch(0.205 0 0))
-  foreground: "#fafafa", // dark --foreground (oklch(0.985 0 0))
-  cursor: "#e5e5e5", // dark --primary (oklch(0.922 0 0))
-  cursorAccent: "#171717", // dark --primary-foreground
+  background: "#111111", // dark --card (oklch(0.1776 0 0))
+  foreground: "#f5f5f5", // dark --foreground (oklch(0.97 0 0))
+  cursor: "#346bf1", // dark --primary (oklch(0.571 0.21 264))
+  cursorAccent: "#ffffff", // dark --primary-foreground (oklch(1 0 0))
   // Precomputed color-mix(in srgb, primary N%, background).
-  selectionBackground: "#5f5f5f",
-  selectionInactiveBackground: "#363636",
+  selectionBackground: "#1d315f",
+  selectionInactiveBackground: "#161f33",
   // ANSI-16: repo git colors + GitHub dark (see module doc).
   black: "#484f58",
-  red: "#ff6467", // dark --destructive (oklch(0.704 0.191 22.216))
+  red: "#fb414a", // dark --destructive (oklch(0.6551 0.2211 23.47))
   green: "#3fb950", // dark --app-added
   yellow: "#d29922", // dark --app-modified
   blue: "#58a6ff",
@@ -80,7 +80,7 @@ export const TERMINAL_THEME_DARK: TerminalTheme = {
   brightBlue: "#79c0ff",
   brightMagenta: "#d2a8ff",
   brightCyan: "#a5d6ff",
-  brightWhite: "#fafafa", // dark --foreground
+  brightWhite: "#f5f5f5", // dark --foreground
 };
 
 /**
@@ -89,15 +89,15 @@ export const TERMINAL_THEME_DARK: TerminalTheme = {
  */
 export const TERMINAL_THEME_LIGHT: TerminalTheme = {
   background: "#ffffff", // light --card (oklch(1 0 0))
-  foreground: "#0a0a0a", // light --foreground (oklch(0.145 0 0))
-  cursor: "#171717", // light --primary (oklch(0.205 0 0))
-  cursorAccent: "#fafafa", // light --primary-foreground (oklch(0.985 0 0))
+  foreground: "#18181b", // light --foreground (oklch(0.21 0.006 285.885))
+  cursor: "#1b4ed8", // light --primary (oklch(0.488 0.217 264))
+  cursorAccent: "#ffffff", // light --primary-foreground (oklch(1 0 0))
   // Precomputed color-mix(in srgb, primary N%, background).
-  selectionBackground: "#aeaeae",
-  selectionInactiveBackground: "#dcdcdc",
+  selectionBackground: "#afc1f1",
+  selectionInactiveBackground: "#dde4f9",
   // ANSI-16: repo git colors + GitHub light (see module doc).
   black: "#24292f",
-  red: "#e7000b", // light --destructive (oklch(0.577 0.245 27.325))
+  red: "#db0000", // light --destructive (oklch(0.55 0.24 27.325))
   green: "#116329",
   yellow: "#bf8700",
   blue: "#0969da",
@@ -111,7 +111,7 @@ export const TERMINAL_THEME_LIGHT: TerminalTheme = {
   brightBlue: "#218bff",
   brightMagenta: "#a475f9",
   brightCyan: "#3192aa",
-  brightWhite: "#0a0a0a", // light --foreground
+  brightWhite: "#18181b", // light --foreground
 };
 
 /** Reads the persisted preference, silently defaulting to "system". */

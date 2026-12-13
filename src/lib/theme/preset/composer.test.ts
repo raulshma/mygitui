@@ -65,6 +65,41 @@ describe("buildThemeVars", () => {
     expect(buildThemeVars(config({ radius: "none" })).light.radius).toBe("0rem");
   });
 
+  it("carries the T3 stock tokens for the neutral default (both schemes)", () => {
+    // The neutral default mirrors T3 Code's stock theme (true-black dark
+    // canvas, blue primary, zinc light surfaces) — see
+    // docs/research/t3code-default-dark-theme.md. These literals pin the
+    // contract with src/app.css's static token sets.
+    const { light, dark } = buildThemeVars(config({}));
+    expect(dark.background).toBe("oklch(0 0 0)");
+    expect(dark.card).toBe("oklch(0.1776 0 0)");
+    expect(dark.primary).toBe("oklch(0.571 0.21 264)");
+    expect(dark["primary-foreground"]).toBe("oklch(1 0 0)");
+    expect(dark.muted).toBe("oklch(1 0 0 / 3%)");
+    expect(dark.border).toBe("oklch(1 0 0 / 8%)");
+    expect(dark.ring).toBe(dark.primary);
+    // Dark primary as ink is repaired lighter (3.5:1 raw on card); hover
+    // steps down away from the white foreground. Both are composer-derived
+    // and mirrored as literals in app.css.
+    expect(dark["primary-ink"]).toBe("oklch(0.5961 0.21 264)");
+    expect(dark["primary-hover"]).toBe("oklch(0.531 0.21 264)");
+    expect(light.background).toBe("oklch(0.992 0 0)");
+    expect(light.primary).toBe("oklch(0.488 0.217 264)");
+    expect(light["primary-ink"]).toBe(light.primary);
+    expect(light["primary-hover"]).toBe("oklch(0.448 0.217 264)");
+    expect(light.radius).toBe("0.5rem");
+    // The destructive pair passes the guardrail untouched in both schemes
+    // (white on the light fill, near-black on the dark salmon fill).
+    expect(light["destructive-foreground"]).toBe("oklch(1 0 0)");
+    expect(dark["destructive-foreground"]).toBe("oklch(0.145 0 0)");
+    for (const scheme of [light, dark]) {
+      expect(contrastRatio(scheme.destructive, scheme["destructive-foreground"])).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(scheme.primary, scheme["primary-foreground"])).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(scheme["primary-ink"], scheme.background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(scheme["primary-ink"], scheme.card)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("falls back to neutral when given an unknown base color", () => {
     const { light } = buildThemeVars(
       config({ baseColor: "nope" as never, theme: "nope" as never }),
@@ -133,15 +168,20 @@ describe("contrast guardrails", () => {
   it("derive --primary-hover stepping away from the foreground", () => {
     const { light, dark } = buildThemeVars(config({ theme: "yellow" }));
     // Direction follows the pair, not the scheme: yellow's foreground is
-    // darker than its fill in both schemes, and so is the neutral dark
-    // scheme's — hover lightens all three fills (away from the fg).
+    // darker than its fill in both schemes — hover lightens both fills
+    // (away from the fg).
     const lightHover = parseOklch(light["primary-hover"])!;
     expect(lightHover.l).toBeGreaterThan(parseOklch(light.primary)!.l);
     const darkHover = parseOklch(dark["primary-hover"])!;
     expect(darkHover.l).toBeGreaterThan(parseOklch(dark.primary)!.l);
-    const neutralDark = buildThemeVars(config({})).dark;
-    expect(parseOklch(neutralDark["primary-hover"])!.l).toBeGreaterThan(
-      parseOklch(neutralDark.primary)!.l,
+    // The neutral default is T3's blue primary with a WHITE foreground in
+    // both schemes, so hover steps DOWN (away from the fg) there.
+    const neutral = buildThemeVars(config({}));
+    expect(parseOklch(neutral.light["primary-hover"])!.l).toBeLessThan(
+      parseOklch(neutral.light.primary)!.l,
+    );
+    expect(parseOklch(neutral.dark["primary-hover"])!.l).toBeLessThan(
+      parseOklch(neutral.dark.primary)!.l,
     );
   });
 

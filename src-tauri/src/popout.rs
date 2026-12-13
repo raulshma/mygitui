@@ -84,7 +84,7 @@ pub async fn open_popout(
 }
 
 /// Native window/webview background for popouts — keep in sync with the
-/// main window's `backgroundColor` in tauri.conf.json and `#app-splash`
-/// in index.html (#141218).
+/// main window's `backgroundColor` in tauri.conf.json and the dark
+/// `#app-splash` in index.html (#000000, the T3-matching dark canvas).
 const SPLASH_BACKGROUND: tauri::utils::config::Color =
-    tauri::utils::config::Color(0x14, 0x12, 0x18, 0xff);
+    tauri::utils::config::Color(0x00, 0x00, 0x00, 0xff);

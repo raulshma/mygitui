@@ -131,9 +131,9 @@ describe("deriveLanes", () => {
   });
 
   it("spreads lightness across the band even for a near-black accent", () => {
-    // The default light theme's --primary is oklch(0.205 0 0). Anchoring the
-    // offsets to it clamped every lane onto the band floor — six muddy
-    // colors distinguishable only by hue.
+    // A near-black neutral accent (the old default light --primary was
+    // oklch(0.205 0 0)). Anchoring the offsets to it clamped every lane
+    // onto the band floor — six muddy colors distinguishable only by hue.
     const lanes = deriveLanes({ l: 0.205, c: 0, h: 0 }, false);
     const lightness = lanes.slice(1).map((lane) => rgbToOklch(parseHex(lane)!).l);
     expect(Math.max(...lightness) - Math.min(...lightness)).toBeGreaterThan(0.2);

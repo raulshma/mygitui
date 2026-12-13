@@ -594,8 +594,10 @@
   }
 
   /* MARK: Skeleton */
+  /* Skeleton reads at muted-foreground/15 (T3-style): bg-muted is a 3%-white
+     wash in the T3-matching dark default and would nearly vanish. */
   .cn-skeleton {
-    @apply bg-muted rounded-md;
+    @apply bg-muted-foreground/15 rounded-md;
   }
 
   /* MARK: Slider */

@@ -37,7 +37,7 @@ test("pinned dark theme applies dark status tokens on a light OS", async ({
     };
   });
   expect(tokens.darkClass).toBe(true);
-  expect(tokens.background).toBe("oklch(0.145 0 0)");
+  expect(tokens.background).toBe("oklch(0 0 0)");
   expect(tokens.added).toBe("#3fb950");
   expect(tokens.deleted).toBe("#f85149");
   expect(tokens.modified).toBe("#d29922");
@@ -75,7 +75,7 @@ test("pinned light theme keeps light status tokens on a dark OS", async ({
     };
   });
   expect(tokens.darkClass).toBe(false);
-  expect(tokens.background).toBe("oklch(1 0 0)");
+  expect(tokens.background).toBe("oklch(0.992 0 0)");
   expect(tokens.added).toBe("#1a7f37");
   expect(tokens.colorScheme).toBe("light");
 

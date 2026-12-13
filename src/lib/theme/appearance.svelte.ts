@@ -48,7 +48,8 @@ const STYLE_ELEMENT_ID = "mygitui-appearance";
 /** id of the managed font-vars element (separate: swaps on face readiness). */
 const FONT_ELEMENT_ID = "mygitui-appearance-fonts";
 
-const FALLBACK_SANS = "'Inter Variable', sans-serif";
+const FALLBACK_SANS =
+	'-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif';
 const CSS_CACHE_VERSION = 2;
 
 /**

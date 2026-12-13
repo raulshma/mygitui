@@ -4,8 +4,34 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#000000" />
     <title>mygitui</title>
     <script>
+      // Pre-paint scheme resolution (mirrors T3 Code's boot script): read
+      // the persisted preference ("mygitui.theme": system|light|dark —
+      // src/lib/theme) and stamp the scheme on <html> BEFORE first paint,
+      // so the splash and the first app frame already wear the right
+      // colors instead of flashing the opposite scheme. `initTheme()`
+      // re-applies the same resolution at mount and owns later changes.
+      try {
+        const pref = localStorage.getItem("mygitui.theme");
+        const dark =
+          pref === "dark"
+            ? true
+            : pref === "light"
+              ? false
+              : window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const root = document.documentElement;
+        root.classList.toggle("dark", dark);
+        root.dataset.theme = dark ? "dark" : "light";
+        root.style.colorScheme = dark ? "dark" : "light";
+        document
+          .querySelector('meta[name="theme-color"]')
+          ?.setAttribute("content", dark ? "#000000" : "#fcfcfc");
+      } catch {
+        // Storage/matchMedia unavailable: default to the light splash;
+        // initTheme() still applies the resolved scheme at mount.
+      }
       // Only the first load in a webview session needs the boot splash. A
       // mid-session reload (Vite HMR/optimizer, error recovery) mounts the
       // app shell immediately, so keep the splash out of the way instead of
@@ -20,12 +46,17 @@
     </script>
     <style>
       /* Pre-paint + splash: the native window background (tauri.conf.json
-         `backgroundColor`) and this HTML background share one dark tone, so
-         launch never flashes white. The splash overlay renders on first
-         parse — before the app bundle has loaded — and App.svelte fades it
-         out once the app shell has mounted. */
+         `backgroundColor`) is the dark canvas (#000000, T3 Code's stock
+         dark background), and this HTML background follows the scheme the
+         boot script resolved above — light launches paint the zinc-25
+         canvas (#fcfcfc) instead of flashing dark. The splash overlay
+         renders on first parse — before the app bundle has loaded — and
+         App.svelte fades it out once the app shell has mounted. */
       html {
-        background: #0a0a0a;
+        background: #fcfcfc;
+      }
+      html.dark {
+        background: #000000;
       }
       html.app-booted #app-splash {
         display: none;
@@ -39,8 +70,9 @@
         align-items: center;
         justify-content: center;
         gap: 18px;
-        background: #0a0a0a;
-        font-family: Inter, Roboto, "Segoe UI", system-ui, sans-serif;
+        background: #fcfcfc;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
         /* Self-expiry is a stuck-boot failsafe only: the app removes the
          * splash itself on mount. It must outlast the backend's 10s
          * invisible-window failsafe, or a slow boot trades the splash for a
@@ -50,21 +82,36 @@
       #app-splash svg {
         width: 56px;
         height: 56px;
-        color: #fafafa;
+        color: #18181b;
       }
       #app-splash .app-splash__name {
         font-size: 20px;
         font-weight: 500;
         letter-spacing: 0.5px;
-        color: #a3a3a3;
+        color: #71717b;
       }
       #app-splash .app-splash__spinner {
         width: 26px;
         height: 26px;
         border-radius: 50%;
-        border: 3px solid rgba(250, 250, 250, 0.22);
-        border-top-color: #fafafa;
+        border: 3px solid rgba(24, 24, 27, 0.18);
+        border-top-color: #18181b;
         animation: app-splash-spin 0.8s linear infinite;
+      }
+      /* Dark splash (T3 stock dark: #000 canvas, neutral-100 foreground,
+         neutral-400 caption). */
+      html.dark #app-splash {
+        background: #000000;
+      }
+      html.dark #app-splash svg {
+        color: #f5f5f5;
+      }
+      html.dark #app-splash .app-splash__name {
+        color: #a3a3a3;
+      }
+      html.dark #app-splash .app-splash__spinner {
+        border-color: rgba(245, 245, 245, 0.22);
+        border-top-color: #f5f5f5;
       }
       #app-splash.app-splash--done {
         opacity: 0;
