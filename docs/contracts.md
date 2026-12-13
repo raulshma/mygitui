@@ -903,14 +903,16 @@ existing field changed meaning.
   them; `DeviceInput.color: Option<String>` (`None` = theme) round-trips
   through `device_add` / `device_update` (the add/edit dialog and the
   device-detail quick picker are the FE writers; `deviceInputFromProfile`
-  carries it so unrelated saves don't clear it). Remote tabs also name
-  their device in the strip: a `<name> · <host/IP>` chip after the repo
-  name (stacked dropdown + ⋯ overflow included), a
-  `<name> (<user>@<host>:<port>) — <status>` tooltip/accessible name over
-  the `ssh://` root, and the same identity in the repo header's chip +
-  path-info popover (the `ssh://` authority is the device id, never a
-  host — the profile lookup replaces the old authority parse, which
-  remains the unknown-device fallback).
+  carries it so unrelated saves don't clear it). The tab row and repo
+  header print no device text: a remote tab's tooltip/accessible name and
+  context menu spell out `<name> (<user>@<host>:<port>) — <status>` over
+  the `ssh://` root on demand, the repo header's info-button popover
+  carries the same identity (`Device:` + `user@host:port` + root; the
+  `ssh://` authority is the device id, never a host — the profile lookup
+  replaces the old authority parse, which remains the unknown-device
+  fallback), and the status-bar footer persistently names the active
+  repo's device as a `<name> · <host/IP>` chip beside its connection
+  status word.
 - **Remote-device status re-sync at launch (FE)** — `remoteDevices.load()`
   now lands before session restore starts dialing, and re-runs once
   restore settles; a `device-status` event for a device the list doesn't

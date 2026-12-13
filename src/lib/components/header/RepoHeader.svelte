@@ -13,9 +13,10 @@
    * - `OpenWithButton` → "Open with" submenu in the overflow (detected +
    *   custom apps, "Manage custom apps…"), via `openWithApps.svelte.ts`.
    * - remote connection badge → removed; the status bar owns connection
-   *   state (plan §5.3 / §8.6), remote tabs carry a cloud glyph, and a
-   *   muted chip here names the exact device (name · host/IP) a remote
-   *   repository lives on.
+   *   state and names the exact device (name · host/IP) in the footer
+   *   (plan §5.3 / §8.6), remote tabs carry a cloud glyph, and the info
+   *   popover below carries the same identity on demand. The header row
+   *   itself stays free of device text.
    * - history toggle + terminal stay one-click.
    *
    * The "More repository actions" menu itself replaced the plain overflow
@@ -61,7 +62,6 @@
   import { appIcons } from "./appIcons";
   import { parseSshUri, tabStore } from "$lib/stores/tabs.svelte";
   import {
-    remoteDeviceChipLabel,
     remoteDeviceTitle,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
@@ -214,18 +214,19 @@
    */
   /**
    * The remote device this repository lives on (profile behind
-   * `openWithDeviceId`), when the registry knows it: the header names the
-   * exact machine — the name the user gave the device plus its host/IP —
-   * instead of leaving the opaque `ssh://<device-id>/…` root (whose
-   * "authority" is the device id, NOT a host) as the only identity. The
-   * `rootHost` parse above remains the fallback for unknown devices.
+   * `openWithDeviceId`), when the registry knows it: the info popover and
+   * its tooltip name the exact machine — the name the user gave the device
+   * plus its `user@host:port` — instead of leaving the opaque
+   * `ssh://<device-id>/…` root (whose "authority" is the device id, NOT a
+   * host) as the only identity. The `rootHost` parse above remains the
+   * fallback for unknown devices. The status-bar footer carries the same
+   * `<name> · <host/IP>` persistently; the header row prints none of it.
    */
   const remoteProfile = $derived(
     openWithDeviceId !== null
       ? (remoteDevices.byId(openWithDeviceId)?.profile ?? null)
       : null,
   );
-  const remoteChip = $derived(remoteDeviceChipLabel(remoteProfile));
   const remoteTitle = $derived(remoteDeviceTitle(remoteProfile));
   const pathInfoHint = $derived.by(() => {
     if (remoteTitle !== null) return `Remote: ${remoteTitle}\n${root}`;
@@ -408,12 +409,6 @@
         >{name}</span>
       {/snippet}
     </Hint>
-    {#if remoteChip !== null}
-      <span
-        class="remote-device-chip hidden max-w-56 min-w-0 flex-none items-center truncate rounded-full bg-muted px-2 py-px font-mono text-[10px] leading-[1.5] text-muted-foreground wm-medium:inline-flex wm-wide:inline-flex"
-        title={remoteTitle ?? undefined}
-      >{remoteChip}</span>
-    {/if}
     <BranchSwitcher {repoId} {status} onMutated={onMutated} />
     <RepoQuickActions {repoId} {status} onMutated={onMutated} />
     <Hint label={pathInfoHint}>

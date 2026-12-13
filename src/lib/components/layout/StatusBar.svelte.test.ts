@@ -105,6 +105,7 @@ import { opCancel } from "$lib/ipc/client";
 import { opStore, type ActiveOp } from "$lib/stores/ops.svelte";
 import { tabStore, type Tab } from "$lib/stores/tabs.svelte";
 import { autofetch } from "$lib/stores/autofetch.svelte";
+import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
 import { toast } from "$lib/toast";
 import StatusBar from "./StatusBar.svelte";
 
@@ -200,6 +201,7 @@ beforeEach(() => {
   opStore.logs = {};
   opStore.history = {};
   autofetch.config = {};
+  remoteDevices.devices = [];
 });
 
 afterEach(() => {
@@ -210,6 +212,7 @@ afterEach(() => {
   opStore.logs = {};
   opStore.history = {};
   autofetch.config = {};
+  remoteDevices.devices = [];
 });
 
 describe("StatusBar", () => {
@@ -784,8 +787,40 @@ describe("StatusBar", () => {
     tabStore.activeId = "r1";
     render(StatusBar);
 
-    // Unknown device id → disconnected → "offline" (mirrors the header chip).
+    // Unknown device id → disconnected → "offline", with no device chip.
     expect(screen.getByText("offline")).not.toBeNull();
+    expect(document.querySelector(".sb-device-name")).toBeNull();
+  });
+
+  it("names the active repo's device (name · host/IP) beside its footer connection status", () => {
+    remoteDevices.devices = [
+      {
+        profile: {
+          id: "dev-1",
+          name: "Pi server",
+          host: "192.168.1.42",
+          port: 22,
+          username: "raul",
+          auth: { kind: "password", key_path: null, has_passphrase: false },
+          poll_secs: 5,
+          auto_connect: false,
+          color: null,
+        },
+        status: "connected",
+      },
+    ];
+    tabStore.tabs = [tab({ status: status(), deviceId: "dev-1" })];
+    tabStore.activeId = "r1";
+    render(StatusBar);
+
+    const chip = document.querySelector<HTMLElement>(".sb-device-name");
+    expect(chip).not.toBeNull();
+    expect(chip!.textContent).toBe("Pi server · 192.168.1.42");
+    expect(screen.getByText("connected")).not.toBeNull();
+    const device = document.querySelector<HTMLElement>(".sb-device");
+    expect(device!.dataset.status).toBe("connected");
+    expect(device!.textContent).toContain("Pi server · 192.168.1.42");
+    expect(device!.textContent).toContain("connected");
   });
 
   it("detached HEAD labels the branch item with the short sha", () => {

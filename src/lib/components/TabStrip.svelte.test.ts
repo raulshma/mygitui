@@ -275,17 +275,20 @@ describe("TabStrip remote-device identity", () => {
     };
   }
 
-  it("shows the device name and host/IP chip, colored icon, and names the device in the accessible name", async () => {
+  it("prints no device name/host in the tab row, but colors the icon and names the device in the accessible name", async () => {
     remoteDevices.devices = [{ profile: piProfile, status: "connected" }];
     tabStore.tabs = [remoteTab()];
     tabStore.activeId = "repo-5";
     render(TabStrip);
     await tick();
 
-    // Visible chip: the name given to the device + its IP/host.
-    const chip = document.querySelector<HTMLElement>(".remote-device");
-    expect(chip).not.toBeNull();
-    expect(chip!.textContent).toBe("Pi server · 192.168.1.42");
+    // No visible device text in the row: identity lives in the tooltip /
+    // accessible name / context menu, the header info popover, and the
+    // status-bar footer — not printed on the tab.
+    expect(document.querySelector(".remote-device")).toBeNull();
+    const tabText = document.querySelector<HTMLElement>(".tab-main")!.textContent ?? "";
+    expect(tabText).not.toContain("Pi server");
+    expect(tabText).not.toContain("192.168.1.42");
 
     // The cloud takes the device's custom color (inline style wins over
     // the theme tint classes).
@@ -315,10 +318,8 @@ describe("TabStrip remote-device identity", () => {
     expect(mark).not.toBeNull();
     expect(mark!.style.color).toBe("");
     expect(mark!.dataset.remoteColor).toBeUndefined();
-    // Identity is still shown.
-    expect(document.querySelector(".remote-device")!.textContent).toBe(
-      "Pi server · 192.168.1.42",
-    );
+    // Still no device text printed in the row.
+    expect(document.querySelector(".remote-device")).toBeNull();
   });
 
   it("keeps the cloud and root accessible name when the device profile is unknown", async () => {

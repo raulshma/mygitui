@@ -25,13 +25,15 @@
    *
    * Remote tabs (`deviceId` set) lead with a small cloud glyph — dimmed while
    * the device is offline (`remoteDevices.statusOf`, unknown ids report
-   * "disconnected") — plus a muted `<device name> · <host/IP>` chip naming
-   * the exact machine the repository lives on, so two same-named repos on
-   * different devices never read as one tab. The glyph takes the device's
-   * custom color (`DeviceProfile.color`) when the user set one, else the
-   * theme tint. The tooltip and accessible name spell out
-   * `<device name> (<user>@<host>:<port>) — <status>` over the `ssh://`
-   * root, and the ⋯ overflow menu repeats the chip for hidden tabs.
+   * "disconnected"). The glyph takes the device's custom color
+   * (`DeviceProfile.color`) when the user set one, else the theme tint —
+   * that color is how same-named repos on different devices tell apart in
+   * the row. The device's name + host/IP are NOT printed in the row (they
+   * crowded every tab): the tooltip, accessible name and context menu spell
+   * out `<device name> (<user>@<host>:<port>) — <status>` over the `ssh://`
+   * root on demand, the repo header's info popover carries the same
+   * identity, and the status-bar footer names the ACTIVE repo's device
+   * persistently.
    *
    * Status badges (`tabBadge.ts`, the status bar's derivation): a dirty
    * repository shows a small dot after its name (tooltip "N changed") and a
@@ -70,7 +72,6 @@
   import { showMenuAt, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
   import {
     normalizeRemoteDeviceColor,
-    remoteDeviceChipLabel,
     remoteDeviceTitle,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
@@ -167,11 +168,6 @@
   /** The device's custom icon color, validated (`null` = theme tint). */
   function deviceColorFor(deviceId: string | null): string | null {
     return normalizeRemoteDeviceColor(deviceProfileFor(deviceId)?.color);
-  }
-
-  /** `<device name> · <host/IP>` chip text for a tab, or `null`. */
-  function deviceChipFor(deviceId: string | null): string | null {
-    return remoteDeviceChipLabel(deviceProfileFor(deviceId));
   }
 
   /** `<device name> (<user>@<host>:<port>)` for tooltips/aria, or `null`. */
@@ -444,13 +440,6 @@
   </span>
 {/snippet}
 
-{#snippet remoteDeviceChip(deviceId: string, className: string)}
-  {@const chip = deviceChipFor(deviceId)}
-  {#if chip !== null}
-    <span class="remote-device {className}">{chip}</span>
-  {/if}
-{/snippet}
-
 {#snippet overflowRemoteItem(tab: RepoStripTab)}
   <span class="flex min-w-0 items-center gap-1.5">
     {#if tab.deviceId !== null}
@@ -462,12 +451,6 @@
       )}
     {/if}
     <span class="min-w-0 truncate">{tab.name}</span>
-    {#if tab.deviceId !== null}
-      {@render remoteDeviceChip(
-        tab.deviceId,
-        "min-w-0 truncate font-mono text-[10px] text-muted-foreground",
-      )}
-    {/if}
   </span>
 {/snippet}
 
@@ -521,12 +504,6 @@
             )}
           {/if}
           <span class="name block min-w-0 truncate">{activeTab.name}</span>
-          {#if activeTab.deviceId !== null}
-            {@render remoteDeviceChip(
-              activeTab.deviceId,
-              "min-w-0 truncate font-mono text-[10px] text-muted-foreground",
-            )}
-          {/if}
           <!-- Dot only when dirty — same no-space-when-clean rule as the
                tab cells. -->
           {@const activeChanged = tabBadge(activeTab.status).changed}
@@ -560,12 +537,6 @@
                 )}
               {/if}
               <span class="min-w-0 truncate">{tab.name}</span>
-              {#if tab.deviceId !== null}
-                {@render remoteDeviceChip(
-                  tab.deviceId,
-                  "ml-0.5 min-w-0 truncate font-mono text-[10px] text-muted-foreground",
-                )}
-              {/if}
               {#if tabBadge(tab.status).changed > 0}
                 <span
                   class="dirty-mark inline-block size-1.5 flex-none rounded-full {isCurrentTab ? 'bg-accent-foreground' : 'bg-primary'}"
@@ -662,20 +633,16 @@
                 <!-- Remote repository: the cloud marks tabs living on a
                      device (in the device's custom color when one is set);
                      dimmed while that device is not connected (unknown ids
-                     report "disconnected"). The chip after the name names
-                     the exact device — its given name and host/IP. -->
+                     report "disconnected"). The device name + host/IP stay
+                     off the row — they live in this tab's tooltip /
+                     accessible name / context menu, the header info
+                     popover, and the status-bar footer. -->
                 {@render remoteMark(
                   item.deviceId,
                   `${isActive ? "text-accent-foreground" : "text-muted-foreground"} ${deviceConnected ? (isActive ? "opacity-85" : "") : "opacity-50"}`,
                 )}
               {/if}
               <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
-              {#if item.deviceId !== null}
-                {@render remoteDeviceChip(
-                  item.deviceId,
-                  "ml-0.5 max-w-32 flex-none truncate font-mono text-[10px] leading-none text-muted-foreground",
-                )}
-              {/if}
               <!-- Dirty mark: dot only (a count would resize the strip);
                    the number lives in the tooltip / accessible name. Renders
                    ONLY when dirty — a clean tab takes no badge space, so

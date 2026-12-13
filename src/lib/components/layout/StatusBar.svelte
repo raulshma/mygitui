@@ -26,7 +26,9 @@
    * Right (E1): the GitHub chips (PR → Checks → Runs, one popover at a
    * time, worst-state collapse below 1024px), the in-progress git state
  * (merge/rebase/…), the auto-fetch + GitHub cadence popover, and the
-   * remote device connection.
+   * remote device connection — for a remote repo that chip also names the
+   * device (`<name> · <host/IP>`), the persistent home for the identity
+   * the tab row and repo header deliberately do not print.
    *
    * §10 Stacked (<800): the matrix trims the bar to "branch + changes
    * only" — the sync item, the ops/AI rows and the whole extras cluster
@@ -47,7 +49,11 @@
   } from "$lib/stores/ops.svelte";
   import { refreshStatus, tabStore, closeTab, openTab } from "$lib/stores/tabs.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
-  import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
+  import {
+    remoteDeviceChipLabel,
+    remoteDeviceTitle,
+    remoteDevices,
+  } from "$lib/stores/remoteDevices.svelte";
   import {
     startWatchHealth,
     watchChipKind,
@@ -344,6 +350,39 @@
   const deviceStatus = $derived(
     active?.deviceId ? remoteDevices.statusOf(active.deviceId) : null,
   );
+
+  /**
+   * The active repo's device identity for the footer chip: `<name> ·
+   * <host/IP>` (the name the user gave the device, then its IP/host) —
+   * printed persistently here because the tab row and repo header
+   * deliberately carry no device text. `null` for local repos and for
+   * unknown devices (deleted profile, registry not yet loaded), where the
+   * chip falls back to the bare status word.
+   */
+  const deviceProfile = $derived(
+    active?.deviceId
+      ? (remoteDevices.byId(active.deviceId)?.profile ?? null)
+      : null,
+  );
+  const deviceChip = $derived(remoteDeviceChipLabel(deviceProfile));
+  const deviceTitle = $derived(remoteDeviceTitle(deviceProfile));
+  const deviceStatusWord = $derived(
+    deviceStatus === "connected"
+      ? "connected"
+      : deviceStatus === "connecting"
+        ? "connecting…"
+        : "offline",
+  );
+  /** Chip tooltip: the full `<name> (<user>@<host>:<port>)` identity + status. */
+  const deviceHint = $derived.by(() => {
+    if (deviceStatus === null) return "";
+    if (deviceTitle !== null) return `Remote: ${deviceTitle} — ${deviceStatusWord}`;
+    return deviceStatus === "connected"
+      ? "Remote repository — device connected"
+      : deviceStatus === "connecting"
+        ? "Remote repository — device connecting…"
+        : "Remote repository — device offline";
+  });
 
   // -- watcher health chip (item 62) --------------------------------------------
   //
@@ -1270,13 +1309,7 @@
       </Hint>
     {/if}
     {#if deviceStatus !== null}
-      <Hint
-        label={deviceStatus === "connected"
-          ? "Remote repository — device connected"
-          : deviceStatus === "connecting"
-            ? "Remote repository — device connecting…"
-            : "Remote repository — device offline"}
-      >
+      <Hint label={deviceHint}>
         {#snippet child({ props })}
           <span
             {...props}
@@ -1292,11 +1325,10 @@
             >
               <Icon icon={iconCloud} size={12} />
             </span>
-            {deviceStatus === "connected"
-              ? "connected"
-              : deviceStatus === "connecting"
-                ? "connecting…"
-                : "offline"}
+            {#if deviceChip !== null}
+              <span class="sb-device-name min-w-0 max-w-56 truncate">{deviceChip}</span>
+            {/if}
+            <span class="flex-none">{deviceStatusWord}</span>
           </span>
         {/snippet}
       </Hint>

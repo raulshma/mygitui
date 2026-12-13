@@ -125,10 +125,11 @@ export function normalizeRemoteDeviceColor(
 /**
  * Compact one-line identity of the device a repository lives on —
  * `<name> · <host>` (the name the user gave the device, then its IP/host).
- * Shown as a chip on remote tabs so two repositories with the same name on
- * different machines never read as the same tab. `null` for an unknown
- * device (deleted profile, registry not loaded yet) — callers fall back to
- * the `ssh://` root.
+ * Shown in the status-bar footer (next to the device connection status) for
+ * the active repository, so two repositories with the same name on
+ * different machines never read as the same workspace. `null` for an
+ * unknown device (deleted profile, registry not loaded yet) — callers fall
+ * back to the `ssh://` root.
  */
 export function remoteDeviceChipLabel(
   profile: DeviceProfile | null | undefined,
