@@ -300,6 +300,8 @@ export type { DeviceInfo } from "./gen/DeviceInfo";
 export type { DeviceInput } from "./gen/DeviceInput";
 /** One repository candidate found by `device_scan_repos`. */
 export type { DeviceRepoCandidate } from "./gen/DeviceRepoCandidate";
+/** One git remote of a device repository (`device_repo_remotes`). */
+export type { DeviceRemote } from "./gen/DeviceRemote";
 /** `device-status` event payload. */
 export type { DeviceStatusEvent } from "./gen/DeviceStatusEvent";
 /** Device connection lifecycle (`DeviceStatusEvent.status`). */

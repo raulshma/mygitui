@@ -6,7 +6,12 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openRepo, repoStatus } from "$lib/ipc/client";
-import { openTab, resetTabStore, tabStore } from "$lib/stores/tabs.svelte";
+import {
+  openTab,
+  recentRepos,
+  resetTabStore,
+  tabStore,
+} from "$lib/stores/tabs.svelte";
 import {
   activateSwitcherItem,
   buildSwitcherItems,
@@ -299,5 +304,37 @@ describe("activateSwitcherItem", () => {
     await expect(activateSwitcherItem(item)).rejects.toThrow("not a repository");
     // The switcher still closed.
     expect(isSwitcherOpen()).toBe(false);
+  });
+});
+
+describe("repository dedupe (ADR 0009 Phase 2)", () => {
+  it("a Device recent whose identity matches an open tab is not listed twice", async () => {
+    const { repositoryIdentityCache } = await import(
+      "$lib/stores/repositoryIdentityCache.svelte"
+    );
+    repositoryIdentityCache.clear();
+    try {
+      const SSH_ROOT = "ssh://dev-1/home/u/jellyplay";
+      const KEY = "github.com/acme/jellyplay";
+      repositoryIdentityCache.record(SSH_ROOT, {
+        canonical_key: KEY,
+        display_name: "acme/jellyplay",
+        origin_key: null,
+        remote_url: "git@github.com:acme/jellyplay.git",
+      });
+      await openTab("C:/repos/jellyplay", { repositoryKey: KEY });
+      recentRepos.add(SSH_ROOT);
+
+      const items = switcherSnapshot().items;
+
+      // The Device recent dedupes into the open Repository tab; the
+      // tab itself is listed exactly once.
+      expect(items.some((i) => i.sub === SSH_ROOT)).toBe(false);
+      expect(items.filter((i) => i.kind === "tab")).toHaveLength(1);
+      expect(items.find((i) => i.kind === "tab")!.sub).toBe("C:/repos/jellyplay");
+    } finally {
+      repositoryIdentityCache.clear();
+      recentRepos.remove("ssh://dev-1/home/u/jellyplay");
+    }
   });
 });

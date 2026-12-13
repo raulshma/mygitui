@@ -19,6 +19,7 @@ import {
   type Tab,
 } from "$lib/stores/tabs.svelte";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import type { RecentRepo } from "$lib/entry/recentRepos";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
@@ -79,6 +80,12 @@ export function switcherSnapshot(): { open: boolean; items: SwitcherItem[] } {
       rootKeys.set(hostUri(hostId, checkout.path), key);
       rootKeys.set(checkout.path, key);
     }
+  }
+  // ADR 0009 Phase 2: Client-derived identities (Device `ssh://`
+  // roots, local paths) dedupe the same way.
+  for (const [root, identity] of Object.entries(repositoryIdentityCache.entries)) {
+    const key = groupingKeyOf(identity);
+    if (key) rootKeys.set(root, key);
   }
   return {
     open,

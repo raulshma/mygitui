@@ -2,11 +2,13 @@
  * Repository grouping model (ADR 0009): pure derivation grouping one
  * repository's Checkouts across Hosts into a single logical entry.
  *
- * A member's grouping key is its daemon-computed repository identity
- * (`origin_key ?? canonical_key` — forks group under their origin);
- * members without an identity (non-git folders, not-yet-warmed legacy
- * Devices) never merge and render as themselves. No IPC, no Svelte —
- * fully unit tested in `repositoryGrouping.test.ts`.
+ * A member's grouping key is its repository identity
+ * (`origin_key ?? canonical_key` — forks group under their origin):
+ * daemon-computed for paired Hosts, Client-derived for legacy Device
+ * Checkouts (Phase 2, via {@link identityFromRemotes}). Members
+ * without an identity (non-git folders, not-yet-warmed Devices) never
+ * merge and render as themselves. No IPC, no Svelte — fully unit
+ * tested in `repositoryGrouping.test.ts`.
  */
 import type { RepositoryIdentity } from "$lib/ipc/types";
 
@@ -80,6 +82,69 @@ function authorityHost(authority: string): string {
 function normalizeHostToken(token: string): string {
   const lower = token.trim().toLowerCase();
   return lower.startsWith("www.") ? lower.slice(4) : lower;
+}
+
+/**
+ * Builds a repository identity from one Checkout's git remotes
+ * (ADR 0009 Phase 2 — legacy Device Checkouts and any other
+ * Client-derived identity). Mirrors the daemon's `compute_identity`
+ * preference rules (Rust: host/repository_identity.rs): primary =
+ * `upstream` over `origin` over the rest alphabetically, skipping
+ * remotes that don't normalize; when the primary isn't `origin`, the
+ * `origin` key (when it differs) becomes `origin_key` so forks bucket
+ * by origin. The one asymmetry vs the daemon: SSH host-alias
+ * resolution (`ssh -G`) stays daemon-side, so a Device remote using a
+ * machine-local alias may not collapse with its Host-spelled twin.
+ */
+export function identityFromRemotes(
+  remotes: readonly { name: string; url: string }[],
+): RepositoryIdentity | null {
+  const byName = new Map<string, { name: string; url: string }>();
+  for (const remote of remotes) {
+    if (remote.name && remote.url) byName.set(remote.name, remote);
+  }
+  if (byName.size === 0) return null;
+  const ordered: string[] = [];
+  for (const preferred of ["upstream", "origin"]) {
+    if (byName.has(preferred)) ordered.push(preferred);
+  }
+  ordered.push(
+    ...[...byName.keys()]
+      .filter((n) => n !== "upstream" && n !== "origin")
+      .sort(),
+  );
+  let primary: { name: string; normalized: NormalizedRemote; url: string } | null = null;
+  for (const name of ordered) {
+    const remote = byName.get(name)!;
+    const normalized = normalizeGitRemote(remote.url);
+    if (normalized) {
+      primary = { name, normalized, url: remote.url };
+      break;
+    }
+  }
+  if (!primary) return null;
+  let originKey: string | null = null;
+  if (primary.name !== "origin") {
+    const origin = byName.get("origin");
+    const originNormalized = origin ? normalizeGitRemote(origin.url) : null;
+    if (originNormalized && originNormalized.canonicalKey !== primary.normalized.canonicalKey) {
+      originKey = originNormalized.canonicalKey;
+    }
+  }
+  return {
+    canonical_key: primary.normalized.canonicalKey,
+    display_name: primary.normalized.displayName,
+    origin_key: originKey,
+    remote_url: primary.url,
+  };
+}
+
+/** Identity from a single remote URL (treated as `origin`). */
+export function identityFromRemoteUrl(
+  url: string | null | undefined,
+): RepositoryIdentity | null {
+  if (!url) return null;
+  return identityFromRemotes([{ name: "origin", url }]);
 }
 
 /** Where a group member's Checkout lives. */

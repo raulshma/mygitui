@@ -15,6 +15,9 @@ import {
   type WarmerIpc,
 } from "./overviewData.svelte";
 import { forgeStore } from "$lib/stores/forge.svelte";
+import { HostCheckoutsStore } from "$lib/stores/hostCheckouts.svelte";
+import { RepositoryIdentityCacheStore } from "$lib/stores/repositoryIdentityCache.svelte";
+import type { DeviceRemote } from "$lib/ipc/types";
 
 function status(patch: Partial<RepoStatus> = {}): RepoStatus {
   return {
@@ -194,6 +197,9 @@ describe("OverviewData", () => {
     statuses?: Map<string, RepoStatus>;
     warmer?: OverviewWarmer;
     now?: () => number;
+    identityCache?: RepositoryIdentityCacheStore;
+    deviceInfo?: ((deviceId: string) => { label: string; online: boolean } | null) | null;
+    deviceRemotes?: ((deviceId: string, path: string) => Promise<DeviceRemote[]>) | null;
   } = {}): OverviewData {
     const summaries = new Map(overrides.summaries ?? []);
     const statuses = overrides.statuses ?? new Map();
@@ -213,6 +219,13 @@ describe("OverviewData", () => {
           close: async () => {},
         }),
       now: overrides.now ?? (() => 1_000),
+      // Isolated grouping seams by default (no daemon, no singleton
+      // caches leaking between tests).
+      hostsList: null,
+      cache: new HostCheckoutsStore(null),
+      identityCache: overrides.identityCache ?? new RepositoryIdentityCacheStore(null),
+      deviceInfo: overrides.deviceInfo === undefined ? null : overrides.deviceInfo,
+      deviceRemotes: overrides.deviceRemotes ?? null,
     };
     return new OverviewData(options);
   }
@@ -771,6 +784,84 @@ describe("OverviewData", () => {
     for (const root of expectedGen2) {
       expect(data.warmer.isWarmed(root)).toBe(true);
     }
+  });
+
+  // -- Device grouping (ADR 0009 Phase 2) ------------------------------------
+
+  const JELLYPLAY = {
+    canonical_key: "github.com/acme/jellyplay",
+    display_name: "acme/jellyplay",
+    origin_key: null,
+    remote_url: "git@github.com:acme/jellyplay.git",
+  };
+  const LOCAL_ROOT = "/home/u/jellyplay";
+  const DEVICE_ROOT = "ssh://dev-1/home/u/jellyplay";
+
+  it("sync merges a Device Checkout into the Repository row when its identity is known", () => {
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(DEVICE_ROOT, JELLYPLAY);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
+    const data = makeData({
+      identityCache,
+      deviceInfo: (deviceId) =>
+        deviceId === "dev-1" ? { label: "oldbox", online: true } : null,
+    });
+    recentRepos.add(LOCAL_ROOT);
+    recentRepos.add(DEVICE_ROOT);
+
+    data.sync();
+
+    expect(data.rows).toHaveLength(1);
+    const row = data.rows[0]!;
+    expect(row.repositoryKey).toBe(JELLYPLAY.canonical_key);
+    expect(row.name).toBe("acme/jellyplay");
+    // Local member is the representative (Local precedence).
+    expect(row.root).toBe(LOCAL_ROOT);
+    expect(row.hostBadges.map((b) => b.label).sort()).toEqual([
+      "oldbox",
+      "this machine",
+    ]);
+    const deviceBadge = row.hostBadges.find((b) => b.root === DEVICE_ROOT)!;
+    expect(deviceBadge.online).toBe(true);
+    expect(deviceBadge.current).toBe(false);
+  });
+
+  it("an identity-less Device Checkout stays its own row (never merges)", () => {
+    const data = makeData({});
+    recentRepos.add(LOCAL_ROOT);
+    recentRepos.add(DEVICE_ROOT);
+
+    data.sync();
+
+    expect(data.rows).toHaveLength(2);
+    expect(data.rows.every((r) => r.repositoryKey === null)).toBe(true);
+  });
+
+  it("warming a Device row learns its identity and regroups (Phase 2)", async () => {
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
+    const remotesCalls: Array<[string, string]> = [];
+    const data = makeData({
+      identityCache,
+      deviceRemotes: async (deviceId, path) => {
+        remotesCalls.push([deviceId, path]);
+        return [{ name: "origin", url: "https://github.com/acme/jellyplay.git" }];
+      },
+    });
+    recentRepos.add(LOCAL_ROOT);
+    recentRepos.add(DEVICE_ROOT);
+    data.sync();
+    expect(data.rows).toHaveLength(2);
+
+    await data.warmRow(DEVICE_ROOT);
+
+    await vi.waitFor(() => {
+      expect(data.rows).toHaveLength(1);
+    });
+    expect(remotesCalls).toEqual([["dev-1", "/home/u/jellyplay"]]);
+    expect(identityCache.keyFor(DEVICE_ROOT)).toBe(JELLYPLAY.canonical_key);
+    expect(data.rows[0]!.repositoryKey).toBe(JELLYPLAY.canonical_key);
+    expect(data.rows[0]!.hostBadges).toHaveLength(2);
   });
 
   it("refreshForgeRow probes gh via forgeStore.ensureStatus", async () => {

@@ -83,7 +83,7 @@ The Host-owned live working state bound to a **Checkout** — its tabs, terminal
 _Avoid_: local session, tab session
 
 **Device**:
-The legacy term for a client-configured SSH endpoint to a remote machine, superseded by **Host** for paired machines.
+The legacy term for a client-configured SSH endpoint to a remote machine, superseded by **Host** for paired machines. A Device **Checkout** joins **Repository** grouping through a Client-derived identity (its remotes read over the SSH session; ADR 0009 Phase 2).
 _Avoid_: using "device" for a paired Host
 
 **Pairing**:

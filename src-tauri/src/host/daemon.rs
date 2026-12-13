@@ -2239,6 +2239,7 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "device_host_key",
     "device_browse_dir",
     "device_scan_repos",
+    "device_repo_remotes",
     "remote_repo_open",
     "remote_poll_set_paused",
     "rshell_create",

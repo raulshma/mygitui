@@ -55,6 +55,19 @@ pub struct DeviceRepoCandidate {
     pub name: String,
 }
 
+/// One git remote of a repository on a device (`device_repo_remotes`).
+/// The Client normalizes these into a repository identity for grouping
+/// (ADR 0009 Phase 2) — the raw URLs travel, never a computed key, so
+/// normalization stays single-sourced in the Client mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct DeviceRemote {
+    /// Remote name (`origin`, `upstream`, …).
+    pub name: String,
+    /// Remote URL as configured on the device.
+    pub url: String,
+}
+
 fn device_info(registry: &DeviceRegistry, profile: DeviceProfile) -> DeviceInfo {
     DeviceInfo {
         status: registry.status(&profile.id),
@@ -454,6 +467,146 @@ fn parse_scan_repo_candidates(raw: &str) -> Vec<DeviceRepoCandidate> {
             })
         })
         .collect()
+}
+
+// ---------- device_repo_remotes tests ----------
+
+#[cfg(test)]
+mod remotes_tests {
+    use super::*;
+
+    #[test]
+    fn parse_device_remotes_reads_z_entries() {
+        let raw = "core.bare\nfalse\0remote.origin.url\ngit@github.com:acme/jellyplay.git\0remote.upstream.url\nhttps://github.com/acme/jellyplay.git\0remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0";
+        let got = parse_device_remotes(raw);
+        assert_eq!(
+            got,
+            vec![
+                DeviceRemote {
+                    name: "origin".into(),
+                    url: "git@github.com:acme/jellyplay.git".into(),
+                },
+                DeviceRemote {
+                    name: "upstream".into(),
+                    url: "https://github.com/acme/jellyplay.git".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_device_remotes_keeps_dotted_names_and_last_value() {
+        let raw = "remote.my.fork.url\nhttps://example.com/a=b.git\0remote.my.fork.url\nhttps://example.com/second.git\0";
+        let got = parse_device_remotes(raw);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "my.fork");
+        assert_eq!(got[0].url, "https://example.com/second.git");
+    }
+
+    #[test]
+    fn parse_device_remotes_tolerates_plain_lines_and_junk() {
+        let got =
+            parse_device_remotes("remote.origin.url=https://h/o/r.git\nnoise\nremote.empty.url=\n");
+        assert_eq!(
+            got,
+            vec![DeviceRemote {
+                name: "origin".into(),
+                url: "https://h/o/r.git".into(),
+            }]
+        );
+        assert!(parse_device_remotes("").is_empty());
+    }
+
+    #[test]
+    fn device_remotes_command_quotes_the_root() {
+        let cmd = device_remotes_command("/home/u/my 'repo'");
+        assert!(cmd.contains("config --list -z"), "{cmd}");
+        assert!(cmd.contains("/home/u/my"), "{cmd}");
+    }
+}
+
+/// The single exec behind [`device_repo_remotes`]: every config entry
+/// (`remote.<name>.url` included) in `git config --list -z` form —
+/// NUL-terminated `key\nvalue` pairs, so URLs containing spaces or `=`
+/// survive untouched. Same quoting discipline as the forge probe.
+fn device_remotes_command(root: &str) -> String {
+    format!(
+        "git --no-optional-locks -C {} config --list -z 2>/dev/null",
+        super::quoting::shell_quote(root)
+    )
+}
+
+/// Parses `device_remotes_command` output into the `remote.*.url`
+/// entries. Accepts the `-z` shape (`key\nvalue\0…`) and, defensively,
+/// plain `key=value` lines. Remote names may contain dots — only the
+/// `remote.` prefix and `.url` suffix are stripped. Duplicate names
+/// keep the last value (git config semantics for single-valued keys).
+fn parse_device_remotes(raw: &str) -> Vec<DeviceRemote> {
+    let mut out: Vec<DeviceRemote> = Vec::new();
+    let mut push = |key: &str, value: &str| {
+        let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.strip_suffix(".url"))
+        else {
+            return;
+        };
+        let (name, url) = (name.trim(), value.trim());
+        if name.is_empty() || url.is_empty() {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|r| r.name == name) {
+            existing.url = url.to_string();
+        } else {
+            out.push(DeviceRemote {
+                name: name.to_string(),
+                url: url.to_string(),
+            });
+        }
+    };
+    if raw.contains('\0') {
+        for chunk in raw.split('\0') {
+            if let Some((key, value)) = chunk.split_once('\n').or_else(|| chunk.split_once('=')) {
+                push(key, value);
+            }
+        }
+    } else {
+        for line in raw.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                push(key, value);
+            }
+        }
+    }
+    out
+}
+
+/// Reads one device repository's git remotes over its SSH session
+/// (ADR 0009 Phase 2: the Client derives the repository identity
+/// locally so Device Checkouts group with Host/local copies). A
+/// non-repository path yields an empty list, not an error — identity
+/// is best-effort grouping input, never a user-facing failure.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn device_repo_remotes(
+    device_id: String,
+    path: String,
+    app: tauri::AppHandle,
+    registry: State<'_, DeviceRegistry>,
+) -> Result<Vec<DeviceRemote>, String> {
+    let profile = device_store(&app)
+        .get(&device_id)
+        .ok_or_else(|| format!("unknown device: {device_id}"))?;
+    let session = registry
+        .session_for(&profile, &host_key_store(&app))
+        .await?;
+    let out = session
+        .exec(
+            &device_remotes_command(&path),
+            super::transport::LONG_EXEC_TIMEOUT,
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Ok(Vec::new());
+    }
+    Ok(parse_device_remotes(&out.stdout_str()))
 }
 
 // ---------- repo open ----------

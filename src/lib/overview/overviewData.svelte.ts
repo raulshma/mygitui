@@ -56,12 +56,22 @@ import {
   hostCheckouts,
   type HostCheckoutsStore,
 } from "$lib/stores/hostCheckouts.svelte";
-import type { PairedHost, RepositoryIdentity } from "$lib/ipc/types";
+import type { DeviceRemote, PairedHost, RepositoryIdentity } from "$lib/ipc/types";
 import {
   buildRepositoryGroups,
+  identityFromRemotes,
   type RepositoryGroup,
   type RepositoryMember,
 } from "./repositoryGrouping";
+import {
+  remoteDeviceChipLabel,
+  remoteDevices,
+} from "$lib/stores/remoteDevices.svelte";
+import {
+  repositoryIdentityCache,
+  type RepositoryIdentityCacheStore,
+} from "$lib/stores/repositoryIdentityCache.svelte";
+
 import {
   applyLiveStatus,
   applySummary,
@@ -287,6 +297,22 @@ export function anyChecksKnown(rows: OverviewRowData[]): boolean {
   return rows.some((row) => row.failingChecks !== null);
 }
 
+/**
+ * Default Device badge facts (ADR 0009 Phase 2): the remote-devices
+ * store's chip label + live connection status for `deviceId`, or
+ * `null` when the device isn't registered/loaded.
+ */
+function defaultDeviceInfo(
+  deviceId: string,
+): { label: string; online: boolean } | null {
+  const device = remoteDevices.byId(deviceId);
+  if (!device) return null;
+  return {
+    label: remoteDeviceChipLabel(device.profile) ?? deviceId,
+    online: device.status === "connected",
+  };
+}
+
 // ---------------------------------------------------------------------------
 // OverviewData store
 // ---------------------------------------------------------------------------
@@ -307,6 +333,16 @@ export interface OverviewDataOptions {
   hostsList?: (() => Promise<PairedHost[]>) | null;
   /** Host checkout cache seam (ADR 0009 grouping source). */
   cache?: HostCheckoutsStore;
+  /** Client-derived identity cache seam (ADR 0009 Phase 2). */
+  identityCache?: RepositoryIdentityCacheStore;
+  /**
+   * Device label/online seam for grouped badges (Phase 2); default
+   * reads the remote-devices store. `null` = unknown (badge falls
+   * back to the raw device id, online treated as unknown).
+   */
+  deviceInfo?: ((deviceId: string) => { label: string; online: boolean } | null) | null;
+  /** Device remotes seam (Phase 2 identity fetch; tests inject fakes). */
+  deviceRemotes?: ((deviceId: string, path: string) => Promise<DeviceRemote[]>) | null;
 }
 
 export class OverviewData {
@@ -327,6 +363,13 @@ export class OverviewData {
   readonly #now: () => number;
   readonly #hostsList: (() => Promise<PairedHost[]>) | null;
   readonly #cache: HostCheckoutsStore;
+  readonly #identityCache: RepositoryIdentityCacheStore;
+  readonly #deviceInfo:
+    | ((deviceId: string) => { label: string; online: boolean } | null)
+    | null;
+  readonly #deviceRemotes:
+    | ((deviceId: string, path: string) => Promise<DeviceRemote[]>)
+    | null;
   /** Wall-clock of the last completed Host enumeration (0 = never). */
   #lastEnumeratedAt = 0;
   /** In-flight Host enumeration, coalesced. */
@@ -360,6 +403,11 @@ export class OverviewData {
         ? async () => (await hostsList()).hosts
         : options.hostsList;
     this.#cache = options.cache ?? hostCheckouts;
+    this.#identityCache = options.identityCache ?? repositoryIdentityCache;
+    this.#deviceInfo =
+      options.deviceInfo === undefined ? defaultDeviceInfo : options.deviceInfo;
+    this.#deviceRemotes =
+      options.deviceRemotes === undefined ? null : options.deviceRemotes;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -414,8 +462,16 @@ export class OverviewData {
     cached: RepositoryMember | undefined,
     tab: Tab | undefined,
   ): RepositoryMember {
+    // Identity precedence: daemon-computed (Host cache) wins; then the
+    // Client-derived cache (Phase 2 Device/local sightings); then the
+    // open tab's stamped key. Device facts come from the `ssh://` root
+    // when no tab is open.
+    const parsedDevice = parseSshUri(entry.root);
+    const deviceId = tab?.deviceId ?? parsedDevice?.deviceId ?? null;
+    const deviceFacts = deviceId ? this.#deviceInfo?.(deviceId) ?? null : null;
     const identity: RepositoryIdentity | null =
       cached?.identity ??
+      this.#identityCache.identityFor(entry.root) ??
       (tab?.repositoryKey
         ? {
             canonical_key: tab.repositoryKey,
@@ -427,19 +483,53 @@ export class OverviewData {
       : undefined;
     return {
       root: entry.root,
-      source: cached?.source ?? (tab?.deviceId ? "device" : tab?.hostId ? "host" : "local"),
+      source:
+        cached?.source ??
+        (deviceId ? "device" : tab?.hostId ? "host" : "local"),
       hostId: cached?.hostId ?? tab?.hostId ?? null,
-      deviceId: tab?.deviceId ?? null,
+      deviceId,
       checkoutId: cached?.checkoutId ?? tab?.checkoutId ?? null,
-      path: cached?.path ?? tab?.checkoutPath ?? entry.root,
-      label: cached?.label ?? hostLabel ?? "this machine",
+      path:
+        cached?.path ??
+        tab?.checkoutPath ??
+        parsedDevice?.path ??
+        entry.root,
+      label: cached?.label ?? hostLabel ?? deviceFacts?.label ?? "this machine",
       identity,
       lastOpened: entry.lastOpened,
-      online: cached?.online,
+      online: cached?.online ?? deviceFacts?.online,
       pinned: entry.pinned,
       favorite: entry.favorite,
       open: entry.open,
     };
+  }
+
+  /**
+   * Learns one Device Checkout's identity after a warm (ADR 0009
+   * Phase 2): reads its remotes over the Device session, records the
+   * derived identity, and re-syncs so the row groups/merges. Best
+   * effort — failures leave the row ungrouped. Fire-and-forget from
+   * {@link warmRow}; tests inject the remotes seam.
+   */
+  async #fetchDeviceIdentity(root: string): Promise<void> {
+    const parsed = parseSshUri(root);
+    if (!parsed) return;
+    try {
+      let remotes: DeviceRemote[] | null;
+      if (this.#deviceRemotes) {
+        remotes = await this.#deviceRemotes(parsed.deviceId, parsed.path);
+      } else {
+        const { deviceRepoRemotes } = await import("$lib/ipc/client");
+        if (typeof deviceRepoRemotes !== "function") return;
+        remotes = await deviceRepoRemotes(parsed.deviceId, parsed.path);
+      }
+      const identity = identityFromRemotes(remotes ?? []);
+      if (identity && this.#identityCache.record(root, identity)) {
+        this.sync();
+      }
+    } catch {
+      // Identity is grouping input only; the row works ungrouped.
+    }
   }
 
   /**
@@ -807,6 +897,9 @@ export class OverviewData {
     if (this.rowFor(root) === null) this.sync();
     const repoId = await this.#warmer.warm(root);
     if (repoId === null) return null;
+    // Phase 2: a warmed Device Checkout teaches the Client its
+    // identity (background; re-syncs grouping when it lands).
+    if (parseSshUri(root)) void this.#fetchDeviceIdentity(root);
     const row = this.rowFor(root);
     if (row) {
       row.repoId = repoId;
@@ -940,6 +1033,7 @@ export class OverviewData {
       const row = this.rowFor(root);
       if (row) row.refreshing = true;
     }
+    let identityRecorded = false;
     try {
       await scanRepoSummaries(pending, {
         fetch: this.#summarize,
@@ -950,6 +1044,13 @@ export class OverviewData {
           Object.assign(row, applySummary(row, summary, this.#now()));
           row.prs = prsForRepo(row.repoId);
           row.failingChecks = failingChecksFor(row.repoId);
+          // Phase 2: an observed remote URL teaches the identity
+          // cache; the post-scan sync below regroups with it.
+          if (summary.remote_url) {
+            identityRecorded =
+              this.#identityCache.recordRemoteUrl(root, summary.remote_url) ||
+              identityRecorded;
+          }
           if (row.hasRemote && (row.remoteUrl?.toLowerCase().includes("github") || row.isRemoteDevice)) {
             this.#enqueueBackgroundWarm(root, gen);
           }
@@ -961,6 +1062,8 @@ export class OverviewData {
           Object.assign(row, markMissing(row, this.#now()));
         },
       });
+      // Regroup with identities learned during the scan (Phase 2).
+      if (identityRecorded && gen === this.#scanGen) this.sync();
     } finally {
       this.scanning = false;
       if (gen === this.#scanGen) this.lastRefreshAt = this.#now();

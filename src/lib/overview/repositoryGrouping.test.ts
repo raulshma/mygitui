@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildRepositoryGroups,
   groupingKeyOf,
+  identityFromRemoteUrl,
+  identityFromRemotes,
   normalizeGitRemote,
   pickDefaultMember,
   type RepositoryMember,
@@ -118,6 +120,74 @@ describe("pickDefaultMember", () => {
     const beta = member({ root: "h2", hostId: "h2", label: "beta" });
     const alpha = member({ root: "h3", hostId: "h3", label: "alpha" });
     expect(pickDefaultMember([beta, alpha], {})).toBe(alpha);
+  });
+});
+
+describe("identityFromRemotes (Phase 2, Client-derived)", () => {
+  it("origin-only matches the daemon identity shape", () => {
+    const identity = identityFromRemotes([
+      { name: "origin", url: "git@github.com:acme/jellyplay.git" },
+    ]);
+    expect(identity).toEqual({
+      canonical_key: "github.com/acme/jellyplay",
+      display_name: "acme/jellyplay",
+      origin_key: null,
+      remote_url: "git@github.com:acme/jellyplay.git",
+    });
+    expect(groupingKeyOf(identity)).toBe("github.com/acme/jellyplay");
+  });
+
+  it("prefers upstream as primary and buckets forks by origin (daemon rules)", () => {
+    const identity = identityFromRemotes([
+      { name: "origin", url: "git@github.com:acme/jellyplay-fork.git" },
+      { name: "upstream", url: "https://github.com/acme/jellyplay.git" },
+    ]);
+    expect(identity?.canonical_key).toBe("github.com/acme/jellyplay");
+    expect(identity?.origin_key).toBe("github.com/acme/jellyplay-fork");
+    expect(groupingKeyOf(identity)).toBe("github.com/acme/jellyplay-fork");
+  });
+
+  it("falls back alphabetically and skips unusable remotes", () => {
+    const identity = identityFromRemotes([
+      { name: "zeta", url: "/local/path" },
+      { name: "beta", url: "https://example.com/o/r.git" },
+      { name: "alpha", url: "git@example.com:o/r2.git" },
+    ]);
+    expect(identity?.canonical_key).toBe("example.com/o/r2");
+    expect(identity?.origin_key).toBeNull();
+  });
+
+  it("returns null without a usable remote", () => {
+    expect(identityFromRemotes([])).toBeNull();
+    expect(identityFromRemotes([{ name: "origin", url: "/some/local/path" }])).toBeNull();
+    expect(identityFromRemoteUrl(null)).toBeNull();
+    expect(identityFromRemoteUrl("")).toBeNull();
+  });
+
+  it("identityFromRemoteUrl treats the URL as origin", () => {
+    expect(identityFromRemoteUrl("https://github.com/O/R.git")?.canonical_key).toBe(
+      "github.com/o/r",
+    );
+  });
+
+  it("groups a Device member with Host/local copies of one Repository", () => {
+    const device = identityFromRemotes([
+      { name: "origin", url: "ssh://git@github.com/acme/jellyplay.git" },
+    ]);
+    const groups = buildRepositoryGroups([
+      member({ root: "host://h1/home/u/jellyplay", hostId: "h1", label: "minipc", identity: jellyplay }),
+      member({
+        root: "ssh://dev-1/home/u/jellyplay",
+        source: "device",
+        deviceId: "dev-1",
+        hostId: null,
+        label: "oldbox",
+        path: "/home/u/jellyplay",
+        identity: device,
+      }),
+    ]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.members.map((m) => m.source)).toEqual(["host", "device"]);
   });
 });
 

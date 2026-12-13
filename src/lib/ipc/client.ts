@@ -56,6 +56,7 @@ import type {
   DeviceAuthRequestEvent,
   DeviceInfo,
   DeviceInput,
+  DeviceRemote,
   DeviceRepoCandidate,
   DeviceStatus,
   DeviceStatusEvent,
@@ -3483,6 +3484,22 @@ export function deviceScanRepos(
   return call<DeviceRepoCandidate[]>("device_scan_repos", {
     device_id: deviceId,
     root,
+  });
+}
+
+/**
+ * Reads one device repository's git remotes (ADR 0009 Phase 2): the
+ * Client derives the repository identity client-side so Device
+ * Checkouts group with Host/local copies. Resolves `[]` for
+ * non-repository paths.
+ */
+export function deviceRepoRemotes(
+  deviceId: string,
+  path: string,
+): Promise<DeviceRemote[]> {
+  return call<DeviceRemote[]>("device_repo_remotes", {
+    device_id: deviceId,
+    path,
   });
 }
 

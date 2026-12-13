@@ -461,6 +461,7 @@ pub fn run() {
             remote::commands::device_host_key,
             remote::commands::device_browse_dir,
             remote::commands::device_scan_repos,
+            remote::commands::device_repo_remotes,
             remote::commands::remote_repo_open,
             remote::commands::remote_poll_set_paused,
             remote::term::rshell_create,

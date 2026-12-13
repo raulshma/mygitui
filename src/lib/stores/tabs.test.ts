@@ -6,10 +6,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   closeRepo,
+  deviceRepoRemotes,
   onRepoChanged,
   openRepo,
   remoteRepoOpen,
   repoStatus,
+  repoSummary,
 } from "$lib/ipc/client";
 import type { OpProgress, RepoChangedEvent, StatusEntry } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
@@ -33,6 +35,7 @@ import {
   TabStore,
 } from "$lib/stores/tabs.svelte";
 import { hostOpenSession, protocolRequest } from "$lib/ipc/hosts";
+import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 
 vi.mock("$lib/ipc/client", () => ({
   openRepo: vi.fn(),
@@ -41,6 +44,7 @@ vi.mock("$lib/ipc/client", () => ({
   repoSummary: vi.fn(),
   setRemoteRoutingResolver: vi.fn(),
   remoteRepoOpen: vi.fn(),
+  deviceRepoRemotes: vi.fn(),
   onRepoChanged: vi.fn(),
   // $lib/events/repoEvents (imported by tabs.svelte) pulls the other event
   // seams in transitively; they are never called in this suite.
@@ -69,6 +73,8 @@ const mockOpenRepo = vi.mocked(openRepo);
 const mockCloseRepo = vi.mocked(closeRepo);
 const mockRepoStatus = vi.mocked(repoStatus);
 const mockRemoteRepoOpen = vi.mocked(remoteRepoOpen);
+const mockDeviceRepoRemotes = vi.mocked(deviceRepoRemotes);
+const mockRepoSummary = vi.mocked(repoSummary);
 const mockOnRepoChanged = vi.mocked(onRepoChanged);
 
 // ---------------------------------------------------------------------------
@@ -1815,6 +1821,198 @@ describe("paired-Host tabs (ADR 0009)", () => {
     expect(back.hostId).toBeNull();
     expect(back.id).toBe("repo-1");
     expect(back.root).toBe(ALPHA.root);
+    expect(mockProtocolRequest).toHaveBeenCalledWith("host_1", "session.detach", {
+      sessionId: "sess-1",
+    });
+  });
+});
+
+// -- Legacy Device grouping (ADR 0009 Phase 2) -------------------------------
+
+describe("legacy Device grouping (ADR 0009 Phase 2)", () => {
+  const DEV_URI = "ssh://dev-1/srv/jellyplay";
+  const JELLYPLAY_KEY = "github.com/acme/jellyplay";
+
+  function deviceInfo(id = "remote-repo-1") {
+    return {
+      repo_id: id,
+      root: "/srv/jellyplay",
+      name: "jellyplay",
+      bare: false,
+      git_dir: "/srv/jellyplay/.git",
+      device_id: "dev-1",
+    };
+  }
+
+  beforeEach(() => {
+    repositoryIdentityCache.clear();
+    mockDeviceRepoRemotes.mockReset();
+    mockDeviceRepoRemotes.mockResolvedValue([
+      { name: "origin", url: "git@github.com:acme/jellyplay.git" },
+    ]);
+    mockRepoSummary.mockReset();
+  });
+
+  afterEach(() => {
+    repositoryIdentityCache.clear();
+  });
+
+  it("opens a Device tab carrying the cached identity key (no fetch)", async () => {
+    const store = freshStore();
+    repositoryIdentityCache.record(DEV_URI, {
+      canonical_key: JELLYPLAY_KEY,
+      display_name: "acme/jellyplay",
+      origin_key: null,
+      remote_url: "git@github.com:acme/jellyplay.git",
+    });
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+
+    const tab = await store.openRemoteTab("dev-1", "/srv/jellyplay");
+
+    expect(tab.root).toBe(DEV_URI);
+    expect(tab.deviceId).toBe("dev-1");
+    expect(tab.checkoutPath).toBe("/srv/jellyplay");
+    expect(tab.repositoryKey).toBe(JELLYPLAY_KEY);
+    expect(tab.repositoryDisplayName).toBe("acme/jellyplay");
+    expect(store.tabs).toHaveLength(1);
+    // The cache hit means no remotes read was needed.
+    expect(mockDeviceRepoRemotes).not.toHaveBeenCalled();
+  });
+
+  it("dedupes by cached identity: switches the existing tab to the Device Checkout", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    await store.openTab(ALPHA.root, { repositoryKey: JELLYPLAY_KEY });
+    repositoryIdentityCache.record(DEV_URI, {
+      canonical_key: JELLYPLAY_KEY,
+      display_name: "acme/jellyplay",
+      origin_key: null,
+      remote_url: "git@github.com:acme/jellyplay.git",
+    });
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+
+    const tab = await store.openRemoteTab("dev-1", "/srv/jellyplay");
+
+    expect(store.tabs).toHaveLength(1);
+    expect(tab.deviceId).toBe("dev-1");
+    expect(tab.root).toBe(DEV_URI);
+    expect(tab.id).toBe("remote-repo-1");
+  });
+
+  it("dedupes by an explicit repositoryKey option without a cache entry", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    await store.openTab(ALPHA.root, { repositoryKey: JELLYPLAY_KEY });
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+
+    const tab = await store.openRemoteTab("dev-1", "/srv/jellyplay", {
+      repositoryKey: JELLYPLAY_KEY,
+    });
+
+    expect(store.tabs).toHaveLength(1);
+    expect(tab.deviceId).toBe("dev-1");
+    expect(tab.root).toBe(DEV_URI);
+  });
+
+  it("learns the identity from device remotes and merges into the local tab", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoSummary.mockResolvedValue({
+      remote_url: "https://github.com/acme/jellyplay.git",
+    } as never);
+    const local = await store.openTab(ALPHA.root);
+    await vi.waitFor(() => {
+      expect(local.repositoryKey).toBe(JELLYPLAY_KEY);
+    });
+
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+    await store.openRemoteTab("dev-1", "/srv/jellyplay");
+
+    // The Device tab's attach derives the same key from its remotes
+    // and merges: one tab survives, now attached to the Device.
+    await vi.waitFor(() => {
+      expect(store.tabs).toHaveLength(1);
+    });
+    expect(store.tabs[0]).toMatchObject({
+      deviceId: "dev-1",
+      root: DEV_URI,
+      repositoryKey: JELLYPLAY_KEY,
+    });
+    expect(repositoryIdentityCache.keyFor(DEV_URI)).toBe(JELLYPLAY_KEY);
+  });
+
+  it("switches local -> Device -> local (attach-first)", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+    // Let the local tab's identity attach settle first so the switch's
+    // own attach doesn't race it (concurrent dynamic imports of the
+    // mocked client can resolve inconsistently under Vitest).
+    await flushAsync();
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+
+    const switched = await store.switchTabHost(tab.id, {
+      hostId: null,
+      deviceId: "dev-1",
+      path: "/srv/jellyplay",
+    });
+    expect(switched.deviceId).toBe("dev-1");
+    expect(switched.root).toBe(DEV_URI);
+    expect(switched.id).toBe("remote-repo-1");
+    await vi.waitFor(() => {
+      expect(switched.repositoryKey).toBe(JELLYPLAY_KEY);
+    });
+
+    const back = await store.switchTabHost(switched.id, {
+      hostId: null,
+      path: ALPHA.root,
+    });
+    expect(back.deviceId).toBeNull();
+    expect(back.root).toBe(ALPHA.root);
+    expect(back.id).toBe("repo-1");
+  });
+
+  it("failed Device switch leaves the tab exactly as it was", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+    mockRemoteRepoOpen.mockRejectedValue(new Error("device offline"));
+
+    await expect(
+      store.switchTabHost(tab.id, {
+        hostId: null,
+        deviceId: "dev-1",
+        path: "/srv/jellyplay",
+      }),
+    ).rejects.toThrow("device offline");
+
+    expect(tab.id).toBe("repo-1");
+    expect(tab.root).toBe(ALPHA.root);
+    expect(tab.deviceId).toBeNull();
+    expect(store.tabs).toHaveLength(1);
+  });
+
+  it("switches a Host tab to a Device Checkout, detaching the old Session", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const local = await store.openTab(ALPHA.root);
+    await flushAsync(); // settle the local attach (see above)
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+    const hostTab = await store.switchTabHost(local.id, {
+      hostId: "host_1",
+      path: "/home/u/jellyplay",
+    });
+    mockRemoteRepoOpen.mockResolvedValue(deviceInfo());
+
+    const switched = await store.switchTabHost(hostTab.id, {
+      hostId: null,
+      deviceId: "dev-1",
+      path: "/srv/jellyplay",
+    });
+
+    expect(switched.hostId).toBeNull();
+    expect(switched.deviceId).toBe("dev-1");
+    expect(switched.root).toBe(DEV_URI);
     expect(mockProtocolRequest).toHaveBeenCalledWith("host_1", "session.detach", {
       sessionId: "sess-1",
     });

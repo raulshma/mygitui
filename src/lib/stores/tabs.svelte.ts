@@ -21,8 +21,17 @@ import {
 // their (few) call sites: many suites mock `$lib/ipc/client` with a
 // factory that predates them, and a missing static named import would
 // fail those suites at module load rather than degrading gracefully.
-import type { RepoId, RepoStatus, StatusEntry } from "$lib/ipc/types";
-import { groupingKeyOf, normalizeGitRemote } from "$lib/overview/repositoryGrouping";
+import type {
+  RepoId,
+  RepoStatus,
+  RepositoryIdentity,
+  StatusEntry,
+} from "$lib/ipc/types";
+import {
+  groupingKeyOf,
+  identityFromRemotes,
+} from "$lib/overview/repositoryGrouping";
+import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 import { onRepoChange } from "$lib/events/repoEvents";
 import { RecentRepoStore } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
@@ -97,8 +106,15 @@ export interface Tab {
 export interface HostSwitchTarget {
   /** Paired Host id, or `null` for the Local Host / this machine. */
   hostId: string | null;
+  /**
+   * Legacy Device id (Phase 2): set — with `hostId: null` — to switch
+   * onto a Device Checkout instead of a local one.
+   */
+  deviceId?: string | null;
   /** Absolute Checkout path on that machine. */
   path: string;
+  /** Grouping key when the caller already knows the Repository. */
+  repositoryKey?: string | null;
 }
 
 /** Active-Checkout binding a tab can be retargeted to (ADR 0009). */
@@ -554,36 +570,87 @@ export class TabStore {
 
   /**
    * Best-effort repository-identity attach for local/device tabs
-   * (ADR 0009): derives the grouping key from the summary's remote URL
-   * and, when another open tab already carries that key, merges —
-   * switching the older tab to this tab's Checkout and dropping this
-   * record (its repo id transfers). Host tabs need nothing (identity
-   * arrives with `session.open`). Never throws.
+   * (ADR 0009): derives the grouping key from the Checkout's remotes
+   * (a local summary's `remote_url`; a Device Checkout's remotes read
+   * over its SSH session, Phase 2) and, when another open tab already
+   * carries that key, merges — switching the older tab to this tab's
+   * Checkout and dropping this record (its repo id transfers). The
+   * derived identity is recorded in the Client identity cache so
+   * later opens/grouping never re-fetch it. Host tabs need nothing
+   * (identity arrives with `session.open`). Never throws.
    */
   async #attachRepositoryIdentity(tab: Tab): Promise<void> {
-    if (tab.repositoryKey || tab.hostId) return;
+    if (tab.hostId) return;
     try {
-      const path = tab.deviceId
-        ? (parseSshUri(tab.root)?.path ?? tab.root)
-        : (tab.checkoutPath ?? tab.root);
-      const { repoSummary } = await import("$lib/ipc/client");
-      if (typeof repoSummary !== "function") return;
-      const summary = await repoSummary(path);
-      const normalized = normalizeGitRemote(summary.remote_url);
-      if (!normalized || tab.repositoryKey || !this.tabs.includes(tab)) return;
-      tab.repositoryKey = normalized.canonicalKey;
-      tab.repositoryDisplayName = normalized.displayName;
-      const dup = this.tabs.find(
-        (t) => t !== tab && t.repositoryKey === normalized.canonicalKey && t.openError === null,
-      );
-      if (dup) {
-        this.#retargetTab(dup, this.#fieldsOf(tab));
-        this.#removeTabRecord(tab, false);
-        this.#persistSession();
-        void this.refreshStatus(dup.id);
+      // Cache first: an identity recorded by an earlier sighting of
+      // this root applies instantly, no fetch.
+      const cached = repositoryIdentityCache.identityFor(tab.root);
+      if (cached) {
+        if (tab.repositoryKey) return;
+        this.#applyTabIdentity(tab, cached);
+        return;
       }
-    } catch {
+      if (tab.repositoryKey) return;
+      const identity = tab.deviceId
+        ? await this.#deviceTabIdentity(tab)
+        : await this.#localTabIdentity(tab);
+      if (!identity || tab.repositoryKey || !this.tabs.includes(tab)) return;
+      repositoryIdentityCache.record(tab.root, identity);
+      this.#applyTabIdentity(tab, identity);
+    } catch (err) {
       // Grouping identity is best-effort; the tab works ungrouped.
+    }
+  }
+
+  /** A local tab's identity from its read-only summary's remote URL. */
+  async #localTabIdentity(
+    tab: Tab,
+  ): Promise<RepositoryIdentity | null> {
+    const { repoSummary } = await import("$lib/ipc/client");
+    if (typeof repoSummary !== "function") return null;
+    const summary = await repoSummary(tab.checkoutPath ?? tab.root);
+    if (!summary?.remote_url) return null;
+    return identityFromRemotes([{ name: "origin", url: summary.remote_url }]);
+  }
+
+  /**
+   * A Device tab's identity from the remotes read on the device
+   * (`device_repo_remotes`, Phase 2). Resolved dynamically like
+   * `repoSummary` above: mocked-client suites predate the export.
+   */
+  async #deviceTabIdentity(
+    tab: Tab,
+  ): Promise<RepositoryIdentity | null> {
+    const parsed = parseSshUri(tab.root);
+    if (!parsed) return null;
+    const { deviceRepoRemotes } = await import("$lib/ipc/client");
+    if (typeof deviceRepoRemotes !== "function") return null;
+    const remotes = await deviceRepoRemotes(parsed.deviceId, parsed.path);
+    return identityFromRemotes(remotes ?? []);
+  }
+
+  /**
+   * Stamps `identity`'s grouping key onto `tab`, merging into an
+   * older duplicate tab when one already carries the key (the older
+   * tab is retargeted to `tab`'s Checkout; `tab`'s record drops and
+   * its repo id transfers).
+   */
+  #applyTabIdentity(
+    tab: Tab,
+    identity: RepositoryIdentity,
+  ): void {
+    const key = groupingKeyOf(identity);
+    if (!key) return;
+    tab.repositoryKey = key;
+    tab.repositoryDisplayName = identity.display_name;
+    const dup = this.tabs.find(
+      (t) => t !== tab && t.repositoryKey === key && t.openError === null,
+    );
+    if (dup) {
+      this.#retargetTab(dup, this.#fieldsOf(tab));
+      this.#removeTabRecord(tab, false);
+      this.#persistSession();
+      void this.refreshStatus(dup.id);
     }
   }
 
@@ -809,17 +876,51 @@ export class TabStore {
       return byUri;
     }
 
+    // One tab per Repository (ADR 0009 Phase 2): when the caller — or
+    // the Client identity cache — already knows this Checkout's
+    // grouping key and a tab carries it, switch that tab here instead
+    // of opening a second one. A failed switch falls through to the
+    // never-throws open below (which lands the offline tab).
+    const knownIdentity = repositoryIdentityCache.identityFor(uri);
+    const knownKey = options.repositoryKey ?? groupingKeyOf(knownIdentity);
+    if (knownKey) {
+      const existing = this.tabs.find(
+        (t) => t.repositoryKey === knownKey && t.openError === null,
+      );
+      if (existing) {
+        try {
+          const switched = await this.switchTabHost(existing.id, {
+            hostId: null,
+            deviceId,
+            path,
+            repositoryKey: knownKey,
+          });
+          if (activate) {
+            this.activeId = switched.id;
+            this.#leaveOverview();
+          }
+          return switched;
+        } catch {
+          // Fall through: the plain open below preserves the
+          // never-throws/offline-tab contract.
+        }
+      }
+    }
+
     try {
       const info = await remoteRepoOpen(deviceId, path);
       const tab: Tab = new TabEntry({
         id: info.repo_id,
-        name: info.name,
+        name: knownIdentity?.display_name ?? info.name,
         root: uri,
         status: null,
         statusError: null,
         generation: 0,
         deviceId,
         openError: null,
+        checkoutPath: path,
+        repositoryKey: knownKey,
+        repositoryDisplayName: knownIdentity?.display_name ?? null,
       });
       // Re-find after the await: a concurrent open of the same URI (e.g. a
       // double-clicked Retry) may have replaced or opened the tab while
@@ -868,6 +969,9 @@ export class TabStore {
         generation: 0,
         deviceId,
         openError: message,
+        checkoutPath: path,
+        repositoryKey: knownKey,
+        repositoryDisplayName: knownIdentity?.display_name ?? null,
       });
       // Same re-find as the success path: a concurrent call may have
       // replaced the offline tab while this one was in flight — and if
@@ -1060,7 +1164,16 @@ export class TabStore {
     const currentPath =
       tab.checkoutPath ??
       (tab.deviceId ? (parseSshUri(tab.root)?.path ?? tab.root) : tab.root);
-    if (tab.hostId === target.hostId && currentPath === target.path) return tab;
+    const currentDeviceId =
+      tab.deviceId ?? parseSshUri(tab.root)?.deviceId ?? null;
+    const targetDeviceId = target.deviceId ?? null;
+    if (
+      tab.hostId === (target.hostId ?? null) &&
+      currentDeviceId === targetDeviceId &&
+      currentPath === target.path
+    ) {
+      return tab;
+    }
 
     const oldHostId = tab.hostId ?? null;
     const oldSessionId = tab.sessionId ?? null;
@@ -1076,7 +1189,7 @@ export class TabStore {
       }
     };
 
-    if (target.hostId === null) {
+    if (target.hostId === null && !targetDeviceId) {
       const info = await openRepo(target.path);
       const other = this.tabs.find((t) => t !== tab && t.root === info.root);
       if (other) {
@@ -1103,11 +1216,11 @@ export class TabStore {
       });
       await detachOld();
       this.#recents.add(info.root);
-    } else {
+    } else if (!targetDeviceId) {
       const { hostOpenSession } = await import("$lib/ipc/hosts");
-      const opened = await hostOpenSession(target.hostId, target.path);
+      const opened = await hostOpenSession(target.hostId!, target.path);
       const identity = opened.checkout.identity ?? null;
-      const uri = hostUri(target.hostId, opened.checkout.path);
+      const uri = hostUri(target.hostId!, opened.checkout.path);
       const other = this.tabs.find(
         (t) => t !== tab && t.root === uri && t.openError === null,
       );
@@ -1134,6 +1247,58 @@ export class TabStore {
       });
       await detachOld();
       this.#recents.add(uri);
+    } else {
+      // Legacy Device target (ADR 0009 Phase 2): attach-first via
+      // `remote_repo_open` — it must succeed before the tab moves, so
+      // a failed switch (offline device) leaves the tab untouched.
+      const info = await remoteRepoOpen(targetDeviceId, target.path);
+      const uri = sshUri(targetDeviceId, target.path);
+      const identity = repositoryIdentityCache.identityFor(uri);
+      const other = this.tabs.find(
+        (t) => t !== tab && t.root === uri && t.openError === null,
+      );
+      if (other) {
+        // The tab this open just created is a duplicate of `other`'s
+        // repo: close it (unless the backend handed back `other`'s
+        // own repo id) so the Device poller doesn't linger.
+        if (info.repo_id !== other.id) {
+          try {
+            await closeRepo(info.repo_id);
+          } catch {
+            // Best-effort; the poller tolerates an abandoned repo.
+          }
+        }
+        await detachOld();
+        this.#removeTabRecord(tab, true);
+        this.activeId = other.id;
+        this.#leaveOverview();
+        this.#recents.add(uri);
+        this.#persistSession();
+        void this.refreshStatus(other.id);
+        return other;
+      }
+      this.#retargetTab(tab, {
+        id: info.repo_id,
+        root: uri,
+        name: identity?.display_name ?? info.name,
+        deviceId: targetDeviceId,
+        hostId: null,
+        checkoutId: null,
+        sessionId: null,
+        checkoutPath: target.path,
+        repositoryKey:
+          groupingKeyOf(identity) ??
+          target.repositoryKey ??
+          tab.repositoryKey ??
+          null,
+        repositoryDisplayName:
+          identity?.display_name ?? tab.repositoryDisplayName ?? null,
+      });
+      await detachOld();
+      this.#recents.add(uri);
+      // Learn/record this Device Checkout's identity when uncached
+      // (best-effort; merges into a duplicate tab if one appears).
+      void this.#attachRepositoryIdentity(tab);
     }
     this.#persistSession();
     void this.refreshStatus(tab.id);

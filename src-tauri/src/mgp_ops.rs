@@ -51,6 +51,7 @@ pub const ALL_OPS: &[&str] = &[
     "device_hostkey_respond",
     "device_list",
     "device_remove",
+    "device_repo_remotes",
     "device_scan_repos",
     "device_status",
     "device_test",
