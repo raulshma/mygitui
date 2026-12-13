@@ -199,6 +199,22 @@ export async function hostListDir(
   };
 }
 
+/**
+ * Creates an absolute directory on a paired Host (spec 04 §1.1
+ * in-app Host path picker "new folder" backing op; sessionless like
+ * `host.listDir`). Parents are created; an existing directory is
+ * not an error.
+ */
+export async function hostCreateDir(
+  hostId: string,
+  path: string,
+): Promise<{ path: string }> {
+  const result = (await protocolRequest(hostId, "host.createDir", {
+    path,
+  })) as { path: string } | null;
+  return { path: result?.path ?? path };
+}
+
 /** Parity-matrix label for a feature in the current Client (spec 04):
  * desktop gets full parity; browser gets labelled degradations. */
 export function parityLabel(feature: string): string | null {

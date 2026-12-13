@@ -1201,6 +1201,7 @@ proxied:
 | `host.listSessions` / `host.listCheckouts` | → live Sessions / Checkout registry |
 | `host.rename` | `{displayName}` → persisted Host name |
 | `host.listDir` | `{path}` → in-app Host path-picker entries (spec 04.1.1) |
+| `host.createDir` | `{path}` → creates the absolute directory on the Host, parents included (spec 04.1.1) |
 | `pair.begin` / `pair.confirm` / `pair.status` / `pair.revoke` | spec 07.3 ceremony |
 | `host.assisted` (Tauri-only) | `host_assisted_probe` / `host_assisted_install` commands (spec 05.4.1) |
 | `session.open` / `session.attach` / `session.detach` / `session.close` / `session.resume` | spec 03 lifecycle + event replay |

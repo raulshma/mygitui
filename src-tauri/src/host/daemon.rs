@@ -399,7 +399,7 @@ const PREAUTH_OPS: &[&str] = &["host.info", "pair.begin", "pair.confirm", "pair.
 /// reachable post-auth (non-PREAUTH ops require an authenticated
 /// connection at the conn layer), and a paired Client is already
 /// trusted to open Sessions and run ops on every Checkout.
-const SESSIONLESS_HOST_OPS: &[&str] = &["host.cloneCheckout", "host.cloneCancel"];
+const SESSIONLESS_HOST_OPS: &[&str] = &["host.cloneCheckout", "host.cloneCancel", "host.createDir"];
 
 pub async fn handle_connection(
     daemon: Arc<Daemon>,
@@ -1738,6 +1738,16 @@ async fn dispatch(
                     "path": abs,
                     "entries": entries.iter().map(|(path, is_dir)| json!({"path": path, "isDir": is_dir})).collect::<Vec<_>>(),
                 })),
+                Err(e) => Response::err("invalid", e),
+            }
+        }
+        "host.createDir" => {
+            // Picker "new folder" backing op (spec 04.1.1):
+            // sessionless like host.listDir/clone (SESSIONLESS_HOST_OPS)
+            // — the picker runs before any Session exists.
+            let abs = p["path"].as_str().unwrap_or("");
+            match host_create_dir(abs) {
+                Ok(()) => Response::ok(json!({"path": abs})),
                 Err(e) => Response::err("invalid", e),
             }
         }
@@ -5300,6 +5310,17 @@ fn daemon_repos_get(
         .ok_or_else(|| format!("repo not open: {repo_id}"))
 }
 
+/// `host.createDir` backing logic: create an absolute directory
+/// (parents included, idempotent when it already exists as a
+/// directory; an existing file errors).
+fn host_create_dir(path: &str) -> Result<(), String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(format!("path must be absolute: `{}`", path.display()));
+    }
+    std::fs::create_dir_all(path).map_err(|e| format!("creating {}: {e}", path.display()))
+}
+
 fn transfer_conflicts_op(daemon: &Daemon, p: &Value) -> Response {
     let dest_dir = sp(p, "dest_dir");
     let names = vstr(p, "names");
@@ -5390,6 +5411,43 @@ mod transfer_conflicts_tests {
 
         std::fs::remove_dir_all(&dest).ok();
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod host_create_dir_tests {
+    use super::*;
+
+    #[test]
+    fn creates_nested_absolute_dirs_idempotently() {
+        let base = std::env::temp_dir().join(format!(
+            "mygitui-create-dir-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let nested = base.join("a/b/c");
+        host_create_dir(nested.to_str().unwrap()).expect("create nested");
+        assert!(nested.is_dir());
+        // Idempotent: existing directory is fine.
+        host_create_dir(nested.to_str().unwrap()).expect("create again");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rejects_relative_paths_and_existing_files() {
+        assert!(host_create_dir("relative/path").is_err());
+        assert!(host_create_dir("").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-create-dir-file-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(host_create_dir(file.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

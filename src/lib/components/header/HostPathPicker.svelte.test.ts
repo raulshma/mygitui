@@ -8,9 +8,11 @@ import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hostListDirMock = vi.hoisted(() => vi.fn());
+const hostCreateDirMock = vi.hoisted(() => vi.fn());
 
 vi.mock("$lib/ipc/hosts", () => ({
   hostListDir: hostListDirMock,
+  hostCreateDir: hostCreateDirMock,
   protocolRequest: vi.fn(async () => null),
   hostSessions: vi.fn(async () => ({ sessions: [], checkouts: [], host_id: "h" })),
 }));
@@ -24,10 +26,15 @@ const LISTINGS: Record<string, Array<{ path: string; isDir: boolean }>> = {
     { path: "/home/u/notes.txt", isDir: false },
   ],
   "/home/u/projects": [{ path: "/home/u/projects/web", isDir: true }],
+  "/home/u/new-work": [{ path: "/home/u/new-work/inner", isDir: true }],
   "/": [{ path: "/home", isDir: true }],
 };
 
 function installListings(): void {
+  hostCreateDirMock.mockReset();
+  hostCreateDirMock.mockImplementation(
+    async (_hostId: string, path: string) => ({ path }),
+  );
   hostListDirMock.mockReset();
   hostListDirMock.mockImplementation(async (_hostId: string, path: string) => {
     const entries = LISTINGS[path];
@@ -179,5 +186,49 @@ describe("HostPathPicker", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
     expect(onPick).toHaveBeenCalledWith("/home/u/projects");
+  });
+
+  it("creates a new folder on the Host and navigates into it", async () => {
+    const onPick = renderPicker();
+    await tick();
+    await waitFor(() => expect(screen.getByText("projects")).toBeTruthy());
+
+    const nameInput = screen.getByLabelText("New folder name");
+    await fireEvent.input(nameInput, { target: { value: "new-work" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+
+    await waitFor(() =>
+      expect(hostCreateDirMock).toHaveBeenCalledWith(
+        "host_b",
+        "/home/u/new-work",
+      ),
+    );
+    // Navigated into the created folder: its listing shows and the
+    // destination preview resolves under it.
+    await waitFor(() => expect(screen.getByText("inner")).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText("/home/u/new-work/jellyplay")).toBeTruthy(),
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect(onPick).toHaveBeenCalledWith("/home/u/new-work/jellyplay");
+  });
+
+  it("rejects multi-segment new-folder names without calling the daemon", async () => {
+    renderPicker();
+    await tick();
+    await waitFor(() => expect(screen.getByText("projects")).toBeTruthy());
+
+    const nameInput = screen.getByLabelText("New folder name");
+    await fireEvent.input(nameInput, { target: { value: "a/b" } });
+
+    const createButton = await screen.findByRole("button", {
+      name: "Create folder",
+    });
+    await waitFor(() =>
+      expect((createButton as HTMLButtonElement).disabled).toBe(true),
+    );
+    expect(screen.getByText(/plain folder name/)).toBeTruthy();
+    expect(hostCreateDirMock).not.toHaveBeenCalled();
   });
 });

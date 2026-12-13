@@ -71,6 +71,7 @@ All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values wit
 | `ai.job.update` | `{sessionId, runId, status, detail}` | Clients may set non-terminal status (`queued`/`running`) + detail only; terminal statuses are daemon-owned (`ai.job.run`) |
 | `ai.job.run` / `ai.job.cancel` / `ai.context` | (§03.6) | daemon-hosted execution against the daemon-managed opencode serve |
 | `host.listDir` | `{path}` | in-app Host path picker listing (§04.1.1) |
+| `host.createDir` | `{path}` | picker "new folder" creation (sessionless, §04.1.1) |
 | `creds.promptAnswer` | `{requestId, kind, value?}` | answers daemon-raised credential prompts (§07.5) |
 
 ## 3. Errors

@@ -3,8 +3,10 @@
    * HostPathPicker — in-app destination browser for a paired Host
    * (spec 04 §1.1): lists directories on the target machine over the
    * sessionless `host.listDir` op so daemon-context destinations are
-   * picked where they will be created, not typed blind. Inline panel
-   * (not a modal) so it can live inside the clone dialog's form.
+   * picked where they will be created, not typed blind; a "New
+   * folder" row creates a folder on the Host (`host.createDir`) and
+   * navigates into it. Inline panel (not a modal) so it can live
+   * inside the clone dialog's form.
    *
    * Starts at the parent of `startPath` (inside it for
    * `existing-folder` mode); unreadable/missing levels walk up toward
@@ -22,10 +24,15 @@
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { describeError } from "$lib/errors";
-  import { hostListDir, type HostListDirEntry } from "$lib/ipc/hosts";
+  import {
+    hostCreateDir,
+    hostListDir,
+    type HostListDirEntry,
+  } from "$lib/ipc/hosts";
   import {
     basenameOfHostPath,
     destinationFromPickedDir,
+    joinHostPath,
     parentHostPath,
     relativeSuffixSegments,
   } from "$lib/stores/hostClone";
@@ -70,6 +77,8 @@
   let entries = $state<HostListDirEntry[]>([]);
   let loading = $state(true);
   let error = $state("");
+  let newFolderName = $state("");
+  let creating = $state(false);
   /** Bumps per navigation so a slow earlier listing can't clobber a later one. */
   let navGen = 0;
 
@@ -117,6 +126,35 @@
   function goToInput(): void {
     const target = pathInput.trim();
     if (target) void load(target);
+  }
+
+  /** A new folder name is one plain segment under the picked folder. */
+  const newFolderSegments = $derived(relativeSuffixSegments(newFolderName));
+  const newFolderValid = $derived(
+    newFolderSegments !== null && newFolderSegments.length === 1,
+  );
+
+  /**
+   * Creates the named folder inside the picked directory on the Host
+   * (`host.createDir`) and navigates into it, so destinations can
+   * point inside not-yet-existing folders.
+   */
+  async function createFolder(): Promise<void> {
+    if (!currentPath || !newFolderValid || creating) return;
+    creating = true;
+    error = "";
+    try {
+      const created = await hostCreateDir(
+        hostId,
+        joinHostPath(currentPath, newFolderSegments![0]),
+      );
+      newFolderName = "";
+      await load(created.path);
+    } catch (err) {
+      error = describeError(err);
+    } finally {
+      creating = false;
+    }
   }
 
   onMount(() => {
@@ -207,6 +245,40 @@
       {/each}
     {/if}
   </div>
+
+  <div class="flex items-center gap-2">
+    <span class="shrink-0 text-xs text-muted-foreground">New folder</span>
+    <Input
+      class="min-w-0 flex-1 font-mono"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      bind:value={newFolderName}
+      aria-label="New folder name"
+      placeholder="folder name"
+      onkeydown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void createFolder();
+        }
+      }}
+    />
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      class="shrink-0"
+      disabled={loading || creating || !newFolderValid}
+      onclick={() => void createFolder()}
+    >
+      Create folder
+    </Button>
+  </div>
+  {#if newFolderName.trim() && !newFolderValid}
+    <p class="text-xs text-destructive">
+      Use a plain folder name without separators.
+    </p>
+  {/if}
 
   {#if suffixMode !== "existing-folder"}
     <div class="flex items-center gap-2">
