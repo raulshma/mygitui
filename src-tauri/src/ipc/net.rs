@@ -68,7 +68,7 @@ const CLONE_EMIT_INTERVAL_MS: u64 = 80;
 
 /// Throttle decision: emit when the interval elapsed or the transfer is
 /// done (so the final update always lands).
-fn clone_emit_ready(elapsed_ms: u64, done: bool) -> bool {
+pub(crate) fn clone_emit_ready(elapsed_ms: u64, done: bool) -> bool {
     done || elapsed_ms >= CLONE_EMIT_INTERVAL_MS
 }
 
@@ -146,7 +146,7 @@ pub fn clone_cancel(run_id: String) -> bool {
 /// transfers print just `Receiving objects: 100% (3/3)`), in which case
 /// the caller keeps the last byte count it saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloneProgressPart {
+pub(crate) enum CloneProgressPart {
     Receiving {
         received_objects: usize,
         total_objects: usize,
@@ -207,7 +207,7 @@ fn parse_clone_received_bytes(tail: &str) -> Option<usize> {
 /// All progress segments in one streamed line. Piped stderr usually
 /// terminates each update with `\n` (already split by the reader), but a
 /// TTY-style run uses `\r`; splitting on `\r` covers both.
-fn parse_clone_progress_line(line: &str) -> Vec<CloneProgressPart> {
+pub(crate) fn parse_clone_progress_line(line: &str) -> Vec<CloneProgressPart> {
     line.split('\r')
         .filter_map(parse_clone_progress_segment)
         .collect()
@@ -218,7 +218,7 @@ fn parse_clone_progress_line(line: &str) -> Vec<CloneProgressPart> {
 /// an empty dir at start and everything inside is git-created: a missing
 /// destination is removed wholesale; a pre-existing empty dir keeps the
 /// directory itself and loses only its (git-created) children.
-fn cleanup_failed_clone(dest: &Path, existed_before: bool) {
+pub(crate) fn cleanup_failed_clone(dest: &Path, existed_before: bool) {
     if !existed_before {
         let _ = std::fs::remove_dir_all(dest);
         return;

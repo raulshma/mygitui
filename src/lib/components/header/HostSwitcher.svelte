@@ -28,7 +28,12 @@
     remoteDeviceChipLabel,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
-  import { hostsList } from "$lib/ipc/hosts";
+  import { hostsList, type PairedHost } from "$lib/ipc/hosts";
+  import CloneOnTargetDialog from "$lib/components/header/CloneOnTargetDialog.svelte";
+  import {
+    sourceRemoteUrlForTab,
+    suggestCloneDestination,
+  } from "$lib/stores/hostClone";
   import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
   import { showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
   import { describeError } from "$lib/errors";
@@ -42,6 +47,15 @@
   const tab = $derived(tabStore.tabs.find((entry) => entry.id === repoId) ?? null);
   let anchorEl = $state<HTMLElement | null>(null);
   let switching = $state(false);
+  /** Paired Hosts incl. the Local Host stub (clone-on-target menu). */
+  let knownHosts = $state<PairedHost[]>([]);
+  /** Clone-on-target dialog target, set when the menu picks a Host. */
+  let cloneTarget = $state<{
+    hostId: string;
+    label: string;
+    suggested: string;
+  } | null>(null);
+  let cloneOpen = $state(false);
 
   interface MemberOption {
     /** Paired Host id; `null` for local/Device members. */
@@ -148,12 +162,50 @@
   }
 
   const currentLabel = $derived(members.find((m) => m.current)?.label ?? "This machine");
+
+  /** Cache-sourced clone URL for this tab (Phase 3), when known. */
+  const sourceUrl = $derived(tab ? sourceRemoteUrlForTab(tab) : null);
+
+  /**
+   * Paired Hosts not already holding this Repository — the "Add to
+   * another machine" clone targets (ADR 0009 Phase 3). The Local Host
+   * counts as a holder via its cache member when the tab is local.
+   */
+  const addTargets = $derived.by(() => {
+    const holderIds = new Set(
+      members.map((m) => m.hostId).filter((id): id is string => id !== null),
+    );
+    if (tab?.hostId) holderIds.add(tab.hostId);
+    return knownHosts
+      .filter((h) => !holderIds.has(h.host_id))
+      .map((h) => ({
+        hostId: h.host_id,
+        label: h.display_name || h.host_id,
+      }));
+  });
+
   const visible = $derived(
     tab !== null &&
       (members.length > 1 ||
         (tab.hostId ?? null) !== null ||
-        (tab.repositoryKey ?? null) !== null),
+        (tab.repositoryKey ?? null) !== null ||
+        (addTargets.length > 0 && sourceUrl !== null)),
   );
+
+  function openCloneFor(target: { hostId: string; label: string }): void {
+    if (!tab || !sourceUrl) return;
+    const sourcePath = checkoutPathOf(tab);
+    const repoName =
+      tab.repositoryDisplayName?.split("/").pop() ||
+      sourcePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
+      "repository";
+    cloneTarget = {
+      hostId: target.hostId,
+      label: target.label,
+      suggested: suggestCloneDestination(target.hostId, sourcePath, repoName),
+    };
+    cloneOpen = true;
+  }
 
   async function pick(member: MemberOption): Promise<void> {
     if (!tab || member.current || switching) return;
@@ -179,17 +231,37 @@
       disabled: m.current,
       run: () => void pick(m),
     }));
+    // ADR 0009 Phase 3: clone onto a Host that doesn't hold this
+    // Repository yet (daemon-executed; needs a cache-known remote URL).
+    if (addTargets.length > 0) {
+      entries.push({ separator: true });
+      for (const target of addTargets) {
+        entries.push({
+          id: `add:${target.hostId}`,
+          label: sourceUrl
+            ? `+ Add to ${target.label}`
+            : `+ Add to ${target.label} — no remote URL known`,
+          disabled: sourceUrl === null,
+          run: () => openCloneFor(target),
+        });
+      }
+    }
     showMenuAtElement(anchorEl, entries);
   }
 
   onMount(() => {
-    // Cold cache (Overview never activated): enumerate once in the
-    // background so the switcher can list sibling Hosts.
-    if (Object.keys(hostCheckouts.entries).length === 0) {
-      void hostsList()
-        .then((list) => hostCheckouts.refreshAll(list.hosts))
-        .catch(() => undefined);
-    }
+    // Always learn the paired-Host list (clone targets); enumerate
+    // checkouts only on a cold cache (Overview never activated) so
+    // the switcher can list sibling Hosts.
+    void hostsList()
+      .then((list) => {
+        knownHosts = list.hosts;
+        if (Object.keys(hostCheckouts.entries).length === 0) {
+          return hostCheckouts.refreshAll(list.hosts);
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
   });
 </script>
 
@@ -213,4 +285,19 @@
       </Button>
     {/snippet}
   </Hint>
+
+  {#if cloneOpen && cloneTarget && tab && sourceUrl}
+    {#key `${cloneTarget.hostId}:${tab.id}`}
+      <CloneOnTargetDialog
+        bind:open={cloneOpen}
+        source={tab}
+        sourceName={tab.repositoryDisplayName ?? tab.name}
+        {sourceUrl}
+        targetHostId={cloneTarget.hostId}
+        targetLabel={cloneTarget.label}
+        suggestedDestination={cloneTarget.suggested}
+        repositoryKey={tab.repositoryKey ?? null}
+      />
+    {/key}
+  {/if}
 {/if}

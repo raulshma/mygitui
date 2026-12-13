@@ -20,7 +20,7 @@ Classes: **D** = via-daemon full parity (desktop + browser unless noted) · **C*
 | Worktrees add/list/lock/remove/prune + open-as-tab | D | D | degraded: client-native picker bug today → **fixed** via in-app Host path picker (§1.1) | tab identity = CheckoutRef (remote-worktree open bug class eliminated) |
 | Submodules panel/sync/diff | D | D | full | |
 | Checkpoints/trash/reflog recovery, branch-trash restore | D | D | partial: per-ref reflog absent today → **fixed** | refs on Host as today |
-| Clone (incl. blobless), clone-to-Host | D (destination picker = Host filesystem browser) | D upload-path only* | absent (clone-to-device) → **added** | *browser picks destination on Host; local-source clone via transfer stream |
+| Clone (incl. blobless), clone-to-Host | D (destination picker = Host filesystem browser) | D upload-path only* | absent (clone-to-device) → **added** | *browser picks destination on Host; local-source clone via transfer stream. Clone-on-target shipped (ADR 0009 Phase 3): desktop "Add to <Host>" runs daemon-side `host.cloneCheckout` with progress/cancel, adopt-same-repo semantics, and capped ignored-env relay; clone-to-Device remains absent |
 | Fetch/pull/push (force-with-lease, multi-ref, tags, ref deletion), LFS pull/push, sparse checkout | D | D | full | credentials Host-side (H) |
 
 ### 1.1 Path & destination picking (cross-cutting fix)

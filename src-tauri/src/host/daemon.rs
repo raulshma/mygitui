@@ -97,6 +97,10 @@ pub struct Daemon {
     pub transfers: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// In-flight clone children (runId -> child) for clone_cancel.
     pub clones: Mutex<HashMap<String, Arc<Mutex<std::process::Child>>>>,
+    /// Cancellation tokens for sessionless `host.cloneCheckout` runs
+    /// (runId -> flag): `host.cloneCancel` flips the flag and the
+    /// streaming git wait kills the child (ADR 0009 Phase 3).
+    pub clone_tokens: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Autofetch timer tasks per Session (spec 03.6): aborted on close.
     pub autofetch_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub next_op_id: std::sync::atomic::AtomicU64,
@@ -171,6 +175,7 @@ impl Daemon {
             transfers: Mutex::new(HashMap::new()),
             autofetch_tasks: Mutex::new(HashMap::new()),
             clones: Mutex::new(HashMap::new()),
+            clone_tokens: Mutex::new(HashMap::new()),
             op_cancels: Mutex::new(HashMap::new()),
             next_op_id: std::sync::atomic::AtomicU64::new(1),
             ai_job_cancels: Mutex::new(HashMap::new()),
@@ -386,6 +391,15 @@ struct ConnState {
 }
 
 const PREAUTH_OPS: &[&str] = &["host.info", "pair.begin", "pair.confirm", "pair.status"];
+
+/// Host-level ops that are deliberately Sessionless (ADR 0009 Phase 3):
+/// clone-on-target runs BEFORE the target Checkout (and thus any
+/// Session) exists, so the Observer gate's Driver-presence requirement
+/// cannot apply. Trust instead comes from pairing: these ops are only
+/// reachable post-auth (non-PREAUTH ops require an authenticated
+/// connection at the conn layer), and a paired Client is already
+/// trusted to open Sessions and run ops on every Checkout.
+const SESSIONLESS_HOST_OPS: &[&str] = &["host.cloneCheckout", "host.cloneCancel"];
 
 pub async fn handle_connection(
     daemon: Arc<Daemon>,
@@ -1194,6 +1208,7 @@ async fn dispatch(
     if state.auth_mode != "local"
         && is_mutating_op(&req.op)
         && !PREAUTH_OPS.contains(&req.op.as_str())
+        && !SESSIONLESS_HOST_OPS.contains(&req.op.as_str())
     {
         let sid = req.session_id.clone().or_else(|| {
             p["sessionId"]
@@ -1287,6 +1302,31 @@ async fn dispatch(
         "host.listSessions" => Response::ok(json!({"sessions": daemon.sessions.list_sessions()})),
         "host.listCheckouts" => {
             Response::ok(json!({"checkouts": daemon.sessions.list_checkouts()}))
+        }
+        // Clone-on-target (ADR 0009 Phase 3): sessionless by design —
+        // see SESSIONLESS_HOST_OPS. Progress streams to THIS connection
+        // as `clone.progress` events; cancellation rides runId tokens.
+        "host.cloneCheckout" => {
+            let daemon_c = daemon.clone();
+            let params = p.clone();
+            let tx_c = tx.clone();
+            match run_blocking(move || host_clone_checkout_inner(&daemon_c, &params, &tx_c)) {
+                Ok(resp) => resp,
+                Err(e) => Response::err("engine", e),
+            }
+        }
+        "host.cloneCancel" => {
+            let run_id = sp(p, "runId");
+            let cancelled = daemon
+                .clone_tokens
+                .lock()
+                .get(&run_id)
+                .map(|flag| {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    true
+                })
+                .unwrap_or(false);
+            Response::ok(json!({"cancelled": cancelled}))
         }
         "host.rename" => {
             let name = p["displayName"].as_str().unwrap_or("").to_string();
@@ -4636,6 +4676,482 @@ fn clone_op(
     }
 }
 
+// -- Clone-on-target (ADR 0009 Phase 3) ------------------------------------
+//
+// `host.cloneCheckout`: clone (or adopt) a Repository checkout on THIS
+// Host so a Client can add the machine to an existing Repository Tab.
+// Sessionless (see SESSIONLESS_HOST_OPS): progress streams to the
+// requesting connection as `clone.progress` events, cancellation rides
+// runId tokens, and success registers the Checkout so
+// `host.listCheckouts` / `session.open` see it immediately.
+
+/// Ignored-env relay caps (ADR 0009 Phase 3; mirrored Client-side in
+/// `hostClone.ts`): at most this many files / total decoded bytes ride
+/// along with a clone. Exceeding either refuses the RELAY only — the
+/// clone itself still succeeds (relay is non-fatal by design).
+const CLONE_RELAY_MAX_FILES: usize = 200;
+const CLONE_RELAY_MAX_BYTES: usize = 1024 * 1024;
+
+/// What to do about a `host.cloneCheckout` destination, decided before
+/// anything is written.
+#[derive(Debug, PartialEq)]
+enum CloneDestination {
+    /// Missing path or empty directory: clone into it.
+    Clone,
+    /// An existing git repo whose grouping key matches the expected
+    /// Repository key: register it as the Checkout instead of cloning.
+    Adopt,
+}
+
+fn classify_clone_destination(
+    dest: &Path,
+    repository_key: Option<&str>,
+) -> Result<CloneDestination, String> {
+    if !dest.exists() {
+        return Ok(CloneDestination::Clone);
+    }
+    if !dest.is_dir() {
+        return Err(format!(
+            "clone destination `{}` exists and is not a directory",
+            dest.display()
+        ));
+    }
+    let empty = std::fs::read_dir(dest)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false);
+    if empty {
+        return Ok(CloneDestination::Clone);
+    }
+    // Non-empty: adopt only a verifiably-identical repository (a
+    // same-repo unmanaged clone the user made by hand). Anything else
+    // — a different repo, a non-repo tree, a repo whose remotes don't
+    // normalize — is refused rather than merged into.
+    match super::repository_identity::compute_identity(dest) {
+        Some(identity) => {
+            let key = identity.grouping_key().to_string();
+            match repository_key {
+                Some(expected) if expected == key => Ok(CloneDestination::Adopt),
+                Some(expected) => Err(format!(
+                    "clone destination `{}` is a different repository ({key}), expected {expected}",
+                    dest.display()
+                )),
+                None => Err(format!(
+                    "clone destination `{}` already exists and is not empty",
+                    dest.display()
+                )),
+            }
+        }
+        None => Err(format!(
+            "clone destination `{}` already exists and is not empty",
+            dest.display()
+        )),
+    }
+}
+
+/// One ignored-env file to relay into a freshly cloned/adopted
+/// Checkout (wire: `{path, contentB64}`; path is workdir-relative).
+#[derive(Debug, Clone, PartialEq)]
+struct RelayFile {
+    path: String,
+    content_b64: String,
+}
+
+fn parse_relay_files(p: &Value) -> Vec<RelayFile> {
+    let Some(files) = p["files"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in files {
+        let (Some(path), Some(content_b64)) = (f["path"].as_str(), f["contentB64"].as_str()) else {
+            continue;
+        };
+        if !path.is_empty() {
+            out.push(RelayFile {
+                path: path.to_string(),
+                content_b64: content_b64.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// Writes relay files under `dest`, never overwriting an existing file
+/// (a fresh clone's tracked `.env.example` must not be clobbered by
+/// the source's copy; an adopted checkout keeps its own `.env`).
+/// Returns (relayed, skipped, fatal_error): a cap/base64 violation is
+/// fatal to the relay as a whole (nothing written) but never to the
+/// clone. Per-file failures skip just that file.
+fn write_relay_files(
+    dest: &Path,
+    files: &[RelayFile],
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    let all_paths = || files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+    if files.len() > CLONE_RELAY_MAX_FILES {
+        return (
+            Vec::new(),
+            all_paths(),
+            Some(format!(
+                "relay refused: {} files exceeds the {CLONE_RELAY_MAX_FILES}-file cap",
+                files.len()
+            )),
+        );
+    }
+    let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+    let mut total = 0usize;
+    for f in files {
+        match super::identity::unb64(&f.content_b64) {
+            Ok(bytes) => {
+                total += bytes.len();
+                decoded.push(bytes);
+            }
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    all_paths(),
+                    Some(format!(
+                        "relay refused: `{}` is not valid base64: {e}",
+                        f.path
+                    )),
+                );
+            }
+        }
+    }
+    if total > CLONE_RELAY_MAX_BYTES {
+        return (
+            Vec::new(),
+            all_paths(),
+            Some(format!(
+                "relay refused: {total} total bytes exceeds the {CLONE_RELAY_MAX_BYTES}-byte cap"
+            )),
+        );
+    }
+    let mut relayed = Vec::new();
+    let mut skipped = Vec::new();
+    for (file, bytes) in files.iter().zip(decoded) {
+        match write_one_relay_file(dest, &file.path, &bytes) {
+            Ok(true) => relayed.push(file.path.clone()),
+            _ => skipped.push(file.path.clone()),
+        }
+    }
+    (relayed, skipped, None)
+}
+
+fn write_one_relay_file(dest: &Path, rel: &str, bytes: &[u8]) -> Result<bool, String> {
+    let full = crate::workspace::validate_rel_path(dest, rel)?;
+    if full.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&full, bytes).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Emits one `clone.progress` event frame to the requesting connection
+/// (the Client's event bridge forwards it as Tauri `clone-progress`).
+fn emit_clone_progress(
+    tx: &mpsc::Sender<Frame>,
+    url: &str,
+    run_id: &str,
+    stats: &crate::ipc::net::CloneStats,
+) {
+    let event = Event {
+        seq: 0,
+        ts: utc_now_iso(),
+        kind: "clone.progress".to_string(),
+        session_id: None,
+        data: json!({
+            "url": url,
+            "received": stats.received_bytes,
+            "total": stats.total_objects,
+            "objects": stats.received_objects,
+            "run_id": run_id,
+        }),
+    };
+    if let Ok(frame) = frame_json(crate::mgp::kind::EVENT, 0, &event) {
+        let _ = tx.try_send(frame);
+    }
+}
+
+fn host_clone_checkout_inner(
+    daemon: &Daemon,
+    p: &Value,
+    tx: &mpsc::Sender<Frame>,
+) -> Result<Response, String> {
+    let url = sp(p, "url");
+    let destination = sp(p, "destination");
+    let repository_key = sp_opt(p, "repositoryKey");
+    let run_id = sp_opt(p, "runId").unwrap_or_else(|| format!("clone-{}", uuid::Uuid::new_v4()));
+    if url.trim().is_empty() {
+        return Ok(Response::err("invalid", "clone url is required"));
+    }
+    let dest = PathBuf::from(&destination);
+    if !dest.is_absolute() {
+        return Ok(Response::err(
+            "invalid",
+            "clone destination must be an absolute path on this Host",
+        ));
+    }
+    let plan = match classify_clone_destination(&dest, repository_key.as_deref()) {
+        Ok(plan) => plan,
+        Err(e) => return Ok(Response::err("invalid", e)),
+    };
+    let adopted = plan == CloneDestination::Adopt;
+    if !adopted {
+        let existed_before = dest.exists();
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let workdir = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        daemon
+            .clone_tokens
+            .lock()
+            .insert(run_id.clone(), token.clone());
+        let tx_c = tx.clone();
+        let url_c = url.clone();
+        let run_id_c = run_id.clone();
+        let mut stats = crate::ipc::net::CloneStats {
+            received_bytes: 0,
+            received_objects: 0,
+            total_objects: 0,
+        };
+        let mut last_emit = std::time::Instant::now();
+        let args: Vec<String> = vec![
+            "clone".into(),
+            "--progress".into(),
+            url.clone(),
+            destination.clone(),
+        ];
+        let result = crate::cli::git_stream(
+            &workdir,
+            &args,
+            &mut |line: &str| {
+                for part in crate::ipc::net::parse_clone_progress_line(line) {
+                    let done = match part {
+                        crate::ipc::net::CloneProgressPart::Receiving {
+                            received_objects,
+                            total_objects,
+                            received_bytes,
+                        } => {
+                            stats.received_objects = received_objects;
+                            stats.total_objects = total_objects;
+                            if let Some(bytes) = received_bytes {
+                                stats.received_bytes = bytes;
+                            }
+                            total_objects > 0 && received_objects >= total_objects
+                        }
+                        crate::ipc::net::CloneProgressPart::Resolving {
+                            done_objects,
+                            total_objects,
+                        } => {
+                            if stats.total_objects == 0 {
+                                stats.total_objects = total_objects;
+                            }
+                            if stats.total_objects > 0 {
+                                stats.received_objects = stats.total_objects;
+                            }
+                            total_objects > 0 && done_objects >= total_objects
+                        }
+                    };
+                    if crate::ipc::net::clone_emit_ready(
+                        last_emit.elapsed().as_millis() as u64,
+                        done,
+                    ) {
+                        last_emit = std::time::Instant::now();
+                        emit_clone_progress(&tx_c, &url_c, &run_id_c, &stats);
+                    }
+                }
+            },
+            Some(&token),
+        );
+        daemon.clone_tokens.lock().remove(&run_id);
+        if let Err(e) = result {
+            crate::ipc::net::cleanup_failed_clone(&dest, existed_before);
+            return Ok(Response::err("engine", e));
+        }
+    }
+    let canonical = canonicalize_checkout_path(&destination);
+    let rec = daemon.sessions.register_checkout(&canonical);
+    let files = parse_relay_files(p);
+    let (relayed, relay_skipped, relay_error) = if files.is_empty() {
+        (Vec::new(), Vec::new(), None)
+    } else {
+        write_relay_files(&canonical, &files)
+    };
+    let mut result = json!({
+        "path": rec.path,
+        "adopted": adopted,
+        "checkout": rec,
+        "relayed": relayed,
+        "relaySkipped": relay_skipped,
+    });
+    if let Some(e) = relay_error {
+        result["relayError"] = json!(e);
+    }
+    Ok(Response::ok(result))
+}
+
+#[cfg(test)]
+mod clone_target_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-clone-target-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git_repo(dir: &Path, origin_url: Option<&str>) {
+        let repo = git2::Repository::init(dir).unwrap();
+        if let Some(url) = origin_url {
+            repo.remote("origin", url).unwrap();
+        }
+        std::fs::write(dir.join("README.md"), b"hello\n").unwrap();
+    }
+
+    #[test]
+    fn classify_missing_and_empty_clone() {
+        let base = temp_dir("classify-clone");
+        assert_eq!(
+            classify_clone_destination(&base.join("missing"), None).unwrap(),
+            CloneDestination::Clone
+        );
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            classify_clone_destination(&empty, None).unwrap(),
+            CloneDestination::Clone
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn classify_adopts_only_the_same_repository() {
+        let base = temp_dir("classify-adopt");
+        let repo_dir = base.join("jellyplay");
+        git_repo(&repo_dir, Some("git@github.com:acme/jellyplay.git"));
+        let key = "github.com/acme/jellyplay";
+        assert_eq!(
+            classify_clone_destination(&repo_dir, Some(key)).unwrap(),
+            CloneDestination::Adopt
+        );
+        assert!(
+            classify_clone_destination(&repo_dir, Some("github.com/acme/other"))
+                .unwrap_err()
+                .contains("different repository")
+        );
+        assert!(classify_clone_destination(&repo_dir, None)
+            .unwrap_err()
+            .contains("already exists"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn classify_refuses_unrelated_non_empty_dirs() {
+        let base = temp_dir("classify-refuse");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("notes.txt"), b"x").unwrap();
+        assert!(classify_clone_destination(&plain, Some("github.com/a/b"))
+            .unwrap_err()
+            .contains("already exists"));
+        let file = base.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(classify_clone_destination(&file, None)
+            .unwrap_err()
+            .contains("not a directory"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn relay_writes_new_files_and_never_overwrites() {
+        let base = temp_dir("relay-write");
+        let dest = base.join("repo");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join(".env.example"), b"template\n").unwrap();
+        let files = vec![
+            RelayFile {
+                path: ".env".into(),
+                content_b64: b64(b"SECRET=1\n"),
+            },
+            RelayFile {
+                path: ".env.example".into(),
+                content_b64: b64(b"SECRET=2\n"),
+            },
+            RelayFile {
+                path: "apps/web/.dev.vars".into(),
+                content_b64: b64(b"TOKEN=x\n"),
+            },
+            RelayFile {
+                path: "../escape.env".into(),
+                content_b64: b64(b"nope\n"),
+            },
+        ];
+        let (relayed, skipped, error) = write_relay_files(&dest, &files);
+        assert_eq!(error, None);
+        assert_eq!(relayed, vec![".env", "apps/web/.dev.vars"]);
+        assert_eq!(skipped, vec![".env.example", "../escape.env"]);
+        assert_eq!(std::fs::read(dest.join(".env")).unwrap(), b"SECRET=1\n");
+        assert_eq!(
+            std::fs::read(dest.join(".env.example")).unwrap(),
+            b"template\n"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("apps/web/.dev.vars")).unwrap(),
+            b"TOKEN=x\n"
+        );
+        assert!(!base.join("escape.env").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn relay_caps_refuse_the_whole_relay_but_not_bad_base64_either() {
+        let base = temp_dir("relay-caps");
+        let dest = base.join("repo");
+        std::fs::create_dir_all(&dest).unwrap();
+        let too_many: Vec<RelayFile> = (0..(CLONE_RELAY_MAX_FILES + 1))
+            .map(|i| RelayFile {
+                path: format!(".env{i}"),
+                content_b64: b64(b"x"),
+            })
+            .collect();
+        let (relayed, skipped, error) = write_relay_files(&dest, &too_many);
+        assert!(relayed.is_empty());
+        assert_eq!(skipped.len(), CLONE_RELAY_MAX_FILES + 1);
+        assert!(error.unwrap().contains("cap"));
+
+        let too_big = vec![RelayFile {
+            path: ".env".into(),
+            content_b64: b64(&vec![b'x'; CLONE_RELAY_MAX_BYTES + 1]),
+        }];
+        let (relayed, _, error) = write_relay_files(&dest, &too_big);
+        assert!(relayed.is_empty());
+        assert!(error.unwrap().contains("cap"));
+
+        let bad = vec![RelayFile {
+            path: ".env".into(),
+            content_b64: "!!!not-base64!!!".into(),
+        }];
+        let (relayed, _, error) = write_relay_files(&dest, &bad);
+        assert!(relayed.is_empty());
+        assert!(error.unwrap().contains("base64"));
+        assert!(!dest.join(".env").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TransferKind {
     Import,
@@ -7560,6 +8076,169 @@ mod e2e_tests {
         }
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn host_clone_checkout_clones_adopts_and_relays() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-e2e-clone-data-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        let daemon = Daemon::new(&config).unwrap();
+
+        // Source repo (unborn HEAD is fine for a local-path clone) with
+        // a normalizing origin so identity/adoption can be verified.
+        let source = temp_repo("clone-src");
+        {
+            let repo = git2::Repository::open(&source).unwrap();
+            repo.remote("origin", "git@github.com:acme/jellyplay.git")
+                .unwrap();
+        }
+        let dest = data_dir.join("cloned/jellyplay");
+        let key = "github.com/acme/jellyplay";
+
+        // Duplex server wiring (same shape as the other e2e tests).
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (srv_rd, srv_wr) = tokio::io::split(server_io);
+        let (tx, mut rx) = mpsc::channel::<Frame>(256);
+        let (ctx, crx) = mpsc::channel::<Frame>(256);
+        let d2 = daemon.clone();
+        tokio::spawn(async move {
+            let mut rd = srv_rd;
+            let mut wr = srv_wr;
+            let writer = tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    let bytes = crate::mgp::encode_frame(&frame).unwrap();
+                    if wr.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let reader = tokio::spawn(async move {
+                let mut dec = FrameDecoder::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            dec.feed(&buf[..n]);
+                            loop {
+                                match dec.next_frame() {
+                                    Ok(Some(f)) => {
+                                        if ctx.send(f).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            handle_connection(d2, crx, tx, "local", None).await;
+            reader.abort();
+            writer.abort();
+        });
+
+        let mut client = TestClient {
+            io: client_io,
+            dec: FrameDecoder::new(),
+            next_id: 0,
+            events: Vec::new(),
+        };
+        client.hello("cloner-1", "local").await;
+
+        // Clone + relay: fresh destination (parents created), checkout
+        // registered with identity, .env written from the relay.
+        let resp = client
+            .request(
+                "host.cloneCheckout",
+                json!({
+                    "url": source.to_string_lossy(),
+                    "destination": dest.to_string_lossy(),
+                    "repositoryKey": key,
+                    "runId": "clone-test-1",
+                    "files": [{"path": ".env", "contentB64": b64(b"SECRET=1\n")}]
+                }),
+            )
+            .await;
+        assert!(resp.ok, "cloneCheckout failed: {:?}", resp.error);
+        let result = resp.result.clone().unwrap();
+        assert_eq!(result["adopted"], json!(false));
+        assert_eq!(result["relayed"], json!([".env"]));
+        assert_eq!(std::fs::read(dest.join(".env")).unwrap(), b"SECRET=1\n");
+
+        // The new Checkout is enumerable host-side right away.
+        let resp = client.request("host.listCheckouts", json!({})).await;
+        assert!(resp.ok, "listCheckouts failed: {:?}", resp.error);
+        let checkouts = resp.result.unwrap()["checkouts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            checkouts.iter().any(|c| c["path"] == result["path"]),
+            "cloned checkout missing from listCheckouts: {checkouts:?}"
+        );
+
+        // Point the clone's origin at the canonical remote (a real
+        // clone-on-target uses the https/ssh URL directly; this local
+        // clone's origin is the source path, which never normalizes).
+        // The adopt call below then simulates a hand-cloned checkout.
+        {
+            let repo = git2::Repository::open(&dest).unwrap();
+            repo.remote_set_url("origin", "git@github.com:acme/jellyplay.git")
+                .unwrap();
+        }
+
+        // Second call at the same destination adopts instead of failing.
+        let resp = client
+            .request(
+                "host.cloneCheckout",
+                json!({
+                    "url": source.to_string_lossy(),
+                    "destination": dest.to_string_lossy(),
+                    "repositoryKey": key,
+                    "runId": "clone-test-2"
+                }),
+            )
+            .await;
+        assert!(resp.ok, "adopt failed: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["adopted"], json!(true));
+
+        // An unrelated non-empty directory is refused.
+        let other = data_dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes.txt"), b"x").unwrap();
+        let resp = client
+            .request(
+                "host.cloneCheckout",
+                json!({
+                    "url": source.to_string_lossy(),
+                    "destination": other.to_string_lossy(),
+                    "repositoryKey": key,
+                    "runId": "clone-test-3"
+                }),
+            )
+            .await;
+        assert!(!resp.ok, "unrelated destination must be refused");
+        let message = resp.error.unwrap().message;
+        assert!(message.contains("already exists"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&source);
     }
 }
 

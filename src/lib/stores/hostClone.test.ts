@@ -1,0 +1,256 @@
+/**
+ * Clone-on-target logic (ADR 0009 Phase 3): relay candidate filtering,
+ * capped reads (local/Device via `readFile`, Host via daemon
+ * `repo_read_file`), cache-sourced URL resolution, and destination
+ * suggestion. The IPC client + hosts surfaces are mocked.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFile, repoStatus } from "$lib/ipc/client";
+import { protocolRequest } from "$lib/ipc/hosts";
+import type { StatusEntry } from "$lib/ipc/types";
+import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
+import {
+  RELAY_MAX_BYTES,
+  RELAY_MAX_FILES,
+  detectRelayCandidates,
+  isRelayBasename,
+  readRelayFiles,
+  relayCandidatesFromStatus,
+  sourceRemoteUrlForTab,
+  suggestCloneDestination,
+  type CloneSourceTab,
+} from "./hostClone";
+
+vi.mock("$lib/ipc/client", () => ({
+  repoStatus: vi.fn(),
+  readFile: vi.fn(),
+}));
+
+vi.mock("$lib/ipc/hosts", () => ({
+  protocolRequest: vi.fn(),
+  hostSessions: vi.fn(async () => ({ sessions: [], checkouts: [], host_id: "h" })),
+}));
+
+const mockRepoStatus = vi.mocked(repoStatus);
+const mockReadFile = vi.mocked(readFile);
+const mockProtocolRequest = vi.mocked(protocolRequest);
+
+function entry(path: string, worktree = "ignored"): StatusEntry {
+  return { path, old_path: null, index: "ignored", worktree } as StatusEntry;
+}
+
+const baseTab: CloneSourceTab = {
+  id: "tab-1",
+  root: "/home/u/jellyplay",
+  hostId: null,
+  checkoutId: null,
+  sessionId: null,
+  checkoutPath: "/home/u/jellyplay",
+  repositoryKey: "github.com/acme/jellyplay",
+};
+
+beforeEach(() => {
+  mockRepoStatus.mockReset();
+  mockReadFile.mockReset();
+  mockProtocolRequest.mockReset();
+  repositoryIdentityCache.clear();
+  hostCheckouts.entries = {};
+  hostCheckouts.labels = {};
+});
+
+describe("isRelayBasename", () => {
+  it("matches the env family and rejects lookalikes", () => {
+    expect(isRelayBasename(".env")).toBe(true);
+    expect(isRelayBasename(".env.local")).toBe(true);
+    expect(isRelayBasename(".envrc")).toBe(true);
+    expect(isRelayBasename(".dev.vars")).toBe(true);
+    expect(isRelayBasename(".dev.vars.local")).toBe(true);
+    expect(isRelayBasename("env.example")).toBe(false);
+    expect(isRelayBasename("notes.env.txt")).toBe(false);
+    expect(isRelayBasename(".gitignore")).toBe(false);
+  });
+});
+
+describe("relayCandidatesFromStatus", () => {
+  it("keeps ignored env files only (sorted, deduped, no dirs)", () => {
+    const candidates = relayCandidatesFromStatus([
+      entry(".env"),
+      entry(".env.local"),
+      entry("apps/web/.dev.vars"),
+      entry(".envrc"),
+      entry("debug.log"),
+      entry("src/.env", "untracked"),
+      entry("node_modules/", "ignored"),
+      entry(".git/.env"),
+      entry(".env"),
+    ]);
+    expect(candidates).toEqual([".env", ".env.local", ".envrc", "apps/web/.dev.vars"]);
+  });
+});
+
+describe("detectRelayCandidates", () => {
+  it("asks for ignored entries and filters them", async () => {
+    mockRepoStatus.mockResolvedValue({
+      entries: [entry(".env"), entry("README.md", "unmodified")],
+    } as never);
+    await expect(detectRelayCandidates("tab-1")).resolves.toEqual([".env"]);
+    expect(mockRepoStatus).toHaveBeenCalledWith("tab-1", undefined, {
+      includeIgnored: true,
+    });
+  });
+});
+
+describe("readRelayFiles", () => {
+  it("reads local files and base64-encodes them", async () => {
+    mockReadFile.mockResolvedValue(new TextEncoder().encode("SECRET=1\n") as never);
+    const { files, skipped } = await readRelayFiles(baseTab, [".env"]);
+    expect(skipped).toEqual([]);
+    expect(files).toHaveLength(1);
+    expect(files[0]!.path).toBe(".env");
+    expect(atob(files[0]!.contentB64)).toBe("SECRET=1\n");
+  });
+
+  it("reads Host-tab files through the daemon repo_read_file envelope", async () => {
+    mockProtocolRequest.mockResolvedValue({
+      contentB64: btoa("TOKEN=x\n"),
+    } as never);
+    const tab: CloneSourceTab = {
+      ...baseTab,
+      hostId: "host_a",
+      sessionId: "sess-1",
+      root: "host://host_a/home/u/jellyplay",
+    };
+    const { files, skipped } = await readRelayFiles(tab, [".env"]);
+    expect(mockProtocolRequest).toHaveBeenCalledWith(
+      "host_a",
+      "repo_read_file",
+      { repo_id: "tab-1", path: ".env" },
+      "sess-1",
+    );
+    expect(files).toHaveLength(1);
+    expect(skipped).toEqual([]);
+  });
+
+  it("skips missing/empty reads and failures per file", async () => {
+    mockReadFile
+      .mockResolvedValueOnce(new Uint8Array(0) as never)
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce(new TextEncoder().encode("ok") as never);
+    const { files, skipped } = await readRelayFiles(baseTab, [
+      ".env.missing",
+      ".env.unreadable",
+      ".env.local",
+    ]);
+    expect(files.map((f) => f.path)).toEqual([".env.local"]);
+    expect(skipped).toEqual([".env.missing", ".env.unreadable"]);
+  });
+
+  it("enforces the file-count and byte caps", async () => {
+    mockReadFile.mockResolvedValue(new TextEncoder().encode("x".repeat(64)) as never);
+    const many = Array.from({ length: RELAY_MAX_FILES + 5 }, (_, i) => `.env.${i}`);
+    const counted = await readRelayFiles(baseTab, many);
+    expect(counted.files).toHaveLength(RELAY_MAX_FILES);
+    expect(counted.skipped).toHaveLength(5);
+
+    // One file bigger than the whole budget is skipped, smaller later
+    // files still relay.
+    mockReadFile.mockReset();
+    const big = new Uint8Array(RELAY_MAX_BYTES + 16);
+    mockReadFile
+      .mockResolvedValueOnce(big as never)
+      .mockResolvedValueOnce(new TextEncoder().encode("tiny") as never);
+    const budgeted = await readRelayFiles(baseTab, [".env.big", ".env.small"]);
+    expect(budgeted.files.map((f) => f.path)).toEqual([".env.small"]);
+    expect(budgeted.skipped).toEqual([".env.big"]);
+  });
+});
+
+describe("sourceRemoteUrlForTab", () => {
+  it("prefers the tab's own Host checkout identity", () => {
+    hostCheckouts.entries = {
+      host_a: {
+        fetchedAt: 1,
+        online: true,
+        error: null,
+        sessions: [],
+        checkouts: [
+          {
+            checkout_id: "co-a",
+            path: "/home/u/jellyplay",
+            display_name: "jellyplay",
+            last_opened: "2026-01-01T00:00:00Z",
+            identity: {
+              canonical_key: "github.com/acme/jellyplay",
+              display_name: "acme/jellyplay",
+              remote_url: "git@github.com:acme/jellyplay.git",
+            },
+          },
+        ],
+      },
+    };
+    const url = sourceRemoteUrlForTab({
+      ...baseTab,
+      hostId: "host_a",
+      checkoutId: "co-a",
+      root: "host://host_a/home/u/jellyplay",
+    });
+    expect(url).toBe("git@github.com:acme/jellyplay.git");
+  });
+
+  it("falls back to the identity cache by root, then by repository key", () => {
+    repositoryIdentityCache.record("/home/u/jellyplay", {
+      canonical_key: "github.com/acme/jellyplay",
+      display_name: "acme/jellyplay",
+      remote_url: "https://github.com/acme/jellyplay.git",
+    });
+    expect(sourceRemoteUrlForTab(baseTab)).toBe(
+      "https://github.com/acme/jellyplay.git",
+    );
+
+    repositoryIdentityCache.clear();
+    repositoryIdentityCache.record("ssh://dev-1/home/u/jellyplay", {
+      canonical_key: "github.com/acme/jellyplay",
+      display_name: "acme/jellyplay",
+      remote_url: "ssh://git@github.com/acme/jellyplay.git",
+    });
+    expect(sourceRemoteUrlForTab(baseTab)).toBe(
+      "ssh://git@github.com/acme/jellyplay.git",
+    );
+  });
+
+  it("returns null when nothing is cached", () => {
+    expect(sourceRemoteUrlForTab(baseTab)).toBeNull();
+  });
+});
+
+describe("suggestCloneDestination", () => {
+  it("sits beside the target's first checkout, else beside the source", () => {
+    hostCheckouts.entries = {
+      host_b: {
+        fetchedAt: 1,
+        online: true,
+        error: null,
+        sessions: [],
+        checkouts: [
+          {
+            checkout_id: "co-b",
+            path: "/srv/repos/other",
+            display_name: "other",
+            last_opened: "2026-01-01T00:00:00Z",
+            identity: null,
+          },
+        ],
+      },
+    };
+    expect(suggestCloneDestination("host_b", "/home/u/jellyplay", "jellyplay")).toBe(
+      "/srv/repos/jellyplay",
+    );
+    expect(suggestCloneDestination("host_unknown", "/home/u/jellyplay", "jellyplay")).toBe(
+      "/home/u/jellyplay",
+    );
+    expect(
+      suggestCloneDestination("host_unknown", "C:\\repos\\jellyplay", "jellyplay"),
+    ).toBe("C:\\repos\\jellyplay");
+  });
+});

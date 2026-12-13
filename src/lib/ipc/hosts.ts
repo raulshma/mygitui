@@ -121,6 +121,60 @@ export function protocolRequest(
   return call("protocol_request", { host_id: hostId, op, session_id: sessionId, params });
 }
 
+/** One ignored-env file relayed alongside a clone-on-target clone
+ * (ADR 0009 Phase 3): workdir-relative path + base64 contents. */
+export interface CloneRelayFile {
+  path: string;
+  contentB64: string;
+}
+
+/** `host.cloneCheckout` result (daemon): the cloned/adopted Checkout
+ * plus relay outcome. Relay failure is non-fatal (`relayError`). */
+export interface HostCloneResult {
+  path: string;
+  adopted: boolean;
+  checkout: CheckoutRecord;
+  relayed: string[];
+  relaySkipped: string[];
+  relayError?: string | null;
+}
+
+/**
+ * Clone-on-target (ADR 0009 Phase 3): daemon-executed `git clone` of
+ * `url` into `destination` on the target Host (or adoption of an
+ * existing same-Repository checkout there). Sessionless — progress
+ * streams back as `clone-progress` events keyed by `runId`.
+ */
+export function hostCloneCheckout(
+  hostId: string,
+  args: {
+    url: string;
+    destination: string;
+    repositoryKey?: string | null;
+    runId?: string;
+    files?: CloneRelayFile[];
+  },
+): Promise<HostCloneResult> {
+  return protocolRequest(hostId, "host.cloneCheckout", {
+    url: args.url,
+    destination: args.destination,
+    repositoryKey: args.repositoryKey ?? undefined,
+    runId: args.runId,
+    files: args.files ?? undefined,
+  }) as Promise<HostCloneResult>;
+}
+
+/** Cancels an in-flight `host.cloneCheckout` by run id. */
+export async function hostCloneCancel(
+  hostId: string,
+  runId: string,
+): Promise<boolean> {
+  const result = (await protocolRequest(hostId, "host.cloneCancel", {
+    runId,
+  })) as { cancelled: boolean } | null;
+  return result?.cancelled === true;
+}
+
 /** Parity-matrix label for a feature in the current Client (spec 04):
  * desktop gets full parity; browser gets labelled degradations. */
 export function parityLabel(feature: string): string | null {

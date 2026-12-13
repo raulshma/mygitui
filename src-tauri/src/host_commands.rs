@@ -707,6 +707,9 @@ pub fn map_daemon_event(event: &crate::mgp::Event) -> Option<(String, Value)> {
         }
         "action.output" => Some(("action-output".into(), event.data.clone())),
         "op.progress" => Some(("op-progress".into(), event.data.clone())),
+        // Clone-on-target progress (ADR 0009 Phase 3): payload already
+        // matches the `clone-progress` CloneProgress shape.
+        "clone.progress" => Some(("clone-progress".into(), event.data.clone())),
         "editor.externalOpen" => Some(("mgp-editor-external-open".into(), event.data.clone())),
         "approval.raised" => Some(("ai-approval-raised".into(), event.data.clone())),
         "approval.resolved" => Some(("ai-approval-resolved".into(), event.data.clone())),
