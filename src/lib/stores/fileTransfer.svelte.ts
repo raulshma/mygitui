@@ -16,6 +16,7 @@ import {
   cancelFileTransfer,
   clipboardReadFiles,
   clipboardWriteFiles,
+  setFileTransferPaused,
 } from "$lib/ipc/client";
 import { onFileTransferProgress } from "$lib/events/repoEvents";
 import type {
@@ -88,8 +89,13 @@ export interface TransferProgressShaping {
   suppressTerminal?: boolean;
 }
 
+/** Recently finished transfers retained for the tray/history (ADR 0011). */
+export const TRANSFER_HISTORY_LIMIT = 50;
+
 export interface ActiveFileTransfer extends FileTransferProgress {
   cancelling?: boolean;
+  /** Parked via pause (ADR 0011); progress events pause with it. */
+  paused?: boolean;
   /** Human source machine label (global transfers panel). */
   sourceLabel?: string;
   /** Human destination machine label (global transfers panel). */
@@ -341,7 +347,7 @@ export class FileTransferStore {
           destLabel: previous?.destLabel,
         },
         ...this.history.filter((t) => t.transfer_id !== event.transfer_id),
-      ].slice(0, 10);
+      ].slice(0, TRANSFER_HISTORY_LIMIT);
       const next = list.filter((t) => t.transfer_id !== event.transfer_id);
       if (next.length === 0) {
         const copy = { ...this.transfers };
@@ -356,6 +362,7 @@ export class FileTransferStore {
     const updated: ActiveFileTransfer = {
       ...normalized,
       cancelling: idx !== -1 ? list[idx]!.cancelling : false,
+      paused: idx !== -1 ? list[idx]!.paused : false,
       sourceLabel: previous?.sourceLabel,
       destLabel: previous?.destLabel,
     };
@@ -396,6 +403,41 @@ export class FileTransferStore {
     try {
       return await cancelFileTransfer(transferId, repoId);
     } catch {
+      return false;
+    }
+  }
+
+  /** Pauses/resumes an active transfer (optimistic; rolls back on refusal). */
+  async setPaused(repoId: string, transferId: string, paused: boolean): Promise<boolean> {
+    const list = this.transfers[repoId];
+    if (list) {
+      this.transfers = {
+        ...this.transfers,
+        [repoId]: list.map((item) =>
+          item.transfer_id === transferId ? { ...item, paused } : item,
+        ),
+      };
+    }
+    try {
+      const applied = await setFileTransferPaused(transferId, paused, repoId);
+      if (!applied && list) {
+        this.transfers = {
+          ...this.transfers,
+          [repoId]: (this.transfers[repoId] ?? []).map((item) =>
+            item.transfer_id === transferId ? { ...item, paused: !paused } : item,
+          ),
+        };
+      }
+      return applied;
+    } catch {
+      if (list) {
+        this.transfers = {
+          ...this.transfers,
+          [repoId]: (this.transfers[repoId] ?? []).map((item) =>
+            item.transfer_id === transferId ? { ...item, paused: !paused } : item,
+          ),
+        };
+      }
       return false;
     }
   }

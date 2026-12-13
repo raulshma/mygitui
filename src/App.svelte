@@ -34,6 +34,8 @@
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { syncGithubSettings } from "$lib/state/githubSync";
   import OverviewToggle from "$lib/overview/OverviewToggle.svelte";
+  import MachineFilesToggle from "$lib/components/machines/MachineFilesToggle.svelte";
+  import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
   import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";
   import { overviewStore, wipeLegacyAgentKeys } from "$lib/overview/overviewStore.svelte";
   import {
@@ -184,6 +186,9 @@
   }
 
   const overviewOverlay = lazyOverlay(() => import("$lib/overview/OverviewView.svelte"));
+  const machineFilesOverlay = lazyOverlay(
+    () => import("$lib/components/machines/MachineFilesView.svelte"),
+  );
   const switcherOverlay = lazyOverlay(
     () => import("$lib/components/QuickSwitcher.svelte"),
     () => isSwitcherOpen(),
@@ -276,6 +281,10 @@
     (tabStore.tabs.length === 0 || overviewStore.enabled);
   if (needsOverviewAtBoot) {
     void overviewOverlay.chunk().catch(() => {});
+  }
+  // Same for a persisted-active Machine files screen (ADR 0011).
+  if (popout === null && !tabStore.restoring && machineFilesPrefs.enabled) {
+    void machineFilesOverlay.chunk().catch(() => {});
   }
 
   /** Clone-dialog visibility (Overview's "Clone repository…" button). */
@@ -518,7 +527,18 @@
    * The Overview: the zero-tabs landing, and (via the persisted store) the
    * header-toggle overlay over open tabs. Replaced the recents home.
    */
-  const showOverview = $derived(overviewStore.enabled || !tabsOpen);
+  const showOverview = $derived(
+    overviewStore.enabled || (!tabsOpen && !machineFilesPrefs.enabled),
+  );
+
+  /**
+   * The Machine files screen (ADR 0011): persisted-active top-level
+   * screen, mutually exclusive with the Overview (enabling either
+   * disables the other; tab activation leaves both via #leaveOverview).
+   */
+  const showMachineFiles = $derived(
+    machineFilesPrefs.enabled && !overviewStore.enabled && !launching,
+  );
 
   /**
    * The workspace (repo view + status bar) stays mounted while the Overview
@@ -908,6 +928,7 @@
         <AiHealthChip compact />
         <CommandPaletteButton />
         <OverviewToggle />
+        <MachineFilesToggle />
         <AppBarMenu onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }} />
       {/snippet}
     </TabStrip>
@@ -994,7 +1015,7 @@
         <!-- Keep-alive (0.1): mounted-but-hidden while the Overview shows
              over open tabs, so RepoView's terminals/dirty buffers survive;
              `hidden` (display:none) only. -->
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col" class:hidden={showOverview}>
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col" class:hidden={showOverview || showMachineFiles}>
       {#if active?.openError}
         <!-- Remote tab whose device is unknown/offline (or whose path
              vanished): keep the tab, offer a Retry of the open. -->
@@ -1080,6 +1101,27 @@
            (the old in-flow op strip twitched on every auto-fetch tick). -->
       <StatusBar />
         </div>
+      {/if}
+      {#if showMachineFiles}
+      <!-- Machine files (ADR 0011): top-level dual-pane file manager
+           across Machines. Mounted like the Overview (lazy chunk);
+           unmounts when hidden — pane state persists in the store/prefs,
+           editor buffers are session-scoped to this mount. -->
+      <main class="machine-files-host flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        {#if machineFilesOverlay.module}
+          {@const MachineFilesView = machineFilesOverlay.module.default}
+          <MachineFilesView />
+        {:else}
+          {#await machineFilesOverlay.chunk() catch}
+            <p
+              class="repo-load-error m-auto text-destructive"
+              role="alert"
+            >
+              Machine files could not be loaded. Reopen or restart the app to try again.
+            </p>
+          {/await}
+        {/if}
+      </main>
       {/if}
       {#if showOverview}
       <!-- The Overview: the zero-tabs landing, and the header-toggle overlay

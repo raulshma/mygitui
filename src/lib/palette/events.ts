@@ -241,7 +241,24 @@ export interface UiEventMap {
    * no-ops when the path has no working-copy changes).
    */
   "files-open-diff": { repoId: string; path: string };
+  /**
+   * A Machine-files pane action (ADR 0011): palette commands and the
+   * keybind capture's F5 preempt dispatch these; the active machine
+   * pane answers (rename/preview/edit/copy-to-other/move-to-other/
+   * new-folder/delete).
+   */
+  "machine-pane-action": { action: MachinePaneActionName };
 }
+
+/** Machine-files pane action names (see `machine-pane-action`). */
+export type MachinePaneActionName =
+  | "rename"
+  | "preview"
+  | "edit"
+  | "copy-to-other"
+  | "move-to-other"
+  | "new-folder"
+  | "delete";
 
 export type UiEventName = keyof UiEventMap;
 

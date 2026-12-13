@@ -53,7 +53,7 @@ import {
   type SyncVerb,
 } from "$lib/git/sync";
 import { toast } from "$lib/toast";
-import { emitUiEvent } from "$lib/palette/events";
+import { emitUiEvent, type MachinePaneActionName } from "$lib/palette/events";
 import {
   closeTab,
   openTab,
@@ -62,6 +62,7 @@ import {
   tabStore,
 } from "$lib/stores/tabs.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
+import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
 import { OVERVIEW_FILTERS } from "$lib/overview/overviewModel";
 import {
   diffPrefs,
@@ -143,6 +144,18 @@ export function dispatchFocusPanel(
 /** Dispatches a named CustomEvent on `document` (no payload). */
 function dispatch(name: string): void {
   document.dispatchEvent(new CustomEvent(name));
+}
+
+/** Pane actions for the Machine files screen (ADR 0011). */
+export type MachinePaneAction = MachinePaneActionName;
+
+/**
+ * Dispatches a Machine-files pane action on the typed UI bus (the
+ * keybind capture preempt for F5 uses the same event name). No-ops
+ * outside the screen: panes self-guard on the active side when mounted.
+ */
+export function dispatchMachinePaneAction(action: MachinePaneAction): void {
+  emitUiEvent("machine-pane-action", { action });
 }
 
 // ---------------------------------------------------------------------------
@@ -503,6 +516,73 @@ export const COMMANDS: Command[] = [
     run: () => {
       overviewStore.toggle();
     },
+  },
+  // -- Machine files (ADR 0011) ---------------------------------------------
+  // Pane actions dispatch a window event the active machine pane
+  // answers (F5 copy is pane-local — repo.refresh owns F5 globally,
+  // and the keybind capture preempts it inside machine panes).
+  {
+    id: "machine.toggle",
+    title: "Toggle Machine files (all machines)",
+    section: "Machine files",
+    keywords: ["files", "file manager", "hosts", "devices", "dual pane", "transfer"],
+    shortcut: "ctrl+shift+m",
+    run: () => {
+      if (machineFilesPrefs.enabled) {
+        machineFilesPrefs.setEnabled(false);
+      } else {
+        overviewStore.disable();
+        machineFilesPrefs.setEnabled(true);
+      }
+    },
+  },
+  {
+    id: "machine.rename",
+    title: "Machine files: Rename selected",
+    section: "Machine files",
+    keywords: ["rename", "files"],
+    shortcut: "f2",
+    run: () => dispatchMachinePaneAction("rename"),
+  },
+  {
+    id: "machine.preview",
+    title: "Machine files: Preview selected",
+    section: "Machine files",
+    keywords: ["preview", "view file"],
+    shortcut: "f3",
+    run: () => dispatchMachinePaneAction("preview"),
+  },
+  {
+    id: "machine.edit",
+    title: "Machine files: Edit selected",
+    section: "Machine files",
+    keywords: ["edit file", "editor"],
+    shortcut: "f4",
+    run: () => dispatchMachinePaneAction("edit"),
+  },
+  {
+    id: "machine.move-to-other",
+    title: "Machine files: Move selected to other pane",
+    section: "Machine files",
+    keywords: ["move", "cut paste", "transfer"],
+    shortcut: "f6",
+    run: () => dispatchMachinePaneAction("move-to-other"),
+  },
+  {
+    id: "machine.new-folder",
+    title: "Machine files: New folder",
+    section: "Machine files",
+    keywords: ["new folder", "mkdir"],
+    shortcut: "f7",
+    run: () => dispatchMachinePaneAction("new-folder"),
+  },
+  {
+    id: "machine.delete",
+    title: "Machine files: Delete selected",
+    section: "Machine files",
+    keywords: ["delete", "remove"],
+    shortcut: "delete",
+    run: () => dispatchMachinePaneAction("delete"),
   },
   {
     id: "overview.refresh",

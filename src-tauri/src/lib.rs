@@ -25,6 +25,7 @@ mod forge;
 mod forge_tests;
 mod ipc;
 mod keyring_store;
+mod machine_files;
 mod maintenance;
 mod mergetool;
 mod opencode;
@@ -372,6 +373,17 @@ pub fn run() {
             workspace::repo_rename_entry,
             workspace::repo_delete_entry,
             workspace::repo_file_index,
+            machine_files::machine_home_dir,
+            machine_files::machine_list_dir,
+            machine_files::machine_stat,
+            machine_files::machine_read_file,
+            machine_files::machine_write_file,
+            machine_files::machine_create_entry,
+            machine_files::machine_rename_entry,
+            machine_files::machine_delete_entry,
+            machine_files::machine_hash_file,
+            machine_files::machine_chmod,
+            machine_files::machine_set_readonly,
             file_clipboard::clipboard_read_files,
             file_clipboard::clipboard_write_files,
             file_transfer::repo_check_transfer_conflicts,
@@ -379,6 +391,17 @@ pub fn run() {
             file_transfer::repo_export_entries,
             file_transfer::repo_copy_entries,
             file_transfer::file_transfer_cancel,
+            file_transfer::file_transfer_set_paused,
+            machine_files::machine_copy_local,
+            machine_files::machine_upload_to_device,
+            machine_files::machine_download_from_device,
+            machine_files::machine_copy_device_to_device,
+            machine_files::machine_archive_create,
+            machine_files::machine_archive_extract,
+            machine_files::machine_archive_list,
+            machine_files::machine_acl_list,
+            machine_files::machine_acl_apply,
+            machine_files::machine_acl_remove,
             ipc::branches::submodules,
             ipc::branches::submodule_update,
             ipc::branches::submodule_sync,

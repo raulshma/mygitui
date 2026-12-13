@@ -480,6 +480,7 @@ impl MgpHostLane {
                     is_dir: e["isDir"].as_bool().unwrap_or(false),
                     size: e["size"].as_u64().unwrap_or(0),
                     mode: e["mode"].as_u64().map(|m| m as u32),
+                    modified_ms: e["modifiedMs"].as_u64().unwrap_or(0),
                 });
             }
         }
@@ -631,6 +632,23 @@ impl crate::file_transfer::HostByteLane for MgpHostLane {
 
     fn remove_file<'a>(&'a self, path: &'a str) -> crate::file_transfer::HostUnitFuture<'a> {
         Box::pin(self.remove_inner(path))
+    }
+
+    fn rename_file<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> crate::file_transfer::HostUnitFuture<'a> {
+        Box::pin(async move {
+            self.conn
+                .request(
+                    "host.machineRename",
+                    None,
+                    json!({"path": from, "newPath": to, "overwrite": true}),
+                )
+                .await
+                .map(|_| ())
+        })
     }
 }
 

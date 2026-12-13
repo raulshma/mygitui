@@ -741,6 +741,170 @@ function BOOTSTRAP(options: TauriMockOptions): void {
     }
   }
 
+  // -- machine files (ADR 0011) fake FS -----------------------------------------
+  // Absolute-path mirror of the workspace fake FS for the Local lane
+  // (`machine_list_dir` etc.). Host/Device lanes are exercised at the
+  // protocol level in Rust tests; here the screen wiring is the subject.
+
+  interface MachineEntryJson {
+    name: string;
+    path: string;
+    kind: string;
+    size: number | null;
+    modified_ms: number;
+    mode: number | null;
+    owner: string | null;
+    group: string | null;
+    link_target: string | null;
+    readonly: boolean;
+  }
+
+  const machineDirs = new Map<string, MachineEntryJson[]>();
+  const machineContents = new Map<string, number[]>([
+    ["/home/u/a.txt", Array.from(new TextEncoder().encode("hello"))],
+    ["/home/u/docs/readme.md", Array.from(new TextEncoder().encode("# docs\n"))],
+    ["/home/u/.hidden", Array.from(new TextEncoder().encode(" Suh"))],
+  ]);
+  function machineEntry(path: string, kind: string, size: number | null): MachineEntryJson {
+    return {
+      name: fakeBasename(path),
+      path,
+      kind,
+      size,
+      modified_ms: FAKE_MTIME,
+      mode: 420,
+      owner: "u",
+      group: "u",
+      link_target: null,
+      readonly: false,
+    };
+  }
+  machineDirs.set("/home/u", [
+    machineEntry("/home/u/docs", "dir", null),
+    machineEntry("/home/u/a.txt", "file", 5),
+    machineEntry("/home/u/.hidden", "file", 4),
+  ]);
+  machineDirs.set("/home/u/docs", [
+    machineEntry("/home/u/docs/readme.md", "file", 7),
+  ]);
+
+  function machineFindEntry(path: string): MachineEntryJson | undefined {
+    for (const entries of machineDirs.values()) {
+      const hit = entries.find((e) => e.path === path);
+      if (hit) return hit;
+    }
+    if (machineDirs.has(path)) return machineEntry(path, "dir", null);
+    return undefined;
+  }
+
+  function applyMachine(cmd: string, args: Record<string, unknown>): unknown {
+    const path = String(args.path ?? "");
+    switch (cmd) {
+      case "machine_home_dir":
+        return "/home/u";
+      case "machine_list_dir": {
+        const dir = path === "" || path === "~" ? "/home/u" : path;
+        const entries = machineDirs.get(dir);
+        if (!entries) return { __error__: `\`${dir}\` is not a directory` };
+        return { path: dir, entries: entries.map((e) => ({ ...e })), truncated: false };
+      }
+      case "machine_stat": {
+        const found = machineFindEntry(path);
+        if (!found) return { __error__: `\`${path}\`: not found` };
+        return { ...found };
+      }
+      case "machine_hash_file": {
+        const found = machineFindEntry(path);
+        if (!found) return { __error__: `\`${path}\`: not found` };
+        return `hash-${found.name}-${found.size ?? 0}`;
+      }
+      case "machine_read_file":
+        return machineContents.get(path) ?? { __error__: `\`${path}\`: not found` };
+      case "machine_write_file": {
+        const content = Array.isArray(args.content_b64) ? [] : [];
+        void content;
+        return machineEntry(path, "file", 1);
+      }
+      case "machine_create_entry": {
+        const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+        const kind = String(args.kind ?? "file");
+        const list = machineDirs.get(parent);
+        if (list && !list.some((e) => e.path === path)) {
+          list.push(machineEntry(path, kind, kind === "file" ? 0 : null));
+        }
+        if (kind === "dir") machineDirs.set(path, []);
+        return null;
+      }
+      case "machine_rename_entry": {
+        const to = String(args.new_path ?? "");
+        for (const entries of machineDirs.values()) {
+          const hit = entries.find((e) => e.path === path);
+          if (hit) {
+            hit.path = to;
+            hit.name = fakeBasename(to);
+          }
+        }
+        return null;
+      }
+      case "machine_delete_entry": {
+        for (const entries of machineDirs.values()) {
+          const idx = entries.findIndex((e) => e.path === path);
+          if (idx >= 0) entries.splice(idx, 1);
+        }
+        machineDirs.delete(path);
+        return null;
+      }
+      case "machine_copy_local": {
+        const sources = (args.sources as string[]) ?? [];
+        const destDir = String(args.dest_dir ?? "/home/u");
+        const list = machineDirs.get(destDir);
+        const created: string[] = [];
+        for (const src of sources) {
+          const dest = `${destDir}/${fakeBasename(src)}`;
+          created.push(dest);
+          if (list && !list.some((e) => e.path === dest)) {
+            list.push(machineEntry(dest, "file", 5));
+          }
+        }
+        return {
+          transfer_id: String(args.transfer_id ?? "tx"),
+          created_paths: created,
+          files_transferred: sources.length,
+          bytes_transferred: 0,
+          cancelled: false,
+        };
+      }
+      case "machine_archive_create":
+        return {
+          transfer_id: String(args.transfer_id ?? "tx"),
+          created_paths: [String(args.dest_archive ?? "")],
+          files_transferred: 1,
+          bytes_transferred: 0,
+          cancelled: false,
+        };
+      case "machine_archive_extract":
+        return {
+          transfer_id: String(args.transfer_id ?? "tx"),
+          created_paths: [],
+          files_transferred: 0,
+          bytes_transferred: 0,
+          cancelled: false,
+        };
+      case "machine_archive_list":
+        return [];
+      case "machine_acl_list":
+        return [];
+      case "machine_chmod":
+      case "machine_set_readonly":
+      case "machine_acl_apply":
+      case "machine_acl_remove":
+        return 1;
+      default:
+        if (cmd.startsWith("machine_")) return null;
+        return undefined;
+    }
+  }
+
   function applyStage(args: Record<string, unknown> | undefined): void {
     const entries = statusMock?.entries;
     if (!Array.isArray(entries)) return;
@@ -1500,6 +1664,19 @@ function BOOTSTRAP(options: TauriMockOptions): void {
           return Promise.reject(mockRejection(value));
         }
         return Promise.resolve(value);
+      }
+
+      // Machine-files commands (ADR 0011): absolute-path fake FS.
+      if (cmd.startsWith("machine_")) {
+        const result = applyMachine(cmd, args ?? {});
+        if (
+          result !== null &&
+          typeof result === "object" &&
+          "__error__" in (result as Record<string, unknown>)
+        ) {
+          return Promise.reject(mockRejection(result));
+        }
+        return Promise.resolve(result);
       }
 
       // Workspace file-browser commands: a small mutable fake workdir so

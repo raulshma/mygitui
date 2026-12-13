@@ -193,6 +193,10 @@
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { toast } from "$lib/toast";
   import { editorPrefs } from "./editorPrefs.svelte";
+  import {
+    getEditorBuffer,
+    setEditorBuffer,
+  } from "./editorBufferRegistry";
 
   let {
     repoId,
@@ -204,6 +208,8 @@
     initialDoc = undefined,
     initialScrollTop = undefined,
     onScroll = undefined,
+    io = undefined,
+    bufferKey = undefined,
   }: {
     repoId: string;
     /** Workdir-relative path (forward slashes). */
@@ -228,6 +234,31 @@
     initialScrollTop?: number;
     /** Scroll capture (rAF-coalesced with the preview sync below). */
     onScroll?: (scrollTop: number) => void;
+    /**
+     * Machine-files IO seam (ADR 0011): when present, all file access
+     * goes through these callbacks instead of the repo-lane
+     * `readFile`/`writeFile`/`statFile`/`checkpointCreate` commands
+     * keyed by `repoId`+`path`. `checkpoint` is optional — omit it
+     * outside a Checkout (no checkpoint protection there);
+     * `readonly` renders the editor non-editable and refuses saves.
+     */
+    io?: {
+      read: () => Promise<ArrayBuffer | Uint8Array>;
+      write: (
+        bytes: Uint8Array,
+        expectedMtimeMs: number | null,
+      ) => Promise<{ mtime_ms: number }>;
+      stat: () => Promise<{ mtime_ms: number }>;
+      checkpoint?: () => Promise<void>;
+      readonly?: boolean;
+    };
+    /**
+     * Cross-surface buffer registry key (ADR 0011): when set, a
+     * dirty buffer captured on the other surface (repo workspace ⇄
+     * Machine files) seeds this editor, and this editor's edits are
+     * captured back (debounced) on change.
+     */
+    bufferKey?: string;
   } = $props();
 
   let status = $state<"loading" | "ready" | "error">("loading");
@@ -262,6 +293,8 @@
       : null;
   /** Checkpoint taken for the current dirty session (one per session). */
   let checkpointed = false;
+  /** Debounce timer for cross-surface buffer captures. */
+  let bufferWriteTimer = 0;
   /** Guards the async load against rapid path changes. */
   let loadToken = 0;
   /** Live markdown preview instance (split/preview modes). */
@@ -295,8 +328,14 @@
       status = "loading";
       void (async () => {
         try {
-          const seed = pendingInitialDoc;
+          let seed = pendingInitialDoc;
           pendingInitialDoc = undefined;
+          if (seed === undefined && bufferKey) {
+            const registered = getEditorBuffer(bufferKey);
+            if (registered?.dirty && registered.mtimeMs === meta.mtime_ms) {
+              seed = registered.doc;
+            }
+          }
           if (seed !== undefined) {
             // Workspace-session buffer restore: skip the read and show the
             // captured text (the dirty flag flips with it).
@@ -309,7 +348,10 @@
             status = "ready";
             return;
           }
-          const [loaded, bytes] = await Promise.all([loadCm(), readFile(repoId, path)]);
+          const [loaded, bytes] = await Promise.all([
+            loadCm(),
+            io ? io.read() : readFile(repoId, path),
+          ]);
           if (token !== loadToken) return;
           cm = loaded;
           currentMeta = meta;
@@ -329,6 +371,10 @@
   });
 
   function destroyView(): void {
+    if (bufferWriteTimer !== 0) {
+      clearTimeout(bufferWriteTimer);
+      bufferWriteTimer = 0;
+    }
     if (view) {
       const v = view as {
         destroy(): void;
@@ -438,6 +484,7 @@
     languageCompartment = new c.Compartment();
     const extensions: import("@codemirror/state").Extension[] = [
       c.basicSetup,
+      ...(io?.readonly ? [c.EditorView.editable.of(false)] : []),
       ...buildTheme(c),
       // Search wiring from @codemirror/search (kept lazy: loaded in loadCm
       // with the rest of the editor chunk). basicSetup already includes
@@ -454,6 +501,23 @@
           // O(1): Text.length is maintained incrementally by CodeMirror —
           // never stringify the doc here (the preview only needs the size).
           docLength = update.state.doc.length;
+          if (bufferKey) {
+            // Debounced cross-surface capture: stringifying per
+            // keystroke would defeat the O(1) docLength above.
+            if (bufferWriteTimer !== 0) clearTimeout(bufferWriteTimer);
+            bufferWriteTimer = window.setTimeout(() => {
+              bufferWriteTimer = 0;
+              const v = view as { state: { doc: { toString(): string } } } | null;
+              if (v) {
+                setEditorBuffer(bufferKey, {
+                  doc: v.state.doc.toString(),
+                  dirty: true,
+                  scrollTop: desiredScrollTop ?? 0,
+                  mtimeMs: currentMeta.mtime_ms,
+                });
+              }
+            }, 300);
+          }
         }
       }),
       // In-editor fallback for contexts without the global keybinds.
@@ -519,15 +583,33 @@
   /** Serialize + write. Returns false when a conflict dialog is pending. */
   export async function save(): Promise<boolean> {
     if (!view || !cm || status !== "ready") return false;
+    if (io?.readonly) {
+      toast("This file is read-only here and cannot be saved.", { kind: "error" });
+      return false;
+    }
     const text = (view as { state: { doc: { toString(): string } } }).state.doc.toString();
     const bytes = encoder.encode(text);
     try {
       if (!checkpointed) {
-        await checkpointCreate(repoId, `edit-file: ${path}`);
+        if (io) {
+          await io.checkpoint?.();
+        } else {
+          await checkpointCreate(repoId, `edit-file: ${path}`);
+        }
         checkpointed = true;
       }
-      const saved = await writeFile(repoId, path, bytes, currentMeta.mtime_ms);
-      currentMeta = saved;
+      const saved = io
+        ? await io.write(bytes, currentMeta.mtime_ms)
+        : await writeFile(repoId, path, bytes, currentMeta.mtime_ms);
+      currentMeta = { ...currentMeta, mtime_ms: saved.mtime_ms };
+      if (bufferKey) {
+        setEditorBuffer(bufferKey, {
+          doc: text,
+          dirty: false,
+          scrollTop: desiredScrollTop ?? 0,
+          mtimeMs: saved.mtime_ms,
+        });
+      }
       dirty = false;
       onSaved?.();
       return true;
@@ -545,14 +627,25 @@
   export async function reload(): Promise<void> {
     const token = ++loadToken;
     try {
-      const [bytes, fresh] = await Promise.all([
-        readFile(repoId, path),
-        import("$lib/ipc/client").then((m) => m.statFile(repoId, path)),
-      ]);
+      const [bytes, fresh] = io
+        ? [await io.read(), await io.stat()]
+        : await Promise.all([
+            readFile(repoId, path),
+            import("$lib/ipc/client").then((m) => m.statFile(repoId, path)),
+          ]);
       if (token !== loadToken) return;
-      currentMeta = fresh;
+      currentMeta = { ...currentMeta, mtime_ms: fresh.mtime_ms };
       checkpointed = false;
-      mount(host, decoder.decode(bytes));
+      const text = decoder.decode(bytes);
+      mount(host, text);
+      if (bufferKey) {
+        setEditorBuffer(bufferKey, {
+          doc: text,
+          dirty: false,
+          scrollTop: desiredScrollTop ?? 0,
+          mtimeMs: fresh.mtime_ms,
+        });
+      }
     } catch (err) {
       toast(String(err), { kind: "error" });
     }
@@ -573,8 +666,18 @@
     void (async () => {
       try {
         const text = (view as { state: { doc: { toString(): string } } }).state.doc.toString();
-        const saved = await writeFile(repoId, path, encoder.encode(text), null);
-        currentMeta = saved;
+        const saved = io
+          ? await io.write(encoder.encode(text), null)
+          : await writeFile(repoId, path, encoder.encode(text), null);
+        currentMeta = { ...currentMeta, mtime_ms: saved.mtime_ms };
+        if (bufferKey) {
+          setEditorBuffer(bufferKey, {
+            doc: text,
+            dirty: false,
+            scrollTop: desiredScrollTop ?? 0,
+            mtimeMs: saved.mtime_ms,
+          });
+        }
         dirty = false;
         onSaved?.();
       } catch (err) {

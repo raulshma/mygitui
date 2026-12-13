@@ -181,6 +181,7 @@ pub const CAPABILITIES: &[&str] = &[
     "approvals.v1",
     "host.resources.v1",
     "host.fileRelay.v1",
+    "host.machineFiles.v1",
 ];
 
 /// Acceptance window: peer major ∈ {local, local−1} (spec 02.1). Minor is

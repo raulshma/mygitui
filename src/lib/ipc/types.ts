@@ -283,6 +283,13 @@ export type { FileTransferDirection } from "./gen/FileTransferDirection";
 export type { FileTransferPhase } from "./gen/FileTransferPhase";
 export type { FileTransferProgress } from "./gen/FileTransferProgress";
 export type { FileTransferResult } from "./gen/FileTransferResult";
+/** Machine-files entry/listing DTOs (Rust: machine_files.rs, ADR 0011). */
+export type { MachineEntryKind } from "./gen/MachineEntryKind";
+export type { MachineEntryInfo } from "./gen/MachineEntryInfo";
+export type { MachineDirListing } from "./gen/MachineDirListing";
+export type { MachineArchiveEntry } from "./gen/MachineArchiveEntry";
+export type { MachineAclEntry } from "./gen/MachineAclEntry";
+export type { MachineTarget } from "./gen/MachineTarget";
 
 // ---------------------------------------------------------------------------
 // Remote devices (SSH) — device registry / prompts (Rust:

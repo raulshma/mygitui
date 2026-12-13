@@ -98,6 +98,9 @@
   import { tempDir } from "@tauri-apps/api/path";
   import { isTauri, pathsFromDataTransfer } from "$lib/entry/dragdrop";
   import { openTab, parseHostUri, parseSshUri, tabStore } from "$lib/stores/tabs.svelte";
+  import { machineFilesStore } from "$lib/stores/machineFiles.svelte";
+  import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
+  import { overviewStore } from "$lib/overview/overviewStore.svelte";
   import { toast } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -1602,6 +1605,33 @@
         label: "Copy to machine…",
         disabled: node.kind === "submodule",
         run: () => void exportNodeToMachine(node),
+      },
+      {
+        id: "open-in-machine-files",
+        label: "Open in Machine files",
+        icon: appIcon("devices") ?? undefined,
+        run: () => {
+          const addr = machineAddressOf(root);
+          const ref =
+            addr.kind === "local"
+              ? ({ kind: "local" } as const)
+              : addr.kind === "host" && addr.hostId
+                ? ({ kind: "host", hostId: addr.hostId } as const)
+                : addr.kind === "device" && addr.deviceId
+                  ? ({ kind: "device", deviceId: addr.deviceId } as const)
+                  : null;
+          if (!ref) return;
+          const parent = parentDirOf(node.path);
+          const target =
+            node.kind === "dir"
+              ? `${addr.checkoutPath}/${node.path}`
+              : parent === ""
+                ? addr.checkoutPath
+                : `${addr.checkoutPath}/${parent}`;
+          overviewStore.disable();
+          machineFilesPrefs.setEnabled(true);
+          void machineFilesStore.navigate("left", ref, target);
+        },
       },
       { separator: true },
       {

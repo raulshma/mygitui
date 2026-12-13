@@ -144,6 +144,11 @@ import type {
   WorkflowRun,
   WorkflowRunDetail,
   WorktreeInfo,
+  MachineDirListing,
+  MachineEntryInfo,
+  MachineArchiveEntry,
+  MachineAclEntry,
+  MachineTarget,
   ForgePrFile,
   ForgeReviewThread,
   ForgeSnapshot,
@@ -2370,6 +2375,323 @@ export async function cancelFileTransfer(
     }
   }
   return call<boolean>("file_transfer_cancel", { transfer_id: transferId });
+}
+
+/**
+ * Pauses/resumes an in-flight transfer (ADR 0011): Client-process
+ * registry first (relay/SFTP/local machine lanes), then the standard
+ * `call` path (Local Host proxy). Daemon-owned same-Host transfers
+ * pause via `protocol_request` when `repoId` resolves to a Host —
+ * machine transfers are Client-orchestrated, so the daemon leg is
+ * only for repo transfers paused from elsewhere.
+ */
+export async function setFileTransferPaused(
+  transferId: string,
+  paused: boolean,
+  repoId?: string,
+): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      const value = await callTauriCommand<boolean>("file_transfer_set_paused", {
+        transfer_id: transferId,
+        paused,
+      });
+      if (value) return true;
+    } catch {
+      // Fall through to the standard path.
+    }
+    if (repoId && transportOverride === null) {
+      const remote = remoteRouteFor("file_transfer_set_paused", { repo_id: repoId });
+      if (remote) {
+        try {
+          const value = await invoke("protocol_request", {
+            host_id: remote.hostId,
+            op: "file_transfer_set_paused",
+            session_id: remote.sessionId,
+            params: { transfer_id: transferId, paused },
+          });
+          if (value === true) return true;
+        } catch {
+          // Fall through.
+        }
+      }
+    }
+  }
+  return call<boolean>("file_transfer_set_paused", {
+    transfer_id: transferId,
+    paused,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Machine files — Client-process lanes (Rust: machine_files.rs, ADR 0011).
+// Local + legacy-Device filesystem ops on arbitrary absolute paths and
+// path-based copy commands. Paired-Host lanes live in
+// `$lib/machines/client` (daemon ops over the protocol, browser-safe).
+// ---------------------------------------------------------------------------
+
+/** Home directory (`""`-path resolution) on a Local/Device Machine. */
+export function machineHomeDir(target: MachineTarget): Promise<string> {
+  return call<string>("machine_home_dir", { target });
+}
+
+/** One directory level on a Local/Device Machine (absolute path). */
+export function machineListDir(
+  target: MachineTarget,
+  path: string,
+): Promise<MachineDirListing> {
+  return call<MachineDirListing>("machine_list_dir", { target, path });
+}
+
+/** Stat one entry on a Local/Device Machine. */
+export function machineStat(
+  target: MachineTarget,
+  path: string,
+): Promise<MachineEntryInfo> {
+  return call<MachineEntryInfo>("machine_stat", { target, path });
+}
+
+/** Reads one file's bytes (editor/preview; backend-capped). */
+export function machineReadFile(
+  target: MachineTarget,
+  path: string,
+): Promise<ArrayBuffer> {
+  return call<ArrayBuffer>("machine_read_file", { target, path });
+}
+
+/** Atomic editor-style write with the mtime guard (see contracts). */
+export function machineWriteFile(
+  target: MachineTarget,
+  path: string,
+  contentB64: string,
+  expectedMtimeMs: number | null,
+  mode: number | null,
+): Promise<MachineEntryInfo> {
+  return call<MachineEntryInfo>("machine_write_file", {
+    target,
+    path,
+    content_b64: contentB64,
+    expected_mtime_ms: expectedMtimeMs,
+    mode,
+  });
+}
+
+/** Creates an empty file or a folder (parents created). */
+export function machineCreateEntry(
+  target: MachineTarget,
+  path: string,
+  kind: "file" | "dir",
+): Promise<void> {
+  return call<void>("machine_create_entry", { target, path, kind });
+}
+
+/** Renames/moves one entry on a Local/Device Machine. */
+export function machineRenameEntry(
+  target: MachineTarget,
+  path: string,
+  newPath: string,
+  overwrite: boolean,
+): Promise<void> {
+  return call<void>("machine_rename_entry", {
+    target,
+    path,
+    new_path: newPath,
+    overwrite,
+  });
+}
+
+/** Deletes a file/symlink, or a folder tree when `recursive`. */
+export function machineDeleteEntry(
+  target: MachineTarget,
+  path: string,
+  recursive: boolean,
+): Promise<void> {
+  return call<void>("machine_delete_entry", { target, path, recursive });
+}
+
+/** SHA-256 hex of one file (streamed backend-side). */
+export function machineHashFile(
+  target: MachineTarget,
+  path: string,
+): Promise<string> {
+  return call<string>("machine_hash_file", { target, path });
+}
+
+/** POSIX mode edit (recursive optional). Windows: read-only bit only. */
+export function machineChmod(
+  target: MachineTarget,
+  path: string,
+  mode: number,
+  recursive: boolean,
+): Promise<number> {
+  return call<number>("machine_chmod", { target, path, mode, recursive });
+}
+
+/** Toggles the read-only bit (recursive optional), all platforms. */
+export function machineSetReadonly(
+  target: MachineTarget,
+  path: string,
+  readonly: boolean,
+  recursive: boolean,
+): Promise<number> {
+  return call<number>("machine_set_readonly", { target, path, readonly, recursive });
+}
+
+/** Lists Windows ACL entries on a Local Machine (error elsewhere). */
+export function machineAclList(
+  target: MachineTarget,
+  path: string,
+): Promise<MachineAclEntry[]> {
+  return call<MachineAclEntry[]>("machine_acl_list", { target, path });
+}
+
+/** Grants/denies a principal on a Windows Machine (icacls). */
+export function machineAclApply(
+  target: MachineTarget,
+  path: string,
+  principal: string,
+  rights: string,
+  deny: boolean,
+  recursive: boolean,
+): Promise<number> {
+  return call<number>("machine_acl_apply", { target, path, principal, rights, deny, recursive });
+}
+
+/** Removes a principal's allow/deny ACL entries (icacls). */
+export function machineAclRemove(
+  target: MachineTarget,
+  path: string,
+  principal: string,
+  deny: boolean,
+  recursive: boolean,
+): Promise<number> {
+  return call<number>("machine_acl_remove", { target, path, principal, deny, recursive });
+}
+
+/** Local→local copy between arbitrary absolute paths (progress events). */
+export function machineCopyLocal(
+  sources: string[],
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy,
+  repoId: string,
+  direction: FileTransferDirection,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_copy_local", {
+    sources,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    repo_id: repoId,
+    direction,
+  });
+}
+
+/** Local→Device upload into an absolute Device folder. */
+export function machineUploadToDevice(
+  deviceId: string,
+  sources: string[],
+  destAbsDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy,
+  repoId: string,
+  direction: FileTransferDirection,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_upload_to_device", {
+    device_id: deviceId,
+    sources,
+    dest_abs_dir: destAbsDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    repo_id: repoId,
+    direction,
+  });
+}
+
+/** Device→Local download into an absolute local folder. */
+export function machineDownloadFromDevice(
+  deviceId: string,
+  sourceAbsPaths: string[],
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy,
+  repoId: string,
+  direction: FileTransferDirection,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_download_from_device", {
+    device_id: deviceId,
+    source_abs_paths: sourceAbsPaths,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    repo_id: repoId,
+    direction,
+  });
+}
+
+/** Device→Device copy (streamed through this Client process). */
+export function machineCopyDeviceToDevice(
+  srcDeviceId: string,
+  sourceAbsPaths: string[],
+  dstDeviceId: string,
+  destAbsDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy,
+  repoId: string,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_copy_device_to_device", {
+    src_device_id: srcDeviceId,
+    source_abs_paths: sourceAbsPaths,
+    dst_device_id: dstDeviceId,
+    dest_abs_dir: destAbsDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    repo_id: repoId,
+  });
+}
+
+/** Lists a local archive's members (ZIP/tar/tar.gz; extract preflight). */
+export function machineArchiveList(archivePath: string): Promise<MachineArchiveEntry[]> {
+  return call<MachineArchiveEntry[]>("machine_archive_list", {
+    archive_path: archivePath,
+  });
+}
+
+/**
+ * Creates a ZIP/tar/tar.gz archive from local absolute sources into a
+ * local destination archive. Progress streams as
+ * `file-transfer-progress` events under `repoId` (synthetic machine
+ * key); pause/cancel go through the transfer registry.
+ */
+export function machineArchiveCreate(
+  sources: string[],
+  destArchive: string,
+  format: "zip" | "tar" | "tar.gz",
+  transferId: string,
+  repoId: string,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_archive_create", {
+    sources,
+    dest_archive: destArchive,
+    format,
+    transfer_id: transferId,
+    repo_id: repoId,
+  });
+}
+
+/** Safely extracts a local ZIP/tar/tar.gz archive into a local folder. */
+export function machineArchiveExtract(
+  archivePath: string,
+  destDir: string,
+  transferId: string,
+  repoId: string,
+): Promise<FileTransferResult> {
+  return call<FileTransferResult>("machine_archive_extract", {
+    archive_path: archivePath,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    repo_id: repoId,
+  });
 }
 
 /** Subscribes to `file-transfer-progress` events emitted during file transfers. */

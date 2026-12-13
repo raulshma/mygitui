@@ -59,6 +59,12 @@ tokio = { version = "1.53.2", features = ["rt", "sync", "macros", "net", "io-uti
 # self-signed daemon certs (rcgen), LAN discovery (mdns-sd).
 ring = "0.17"
 sha2 = "0.10"
+# Machine-files archive create/extract (ADR 0011): zip + tar(+gz)
+# lanes on the Client process; versions already in Cargo.lock
+# transitively, promoted to direct dependencies.
+flate2 = "1"
+tar = "0.4"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 snow = { version = "0.10", features = ["ring-accelerated", "use-aes-gcm", "use-sha2", "use-curve25519"] }
 curve25519-dalek = "5"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }

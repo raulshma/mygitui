@@ -1,6 +1,6 @@
 # Multi-machine specification — 00 Overview
 
-Status: normative design specification implementing [ADR 0002](../../adr/0002-paired-host-daemon-owns-sessions.md)–[ADR 0008](../../adr/0008-single-multi-mode-binary.md) and the terms in [GLOSSARY.md](../../../GLOSSARY.md). Where this spec and `docs/contracts.md` both speak, `contracts.md` remains the registry of existing operation payloads; this spec defines the transport, session, and trust machinery around them.
+Status: normative design specification implementing [ADR 0002](../../adr/0002-paired-host-daemon-owns-sessions.md)–[ADR 0008](../../adr/0008-single-multi-mode-binary.md) and [ADR 0011](../../adr/0011-machine-files-screen.md) (Machine files) and the terms in [GLOSSARY.md](../../../GLOSSARY.md). Where this spec and `docs/contracts.md` both speak, `contracts.md` remains the registry of existing operation payloads; this spec defines the transport, session, and trust machinery around them.
 
 ## 1. Purpose
 
@@ -8,7 +8,7 @@ mygitui becomes usable across machines T3-Code-style: repository execution and l
 
 ## 2. Vocabulary (binding)
 
-Host, Local Host, Host daemon, Client, Repository, Tab, Checkout, Session, Device (legacy SSH endpoint), Pairing, Relay, Driver, Observer — as defined in `GLOSSARY.md` (Multi-machine and UI sections). Additional spec-only terms:
+Host, Local Host, Host daemon, Client, Machine, Machine files, Repository, Tab, Checkout, Session, Device (legacy SSH endpoint), Pairing, Relay, Driver, Observer — as defined in `GLOSSARY.md` (Multi-machine and UI sections). Additional spec-only terms:
 
 - **Endpoint**: one way to reach a Host — `{transport: "local" | "ssh" | "tcp" | "relay", address fields…}`. A paired Host may expose several; a Client tries them in the order TCP → SSH → Relay (Local always first on its own machine).
 - **Broker**: the short-lived process an SSH exec channel runs on the Host (`mygitui host broker`); it ensures the daemon is running and proxies stdio frames to the daemon's machine-local socket.
@@ -33,6 +33,7 @@ Clients address a Checkout by the scoped ref `{ hostId, checkoutId }` (legacy De
 One multi-mode binary (`mygitui`, ADR 0008) plus the web frontend bundle:
 
 - **Desktop app** (Tauri): unchanged entry (`src/main.rs` → `lib::run()`), gains subcommand parsing before Tauri init for `host …` / `relay serve` modes. Its Rust process contains a **protocol Client** (§01) that proxies all repo operations to Host daemons; the Svelte frontend keeps using Tauri `invoke` (plus new host/session commands).
+- **Machine files screen** (ADR 0011): a top-level, Session-independent dual-pane file manager addressing every configured **Machine** at arbitrary paths. Host filesystem operations execute sessionless on the Host daemon as the daemon user (Driver Clients mutate, Observers read-only); Device panes execute over SFTP; cross-Machine transfers are orchestrated by the Client process (staging, queueing, SHA-256 verification, durable pause/resume partials) over the Host file relay / SFTP lanes. The browser Client gets paired-Host panes only (browse/preview/edit, same-Host transfers); cross-Machine, Local Host, and Device lanes are desktop-only and labelled at point of use (§04 §2/§6).
 - **Host daemon** (`mygitui host daemon`): headless server process running as the Host user (ADR 0004). Owns Checkouts, Sessions, event logs, PTYs, job queue, watcher, opencode server, forge, and stores. Serves: machine-local socket, TCP/WSS listener, Broker stdio; announces mDNS.
 - **Broker** (`mygitui host broker`): per-SSH-connection proxy (§02.5).
 - **Relay** (`mygitui relay serve`): standalone rendezvous server (§02.6, §07.4). Self-hosted by the user on a public VPS; dumb pipe.

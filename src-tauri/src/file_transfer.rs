@@ -17,7 +17,7 @@
 //! [`file_transfer_cancel`].
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +26,9 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{Emitter, State};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use ts_rs::TS;
 
 use crate::engine::types::RepoId;
@@ -82,6 +83,10 @@ pub enum ConflictPolicy {
     Rename,
     Overwrite,
     Fail,
+    /// Exclude a conflicting top-level entry from the plan entirely
+    /// (Machine files conflict dialog "Skip"): the resolvers return
+    /// `None` and planners skip the entry.
+    Skip,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -127,14 +132,67 @@ pub struct FileTransferResult {
 // Cancellation registry
 // ---------------------------------------------------------------------------
 
-/// Managed Tauri state tracking active transfers' cooperative cancel flags.
+/// Cooperative control flags for one active transfer (ADR 0011):
+/// `cancel` aborts at the next chunk/file boundary (and cleans up
+/// partials); `paused` freezes the byte loops in place between
+/// chunks until cleared (partial output stays where it is).
+#[derive(Debug, Clone)]
+pub struct TransferFlags {
+    pub cancel: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+}
+
+impl TransferFlags {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_cancelled(&self) {
+        self.cancel.store(true, Ordering::Release);
+        // Wake a sync wait loop promptly (it polls cancel anyway).
+        self.paused.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Sync-engine pause wait: poll every 50 ms; a cancel while
+    /// paused breaks out so the caller reports cancellation instead
+    /// of hanging forever.
+    pub(crate) fn wait_while_paused_sync(&self) {
+        while self.is_paused() && !self.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Async-engine pause wait (see [`Self::wait_while_paused_sync`]).
+    pub(crate) async fn wait_while_paused_async(&self) {
+        while self.is_paused() && !self.is_cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Managed Tauri state tracking active transfers' control flags.
 #[derive(Default)]
 pub struct FileTransferRegistry {
-    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<String, Arc<TransferFlags>>>>,
 }
 
 pub(crate) struct TransferGuard {
-    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<String, Arc<TransferFlags>>>>,
     transfer_id: String,
 }
 
@@ -145,21 +203,34 @@ impl Drop for TransferGuard {
 }
 
 impl FileTransferRegistry {
-    pub(crate) fn register(&self, transfer_id: &str) -> (Arc<AtomicBool>, TransferGuard) {
-        let cancel = Arc::new(AtomicBool::new(false));
+    pub(crate) fn register(&self, transfer_id: &str) -> (Arc<TransferFlags>, TransferGuard) {
+        let flags = Arc::new(TransferFlags::new());
         self.active
             .lock()
-            .insert(transfer_id.to_owned(), Arc::clone(&cancel));
+            .insert(transfer_id.to_owned(), Arc::clone(&flags));
         let guard = TransferGuard {
             active: Arc::clone(&self.active),
             transfer_id: transfer_id.to_owned(),
         };
-        (cancel, guard)
+        (flags, guard)
     }
 
     pub fn cancel(&self, transfer_id: &str) -> bool {
         if let Some(flag) = self.active.lock().get(transfer_id) {
-            flag.store(true, Ordering::Release);
+            flag.set_cancelled();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pause (`true`) or resume (`false`) an active transfer; the
+    /// engine byte loops park at the next chunk boundary. Returns
+    /// whether the transfer is registered. Resuming a cancelled
+    /// transfer has no effect (cancel wins in the wait loops).
+    pub fn set_paused(&self, transfer_id: &str, paused: bool) -> bool {
+        if let Some(flag) = self.active.lock().get(transfer_id) {
+            flag.set_paused(paused);
             true
         } else {
             false
@@ -185,15 +256,15 @@ pub(crate) fn app_sink(app: tauri::AppHandle) -> ProgressSink {
     })
 }
 
-struct ProgressTracker {
+pub(crate) struct ProgressTracker {
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
     sink: ProgressSink,
     last_emit: Option<Instant>,
-    bytes_transferred: u64,
+    pub(crate) bytes_transferred: u64,
     total_bytes: u64,
-    files_completed: u64,
+    pub(crate) files_completed: u64,
     total_files: u64,
     current_file: String,
     dest_dir: String,
@@ -201,7 +272,7 @@ struct ProgressTracker {
 }
 
 impl ProgressTracker {
-    fn new(
+    pub(crate) fn new(
         transfer_id: String,
         repo_id: String,
         direction: FileTransferDirection,
@@ -226,7 +297,7 @@ impl ProgressTracker {
 
     /// Record the planned (post-conflict-resolution) destination entries
     /// so every subsequent event carries them for placeholder rendering.
-    fn set_created_paths(&mut self, created_paths: Vec<String>) {
+    pub(crate) fn set_created_paths(&mut self, created_paths: Vec<String>) {
         self.created_paths = created_paths;
     }
 
@@ -265,7 +336,7 @@ impl ProgressTracker {
         }
     }
 
-    fn emit_scanning(&self, label: &str) {
+    pub(crate) fn emit_scanning(&self, label: &str) {
         let mut ev = self.event(FileTransferPhase::Scanning, None, false, None);
         ev.current_file = label.to_owned();
         ev.bytes_transferred = 0;
@@ -275,7 +346,12 @@ impl ProgressTracker {
         (self.sink)(&ev);
     }
 
-    fn begin_transfer(&mut self, total_files: u64, total_bytes: u64, first_file: String) {
+    pub(crate) fn begin_transfer(
+        &mut self,
+        total_files: u64,
+        total_bytes: u64,
+        first_file: String,
+    ) {
         self.total_files = total_files;
         self.total_bytes = total_bytes;
         self.current_file = first_file;
@@ -289,7 +365,7 @@ impl ProgressTracker {
         (self.sink)(&ev);
     }
 
-    fn record_bytes(&mut self, current_file: &str, delta: u64) {
+    pub(crate) fn record_bytes(&mut self, current_file: &str, delta: u64) {
         self.bytes_transferred = self.bytes_transferred.saturating_add(delta);
         if self.current_file != current_file {
             self.current_file = current_file.to_owned();
@@ -297,7 +373,7 @@ impl ProgressTracker {
         self.emit_throttled();
     }
 
-    fn record_file_done(&mut self, current_file: &str) {
+    pub(crate) fn record_file_done(&mut self, current_file: &str) {
         self.files_completed = self.files_completed.saturating_add(1);
         if self.current_file != current_file {
             self.current_file = current_file.to_owned();
@@ -330,12 +406,12 @@ impl ProgressTracker {
         (self.sink)(&ev);
     }
 
-    fn emit_done(&self) {
+    pub(crate) fn emit_done(&self) {
         let ev = self.event(FileTransferPhase::Done, Some(100.0), true, None);
         (self.sink)(&ev);
     }
 
-    fn emit_cancelled(&self) {
+    pub(crate) fn emit_cancelled(&self) {
         let ev = self.event(
             FileTransferPhase::Cancelled,
             Some(self.compute_pct()),
@@ -345,7 +421,7 @@ impl ProgressTracker {
         (self.sink)(&ev);
     }
 
-    fn emit_failed(&self, err: &str) {
+    pub(crate) fn emit_failed(&self, err: &str) {
         let ev = self.event(
             FileTransferPhase::Failed,
             Some(self.compute_pct()),
@@ -354,6 +430,169 @@ impl ProgressTracker {
         );
         (self.sink)(&ev);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Partial-file temp siblings (ADR 0011 Q35): engines write to
+// `.<name>.mygitui-partial-<size>-<mtime_ms>` beside the destination
+// and rename into place only after the last byte lands. An explicit
+// cancel deletes the partial; pause/errors/process-death retain it,
+// and a retry with the same source size+mtime resumes from its
+// length (hash verification in the Machine-files flow catches any
+// prefix corruption from a changed source).
+// ---------------------------------------------------------------------------
+
+/// Marker infix of every engine partial-temp name (listings filter these).
+pub(crate) const PARTIAL_MARKER: &str = ".mygitui-partial-";
+
+pub(crate) fn is_partial_name(name: &str) -> bool {
+    name.contains(PARTIAL_MARKER)
+}
+
+pub(crate) fn partial_tmp_name(file_name: &str, size: u64, mtime_ms: u64) -> String {
+    format!(".{file_name}{PARTIAL_MARKER}{size}-{mtime_ms}")
+}
+
+/// Local temp sibling path for a destination file.
+pub(crate) fn local_partial_path(dst: &Path, size: u64, mtime_ms: u64) -> PathBuf {
+    let name = dst
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = partial_tmp_name(&name, size, mtime_ms);
+    match dst.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+/// POSIX (remote) temp sibling path for a destination file.
+pub(crate) fn posix_partial_path(dst_abs: &str, size: u64, mtime_ms: u64) -> String {
+    let trimmed = dst_abs.trim_end_matches('/');
+    let (parent, name) = match trimmed.rfind('/') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
+        None => ("", trimmed),
+    };
+    let tmp_name = partial_tmp_name(name, size, mtime_ms);
+    if parent.is_empty() {
+        tmp_name
+    } else {
+        posix_join(parent, &tmp_name)
+    }
+}
+
+/// Resume offset from an existing partial's length: within the
+/// expected source size it is resumable; oversize means the source
+/// changed shape — start over (caller truncates).
+pub(crate) fn partial_resume_offset(existing_len: Option<u64>, expected_size: u64) -> u64 {
+    match existing_len {
+        Some(n) if n <= expected_size => n,
+        _ => 0,
+    }
+}
+
+/// Hex SHA-256 of a hasher fed with a source stream (verify-before-land).
+pub(crate) fn sha256_hex_of(hasher: Sha256) -> String {
+    format!("{:x}", hasher.finalize())
+}
+
+/// Async SHA-256 of a local file (temp verification pass).
+pub(crate) async fn hash_local_file_async(path: &Path) -> Result<String, String> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("opening `{}` for verify: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("reading `{}` for verify: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex_of(hasher))
+}
+
+/// Async SHA-256 of a remote SFTP file (temp verification pass).
+pub(crate) async fn hash_sftp_file(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<String, String> {
+    let mut file = sftp
+        .open(path)
+        .await
+        .map_err(|e| format!("opening remote `{path}` for verify: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("reading remote `{path}` for verify: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex_of(hasher))
+}
+
+/// Async SHA-256 of a Host-lane file (temp verification pass).
+pub(crate) async fn hash_lane_file<L: HostByteLane + ?Sized>(
+    lane: &L,
+    path: &str,
+) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    loop {
+        let (data, _size) = lane
+            .read_chunk(path, offset, RELAY_CHUNK_BYTES)
+            .await
+            .map_err(|e| format!("reading `{path}` for verify: {e}"))?;
+        if data.is_empty() {
+            break;
+        }
+        offset += data.len() as u64;
+        hasher.update(&data);
+    }
+    Ok(sha256_hex_of(hasher))
+}
+
+/// Resume offset for a local partial path (removing stale oversize partials).
+pub(crate) fn local_resume_offset(tmp: &Path, expected_size: u64) -> u64 {
+    let resume = partial_resume_offset(std::fs::metadata(tmp).ok().map(|m| m.len()), expected_size);
+    if resume == 0 {
+        let _ = std::fs::remove_file(tmp);
+    }
+    resume
+}
+
+/// Resume offset for a remote SFTP partial path.
+pub(crate) async fn sftp_resume_offset(
+    sftp: &russh_sftp::client::SftpSession,
+    tmp_abs: &str,
+    expected_size: u64,
+) -> u64 {
+    let resume = partial_resume_offset(
+        sftp.metadata(tmp_abs).await.ok().map(|m| m.len()),
+        expected_size,
+    );
+    if resume == 0 {
+        let _ = sftp.remove_file(tmp_abs).await;
+    }
+    resume
+}
+
+/// Modification time in epoch millis (0 when unavailable/pre-epoch).
+pub(crate) fn mtime_ms_of(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -418,26 +657,27 @@ pub(crate) fn resolve_conflict_name<F>(
     is_dir: bool,
     policy: ConflictPolicy,
     mut exists: F,
-) -> Result<String, String>
+) -> Result<Option<String>, String>
 where
     F: FnMut(&str) -> Result<bool, String>,
 {
     if !exists(name)? {
-        return Ok(name.to_owned());
+        return Ok(Some(name.to_owned()));
     }
     match policy {
-        ConflictPolicy::Overwrite => Ok(name.to_owned()),
+        ConflictPolicy::Overwrite => Ok(Some(name.to_owned())),
         ConflictPolicy::Fail => Err(format!("`{name}` already exists at destination")),
+        ConflictPolicy::Skip => Ok(None),
         ConflictPolicy::Rename => {
             let (stem, ext) = split_name_for_copy(name, is_dir);
             let first = format!("{stem} copy{ext}");
             if !exists(&first)? {
-                return Ok(first);
+                return Ok(Some(first));
             }
             for n in 2..=MAX_RENAME_ATTEMPTS {
                 let candidate = format!("{stem} copy {n}{ext}");
                 if !exists(&candidate)? {
-                    return Ok(candidate);
+                    return Ok(Some(candidate));
                 }
             }
             Err(format!(
@@ -453,27 +693,28 @@ async fn resolve_conflict_name_async<F, Fut>(
     is_dir: bool,
     policy: ConflictPolicy,
     mut exists: F,
-) -> Result<String, String>
+) -> Result<Option<String>, String>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<bool, String>>,
 {
     if !exists(name.to_owned()).await? {
-        return Ok(name.to_owned());
+        return Ok(Some(name.to_owned()));
     }
     match policy {
-        ConflictPolicy::Overwrite => Ok(name.to_owned()),
+        ConflictPolicy::Overwrite => Ok(Some(name.to_owned())),
         ConflictPolicy::Fail => Err(format!("`{name}` already exists at destination")),
+        ConflictPolicy::Skip => Ok(None),
         ConflictPolicy::Rename => {
             let (stem, ext) = split_name_for_copy(name, is_dir);
             let first = format!("{stem} copy{ext}");
             if !exists(first.clone()).await? {
-                return Ok(first);
+                return Ok(Some(first));
             }
             for n in 2..=MAX_RENAME_ATTEMPTS {
                 let candidate = format!("{stem} copy {n}{ext}");
                 if !exists(candidate.clone()).await? {
-                    return Ok(candidate);
+                    return Ok(Some(candidate));
                 }
             }
             Err(format!(
@@ -536,8 +777,8 @@ fn validate_remote_dest_dir(root: &str, dest_dir: &str) -> Result<(String, Strin
     Ok((rel.clone(), posix_join(root, &rel)))
 }
 
-fn is_cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Acquire)
+fn is_cancelled(cancel: &TransferFlags) -> bool {
+    cancel.is_cancelled()
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +790,7 @@ struct LocalCopyFile {
     dst: PathBuf,
     display_name: String,
     size: u64,
+    mtime_ms: u64,
     permissions: Option<std::fs::Permissions>,
 }
 
@@ -566,7 +808,7 @@ fn collect_local_dir_entries(
     display_prefix: &str,
     skip_git: bool,
     depth: usize,
-    cancel: &AtomicBool,
+    cancel: &TransferFlags,
     dirs: &mut Vec<PathBuf>,
     files: &mut Vec<LocalCopyFile>,
     total_bytes: &mut u64,
@@ -596,15 +838,31 @@ fn collect_local_dir_entries(
         if skip_git && name == ".git" {
             continue;
         }
+        if is_partial_name(&name) {
+            continue;
+        }
         let child_src = entry.path();
         let child_dst = dst_dir.join(&name_os);
         let child_display = posix_join(display_prefix, &name);
         let sym_meta = std::fs::symlink_metadata(&child_src)
             .map_err(|e| format!("stat `{}`: {e}", child_src.display()))?;
         if sym_meta.file_type().is_symlink() {
-            // Follow symlinks to files, but skip symlinked directories to avoid cycles.
+            // Follow symlinks: files copy as files, directories
+            // materialize as real trees (depth-capped above).
             if let Ok(target_meta) = std::fs::metadata(&child_src) {
-                if target_meta.is_file() {
+                if target_meta.is_dir() {
+                    collect_local_dir_entries(
+                        &child_src,
+                        &child_dst,
+                        &child_display,
+                        skip_git,
+                        depth + 1,
+                        cancel,
+                        dirs,
+                        files,
+                        total_bytes,
+                    )?;
+                } else if target_meta.is_file() {
                     let size = target_meta.len();
                     *total_bytes = total_bytes.saturating_add(size);
                     files.push(LocalCopyFile {
@@ -612,6 +870,7 @@ fn collect_local_dir_entries(
                         dst: child_dst,
                         display_name: child_display,
                         size,
+                        mtime_ms: mtime_ms_of(&target_meta),
                         permissions: Some(target_meta.permissions()),
                     });
                 }
@@ -638,6 +897,7 @@ fn collect_local_dir_entries(
                 dst: child_dst,
                 display_name: child_display,
                 size,
+                mtime_ms: mtime_ms_of(&sym_meta),
                 permissions: Some(sym_meta.permissions()),
             });
         }
@@ -659,7 +919,7 @@ pub(crate) fn copy_local_to_local_sync(
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -758,6 +1018,11 @@ pub(crate) fn copy_local_to_local_sync(
                 }
             }
         }
+        // Partial temp sibling + resume (ADR 0011): write beside the
+        // destination and rename into place only when complete; a
+        // retained partial from an interrupted attempt resumes here.
+        let tmp_dst = local_partial_path(&file.dst, file.size, file.mtime_ms);
+        let resume = local_resume_offset(&tmp_dst, file.size);
         let mut reader = match std::fs::File::open(&file.src) {
             Ok(f) => f,
             Err(err) => {
@@ -766,7 +1031,36 @@ pub(crate) fn copy_local_to_local_sync(
                 return Err(msg);
             }
         };
-        let mut writer = match std::fs::File::create(&file.dst) {
+        let mut src_hasher = Sha256::new();
+        if resume > 0 {
+            // Seed the source hasher with the resumed prefix (the
+            // temp sibling holds exactly those bytes by construction).
+            if let Ok(mut pre) = std::fs::File::open(&tmp_dst) {
+                let mut left = resume;
+                let mut pbuf = vec![0u8; 256 * 1024];
+                while left > 0 {
+                    let want = (left as usize).min(pbuf.len());
+                    match pre.read(&mut pbuf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            src_hasher.update(&pbuf[..n]);
+                            left -= n as u64;
+                        }
+                    }
+                }
+            }
+            if let Err(err) = reader.seek(SeekFrom::Start(resume)) {
+                let msg = format!("seeking `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            tracker.record_bytes(&file.display_name, resume);
+        }
+        let mut writer = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&tmp_dst)
+        {
             Ok(f) => f,
             Err(err) => {
                 let msg = format!("creating `{}`: {err}", file.display_name);
@@ -778,9 +1072,11 @@ pub(crate) fn copy_local_to_local_sync(
         let src_perms = file.permissions.clone();
 
         loop {
+            cancel.wait_while_paused_sync();
             if is_cancelled(&cancel) {
                 drop(writer);
-                let _ = std::fs::remove_file(&file.dst);
+                // Explicit cancel cleans the partial up.
+                let _ = std::fs::remove_file(&tmp_dst);
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -795,15 +1091,15 @@ pub(crate) fn copy_local_to_local_sync(
                 Ok(n) => n,
                 Err(err) => {
                     drop(writer);
-                    let _ = std::fs::remove_file(&file.dst);
+                    // Keep the partial: a retry resumes from it.
                     let msg = format!("reading `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
                 }
             };
+            src_hasher.update(&buf[..n]);
             if let Err(err) = writer.write_all(&buf[..n]) {
                 drop(writer);
-                let _ = std::fs::remove_file(&file.dst);
                 let msg = format!("writing `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
                 return Err(msg);
@@ -816,10 +1112,35 @@ pub(crate) fn copy_local_to_local_sync(
             return Err(msg);
         }
         drop(writer);
-        if let Some(perms) = src_perms {
-            let _ = std::fs::set_permissions(&file.dst, perms);
+        // Verify-before-land: the temp must hash to the source stream
+        // before it replaces the destination (pre-existing files
+        // survive a mismatch).
+        let src_hex = sha256_hex_of(src_hasher);
+        match crate::machine_files::local_hash(&tmp_dst) {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = std::fs::remove_file(&tmp_dst);
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
         }
-        let _ = file.size;
+        if let Some(perms) = src_perms {
+            let _ = std::fs::set_permissions(&tmp_dst, perms);
+        }
+        if let Err(err) = crate::machine_files::rename_replace(&tmp_dst, &file.dst) {
+            let msg = format!("finishing `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
         tracker.record_file_done(&file.display_name);
     }
 
@@ -839,7 +1160,7 @@ fn build_local_plan(
     dest_repo_root: Option<&Path>,
     policy: ConflictPolicy,
     skip_git: bool,
-    cancel: &AtomicBool,
+    cancel: &TransferFlags,
 ) -> Result<LocalCopyPlan, String> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -862,9 +1183,13 @@ fn build_local_plan(
             return Err("refusing to copy `.git` metadata directory into repository".to_owned());
         }
         let is_dir = meta.is_dir();
-        let target_name = resolve_conflict_name(&raw_name, is_dir, policy, |candidate| {
+        let target_name = match resolve_conflict_name(&raw_name, is_dir, policy, |candidate| {
             Ok(reserved_names.contains(candidate) || dest_dir.join(candidate).exists())
-        })?;
+        }) {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            Err(err) => return Err(err),
+        };
         reserved_names.insert(target_name.clone());
         let target_path = dest_dir.join(&target_name);
         if is_dir {
@@ -888,6 +1213,7 @@ fn build_local_plan(
                 dst: target_path.clone(),
                 display_name: target_name.clone(),
                 size,
+                mtime_ms: mtime_ms_of(&meta),
                 permissions: Some(meta.permissions()),
             });
         } else {
@@ -964,6 +1290,8 @@ struct RemoteUploadFile {
     local_src: PathBuf,
     remote_abs: String,
     display_name: String,
+    size: u64,
+    mtime_ms: u64,
     mode: Option<u32>,
 }
 
@@ -1002,7 +1330,7 @@ fn collect_local_for_upload(
     remote_root: &str,
     display_prefix: &str,
     depth: usize,
-    cancel: &AtomicBool,
+    cancel: &TransferFlags,
     dirs: &mut Vec<String>,
     files: &mut Vec<RemoteUploadFile>,
     total_bytes: &mut u64,
@@ -1028,7 +1356,7 @@ fn collect_local_for_upload(
             return Err("cancelled".to_owned());
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if name == ".git" || is_partial_name(&name) {
             continue;
         }
         let child_src = entry.path();
@@ -1038,12 +1366,26 @@ fn collect_local_for_upload(
             .map_err(|e| format!("stat `{}`: {e}", child_src.display()))?;
         if sym_meta.file_type().is_symlink() {
             if let Ok(target_meta) = std::fs::metadata(&child_src) {
-                if target_meta.is_file() {
+                if target_meta.is_dir() {
+                    collect_local_for_upload(
+                        &child_src,
+                        &child_rel,
+                        remote_root,
+                        &child_display,
+                        depth + 1,
+                        cancel,
+                        dirs,
+                        files,
+                        total_bytes,
+                    )?;
+                } else if target_meta.is_file() {
                     *total_bytes = total_bytes.saturating_add(target_meta.len());
                     files.push(RemoteUploadFile {
                         local_src: child_src,
                         remote_abs: posix_join(remote_root, &child_rel),
                         display_name: child_display,
+                        size: target_meta.len(),
+                        mtime_ms: mtime_ms_of(&target_meta),
                         mode: local_mode_of(&target_meta),
                     });
                 }
@@ -1068,6 +1410,8 @@ fn collect_local_for_upload(
                 local_src: child_src,
                 remote_abs: posix_join(remote_root, &child_rel),
                 display_name: child_display,
+                size: sym_meta.len(),
+                mtime_ms: mtime_ms_of(&sym_meta),
                 mode: local_mode_of(&sym_meta),
             });
         }
@@ -1078,7 +1422,7 @@ fn collect_local_for_upload(
 /// Upload local files/directories to a remote repository over SFTP with
 /// streaming chunk progress.
 #[allow(clippy::too_many_arguments)]
-async fn upload_local_to_remote(
+pub(crate) async fn upload_local_to_remote(
     sources: Vec<PathBuf>,
     session: Arc<DeviceSession>,
     remote_root: String,
@@ -1087,7 +1431,7 @@ async fn upload_local_to_remote(
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -1186,7 +1530,8 @@ async fn upload_local_to_remote(
             })
             .await
             {
-                Ok(name) => name,
+                Ok(Some(name)) => name,
+                Ok(None) => continue,
                 Err(err) => {
                     tracker.emit_failed(&err);
                     return Err(err);
@@ -1230,6 +1575,8 @@ async fn upload_local_to_remote(
                 local_src: src.clone(),
                 remote_abs: posix_join(&remote_root, &target_rel),
                 display_name: target_name,
+                size: meta.len(),
+                mtime_ms: mtime_ms_of(&meta),
                 mode: local_mode_of(&meta),
             });
         }
@@ -1272,6 +1619,9 @@ async fn upload_local_to_remote(
                 cancelled: true,
             });
         }
+        // Partial temp sibling + resume on the Device (ADR 0011).
+        let tmp_abs = posix_partial_path(&file.remote_abs, file.size, file.mtime_ms);
+        let resume = sftp_resume_offset(&sftp, &tmp_abs, file.size).await;
         let mut reader = match tokio::fs::File::open(&file.local_src).await {
             Ok(f) => f,
             Err(err) => {
@@ -1280,7 +1630,40 @@ async fn upload_local_to_remote(
                 return Err(msg);
             }
         };
-        let mut writer = match sftp.create(&file.remote_abs).await {
+        let mut src_hasher = Sha256::new();
+        if resume > 0 {
+            // Seed the source hasher with the resumed prefix.
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(0)).await {
+                let msg = format!("seeking `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            let mut left = resume;
+            let mut pbuf = vec![0u8; 128 * 1024];
+            while left > 0 {
+                let want = (left as usize).min(pbuf.len());
+                match reader.read(&mut pbuf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        src_hasher.update(&pbuf[..n]);
+                        left -= n as u64;
+                    }
+                }
+            }
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(resume)).await {
+                let msg = format!("seeking `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            tracker.record_bytes(&file.display_name, resume);
+        }
+        let mut writer = match sftp
+            .open_with_flags(
+                &tmp_abs,
+                russh_sftp::protocol::OpenFlags::WRITE | russh_sftp::protocol::OpenFlags::CREATE,
+            )
+            .await
+        {
             Ok(f) => f,
             Err(err) => {
                 session.sftp_invalidate();
@@ -1289,11 +1672,20 @@ async fn upload_local_to_remote(
                 return Err(msg);
             }
         };
+        if resume > 0 {
+            if let Err(err) = writer.seek(std::io::SeekFrom::Start(resume)).await {
+                session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
 
         loop {
+            cancel.wait_while_paused_async().await;
             if is_cancelled(&cancel) {
                 drop(writer);
-                let _ = sftp.remove_file(&file.remote_abs).await;
+                let _ = sftp.remove_file(&tmp_abs).await;
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -1308,15 +1700,14 @@ async fn upload_local_to_remote(
                 Ok(n) => n,
                 Err(err) => {
                     drop(writer);
-                    let _ = sftp.remove_file(&file.remote_abs).await;
                     let msg = format!("reading `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
                 }
             };
+            src_hasher.update(&buf[..n]);
             if let Err(err) = writer.write_all(&buf[..n]).await {
                 drop(writer);
-                let _ = sftp.remove_file(&file.remote_abs).await;
                 session.sftp_invalidate();
                 let msg = format!("uploading `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
@@ -1331,6 +1722,32 @@ async fn upload_local_to_remote(
             return Err(msg);
         }
         let _ = writer.shutdown().await;
+        drop(writer);
+        // Verify-before-land (see local engine).
+        let src_hex = sha256_hex_of(src_hasher);
+        match hash_sftp_file(&sftp, &tmp_abs).await {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = sftp.remove_file(&tmp_abs).await;
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
+        if let Err(err) = sftp.rename(&tmp_abs, &file.remote_abs).await {
+            session.sftp_invalidate();
+            let msg = format!("finishing remote `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
         tracker.record_file_done(&file.display_name);
     }
 
@@ -1348,6 +1765,8 @@ struct RemoteDownloadFile {
     remote_abs: String,
     local_dst: PathBuf,
     display_name: String,
+    size: u64,
+    mtime_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1358,7 +1777,7 @@ fn collect_remote_for_download<'a>(
     display_prefix: &'a str,
     skip_git: bool,
     depth: usize,
-    cancel: &'a AtomicBool,
+    cancel: &'a TransferFlags,
     dirs: &'a mut Vec<PathBuf>,
     files: &'a mut Vec<RemoteDownloadFile>,
     total_bytes: &'a mut u64,
@@ -1377,7 +1796,7 @@ fn collect_remote_for_download<'a>(
             .read_dir(remote_abs)
             .await
             .map_err(|e| format!("reading remote dir `{display_prefix}`: {e}"))?;
-        let mut entries: Vec<(String, bool, bool, u64)> = Vec::new();
+        let mut entries: Vec<(String, bool, bool, u64, u64)> = Vec::new();
         for entry in read_dir {
             let name = entry.file_name();
             if name == "." || name == ".." {
@@ -1386,12 +1805,21 @@ fn collect_remote_for_download<'a>(
             if skip_git && name == ".git" {
                 continue;
             }
+            if is_partial_name(&name) {
+                continue;
+            }
             let ft = entry.file_type();
-            entries.push((name, ft.is_dir(), ft.is_symlink(), entry.metadata().len()));
+            entries.push((
+                name,
+                ft.is_dir(),
+                ft.is_symlink(),
+                entry.metadata().len(),
+                entry.metadata().mtime.map(|s| s as u64 * 1000).unwrap_or(0),
+            ));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, is_dir, is_symlink, size) in entries {
+        for (name, is_dir, is_symlink, size, entry_mtime_ms) in entries {
             if is_cancelled(cancel) {
                 return Err("cancelled".to_owned());
             }
@@ -1399,14 +1827,31 @@ fn collect_remote_for_download<'a>(
             let child_local = local_dir.join(&name);
             let child_display = posix_join(display_prefix, &name);
             if is_symlink {
-                // Only download symlinks that resolve to regular files.
+                // Follow symlinks: files download as files, directories
+                // materialize as real trees (depth-capped).
                 if let Ok(meta) = sftp.metadata(&child_remote).await {
-                    if !meta.file_type().is_dir() {
+                    if meta.file_type().is_dir() {
+                        collect_remote_for_download(
+                            sftp,
+                            &child_remote,
+                            &child_local,
+                            &child_display,
+                            skip_git,
+                            depth + 1,
+                            cancel,
+                            dirs,
+                            files,
+                            total_bytes,
+                        )
+                        .await?;
+                    } else {
                         *total_bytes = total_bytes.saturating_add(meta.len());
                         files.push(RemoteDownloadFile {
                             remote_abs: child_remote,
                             local_dst: child_local,
                             display_name: child_display,
+                            size: meta.len(),
+                            mtime_ms: meta.mtime.map(|s| s as u64 * 1000).unwrap_or(0),
                         });
                     }
                 }
@@ -1432,6 +1877,8 @@ fn collect_remote_for_download<'a>(
                     remote_abs: child_remote,
                     local_dst: child_local,
                     display_name: child_display,
+                    size,
+                    mtime_ms: entry_mtime_ms,
                 });
             }
         }
@@ -1442,7 +1889,7 @@ fn collect_remote_for_download<'a>(
 /// Download files/directories from a remote repository over SFTP to a local
 /// destination (either user's machine or a local repository worktree).
 #[allow(clippy::too_many_arguments)]
-async fn download_remote_to_local(
+pub(crate) async fn download_remote_to_local(
     session: Arc<DeviceSession>,
     remote_root: String,
     source_rel_paths: Vec<String>,
@@ -1452,7 +1899,7 @@ async fn download_remote_to_local(
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -1550,7 +1997,8 @@ async fn download_remote_to_local(
         let target_name = match resolve_conflict_name(&raw_name, is_dir, policy, |candidate| {
             Ok(reserved_names.contains(candidate) || dest_dir.join(candidate).exists())
         }) {
-            Ok(n) => n,
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
             Err(err) => {
                 tracker.emit_failed(&err);
                 return Err(err);
@@ -1605,6 +2053,8 @@ async fn download_remote_to_local(
                 remote_abs,
                 local_dst: local_target,
                 display_name: target_name,
+                size: meta.len(),
+                mtime_ms: meta.mtime.map(|s| s as u64 * 1000).unwrap_or(0),
             });
         }
     }
@@ -1653,6 +2103,8 @@ async fn download_remote_to_local(
                 return Err(msg);
             }
         }
+        let tmp_dst = local_partial_path(&file.local_dst, file.size, file.mtime_ms);
+        let resume = local_resume_offset(&tmp_dst, file.size);
         let mut reader = match sftp.open(&file.remote_abs).await {
             Ok(f) => f,
             Err(err) => {
@@ -1662,7 +2114,41 @@ async fn download_remote_to_local(
                 return Err(msg);
             }
         };
-        let mut writer = match tokio::fs::File::create(&file.local_dst).await {
+        let mut src_hasher = Sha256::new();
+        if resume > 0 {
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(0)).await {
+                session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            let mut left = resume;
+            let mut pbuf = vec![0u8; 128 * 1024];
+            while left > 0 {
+                let want = (left as usize).min(pbuf.len());
+                match reader.read(&mut pbuf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        src_hasher.update(&pbuf[..n]);
+                        left -= n as u64;
+                    }
+                }
+            }
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(resume)).await {
+                session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            tracker.record_bytes(&file.display_name, resume);
+        }
+        let mut writer = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(true)
+            .open(&tmp_dst)
+            .await
+        {
             Ok(f) => f,
             Err(err) => {
                 let msg = format!("creating `{}`: {err}", file.display_name);
@@ -1672,9 +2158,10 @@ async fn download_remote_to_local(
         };
 
         loop {
+            cancel.wait_while_paused_async().await;
             if is_cancelled(&cancel) {
                 drop(writer);
-                let _ = tokio::fs::remove_file(&file.local_dst).await;
+                let _ = tokio::fs::remove_file(&tmp_dst).await;
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -1689,16 +2176,15 @@ async fn download_remote_to_local(
                 Ok(n) => n,
                 Err(err) => {
                     drop(writer);
-                    let _ = tokio::fs::remove_file(&file.local_dst).await;
                     session.sftp_invalidate();
                     let msg = format!("downloading `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
                 }
             };
+            src_hasher.update(&buf[..n]);
             if let Err(err) = writer.write_all(&buf[..n]).await {
                 drop(writer);
-                let _ = tokio::fs::remove_file(&file.local_dst).await;
                 let msg = format!("writing `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
                 return Err(msg);
@@ -1707,6 +2193,30 @@ async fn download_remote_to_local(
         }
         if let Err(err) = writer.flush().await {
             let msg = format!("flushing `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
+        drop(writer);
+        let src_hex = sha256_hex_of(src_hasher);
+        match hash_local_file_async(&tmp_dst).await {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = tokio::fs::remove_file(&tmp_dst).await;
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
+        if let Err(err) = crate::machine_files::rename_replace(&tmp_dst, &file.local_dst) {
+            let msg = format!("finishing `{}`: {err}", file.display_name);
             tracker.emit_failed(&msg);
             return Err(msg);
         }
@@ -1731,6 +2241,8 @@ struct RemoteToRemoteFile {
     src_abs: String,
     dst_abs: String,
     display_name: String,
+    size: u64,
+    mtime_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1741,7 +2253,7 @@ fn collect_remote_to_remote<'a>(
     dst_root: &'a str,
     display_prefix: &'a str,
     depth: usize,
-    cancel: &'a AtomicBool,
+    cancel: &'a TransferFlags,
     dirs: &'a mut Vec<String>,
     files: &'a mut Vec<RemoteToRemoteFile>,
     total_bytes: &'a mut u64,
@@ -1760,18 +2272,24 @@ fn collect_remote_to_remote<'a>(
             .read_dir(src_abs)
             .await
             .map_err(|e| format!("reading remote dir `{display_prefix}`: {e}"))?;
-        let mut entries: Vec<(String, bool, bool, u64)> = Vec::new();
+        let mut entries: Vec<(String, bool, bool, u64, u64)> = Vec::new();
         for entry in read_dir {
             let name = entry.file_name();
-            if name == "." || name == ".." || name == ".git" {
+            if name == "." || name == ".." || name == ".git" || is_partial_name(&name) {
                 continue;
             }
             let ft = entry.file_type();
-            entries.push((name, ft.is_dir(), ft.is_symlink(), entry.metadata().len()));
+            entries.push((
+                name,
+                ft.is_dir(),
+                ft.is_symlink(),
+                entry.metadata().len(),
+                entry.metadata().mtime.map(|s| s as u64 * 1000).unwrap_or(0),
+            ));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, is_dir, is_symlink, size) in entries {
+        for (name, is_dir, is_symlink, size, entry_mtime_ms) in entries {
             if is_cancelled(cancel) {
                 return Err("cancelled".to_owned());
             }
@@ -1780,12 +2298,28 @@ fn collect_remote_to_remote<'a>(
             let child_display = posix_join(display_prefix, &name);
             if is_symlink {
                 if let Ok(meta) = src_sftp.metadata(&child_src).await {
-                    if !meta.file_type().is_dir() {
+                    if meta.file_type().is_dir() {
+                        collect_remote_to_remote(
+                            src_sftp,
+                            &child_src,
+                            &child_dst_rel,
+                            dst_root,
+                            &child_display,
+                            depth + 1,
+                            cancel,
+                            dirs,
+                            files,
+                            total_bytes,
+                        )
+                        .await?;
+                    } else if !meta.file_type().is_dir() {
                         *total_bytes = total_bytes.saturating_add(meta.len());
                         files.push(RemoteToRemoteFile {
                             src_abs: child_src,
                             dst_abs: posix_join(dst_root, &child_dst_rel),
                             display_name: child_display,
+                            size: meta.len(),
+                            mtime_ms: meta.mtime.map(|s| s as u64 * 1000).unwrap_or(0),
                         });
                     }
                 }
@@ -1811,6 +2345,8 @@ fn collect_remote_to_remote<'a>(
                     src_abs: child_src,
                     dst_abs: posix_join(dst_root, &child_dst_rel),
                     display_name: child_display,
+                    size,
+                    mtime_ms: entry_mtime_ms,
                 });
             }
         }
@@ -1819,7 +2355,7 @@ fn collect_remote_to_remote<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn copy_remote_to_remote(
+pub(crate) async fn copy_remote_to_remote(
     src_session: Arc<DeviceSession>,
     src_device_id: String,
     src_root: String,
@@ -1831,7 +2367,7 @@ async fn copy_remote_to_remote(
     policy: ConflictPolicy,
     transfer_id: String,
     repo_id: String,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -1953,7 +2489,8 @@ async fn copy_remote_to_remote(
             })
             .await
             {
-                Ok(n) => n,
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
                 Err(err) => {
                     tracker.emit_failed(&err);
                     return Err(err);
@@ -2009,6 +2546,8 @@ async fn copy_remote_to_remote(
                 src_abs,
                 dst_abs: target_abs,
                 display_name: target_name,
+                size: meta.len(),
+                mtime_ms: meta.mtime.map(|s| s as u64 * 1000).unwrap_or(0),
             });
         }
     }
@@ -2050,6 +2589,8 @@ async fn copy_remote_to_remote(
                 cancelled: true,
             });
         }
+        let tmp_abs = posix_partial_path(&file.dst_abs, file.size, file.mtime_ms);
+        let resume = sftp_resume_offset(&dst_sftp, &tmp_abs, file.size).await;
         let mut reader = match src_sftp.open(&file.src_abs).await {
             Ok(f) => f,
             Err(err) => {
@@ -2059,7 +2600,41 @@ async fn copy_remote_to_remote(
                 return Err(msg);
             }
         };
-        let mut writer = match dst_sftp.create(&file.dst_abs).await {
+        let mut src_hasher = Sha256::new();
+        if resume > 0 {
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(0)).await {
+                src_session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            let mut left = resume;
+            let mut pbuf = vec![0u8; 128 * 1024];
+            while left > 0 {
+                let want = (left as usize).min(pbuf.len());
+                match reader.read(&mut pbuf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        src_hasher.update(&pbuf[..n]);
+                        left -= n as u64;
+                    }
+                }
+            }
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(resume)).await {
+                src_session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            tracker.record_bytes(&file.display_name, resume);
+        }
+        let mut writer = match dst_sftp
+            .open_with_flags(
+                &tmp_abs,
+                russh_sftp::protocol::OpenFlags::WRITE | russh_sftp::protocol::OpenFlags::CREATE,
+            )
+            .await
+        {
             Ok(f) => f,
             Err(err) => {
                 dst_session.sftp_invalidate();
@@ -2068,11 +2643,20 @@ async fn copy_remote_to_remote(
                 return Err(msg);
             }
         };
+        if resume > 0 {
+            if let Err(err) = writer.seek(std::io::SeekFrom::Start(resume)).await {
+                dst_session.sftp_invalidate();
+                let msg = format!("seeking remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
 
         loop {
+            cancel.wait_while_paused_async().await;
             if is_cancelled(&cancel) {
                 drop(writer);
-                let _ = dst_sftp.remove_file(&file.dst_abs).await;
+                let _ = dst_sftp.remove_file(&tmp_abs).await;
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -2087,16 +2671,15 @@ async fn copy_remote_to_remote(
                 Ok(n) => n,
                 Err(err) => {
                     drop(writer);
-                    let _ = dst_sftp.remove_file(&file.dst_abs).await;
                     src_session.sftp_invalidate();
                     let msg = format!("reading remote `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
                 }
             };
+            src_hasher.update(&buf[..n]);
             if let Err(err) = writer.write_all(&buf[..n]).await {
                 drop(writer);
-                let _ = dst_sftp.remove_file(&file.dst_abs).await;
                 dst_session.sftp_invalidate();
                 let msg = format!("writing remote `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
@@ -2111,6 +2694,31 @@ async fn copy_remote_to_remote(
             return Err(msg);
         }
         let _ = writer.shutdown().await;
+        drop(writer);
+        let src_hex = sha256_hex_of(src_hasher);
+        match hash_sftp_file(&dst_sftp, &tmp_abs).await {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = dst_sftp.remove_file(&tmp_abs).await;
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
+        if let Err(err) = dst_sftp.rename(&tmp_abs, &file.dst_abs).await {
+            dst_session.sftp_invalidate();
+            let msg = format!("finishing remote `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
         tracker.record_file_done(&file.display_name);
     }
 
@@ -2148,6 +2756,8 @@ pub struct HostPathInfo {
     pub is_dir: bool,
     pub size: u64,
     pub mode: Option<u32>,
+    /// Modification time (epoch ms, 0 when unknown) — resume keys.
+    pub modified_ms: u64,
 }
 
 /// Boxed-future aliases for the `HostByteLane` trait (keeps the
@@ -2184,6 +2794,10 @@ pub trait HostByteLane: Send + Sync {
     fn list_dir_names<'a>(&'a self, path: &'a str) -> HostNamesFuture<'a>;
     fn path_exists<'a>(&'a self, path: &'a str) -> HostBoolFuture<'a>;
     fn remove_file<'a>(&'a self, path: &'a str) -> HostUnitFuture<'a>;
+    /// Renames a completed partial temp sibling into its final path
+    /// (ADR 0011 landing step; overwrite of an existing final file
+    /// follows the conflict policy already resolved at plan time).
+    fn rename_file<'a>(&'a self, from: &'a str, to: &'a str) -> HostUnitFuture<'a>;
 }
 
 fn relay_base_name(path: &str) -> Option<String> {
@@ -2217,6 +2831,8 @@ struct RelayDownloadFile {
     remote_abs: String,
     dst: PathBuf,
     display_name: String,
+    size: u64,
+    modified_ms: u64,
     mode: Option<u32>,
 }
 
@@ -2239,7 +2855,7 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -2316,7 +2932,8 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
         let target_name = match resolve_conflict_name(&raw_name, is_dir, policy, |candidate| {
             Ok(reserved_names.contains(candidate) || dest_dir.join(candidate).exists())
         }) {
-            Ok(n) => n,
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
             Err(err) => {
                 tracker.emit_failed(&err);
                 return Err(err);
@@ -2340,6 +2957,8 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
                     remote_abs: entry.path.clone(),
                     dst: join_rel_path(&target_path, &rel),
                     display_name,
+                    size: entry.size,
+                    modified_ms: entry.modified_ms,
                     mode: entry.mode,
                 });
             }
@@ -2400,7 +3019,38 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
                 }
             }
         }
-        let mut writer = match tokio::fs::File::create(&file.dst).await {
+        let tmp_dst = local_partial_path(&file.dst, file.size, file.modified_ms);
+        let mut offset = local_resume_offset(&tmp_dst, file.size);
+        let mut src_hasher = Sha256::new();
+        if offset > 0 {
+            tracker.record_bytes(&file.display_name, offset);
+            // Seed the hasher with the resumed prefix from the source.
+            let mut pre = 0u64;
+            while pre < offset {
+                match lane
+                    .read_chunk(&file.remote_abs, pre, RELAY_CHUNK_BYTES)
+                    .await
+                {
+                    Ok((data, _)) if !data.is_empty() => {
+                        pre += data.len() as u64;
+                        src_hasher.update(&data);
+                    }
+                    Ok(_) => break,
+                    Err(err) => {
+                        let msg = format!("reading `{}`: {err}", file.display_name);
+                        tracker.emit_failed(&msg);
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+        let mut writer = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(true)
+            .open(&tmp_dst)
+            .await
+        {
             Ok(f) => f,
             Err(err) => {
                 let msg = format!("creating `{}`: {err}", file.display_name);
@@ -2408,11 +3058,11 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
                 return Err(msg);
             }
         };
-        let mut offset = 0u64;
         loop {
+            cancel.wait_while_paused_async().await;
             if is_cancelled(&cancel) {
                 drop(writer);
-                let _ = tokio::fs::remove_file(&file.dst).await;
+                let _ = tokio::fs::remove_file(&tmp_dst).await;
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -2429,7 +3079,6 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
                 Ok(v) => v,
                 Err(err) => {
                     drop(writer);
-                    let _ = tokio::fs::remove_file(&file.dst).await;
                     let msg = format!("reading `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
@@ -2438,9 +3087,9 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
             if data.is_empty() {
                 break;
             }
+            src_hasher.update(&data);
             if let Err(err) = writer.write_all(&data).await {
                 drop(writer);
-                let _ = tokio::fs::remove_file(&file.dst).await;
                 let msg = format!("writing `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
                 return Err(msg);
@@ -2454,7 +3103,30 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
             return Err(msg);
         }
         drop(writer);
-        apply_local_mode(&file.dst, file.mode);
+        let src_hex = sha256_hex_of(src_hasher);
+        match hash_local_file_async(&tmp_dst).await {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = tokio::fs::remove_file(&tmp_dst).await;
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
+        apply_local_mode(&tmp_dst, file.mode);
+        if let Err(err) = crate::machine_files::rename_replace(&tmp_dst, &file.dst) {
+            let msg = format!("finishing `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
         tracker.record_file_done(&file.display_name);
     }
 
@@ -2484,7 +3156,7 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
     transfer_id: String,
     repo_id: String,
     direction: FileTransferDirection,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TransferFlags>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
     let mut tracker = ProgressTracker::new(
@@ -2571,7 +3243,8 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
             })
             .await
             {
-                Ok(name) => name,
+                Ok(Some(name)) => name,
+                Ok(None) => continue,
                 Err(err) => {
                     tracker.emit_failed(&err);
                     return Err(err);
@@ -2615,6 +3288,8 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
                 local_src: src.clone(),
                 remote_abs: posix_join(dest_abs_dir, &target_name),
                 display_name: target_name,
+                size: meta.len(),
+                mtime_ms: mtime_ms_of(&meta),
                 mode: local_mode_of(&meta),
             });
         }
@@ -2657,6 +3332,20 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
                 cancelled: true,
             });
         }
+        // Partial temp sibling on the Host + resume (ADR 0011): the
+        // lane scan of the temp path yields its current length.
+        let tmp_abs = posix_partial_path(&file.remote_abs, file.size, file.mtime_ms);
+        let resume = {
+            let existing = lane
+                .scan_paths(std::slice::from_ref(&tmp_abs), false)
+                .await
+                .ok()
+                .and_then(|entries| entries.first().map(|e| e.size));
+            partial_resume_offset(existing, file.size)
+        };
+        if resume == 0 {
+            let _ = lane.remove_file(&tmp_abs).await;
+        }
         let mut reader = match tokio::fs::File::open(&file.local_src).await {
             Ok(f) => f,
             Err(err) => {
@@ -2665,10 +3354,37 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
                 return Err(msg);
             }
         };
-        let mut offset = 0u64;
+        let mut src_hasher = Sha256::new();
+        if resume > 0 {
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(0)).await {
+                let msg = format!("seeking `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            let mut left = resume;
+            let mut pbuf = vec![0u8; 256 * 1024];
+            while left > 0 {
+                let want = (left as usize).min(pbuf.len());
+                match reader.read(&mut pbuf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        src_hasher.update(&pbuf[..n]);
+                        left -= n as u64;
+                    }
+                }
+            }
+            if let Err(err) = reader.seek(std::io::SeekFrom::Start(resume)).await {
+                let msg = format!("seeking `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            tracker.record_bytes(&file.display_name, resume);
+        }
+        let mut offset = resume;
         loop {
+            cancel.wait_while_paused_async().await;
             if is_cancelled(&cancel) {
-                let _ = lane.remove_file(&file.remote_abs).await;
+                let _ = lane.remove_file(&tmp_abs).await;
                 tracker.emit_cancelled();
                 return Ok(FileTransferResult {
                     transfer_id,
@@ -2682,24 +3398,23 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(err) => {
-                    let _ = lane.remove_file(&file.remote_abs).await;
                     let msg = format!("reading `{}`: {err}", file.display_name);
                     tracker.emit_failed(&msg);
                     return Err(msg);
                 }
             };
+            src_hasher.update(&buf[..n]);
             if let Err(err) = lane
                 .write_chunk(
-                    &file.remote_abs,
+                    &tmp_abs,
                     offset,
                     &buf[..n],
                     offset == 0,
-                    offset == 0,
+                    offset == 0 && resume == 0,
                     file.mode,
                 )
                 .await
             {
-                let _ = lane.remove_file(&file.remote_abs).await;
                 let msg = format!("uploading `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
                 return Err(msg);
@@ -2709,15 +3424,38 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
         }
         if offset == 0 {
             // Empty file: the read loop never wrote a chunk, so create
-            // the empty remote file explicitly.
+            // the empty remote file explicitly (at the temp path).
             if let Err(err) = lane
-                .write_chunk(&file.remote_abs, 0, &[], true, true, file.mode)
+                .write_chunk(&tmp_abs, 0, &[], true, true, file.mode)
                 .await
             {
                 let msg = format!("creating remote `{}`: {err}", file.display_name);
                 tracker.emit_failed(&msg);
                 return Err(msg);
             }
+        }
+        let src_hex = sha256_hex_of(src_hasher);
+        match hash_lane_file(lane, &tmp_abs).await {
+            Ok(tmp_hex) if tmp_hex == src_hex => {}
+            Ok(tmp_hex) => {
+                let _ = lane.remove_file(&tmp_abs).await;
+                let msg = format!(
+                    "verification failed for `{}`: SHA-256 mismatch (source {src_hex} != destination {tmp_hex})",
+                    file.display_name
+                );
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("verifying remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
+        if let Err(err) = lane.rename_file(&tmp_abs, &file.remote_abs).await {
+            let msg = format!("finishing remote `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
         }
         tracker.record_file_done(&file.display_name);
     }
@@ -3062,6 +3800,19 @@ pub fn file_transfer_cancel(
     transfers.cancel(&transfer_id)
 }
 
+/// Pause (`paused=true`) or resume an in-flight file transfer
+/// (ADR 0011). The engine byte loops park between chunks while
+/// paused; partial output stays in place. Returns whether the
+/// transfer is registered in this process.
+#[tauri::command(rename_all = "snake_case")]
+pub fn file_transfer_set_paused(
+    transfer_id: String,
+    paused: bool,
+    transfers: State<'_, FileTransferRegistry>,
+) -> bool {
+    transfers.set_paused(&transfer_id, paused)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3094,20 +3845,27 @@ mod tests {
             Ok(existing.contains(name))
         })
         .unwrap();
-        assert_eq!(next, "report copy 2.pdf");
+        assert_eq!(next, Some("report copy 2.pdf".to_string()));
 
         let overwrite =
             resolve_conflict_name("report.pdf", false, ConflictPolicy::Overwrite, |name| {
                 Ok(existing.contains(name))
             })
             .unwrap();
-        assert_eq!(overwrite, "report.pdf");
+        assert_eq!(overwrite, Some("report.pdf".to_string()));
 
         assert!(
             resolve_conflict_name("report.pdf", false, ConflictPolicy::Fail, |name| {
                 Ok(existing.contains(name))
             })
             .is_err()
+        );
+        assert_eq!(
+            resolve_conflict_name("report.pdf", false, ConflictPolicy::Skip, |name| {
+                Ok(existing.contains(name))
+            })
+            .unwrap(),
+            None
         );
     }
 
@@ -3138,7 +3896,7 @@ mod tests {
             "tx-1".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::ToRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             sink,
         )
         .unwrap();
@@ -3184,7 +3942,7 @@ mod tests {
             "tx-dup".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::WithinRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             sink,
         )
         .unwrap();
@@ -3216,7 +3974,7 @@ mod tests {
             "tx-self".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::WithinRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             Arc::clone(&sink),
         )
         .unwrap_err();
@@ -3230,7 +3988,7 @@ mod tests {
             "tx-git".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::ToRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             sink,
         )
         .unwrap_err();
@@ -3250,7 +4008,11 @@ mod tests {
         std::fs::create_dir_all(&dst_dir).unwrap();
         std::fs::write(&src, vec![1u8; 600_000]).unwrap();
 
-        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel = {
+            let flags = TransferFlags::new();
+            flags.set_cancelled();
+            Arc::new(flags)
+        };
         let events = Arc::new(Mutex::new(Vec::<FileTransferProgress>::new()));
         let events_sink = Arc::clone(&events);
         let sink: ProgressSink = Arc::new(move |ev| {
@@ -3280,6 +4042,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn pause_parks_byte_loop_and_resume_completes() {
+        let root = scratch("pause");
+        let src = root.join("src.bin");
+        let dst_dir = root.join("out");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(&src, vec![7u8; 600_000]).unwrap();
+
+        let flags = Arc::new(TransferFlags::new());
+        flags.set_paused(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_flags = Arc::clone(&flags);
+        let thread_src = src.clone();
+        let thread_dst = dst_dir.clone();
+        let handle = std::thread::spawn(move || {
+            let res = copy_local_to_local_sync(
+                &[thread_src],
+                &thread_dst,
+                None,
+                ConflictPolicy::Overwrite,
+                "tx-pause".to_owned(),
+                "repo-1".to_owned(),
+                FileTransferDirection::FromRepo,
+                thread_flags,
+                Arc::new(|_| {}),
+            );
+            let _ = tx.send(res);
+        });
+
+        // Still parked after a grace period, with only the first
+        // chunk(s) written.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "transfer must stay parked while paused"
+        );
+        let partial_len = std::fs::metadata(dst_dir.join("src.bin"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            partial_len < 600_000,
+            "paused transfer must not complete, wrote {partial_len}"
+        );
+
+        flags.set_paused(false);
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("transfer completes after resume")
+            .unwrap();
+        assert!(!res.cancelled);
+        assert_eq!(
+            std::fs::metadata(dst_dir.join("src.bin")).unwrap().len(),
+            600_000
+        );
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_policy_excludes_conflicting_top_level_entries() {
+        let root = scratch("skip");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"new-a").unwrap();
+        std::fs::write(src_dir.join("b.txt"), b"new-b").unwrap();
+        std::fs::write(dst_dir.join("a.txt"), b"old-a").unwrap();
+
+        let res = copy_local_to_local_sync(
+            &[src_dir.join("a.txt"), src_dir.join("b.txt")],
+            &dst_dir,
+            None,
+            ConflictPolicy::Skip,
+            "tx-skip".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::WithinRepo,
+            Arc::new(TransferFlags::new()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(dst_dir.join("a.txt")).unwrap(), b"old-a");
+        assert_eq!(std::fs::read(dst_dir.join("b.txt")).unwrap(), b"new-b");
+        assert_eq!(res.created_paths.len(), 1, "{:?}", res.created_paths);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_copy_resumes_from_partial_temp_sibling() {
+        let root = scratch("resume-local");
+        let src = root.join("src.bin");
+        let dst_dir = root.join("out");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let payload: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dst_dir.join("src.bin");
+        let meta = std::fs::metadata(&src).unwrap();
+        let tmp = local_partial_path(&dst, meta.len(), mtime_ms_of(&meta));
+        std::fs::write(&tmp, &payload[..300_000]).unwrap();
+
+        let res = copy_local_to_local_sync(
+            std::slice::from_ref(&src),
+            &dst_dir,
+            None,
+            ConflictPolicy::Overwrite,
+            "tx-resume".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::FromRepo,
+            Arc::new(TransferFlags::new()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        assert!(!res.cancelled);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert!(!tmp.exists(), "partial must be renamed away on completion");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // -- Host relay engines over a fake in-memory-map lane ----------------
 
     #[derive(Clone, Copy, PartialEq)]
@@ -3296,7 +4178,7 @@ mod tests {
     struct FakeLane {
         flip: FakeFlip,
         flip_at: usize,
-        flip_flag: Option<Arc<AtomicBool>>,
+        flip_flag: Option<Arc<TransferFlags>>,
         counter: std::sync::atomic::AtomicUsize,
     }
 
@@ -3310,7 +4192,7 @@ mod tests {
             }
         }
 
-        fn flipping(flag: Arc<AtomicBool>, flip: FakeFlip, flip_at: usize) -> Self {
+        fn flipping(flag: Arc<TransferFlags>, flip: FakeFlip, flip_at: usize) -> Self {
             Self {
                 flip,
                 flip_at,
@@ -3323,7 +4205,7 @@ mod tests {
             let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
             if self.flip == kind && n == self.flip_at {
                 if let Some(flag) = &self.flip_flag {
-                    flag.store(true, Ordering::Release);
+                    flag.set_cancelled();
                 }
             }
         }
@@ -3343,6 +4225,7 @@ mod tests {
             is_dir: meta.is_dir(),
             size: if meta.is_dir() { 0 } else { meta.len() },
             mode: local_mode_of(&meta),
+            modified_ms: mtime_ms_of(&meta),
         });
         if meta.is_dir() {
             let mut entries: Vec<_> = std::fs::read_dir(path)
@@ -3354,17 +4237,23 @@ mod tests {
                 if skip_git && entry.file_name() == ".git" {
                     continue;
                 }
+                if is_partial_name(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
                 let child = entry.path();
                 let sym = std::fs::symlink_metadata(&child)
                     .map_err(|e| format!("stat `{}`: {e}", child.display()))?;
                 if sym.file_type().is_symlink() {
                     if let Ok(tm) = std::fs::metadata(&child) {
-                        if tm.is_file() {
+                        if tm.is_dir() {
+                            fake_scan(&child, skip_git, depth + 1, out)?;
+                        } else if tm.is_file() {
                             out.push(HostPathInfo {
                                 path: child.to_string_lossy().into_owned(),
                                 is_dir: false,
                                 size: tm.len(),
                                 mode: local_mode_of(&tm),
+                                modified_ms: mtime_ms_of(&tm),
                             });
                         }
                     }
@@ -3475,6 +4364,16 @@ mod tests {
                 }
             })
         }
+
+        fn rename_file<'a>(&'a self, from: &'a str, to: &'a str) -> HostUnitFuture<'a> {
+            Box::pin(async move {
+                // Mirror rename_replace: replace an existing final file.
+                if Path::new(to).is_file() {
+                    let _ = std::fs::remove_file(to);
+                }
+                std::fs::rename(from, to).map_err(|e| e.to_string())
+            })
+        }
     }
 
     #[tokio::test]
@@ -3508,7 +4407,7 @@ mod tests {
             "tx-relay-export".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::FromRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             sink,
         )
         .await
@@ -3568,7 +4467,7 @@ mod tests {
             "tx-relay-import".to_owned(),
             "repo-1".to_owned(),
             FileTransferDirection::WithinRepo,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(TransferFlags::new()),
             Arc::new(|_| {}),
         )
         .await
@@ -3615,7 +4514,7 @@ mod tests {
         let host_dest = root.join("host");
         std::fs::create_dir_all(&host_dest).unwrap();
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(TransferFlags::new());
         let lane = FakeLane::flipping(Arc::clone(&cancel), FakeFlip::Writes, 1);
         let dest_abs = host_dest.to_string_lossy().into_owned();
         let res = import_local_to_host(
@@ -3647,7 +4546,7 @@ mod tests {
         let dest = root.join("client");
         std::fs::create_dir_all(&dest).unwrap();
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(TransferFlags::new());
         let lane = FakeLane::flipping(Arc::clone(&cancel), FakeFlip::Reads, 1);
         let src = host_src.join("big.bin").to_string_lossy().into_owned();
         let res = export_host_to_local(
@@ -3668,6 +4567,48 @@ mod tests {
 
         assert!(res.cancelled);
         assert!(!dest.join("big.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn relay_import_resumes_from_partial_temp_sibling() {
+        let root = scratch("relay-import-resume");
+        let client_src = root.join("client");
+        std::fs::create_dir_all(&client_src).unwrap();
+        let payload: Vec<u8> = (0..600_000u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(client_src.join("big.bin"), &payload).unwrap();
+        let host_dest = root.join("host");
+        std::fs::create_dir_all(&host_dest).unwrap();
+
+        // Pre-seed the deterministic partial temp with a prefix.
+        let dest_abs = host_dest.to_string_lossy().into_owned();
+        let meta = std::fs::metadata(client_src.join("big.bin")).unwrap();
+        let tmp_abs = posix_partial_path(
+            &posix_join(&dest_abs, "big.bin"),
+            meta.len(),
+            mtime_ms_of(&meta),
+        );
+        std::fs::write(&tmp_abs, &payload[..400_000]).unwrap();
+
+        let lane = FakeLane::new();
+        let res = import_local_to_host(
+            &lane,
+            &[client_src.join("big.bin")],
+            &dest_abs,
+            "",
+            ConflictPolicy::Fail,
+            "tx-relay-import-resume".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::WithinRepo,
+            Arc::new(TransferFlags::new()),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        assert!(!res.cancelled);
+        assert_eq!(std::fs::read(host_dest.join("big.bin")).unwrap(), payload);
+        assert!(!Path::new(&tmp_abs).exists(), "partial renamed away");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

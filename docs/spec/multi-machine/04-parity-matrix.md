@@ -38,6 +38,9 @@ All filesystem destination choices in daemon context (clone dest, worktree add, 
 | System-app open, Reveal in finder | C (desktop, streamed copy) | B (download) | gated off today | |
 | Clipboard file lists (OS integration) | C | B (in-app transfer UI) | A-local today | copy-out to Client OS clipboard = desktop only |
 | File transfer local↔remote, drag-drop | D via transfer streams | B in-app picker/drop onto window | full (desktop today) | OS-file drag **onto** browser window works; drag **from** OS into desktop Client = C |
+| Machine files screen (dual-pane browsing across Machines, arbitrary paths, search) | D Host panes via sessionless daemon ops; C Client-local staging legs | B: paired-Host panes only; Local/Device/cross-Machine labelled desktop-only | full via SFTP lanes (ADR 0011 exception to §7 freeze) | ADR 0011; Observer panes read-only; Checkout Files panel behaviour unchanged (gains an “Open in Machine files” entry point) |
+| Cross-Machine copy/cut/move with transfers tray (route labels, speed/ETA, cancel, durable pause/resume, SHA-256 verify, queued concurrency, persistent history) | D via transfer streams + Client staging (C) | B: same-Host transfers only | full (desktop) | nothing deferred; partials are `*.mygitui-partial-*` temp siblings with verify-then-atomic-rename landing |
+| Archive create/extract (ZIP/tar/tar.gz, safe extraction) and permission editing (POSIX mode/owner/group, Windows ACLs) in Machine files | D per-Machine native execution | B: Host panes | per-entry labelled errors where the Device/user cannot perform the op | no automatic elevation; recursive application is a queued job |
 
 ## 3. Execution surfaces
 
@@ -68,4 +71,4 @@ Unavailable in browser, each labelled at point of use: popout windows, external 
 
 ## 7. Legacy SSH fallback (F) — frozen scope
 
-Existing Device surface (`remote/*`, `ssh://` tabs) remains fully functional for unmigrated/unpaired Hosts, labelled "SSH fallback (legacy)". Known degraded/absent cells are exactly today's: polling watcher, no reattachable terminals/jobs, agentic AI absent, mergetool absent, stash-rename/rebase-reword absent, clone-to-device absent, per-Client session state. No new features land on F; migration (§06) is the supported path off it. Devices UI carries a persistent upgrade affordance.
+Existing Device surface (`remote/*`, `ssh://` tabs) remains fully functional for unmigrated/unpaired Hosts, labelled "SSH fallback (legacy)". Known degraded/absent cells are exactly today's: polling watcher, no reattachable terminals/jobs, agentic AI absent, mergetool absent, stash-rename/rebase-reword absent, clone-to-device absent, per-Client session state. No new features land on F except the Machine files Device lane (ADR 0011 — SFTP file operations only, reusing existing lanes); migration (§06) remains the supported path off F for everything else. Devices UI carries a persistent upgrade affordance.

@@ -38,6 +38,7 @@ import { terminals } from "$lib/terminal/terminalStore.svelte";
 import { opStore } from "$lib/stores/ops.svelte";
 import { workspaceSession } from "$lib/stores/workspaceSession.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
+import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
 import { evictFileIndex } from "$lib/components/files/QuickOpen.svelte";
 import { favoriteRepos, FAVORITES_LAUNCH_CAP } from "$lib/stores/favoriteRepos.svelte";
 import { libraryExclusions } from "$lib/stores/libraryExclusions.svelte";
@@ -1502,6 +1503,7 @@ export class TabStore {
    */
   showRecentRepos(): void {
     this.recentsOpen = true;
+    machineFilesPrefs.setEnabled(false);
     overviewStore.enable();
   }
 
@@ -1516,8 +1518,10 @@ export class TabStore {
    * open exits the Overview too). No-op when nothing is showing.
    */
   #leaveOverview(): void {
-    if (!this.recentsOpen && !overviewStore.enabled) return;
+    const machineOn = machineFilesPrefs.enabled;
+    if (!this.recentsOpen && !overviewStore.enabled && !machineOn) return;
     this.recentsOpen = false;
+    if (machineOn) machineFilesPrefs.setEnabled(false);
     overviewStore.disable();
   }
 

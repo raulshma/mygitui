@@ -92,9 +92,9 @@ pub struct Daemon {
     terminals: Arc<Mutex<HashMap<String, TerminalHandle>>>,
     pub actions: crate::actions::ActionRegistry,
     pub opencode: crate::opencode::OpenCodeServerRegistry,
-    /// In-flight file transfers (transferId -> cancel flag). The desktop
+    /// In-flight file transfers (transferId -> control flags). The desktop
     /// FileTransferRegistry stays Client-side; the daemon owns its own.
-    pub transfers: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    pub transfers: Mutex<HashMap<String, Arc<crate::file_transfer::TransferFlags>>>,
     /// In-flight clone children (runId -> child) for clone_cancel.
     pub clones: Mutex<HashMap<String, Arc<Mutex<std::process::Child>>>>,
     /// Cancellation tokens for sessionless `host.cloneCheckout` runs
@@ -419,6 +419,26 @@ const SESSIONLESS_HOST_OPS: &[&str] = &[
     "host.readFileChunk",
     "host.writeFileChunk",
     "host.removePath",
+    // Machine files screen (ADR 0011, host.machineFiles.v1):
+    // arbitrary-path filesystem ops for the dual-pane screen, which
+    // has no Checkout Session to attach to. Same paired trust class
+    // as the relay ops above; Observer-only Clients are refused
+    // mutating machine ops by the dispatch pre-check (observer-only
+    // across every attached Session) and read-only ops are exempted
+    // in is_mutating_op.
+    "host.machineHomeDir",
+    "host.machineListDir",
+    "host.machineStat",
+    "host.machineHash",
+    "host.machineCreateEntry",
+    "host.machineRename",
+    "host.machineDelete",
+    "host.machineCommitWrite",
+    "host.machineChmod",
+    "host.machineSetReadonly",
+    "host.machineAclList",
+    "host.machineAclApply",
+    "host.machineAclRemove",
 ];
 
 pub async fn handle_connection(
@@ -1218,6 +1238,18 @@ async fn dispatch(
 ) -> Response {
     let p = &req.params;
     let client_id = state.client_id.clone().unwrap_or_default();
+    // Machine-files Observer pre-check (ADR 0011): sessionless
+    // mutating `host.machine*` ops bypass the Session gate below
+    // (SESSIONLESS_HOST_OPS, like the relay), so refuse them here
+    // when this Client is Observer-only across every attached
+    // Session. Local-socket Clients are trusted without presence.
+    if state.auth_mode != "local"
+        && req.op.starts_with("host.machine")
+        && is_mutating_op(&req.op)
+        && client_is_observer_only(daemon, &client_id)
+    {
+        return err_response(&super::sessions::SessionError::ForbiddenRole);
+    }
     // Observer gate (spec 03.5), fail closed: mutating Session ops from
     // non-local connections require an attached Driver. The Session is
     // resolved from the frame or the params (older Clients omit the frame
@@ -1787,6 +1819,7 @@ async fn dispatch(
                         "isDir": e.is_dir,
                         "size": e.size,
                         "mode": e.mode,
+                        "modifiedMs": e.modified_ms,
                     })).collect::<Vec<_>>(),
                 })),
                 Err(e) => Response::err("io", e),
@@ -1829,6 +1862,170 @@ async fn dispatch(
             let recursive = bparam(p, "recursive", false);
             match run_blocking(move || relay_remove_path(&path, recursive)) {
                 Ok(removed) => Response::ok(json!({"removed": removed})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        // ---- Machine files (host.machineFiles.v1, ADR 0011) ----
+        // Arbitrary-path filesystem ops backing the dual-pane screen.
+        // Implementations reuse the Client-process local lane
+        // (`crate::machine_files`) — this process's filesystem is the
+        // Host's. All sessionless (SESSIONLESS_HOST_OPS); mutating ops
+        // additionally pass the Observer-only pre-check above.
+        "host.machineHomeDir" => Response::ok(json!({
+            "path": crate::machine_files::local_home(),
+        })),
+        "host.machineListDir" => {
+            let raw = sp(p, "path");
+            match run_blocking(move || {
+                let dir = if raw.trim().is_empty() || raw == "~" {
+                    crate::machine_files::normalize_absolute(&crate::machine_files::local_home())
+                } else {
+                    crate::machine_files::normalize_absolute(&raw)
+                }?;
+                crate::machine_files::local_list(&dir)
+            }) {
+                Ok(listing) => match serde_json::to_value(&listing) {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err("internal", e.to_string()),
+                },
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineStat" => {
+            let raw = sp(p, "path");
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::local_entry_info(&path)
+            }) {
+                Ok(info) => match serde_json::to_value(&info) {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err("internal", e.to_string()),
+                },
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineHash" => {
+            let raw = sp(p, "path");
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::local_hash(&path)
+            }) {
+                Ok(hex) => Response::ok(json!({"sha256": hex})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineCreateEntry" => {
+            let raw = sp(p, "path");
+            let kind = match p["kind"].as_str().unwrap_or("file") {
+                "dir" => crate::workspace::NewEntryKind::Dir,
+                "file" => crate::workspace::NewEntryKind::File,
+                other => {
+                    return Response::err("invalid", format!("unknown kind `{other}`"));
+                }
+            };
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::local_create(&path, kind)
+            }) {
+                Ok(()) => Response::ok(json!({"created": true})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineRename" => {
+            let raw = sp(p, "path");
+            let new_raw = sp(p, "newPath");
+            let overwrite = bparam(p, "overwrite", false);
+            match run_blocking(move || {
+                let src = crate::machine_files::normalize_absolute(&raw)?;
+                let dst = crate::machine_files::normalize_absolute(&new_raw)?;
+                crate::machine_files::local_rename(&src, &dst, overwrite)
+            }) {
+                Ok(()) => Response::ok(json!({"renamed": true})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineDelete" => {
+            let raw = sp(p, "path");
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || machine_delete(&raw, recursive)) {
+                Ok(()) => Response::ok(json!({"deleted": true})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineCommitWrite" => {
+            let temp = sp(p, "tempPath");
+            let dest = sp(p, "destPath");
+            let expected = p["expectedMtimeMs"].as_u64();
+            let mode = p["mode"].as_u64().map(|m| m as u32);
+            match run_blocking(move || machine_commit_write(&temp, &dest, expected, mode)) {
+                Ok(info) => match serde_json::to_value(&info) {
+                    Ok(v) => Response::ok(v),
+                    Err(e) => Response::err("internal", e.to_string()),
+                },
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineChmod" => {
+            let raw = sp(p, "path");
+            let mode = uparam(p, "mode", 0) as u32;
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::local_chmod(&path, mode, recursive)
+            }) {
+                Ok(changed) => Response::ok(json!({"changed": changed})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineSetReadonly" => {
+            let raw = sp(p, "path");
+            let readonly = bparam(p, "readonly", false);
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::local_set_readonly(&path, readonly, recursive)
+            }) {
+                Ok(changed) => Response::ok(json!({"changed": changed})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineAclList" => {
+            let raw = sp(p, "path");
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::acl_list_local(&path)
+            }) {
+                Ok(entries) => match serde_json::to_value(&entries) {
+                    Ok(v) => Response::ok(json!({"entries": v})),
+                    Err(e) => Response::err("internal", e.to_string()),
+                },
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineAclApply" => {
+            let raw = sp(p, "path");
+            let principal = sp(p, "principal");
+            let rights = sp(p, "rights");
+            let deny = bparam(p, "deny", false);
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::acl_apply_local(&path, &principal, &rights, deny, recursive)
+            }) {
+                Ok(changed) => Response::ok(json!({"changed": changed})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.machineAclRemove" => {
+            let raw = sp(p, "path");
+            let principal = sp(p, "principal");
+            let deny = bparam(p, "deny", false);
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || {
+                let path = crate::machine_files::normalize_absolute(&raw)?;
+                crate::machine_files::acl_remove_local(&path, &principal, deny, recursive)
+            }) {
+                Ok(changed) => Response::ok(json!({"changed": changed})),
                 Err(e) => Response::err("io", e),
             }
         }
@@ -1913,6 +2110,23 @@ async fn dispatch(
     }
 }
 
+/// True when `client_id` is attached as Observer to at least one
+/// Session on this Host and as Driver to none. Machine-files
+/// mutating ops (sessionless, ADR 0011) refuse Observer-only
+/// Clients; a paired Client attached nowhere yet (the standalone
+/// screen before any Tab) keeps the relay ops' paired trust.
+fn client_is_observer_only(daemon: &Daemon, client_id: &str) -> bool {
+    let mut seen_observer = false;
+    for summary in daemon.sessions.list_sessions() {
+        match daemon.sessions.role_of(&summary.session_id, client_id) {
+            Some(Role::Driver) => return false,
+            Some(Role::Observer) => seen_observer = true,
+            None => {}
+        }
+    }
+    seen_observer
+}
+
 fn is_mutating_op(op: &str) -> bool {
     // Conservative: everything except pure reads and presence/session
     // attach-style ops requires Driver when attached as Observer.
@@ -1948,6 +2162,10 @@ fn is_mutating_op(op: &str) -> bool {
             | "host.listCheckouts"
             | "host.listDir"
             | "host.resources"
+            | "host.machineHomeDir"
+            | "host.machineListDir"
+            | "host.machineStat"
+            | "host.machineHash"
     )
 }
 
@@ -2404,6 +2622,31 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     // the wrong machine's filesystem.
     "host_relay_export",
     "host_relay_import",
+    // Machine-files Client-process lanes (Local/Device, ADR 0011):
+    // Host panes use the sessionless `host.machine*` daemon ops, so a
+    // proxied `machine_*` command would run against the wrong
+    // machine's filesystem.
+    "machine_home_dir",
+    "machine_list_dir",
+    "machine_stat",
+    "machine_read_file",
+    "machine_write_file",
+    "machine_create_entry",
+    "machine_rename_entry",
+    "machine_delete_entry",
+    "machine_hash_file",
+    "machine_chmod",
+    "machine_set_readonly",
+    "machine_copy_local",
+    "machine_upload_to_device",
+    "machine_download_from_device",
+    "machine_copy_device_to_device",
+    "machine_archive_create",
+    "machine_archive_extract",
+    "machine_archive_list",
+    "machine_acl_list",
+    "machine_acl_apply",
+    "machine_acl_remove",
     "perf_config_get",
     "perf_config_set",
     "perf_trim_memory",
@@ -4407,11 +4650,25 @@ async fn dispatch_engine_op2(
                 .lock()
                 .get(&transfer_id)
                 .map(|flag| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    flag.set_cancelled();
                     true
                 })
                 .unwrap_or(false);
             Some(Response::ok(json!(cancelled)))
+        }
+        "file_transfer_set_paused" => {
+            let transfer_id = sp(p, "transfer_id");
+            let paused = p["paused"].as_bool().unwrap_or(false);
+            let applied = daemon
+                .transfers
+                .lock()
+                .get(&transfer_id)
+                .map(|flag| {
+                    flag.set_paused(paused);
+                    true
+                })
+                .unwrap_or(false);
+            Some(Response::ok(json!(applied)))
         }
         // ---- Actions / PTY / project / opencode / editors ----
         "action_run" => {
@@ -5402,7 +5659,7 @@ fn transfer_op(
             Ok(v) => v,
             Err(e) => return Response::err("invalid", e.to_string()),
         };
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(crate::file_transfer::TransferFlags::new());
     daemon
         .transfers
         .lock()
@@ -5546,6 +5803,7 @@ struct RelayScanEntry {
     is_dir: bool,
     size: u64,
     mode: Option<u32>,
+    modified_ms: u64,
 }
 
 fn relay_mode_of(meta: &std::fs::Metadata) -> Option<u32> {
@@ -5624,6 +5882,7 @@ fn relay_scan_one(
             is_dir: true,
             size: 0,
             mode: relay_mode_of(&meta),
+            modified_ms: crate::file_transfer::mtime_ms_of(&meta),
         });
         let mut entries: Vec<_> = std::fs::read_dir(path)
             .map_err(|e| format!("reading `{}`: {e}", path.display()))?
@@ -5639,17 +5898,24 @@ fn relay_scan_one(
             if skip_git && entry.file_name() == ".git" {
                 continue;
             }
+            if crate::file_transfer::is_partial_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let child = entry.path();
             let sym_meta = std::fs::symlink_metadata(&child)
                 .map_err(|e| format!("stat `{}`: {e}", child.display()))?;
             if sym_meta.file_type().is_symlink() {
                 if let Ok(target) = std::fs::metadata(&child) {
-                    if target.is_file() {
+                    if target.is_dir() {
+                        // Materialize symlinked dirs as trees (depth-capped).
+                        relay_scan_one(&child, skip_git, depth + 1, out)?;
+                    } else if target.is_file() {
                         out.push(RelayScanEntry {
                             path: child.to_string_lossy().into_owned(),
                             is_dir: false,
                             size: target.len(),
                             mode: relay_mode_of(&target),
+                            modified_ms: crate::file_transfer::mtime_ms_of(&target),
                         });
                     }
                 }
@@ -5664,6 +5930,7 @@ fn relay_scan_one(
             is_dir: false,
             size: meta.len(),
             mode: relay_mode_of(&meta),
+            modified_ms: crate::file_transfer::mtime_ms_of(&meta),
         });
         Ok(())
     } else {
@@ -5767,6 +6034,67 @@ fn relay_remove_path(path: &str, recursive: bool) -> Result<bool, String> {
     }
     std::fs::remove_dir_all(&p).map_err(|e| format!("removing `{path}`: {e}"))?;
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Machine-files backing logic (host.machineFiles.v1, ADR 0011). The
+// filesystem operations themselves live in `crate::machine_files`
+// (shared with the Client-process Local lane); these helpers add the
+// daemon-side guards (`.git` basename refusal, editor commit-write
+// mtime check) around them.
+// ---------------------------------------------------------------------------
+
+fn machine_delete(path: &str, recursive: bool) -> Result<(), String> {
+    let p = crate::machine_files::normalize_absolute(path)?;
+    if p.file_name().map(|n| n == ".git").unwrap_or(false) {
+        return Err("refusing to remove `.git`".to_string());
+    }
+    crate::machine_files::local_delete(&p, recursive)
+}
+
+/// `host.machineCommitWrite`: land a Client-written temp file at its
+/// destination with the editor mtime guard, mirroring the local
+/// atomic-write semantics (temp sibling + rename, parents created,
+/// optional mode applied). `expected` follows `machine_write_file`:
+/// `None` unconditional, `Some(0)` create-only, else must equal the
+/// destination's current mtime.
+fn machine_commit_write(
+    temp: &str,
+    dest: &str,
+    expected: Option<u64>,
+    mode: Option<u32>,
+) -> Result<crate::machine_files::MachineEntryInfo, String> {
+    let tmp = crate::machine_files::normalize_absolute(temp)?;
+    let dst = crate::machine_files::normalize_absolute(dest)?;
+    if dst.parent().is_none() {
+        return Err("cannot write the filesystem root".to_string());
+    }
+    match expected {
+        Some(0) => {
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                return Err(format!(
+                    "file changed since it was opened: {}",
+                    crate::machine_files::display_path(&dst)
+                ));
+            }
+        }
+        Some(exp) if crate::machine_files::local_mtime_ms(&dst) != Some(exp) => {
+            return Err(format!(
+                "file changed on the Host since it was opened: {}",
+                crate::machine_files::display_path(&dst)
+            ));
+        }
+        _ => {}
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating `{}`: {e}", parent.display()))?;
+        }
+    }
+    crate::machine_files::rename_replace(&tmp, &dst)?;
+    relay_apply_mode(&dst, mode)?;
+    crate::machine_files::local_entry_info(&dst)
 }
 
 #[cfg(test)]
@@ -5878,6 +6206,59 @@ mod relay_op_tests {
         let git = base.join(".git").to_string_lossy().into_owned();
         assert!(relay_remove_path(&git, true).is_err());
         assert!(relay_remove_path("relative/path", true).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn machine_commit_write_mtime_guard_and_landing() {
+        let base = temp_tree("commit");
+        let dest = base.join("a.txt");
+        let dest_s = dest.to_string_lossy().into_owned();
+        let tmp = base.join(".a.txt.mygitui-tmp-test");
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        std::fs::write(&tmp, b"new content").unwrap();
+
+        // Create-only (Some(0)) refuses because a.txt already exists.
+        assert!(machine_commit_write(&tmp_s, &dest_s, Some(0), None).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"alpha");
+
+        // Wrong mtime refuses; correct mtime lands atomically.
+        let info = crate::machine_files::local_entry_info(&dest).unwrap();
+        assert!(machine_commit_write(&tmp_s, &dest_s, Some(1), None).is_err());
+        let landed = machine_commit_write(&tmp_s, &dest_s, info.modified_ms, None).unwrap();
+        assert_eq!(landed.size, Some(11));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new content");
+        assert!(!tmp.exists());
+
+        // Create into a nested folder with parents created.
+        let nested_tmp = base.join(".deep.txt.tmp");
+        std::fs::write(&nested_tmp, b"deep").unwrap();
+        let nested_dest = base.join("x/y/deep.txt");
+        machine_commit_write(
+            &nested_tmp.to_string_lossy(),
+            &nested_dest.to_string_lossy(),
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&nested_dest).unwrap(), b"deep");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn machine_delete_guards_git_and_root() {
+        let base = temp_tree("mdelete");
+        let git = base.join(".git").to_string_lossy().into_owned();
+        assert!(machine_delete(&git, true).is_err());
+        assert!(base.join(".git/config").exists());
+        assert!(machine_delete("/", true).is_err());
+        let file = base.join("a.txt").to_string_lossy().into_owned();
+        machine_delete(&file, false).unwrap();
+        assert!(!base.join("a.txt").exists());
+        let dir = base.join("sub").to_string_lossy().into_owned();
+        assert!(machine_delete(&dir, false).is_err());
+        machine_delete(&dir, true).unwrap();
+        assert!(!base.join("sub").exists());
         std::fs::remove_dir_all(&base).ok();
     }
 }
@@ -9231,6 +9612,321 @@ mod e2e_tests {
             .await;
         assert!(resp.ok && resp.result.unwrap()["removed"] == json!(true));
         assert!(!tree.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn machine_files_ops_roundtrip_over_mgp() {
+        let base = std::env::temp_dir().join(format!(
+            "mygitui-machine-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = base.join("data");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::write(tree.join("sub/b.txt"), b"beta").unwrap();
+        std::fs::write(tree.join(".git/config"), b"x").unwrap();
+
+        let daemon = Daemon::new(&DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        })
+        .unwrap();
+        let mut client = connect_client(&daemon, "machine-1", "local").await;
+
+        // Capability advertised.
+        let resp = client.request("host.info", json!({})).await;
+        assert!(resp.ok, "host.info failed: {:?}", resp.error);
+        let caps = resp.result.unwrap()["capabilities"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            caps.iter().any(|c| c == "host.machineFiles.v1"),
+            "host.machineFiles.v1 not advertised: {caps:?}"
+        );
+
+        // Rich listing: dirs first, size/mtime/kind present.
+        let tree_s = tree.to_string_lossy().into_owned();
+        let resp = client
+            .request("host.machineListDir", json!({"path": tree_s}))
+            .await;
+        assert!(resp.ok, "machineListDir failed: {:?}", resp.error);
+        let listing = resp.result.unwrap();
+        let entries = listing["entries"].as_array().unwrap().clone();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0]["kind"], json!("dir"));
+        let b_entry = entries
+            .iter()
+            .find(|e| e["name"] == json!("sub"))
+            .unwrap()
+            .clone();
+        assert!(b_entry["path"].as_str().unwrap().ends_with("sub"));
+
+        // Stat + hash on the nested file.
+        let b_path = tree.join("sub/b.txt").to_string_lossy().into_owned();
+        let resp = client
+            .request("host.machineStat", json!({"path": b_path}))
+            .await;
+        assert!(resp.ok, "machineStat failed: {:?}", resp.error);
+        let stat = resp.result.unwrap();
+        assert_eq!(stat["size"], json!(4));
+        let mtime = stat["modified_ms"].as_u64().unwrap();
+        let resp = client
+            .request("host.machineHash", json!({"path": b_path}))
+            .await;
+        assert!(resp.ok, "machineHash failed: {:?}", resp.error);
+        let direct = crate::machine_files::local_hash(&tree.join("sub/b.txt")).unwrap();
+        assert_eq!(resp.result.unwrap()["sha256"], json!(direct));
+
+        // Create + rename + delete refuse `.git`.
+        let resp = client
+            .request(
+                "host.machineCreateEntry",
+                json!({"path": tree.join("made.txt").to_string_lossy(), "kind": "file"}),
+            )
+            .await;
+        assert!(resp.ok, "machineCreateEntry failed: {:?}", resp.error);
+        let resp = client
+            .request(
+                "host.machineRename",
+                json!({
+                    "path": tree.join("made.txt").to_string_lossy(),
+                    "newPath": tree.join("renamed.txt").to_string_lossy(),
+                    "overwrite": false,
+                }),
+            )
+            .await;
+        assert!(resp.ok, "machineRename failed: {:?}", resp.error);
+        assert!(tree.join("renamed.txt").exists());
+        let resp = client
+            .request(
+                "host.machineDelete",
+                json!({"path": tree.join(".git").to_string_lossy(), "recursive": true}),
+            )
+            .await;
+        assert!(!resp.ok, "deleting .git must be refused");
+        assert!(tree.join(".git/config").exists());
+
+        // Commit-write: chunked temp write, then atomic landing guarded
+        // by the stat mtime; a stale guard refuses.
+        let tmp = tree.join("sub/.b.txt.mygitui-tmp-x");
+        let resp = client
+            .request(
+                "host.writeFileChunk",
+                json!({
+                    "path": tmp.to_string_lossy(),
+                    "offset": 0,
+                    "contentB64": super::super::identity::b64(b"gamma"),
+                    "truncate": true,
+                }),
+            )
+            .await;
+        assert!(resp.ok, "temp write failed: {:?}", resp.error);
+        let resp = client
+            .request(
+                "host.machineCommitWrite",
+                json!({
+                    "tempPath": tmp.to_string_lossy(),
+                    "destPath": b_path,
+                    "expectedMtimeMs": 1,
+                }),
+            )
+            .await;
+        assert!(!resp.ok, "stale mtime guard must refuse");
+        let resp = client
+            .request(
+                "host.machineCommitWrite",
+                json!({
+                    "tempPath": tmp.to_string_lossy(),
+                    "destPath": b_path,
+                    "expectedMtimeMs": mtime,
+                }),
+            )
+            .await;
+        assert!(resp.ok, "machineCommitWrite failed: {:?}", resp.error);
+        assert_eq!(std::fs::read(tree.join("sub/b.txt")).unwrap(), b"gamma");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two-daemon proof (ADR 0011 Q19, protocol level): a tree is
+    /// copied Host A → Host B by streaming scan/read/write chunks
+    /// between two real `Daemon` instances over MGP (the same ops
+    /// the browser host→host lane and the relay engines use), landed
+    /// via temp-sibling + rename, verified by daemon-side SHA-256 on
+    /// both ends, then the source is cut-deleted on A.
+    #[tokio::test]
+    async fn two_daemons_cross_copy_move_over_mgp() {
+        let base = std::env::temp_dir().join(format!(
+            "mygitui-two-daemons-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let tree_a = base.join("a/tree");
+        std::fs::create_dir_all(tree_a.join("sub")).unwrap();
+        let payload: Vec<u8> = (0..600_000u32).map(|i| (i % 239) as u8).collect();
+        std::fs::write(tree_a.join("big.bin"), &payload).unwrap();
+        std::fs::write(tree_a.join("sub/note.txt"), b"cross-daemon").unwrap();
+        let dest_b = base.join("b/dest");
+        std::fs::create_dir_all(&dest_b).unwrap();
+
+        let mk_daemon = |data: &std::path::Path| {
+            Daemon::new(&DaemonConfig {
+                data_dir: data.to_path_buf(),
+                tcp_port: 0,
+                announce_mdns: false,
+                relay_url: None,
+            })
+            .unwrap()
+        };
+        let daemon_a = mk_daemon(&base.join("data-a"));
+        let daemon_b = mk_daemon(&base.join("data-b"));
+        let mut client_a = connect_client(&daemon_a, "two-daemon-a", "local").await;
+        let mut client_b = connect_client(&daemon_b, "two-daemon-b", "local").await;
+
+        for client in [&mut client_a, &mut client_b] {
+            let resp = client.request("host.info", json!({})).await;
+            assert!(resp.ok, "host.info failed: {:?}", resp.error);
+            let caps = resp.result.unwrap()["capabilities"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(caps.iter().any(|c| c == "host.machineFiles.v1"), "{caps:?}");
+            assert!(caps.iter().any(|c| c == "host.fileRelay.v1"), "{caps:?}");
+        }
+
+        // Scan the source tree on A.
+        let top_a = tree_a.to_string_lossy().into_owned();
+        let dest_b_s = dest_b.to_string_lossy().into_owned();
+        let resp = client_a
+            .request(
+                "host.scanPaths",
+                json!({"paths": [top_a], "skipGit": false}),
+            )
+            .await;
+        assert!(resp.ok, "scanPaths failed: {:?}", resp.error);
+        let entries = resp.result.unwrap()["entries"].as_array().unwrap().clone();
+
+        let mut copied_files = 0u32;
+        for entry in &entries {
+            let src_path = entry["path"].as_str().unwrap().to_string();
+            let rel = src_path
+                .strip_prefix(&top_a)
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_string();
+            let dest_final = if rel.is_empty() {
+                dest_b_s.clone()
+            } else {
+                format!("{dest_b_s}/{rel}")
+            };
+            if entry["isDir"].as_bool().unwrap_or(false) {
+                if dest_final == dest_b_s {
+                    continue; // the destination root itself already exists
+                }
+                let resp = client_b
+                    .request(
+                        "host.machineCreateEntry",
+                        json!({"path": dest_final, "kind": "dir"}),
+                    )
+                    .await;
+                assert!(resp.ok, "createDir {dest_final} failed: {:?}", resp.error);
+                continue;
+            }
+            let size = entry["size"].as_u64().unwrap_or(0);
+            let modified_ms = entry["modifiedMs"].as_u64().unwrap_or(0);
+            let file_name = src_path.rsplit('/').next().unwrap_or("file");
+            let parent = dest_final
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            let tmp = format!("{parent}/.{file_name}.mygitui-partial-{size}-{modified_ms}");
+            let mut offset: u64 = 0;
+            loop {
+                let resp = client_a
+                    .request(
+                        "host.readFileChunk",
+                        json!({"path": src_path, "offset": offset, "length": 262144}),
+                    )
+                    .await;
+                assert!(resp.ok, "readFileChunk failed: {:?}", resp.error);
+                let chunk = resp.result.unwrap();
+                let b64 = chunk["contentB64"].as_str().unwrap_or("");
+                if b64.is_empty() {
+                    break;
+                }
+                let bytes = super::super::identity::unb64(b64).unwrap();
+                let resp = client_b
+                    .request(
+                        "host.writeFileChunk",
+                        json!({
+                            "path": tmp,
+                            "offset": offset,
+                            "contentB64": b64,
+                            "createParents": true,
+                            "truncate": offset == 0,
+                            "mode": entry["mode"],
+                        }),
+                    )
+                    .await;
+                assert!(resp.ok, "writeFileChunk failed: {:?}", resp.error);
+                offset += bytes.len() as u64;
+            }
+            let resp = client_b
+                .request(
+                    "host.machineRename",
+                    json!({"path": tmp, "newPath": dest_final, "overwrite": false}),
+                )
+                .await;
+            assert!(resp.ok, "machineRename landing failed: {:?}", resp.error);
+            copied_files += 1;
+        }
+        assert_eq!(copied_files, 2);
+
+        // Daemon-side SHA-256 verification on both ends.
+        for rel in ["big.bin", "sub/note.txt"] {
+            let pa = format!("{top_a}/{rel}");
+            let pb = format!("{dest_b_s}/{rel}");
+            let ra = client_a
+                .request("host.machineHash", json!({"path": pa}))
+                .await;
+            let rb = client_b
+                .request("host.machineHash", json!({"path": pb}))
+                .await;
+            assert!(
+                ra.ok && rb.ok,
+                "machineHash failed: {:?} / {:?}",
+                ra.error,
+                rb.error
+            );
+            assert_eq!(
+                ra.result.unwrap()["sha256"],
+                rb.result.unwrap()["sha256"],
+                "{rel}"
+            );
+        }
+        assert_eq!(std::fs::read(dest_b.join("big.bin")).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(dest_b.join("sub/note.txt")).unwrap(),
+            b"cross-daemon"
+        );
+
+        // Cut: delete the source tree on A only after verification.
+        let resp = client_a
+            .request(
+                "host.machineDelete",
+                json!({"path": top_a, "recursive": true}),
+            )
+            .await;
+        assert!(resp.ok, "machineDelete source failed: {:?}", resp.error);
+        assert!(!tree_a.exists());
+        assert!(dest_b.join("big.bin").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

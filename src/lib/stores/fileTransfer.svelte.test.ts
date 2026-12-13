@@ -8,12 +8,17 @@ const clipboardWriteFilesMock = vi.fn<(paths: string[]) => Promise<boolean>>(
 const cancelFileTransferMock = vi.fn<
   (transferId: string, repoId?: string) => Promise<boolean>
 >(async () => true);
+const setPausedMock = vi.fn<
+  (transferId: string, paused: boolean, repoId?: string) => Promise<boolean>
+>(async () => true);
 let progressHandler: ((event: FileTransferProgress) => void) | null = null;
 
 vi.mock("$lib/ipc/client", () => ({
   clipboardReadFiles: () => clipboardReadFilesMock(),
   clipboardWriteFiles: (paths: string[]) => clipboardWriteFilesMock(paths),
   cancelFileTransfer: (id: string, repoId?: string) => cancelFileTransferMock(id, repoId),
+  setFileTransferPaused: (id: string, paused: boolean, repoId?: string) =>
+    setPausedMock(id, paused, repoId),
 }));
 
 vi.mock("$lib/events/repoEvents", () => ({
@@ -39,6 +44,8 @@ afterEach(() => {
   clipboardWriteFilesMock.mockResolvedValue(true);
   cancelFileTransferMock.mockReset();
   cancelFileTransferMock.mockResolvedValue(true);
+  setPausedMock.mockReset();
+  setPausedMock.mockResolvedValue(true);
   progressHandler = null;
 });
 
@@ -270,6 +277,41 @@ describe("FileTransferStore", () => {
       created_paths: [],
     });
     expect(store.transfersFor("dest-repo")[0]?.pct).toBe(10);
+    store.reset();
+  });
+
+  it("marks paused optimistically, preserves it across progress, and rolls back on refusal", async () => {
+    const store = new FileTransferStore();
+    store.beginTransfer("tx-p", "machine:local", "within_repo", "Copying", {});
+    const applied = await store.setPaused("machine:local", "tx-p", true);
+    expect(applied).toBe(true);
+    expect(setPausedMock).toHaveBeenCalledWith("tx-p", true, "machine:local");
+    expect(store.transfersFor("machine:local")[0]?.paused).toBe(true);
+
+    // A progress event while parked keeps the paused flag.
+    store.applyProgress({
+      transfer_id: "tx-p",
+      repo_id: "machine:local",
+      direction: "within_repo",
+      phase: "transferring",
+      current_file: "a.txt",
+      bytes_transferred: 1,
+      total_bytes: 2,
+      files_completed: 0,
+      total_files: 1,
+      pct: 50,
+      done: false,
+      error: null,
+      dest_dir: "",
+      created_paths: [],
+    });
+    expect(store.transfersFor("machine:local")[0]?.paused).toBe(true);
+
+    // Refusal rolls the optimistic flag back.
+    setPausedMock.mockResolvedValueOnce(false);
+    const refused = await store.setPaused("machine:local", "tx-p", false);
+    expect(refused).toBe(false);
+    expect(store.transfersFor("machine:local")[0]?.paused).toBe(true);
     store.reset();
   });
 });

@@ -78,6 +78,14 @@ _Avoid_: agent, server
 A mygitui instance — desktop app or browser — attached to a **Host**'s **Session**; disconnecting a Client detaches without ending the Session.
 _Avoid_: frontend, window
 
+**Machine files**:
+The top-level screen for browsing and managing files across **Machines**, independent of any **Checkout** or **Session**.
+_Avoid_: hosts file, file explorer, Files panel
+
+**Machine**:
+One endpoint addressed by a pane in **Machine files**: the **Local Host**, a paired **Host**, or a legacy **Device**.
+_Avoid_: endpoint, environment, host (unqualified as umbrella)
+
 **Repository**:
 A logical git repository identified by its canonical remote, realized as one **Checkout** on each **Host** that holds a working copy of it.
 _Avoid_: project, environment

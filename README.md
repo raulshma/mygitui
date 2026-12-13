@@ -73,6 +73,14 @@ generated output — do not commit it.
   E2E-encrypted Relay; pairing is mutual Ed25519 pinning with a 6-digit
   Host-side code. Legacy SSH Devices keep working as a labelled fallback.
   See `docs/spec/multi-machine/` and the Hosts panel in-app.
+  The **Machine files** screen (ADR 0011) is a dual-pane file manager
+  across all your Machines: browse/edit/search any folder on any
+  Host/Device/Local machine, copy/cut/move files and directories
+  between them with a queued transfers tray (progress, speed/ETA,
+  pause/resume, SHA-256 verification, conflict preflight), plus
+  archive create/extract and OS-native permission editing. (The
+  ADR 0011 proof bar — a real two-daemon GUI run — is the remaining
+  acceptance gate before calling it fully featured.)
 
 - **Working copy**: status tree, whole-file + hunk + line-granular staging,
   discard (checkpoint-backed), `.gitignore` quick-add and template gallery

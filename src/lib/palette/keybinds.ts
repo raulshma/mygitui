@@ -54,6 +54,16 @@ export const DEFAULT_BINDINGS: Record<string, string> = {
   // The multi-repo dashboard (VS Code's Explorer-overview analog):
   // "O" for Overview; ctrl+shift+o was unbound across the registry.
   "overview.toggle": "ctrl+shift+o",
+  // Machine files (ADR 0011): dual-pane file manager. F5 copy-to-other
+  // pane stays pane-local (repo.refresh owns F5 globally; the capture
+  // handler preempts it inside a machine pane, see startKeybinds).
+  "machine.toggle": "ctrl+shift+m",
+  "machine.rename": "f2",
+  "machine.preview": "f3",
+  "machine.edit": "f4",
+  "machine.move-to-other": "f6",
+  "machine.new-folder": "f7",
+  "machine.delete": "delete",
   "repo.refresh": "f5",
   "tab.next": "ctrl+alt+arrowright",
   "tab.prev": "ctrl+alt+arrowleft",
@@ -582,6 +592,27 @@ export function startKeybinds(onAction: (commandId: string) => void): () => void
     if (editable && !ctrl && !alt) return;
     const key = normalizeKey(event.key);
     if (key === "" || isModifierName(key)) return;
+    // Machine-files pane scope (ADR 0011): inside a machine pane, F5
+    // means "copy to other pane", not the global repo.refresh. Panes
+    // only mount while the screen is active, so the data attribute is
+    // the scope signal (this module stays dependency-free).
+    if (
+      key === "f5" &&
+      !ctrl &&
+      !alt &&
+      !event.shiftKey &&
+      (event.target as HTMLElement | null)?.closest?.("[data-machine-pane]") != null
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      // Document-level dispatch matches emitUiEvent's transport (the
+      // typed bus in palette/events.ts); this module stays
+      // dependency-free, so it cannot import the emitter.
+      document.dispatchEvent(
+        new CustomEvent("machine-pane-action", { detail: { action: "copy-to-other" } }),
+      );
+      return;
+    }
     const combo = buildComboString(ctrl, alt, event.shiftKey, key);
     const commandId = ensureComboToCommand().get(combo) ?? null;
     if (commandId === null) return;

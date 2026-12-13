@@ -45,6 +45,7 @@
   import OverviewRow from "./OverviewRow.svelte";
   import OverviewChatRail from "./OverviewChatRail.svelte";
   import OverviewToggle from "./OverviewToggle.svelte";
+  import MachineFilesToggle from "$lib/components/machines/MachineFilesToggle.svelte";
   import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";
   import {
     runBatchAction,
@@ -337,6 +338,7 @@
         <AiHealthChip compact />
         <CommandPaletteButton />
         <OverviewToggle />
+        <MachineFilesToggle />
         {#if onOpenSettings}
           <Hint label="Settings (Ctrl+,)">
             {#snippet child({ props })}

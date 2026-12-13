@@ -36,6 +36,9 @@
   import { showMenuAt, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
   import { onUiEvent } from "$lib/palette/events";
   import { editorPrefs } from "./editorPrefs.svelte";
+  import { editorBufferKey } from "./editorBufferRegistry";
+  import { tabStore } from "$lib/stores/tabs.svelte";
+  import { machineKey, machineRefForTab } from "$lib/machines/types";
   import { isMarkdownPath } from "./markdownPath";
   import { toast } from "$lib/toast";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -327,6 +330,21 @@
   const mdActive = $derived(active !== null && isMarkdownPath(active));
 
   /**
+   * Cross-surface buffer key (ADR 0011): the same Machine+absolute
+   * path the Machine-files editor uses, so a dirty buffer captured
+   * on either surface seeds the other.
+   */
+  function bufferKeyFor(path: string): string | undefined {
+    const tab = tabStore.tabs.find((t) => t.id === repoId);
+    if (!tab) return undefined;
+    const ref = machineRefForTab(tab);
+    const rootAbs =
+      tab.checkoutPath ?? (tab.hostId || tab.deviceId ? null : tab.root);
+    if (!rootAbs) return undefined;
+    return editorBufferKey(machineKey(ref), `${rootAbs}/${path}`);
+  }
+
+  /**
    * The editor's preview prop: markdown pref mapped, "edit" = no preview.
    * Hidden/inactive tabs force "off" so background markdown panes don't
    * mount or re-highlight previews while not visible.
@@ -528,6 +546,7 @@
           <FileEditor
             bind:this={editorRefs[file.path]}
             {repoId}
+            bufferKey={bufferKeyFor(file.path)}
             path={file.path}
             meta={file.meta}
             bind:dirty={file.dirty}
