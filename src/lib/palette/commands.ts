@@ -34,7 +34,6 @@ import {
   checkpointGc,
   commitMessage,
   pickFolder,
-  pickSaveFile,
   repoBundle,
   repoDiff,
   stashApply,
@@ -61,6 +60,7 @@ import {
   refreshStatus,
   tabStore,
 } from "$lib/stores/tabs.svelte";
+import { pickExportDestination } from "$lib/stores/hostClone";
 import { busy as opBusy, kindLabel, runUndoFor, undoCountFor } from "$lib/stores/ops.svelte";
 import { openSwitcher, toggleSwitcher } from "$lib/stores/switcher.svelte";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
@@ -317,11 +317,12 @@ export const COMMANDS: Command[] = [
       const repoId = ctx.repoId!;
       const name = tabStore.active?.name ?? "repo";
       const day = new Date().toISOString().slice(0, 10);
-      const destination = await pickSaveFile(
-        "Export bundle",
-        `${name}-${day}.bundle`,
-        [{ name: "Git bundle", extensions: ["bundle"] }],
-      );
+      const destination = await pickExportDestination({
+        repoId,
+        title: "Export bundle",
+        defaultFilename: `${name}-${day}.bundle`,
+        filters: [{ name: "Git bundle", extensions: ["bundle"] }],
+      });
       if (destination === null) return;
       await repoBundle(repoId, destination, [], true);
       ok(`Bundle written to ${destination}`);

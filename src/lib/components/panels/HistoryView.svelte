@@ -52,7 +52,6 @@
     commitMessage,
     describe,
     guardCheckpoint,
-    pickSaveFile,
     repoDiff,
     repoMergeBase,
     repoRefs,
@@ -66,6 +65,7 @@
 import { appSettings } from "$lib/state/appSettings.svelte";
   import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
   import { branchesFor, invalidateRefs } from "$lib/stores/refs.svelte";
+  import { pickExportDestination } from "$lib/stores/hostClone";
   import GraphCanvas from "$lib/components/graph/GraphCanvas.svelte";
   import EmptyState from "../layout/EmptyState.svelte";
   import CompareBar from "$lib/components/panels/CompareBar.svelte";
@@ -1922,14 +1922,15 @@ import { appSettings } from "$lib/state/appSettings.svelte";
     if (opBusy) return;
     opBusy = true;
     try {
-      const destination = await pickSaveFile(
-        "Export archive",
-        `archive-${spec.slice(0, 8)}.zip`,
-        [
+      const destination = await pickExportDestination({
+        repoId,
+        title: "Export archive",
+        defaultFilename: `archive-${spec.slice(0, 8)}.zip`,
+        filters: [
           { name: "Zip archive", extensions: ["zip"] },
           { name: "Tar archive", extensions: ["tar", "gz"] },
         ],
-      );
+      });
       if (!destination) return;
       const format = destination.endsWith(".zip")
         ? "zip"

@@ -11,7 +11,6 @@
 <script lang="ts">
   import {
     archiveSpec,
-    pickSaveFile,
     pushRepo,
     remotes,
     tagCreate,
@@ -32,6 +31,7 @@
   import EmptyState from "../layout/EmptyState.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { pageRows, TAG_PAGE_SIZE } from "$lib/git/branchListModel";
+  import { pickExportDestination } from "$lib/stores/hostClone";
 
   let {
     repoId,
@@ -153,10 +153,15 @@
   /** M12: zip/tar export of the tag's tree via the save picker (the tag
    *  name is the `git archive` spec; mirrors RepoPanel's archive form). */
   async function onExportArchive(tag: TagInfo): Promise<void> {
-    const destination = await pickSaveFile("Export archive", `${tag.name}.zip`, [
-      { name: "Zip archive", extensions: ["zip"] },
-      { name: "Tar archive", extensions: ["tar", "gz"] },
-    ]);
+    const destination = await pickExportDestination({
+      repoId,
+      title: "Export archive",
+      defaultFilename: `${tag.name}.zip`,
+      filters: [
+        { name: "Zip archive", extensions: ["zip"] },
+        { name: "Tar archive", extensions: ["tar", "gz"] },
+      ],
+    });
     if (!destination) return;
     const format = destination.endsWith(".zip")
       ? "zip"

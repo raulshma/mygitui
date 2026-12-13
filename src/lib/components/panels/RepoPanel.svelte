@@ -19,7 +19,6 @@
     lfsStatus,
     lfsUnlock,
     maintenanceRun,
-    pickSaveFile,
     readFile,
     repoBundle,
     repoHealth,
@@ -38,6 +37,7 @@
   import { isTauri } from "$lib/entry/dragdrop";
   import { openPath } from "@tauri-apps/plugin-opener";
   import { tabStore } from "$lib/stores/tabs.svelte";
+  import { pickExportDestination } from "$lib/stores/hostClone";
   import DialogShell from "$lib/components/safety/DialogShell.svelte";
   import { hookPathFor, hookRowsFor, hooksSummary } from "./hooksModel";
   import {
@@ -332,11 +332,16 @@
   async function onArchive(): Promise<void> {
     if (archiving) return;
     const ext = archiveFormat === "zip" ? "zip" : archiveFormat === "tar" ? "tar" : "tar.gz";
-    const destination = await pickSaveFile("Export archive", `archive.${ext}`, [
-      archiveFormat === "zip"
-        ? { name: "Zip archive", extensions: ["zip"] }
-        : { name: "Tar archive", extensions: ["tar", "gz"] },
-    ]);
+    const destination = await pickExportDestination({
+      repoId,
+      title: "Export archive",
+      defaultFilename: `archive.${ext}`,
+      filters: [
+        archiveFormat === "zip"
+          ? { name: "Zip archive", extensions: ["zip"] }
+          : { name: "Tar archive", extensions: ["tar", "gz"] },
+      ],
+    });
     if (!destination) return;
     archiving = true;
     try {
@@ -382,9 +387,12 @@
 
   async function onBundleExport(): Promise<void> {
     if (bundling) return;
-    const destination = await pickSaveFile("Export bundle", bundleDefaultName, [
-      { name: "Git bundle", extensions: ["bundle"] },
-    ]);
+    const destination = await pickExportDestination({
+      repoId,
+      title: "Export bundle",
+      defaultFilename: bundleDefaultName,
+      filters: [{ name: "Git bundle", extensions: ["bundle"] }],
+    });
     if (!destination) return;
     bundling = true;
     try {
@@ -977,7 +985,7 @@
 
 {#if bundleOpen}
   <!-- Bundle export dialog: all-refs checkbox + optional ref picker; the
-       save-file flow reuses pickSaveFile like the archive export. -->
+       destination flow reuses pickExportDestination like the archive export. -->
   <DialogShell
     bind:open={
       () => bundleOpen,

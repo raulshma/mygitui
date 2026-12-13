@@ -9,12 +9,14 @@
  * are read here (after the user confirms in the dialog) and travel to
  * the target daemon as base64; they are never displayed or logged.
  */
-import { readFile, repoStatus } from "$lib/ipc/client";
+import { pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
 import { protocolRequest, type CloneRelayFile } from "$lib/ipc/hosts";
 import type { StatusEntry } from "$lib/ipc/types";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
+import { exportDestination } from "$lib/stores/exportDestination.svelte";
+import { tabStore } from "$lib/stores/tabs.svelte";
 
 /** Relay caps (mirrored daemon-side in `host.cloneCheckout`). */
 export const RELAY_MAX_FILES = 200;
@@ -268,4 +270,33 @@ export function suggestCloneDestination(
   const sibling = hostCheckouts.entries[targetHostId]?.checkouts[0]?.path;
   const anchor = sibling ?? sourcePath;
   return joinPath(parentDirOf(anchor), repoName);
+}
+
+/**
+ * Picks an export destination file for archive/bundle surfaces on the
+ * repo identified by `repoId` (ADR 0009 Phase 3 follow-up; spec 04
+ * §1.1): a paired-Host tab picks on the Host via the in-app picker
+ * (the daemon writes the file there — a Client-local path would land
+ * in the wrong place), while local tabs use the native save dialog
+ * and legacy Device tabs keep it too (their archive/bundle lanes
+ * stream bytes back and write the Client-local destination).
+ * Resolves `null` when the user cancels.
+ */
+export async function pickExportDestination(args: {
+  repoId: string;
+  title: string;
+  defaultFilename: string;
+  filters: { name: string; extensions: string[] }[];
+}): Promise<string | null> {
+  const tab = tabStore.tabs.find((entry) => entry.id === args.repoId);
+  if (tab?.hostId) {
+    const sourcePath = tab.checkoutPath ?? tab.root;
+    return exportDestination.pick({
+      hostId: tab.hostId,
+      label: hostCheckouts.labelFor(tab.hostId),
+      suggestedPath: joinPath(parentDirOf(sourcePath), args.defaultFilename),
+      title: args.title,
+    });
+  }
+  return pickSaveFile(args.title, args.defaultFilename, args.filters);
 }

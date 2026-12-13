@@ -75,6 +75,7 @@
   import { executeCommandById, isPaletteOpen, togglePalette } from "$lib/palette/palette.svelte";
   import { isSwitcherOpen } from "$lib/stores/switcher.svelte";
   import { contextMenu } from "$lib/components/menu/contextMenuStore.svelte";
+  import { exportDestination } from "$lib/stores/exportDestination.svelte";
   import { isShortcutsOpen } from "$lib/components/help/shortcuts.svelte";
   import { onUiEvent } from "$lib/palette/events";
   import AiHealthChip from "$lib/components/ai/AiHealthChip.svelte";
@@ -197,6 +198,10 @@
   const cloneOverlay = lazyOverlay(
     () => import("$lib/components/CloneDialog.svelte"),
     () => cloneOpen,
+  );
+  const exportDestinationOverlay = lazyOverlay(
+    () => import("$lib/components/header/ExportDestinationDialog.svelte"),
+    () => exportDestination.request !== null,
   );
   const addDeviceOverlay = lazyOverlay(
     () => import("$lib/components/AddDeviceDialog.svelte"),
@@ -1466,6 +1471,11 @@
 {#if cloneOpen || cloneOverlay.landed}
   {#await cloneOverlay.chunk() then CloneDialogModule}
     <CloneDialogModule.default bind:open={cloneOpen} />
+  {/await}
+{/if}
+{#if exportDestination.request !== null || exportDestinationOverlay.landed}
+  {#await exportDestinationOverlay.chunk() then ExportDestinationModule}
+    <ExportDestinationModule.default />
   {/await}
 {/if}
 {#if contextMenu.open || contextMenuOverlay.landed}

@@ -5,8 +5,10 @@
  * suggestion. The IPC client + hosts surfaces are mocked.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { readFile, repoStatus } from "$lib/ipc/client";
+import { pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
 import { protocolRequest } from "$lib/ipc/hosts";
+import { tabStore } from "$lib/stores/tabs.svelte";
+import { exportDestination } from "$lib/stores/exportDestination.svelte";
 import type { StatusEntry } from "$lib/ipc/types";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
@@ -19,6 +21,7 @@ import {
   isRelayBasename,
   isValidRelativeSuffix,
   parentHostPath,
+  pickExportDestination,
   relativeSuffixSegments,
   readRelayFiles,
   relayCandidatesFromStatus,
@@ -30,6 +33,13 @@ import {
 vi.mock("$lib/ipc/client", () => ({
   repoStatus: vi.fn(),
   readFile: vi.fn(),
+  pickSaveFile: vi.fn(),
+}));
+
+vi.mock("$lib/stores/tabs.svelte", () => ({
+  tabStore: { tabs: [] as unknown[] },
+  hostUri: (hostId: string, path: string) =>
+    `host://${hostId}/${path.replace(/^\/+/, "")}`,
 }));
 
 vi.mock("$lib/ipc/hosts", () => ({
@@ -39,6 +49,7 @@ vi.mock("$lib/ipc/hosts", () => ({
 
 const mockRepoStatus = vi.mocked(repoStatus);
 const mockReadFile = vi.mocked(readFile);
+const mockPickSaveFile = vi.mocked(pickSaveFile);
 const mockProtocolRequest = vi.mocked(protocolRequest);
 
 function entry(path: string, worktree = "ignored"): StatusEntry {
@@ -56,6 +67,9 @@ const baseTab: CloneSourceTab = {
 };
 
 beforeEach(() => {
+  (tabStore.tabs as unknown[]).length = 0;
+  exportDestination.settle(null);
+  mockPickSaveFile.mockReset();
   mockRepoStatus.mockReset();
   mockReadFile.mockReset();
   mockProtocolRequest.mockReset();
@@ -326,5 +340,91 @@ describe("suggestCloneDestination", () => {
     expect(
       suggestCloneDestination("host_unknown", "C:\\repos\\jellyplay", "jellyplay"),
     ).toBe("C:\\repos\\jellyplay");
+  });
+});
+
+describe("pickExportDestination", () => {
+  const FILTERS = [{ name: "Zip archive", extensions: ["zip"] }];
+
+  it("opens the Host picker for a paired-Host tab (no native save dialog)", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-host",
+      root: "host://host_a/home/u/jellyplay",
+      hostId: "host_a",
+      checkoutId: "co-a",
+      checkoutPath: "/home/u/jellyplay",
+    });
+    hostCheckouts.labels = { host_a: "minipc" };
+
+    const pending = pickExportDestination({
+      repoId: "repo-host",
+      title: "Export archive",
+      defaultFilename: "archive.zip",
+      filters: FILTERS,
+    });
+
+    expect(exportDestination.request).toEqual({
+      hostId: "host_a",
+      label: "minipc",
+      suggestedPath: "/home/u/archive.zip",
+      title: "Export archive",
+    });
+    expect(mockPickSaveFile).not.toHaveBeenCalled();
+
+    exportDestination.settle("/home/u/archive.zip");
+    await expect(pending).resolves.toBe("/home/u/archive.zip");
+    expect(exportDestination.request).toBeNull();
+  });
+
+  it("uses the native save dialog for local tabs", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-1",
+      root: "/home/u/jellyplay",
+      hostId: null,
+    });
+    mockPickSaveFile.mockResolvedValue("C:/out/archive.zip");
+
+    await expect(
+      pickExportDestination({
+        repoId: "repo-1",
+        title: "Export archive",
+        defaultFilename: "archive.zip",
+        filters: FILTERS,
+      }),
+    ).resolves.toBe("C:/out/archive.zip");
+    expect(mockPickSaveFile).toHaveBeenCalledWith(
+      "Export archive",
+      "archive.zip",
+      FILTERS,
+    );
+    expect(exportDestination.request).toBeNull();
+  });
+
+  it("uses the native save dialog for Device tabs (bytes stream back) and unknown repos", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-dev",
+      root: "ssh://dev-1/home/u/jellyplay",
+      hostId: null,
+      deviceId: "dev-1",
+    });
+    mockPickSaveFile.mockResolvedValue("/tmp/a.zip");
+
+    await expect(
+      pickExportDestination({
+        repoId: "repo-dev",
+        title: "Export archive",
+        defaultFilename: "archive.zip",
+        filters: FILTERS,
+      }),
+    ).resolves.toBe("/tmp/a.zip");
+    await expect(
+      pickExportDestination({
+        repoId: "repo-gone",
+        title: "Export archive",
+        defaultFilename: "archive.zip",
+        filters: FILTERS,
+      }),
+    ).resolves.toBe("/tmp/a.zip");
+    expect(exportDestination.request).toBeNull();
   });
 });

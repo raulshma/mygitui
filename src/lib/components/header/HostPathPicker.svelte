@@ -24,8 +24,8 @@
   import {
     basenameOfHostPath,
     destinationFromPickedDir,
-    isValidRelativeSuffix,
     parentHostPath,
+    relativeSuffixSegments,
   } from "$lib/stores/hostClone";
 
   let {
@@ -33,6 +33,7 @@
     targetLabel,
     startPath,
     leafName,
+    singleSegmentSuffix = false,
     onPick,
     onCancel,
   }: {
@@ -42,6 +43,12 @@
     startPath: string;
     /** Initial relative suffix (clone folder leaf) under the picked directory. */
     leafName: string;
+    /**
+     * Restrict the suffix to ONE segment (a plain file name): for
+     * export destinations the daemon writes a file, it does not
+     * create intermediate folders (unlike clone).
+     */
+    singleSegmentSuffix?: boolean;
     onPick: (destination: string) => void;
     onCancel: () => void;
   } = $props();
@@ -59,7 +66,11 @@
   let navGen = 0;
 
   const parent = $derived(currentPath ? parentHostPath(currentPath) : null);
-  const suffixValid = $derived(isValidRelativeSuffix(suffix));
+  const suffixSegments = $derived(relativeSuffixSegments(suffix));
+  const suffixValid = $derived(
+    suffixSegments !== null &&
+      (!singleSegmentSuffix || suffixSegments.length === 1),
+  );
   const preview = $derived(
     currentPath && suffixValid ? destinationFromPickedDir(currentPath, suffix) : "",
   );
@@ -189,11 +200,15 @@
   </div>
   {#if !suffixValid}
     <p class="text-xs text-destructive">
-      Use a relative path without <code>..</code> or <code>.git</code> segments.
+      {#if singleSegmentSuffix}
+        Use a plain file name without folders.
+      {:else}
+        Use a relative path without <code>..</code> or <code>.git</code> segments.
+      {/if}
     </p>
   {:else if preview}
     <p class="text-xs text-muted-foreground">
-      Clone to <span class="font-mono text-foreground">{preview}</span>
+      Destination <span class="font-mono text-foreground">{preview}</span>
     </p>
   {/if}
 
