@@ -31,6 +31,7 @@ import iconDarkMode from "@ktibow/iconset-material-symbols/dark-mode";
 import iconDelete from "@ktibow/iconset-material-symbols/delete";
 import iconDeleteSweep from "@ktibow/iconset-material-symbols/delete-sweep";
 import iconDescription from "@ktibow/iconset-material-symbols/description";
+import iconDeveloperBoard from "@ktibow/iconset-material-symbols/developer-board";
 import iconDevices from "@ktibow/iconset-material-symbols/devices";
 import iconDifference from "@ktibow/iconset-material-symbols/difference";
 import iconDoneAll from "@ktibow/iconset-material-symbols/done-all";
@@ -48,6 +49,7 @@ import iconFolderCode from "@ktibow/iconset-material-symbols/folder-code";
 import iconFolderOpen from "@ktibow/iconset-material-symbols/folder-open";
 import iconFolderSpecial from "@ktibow/iconset-material-symbols/folder-special";
 import iconForkRight from "@ktibow/iconset-material-symbols/fork-right";
+import iconHardDrive from "@ktibow/iconset-material-symbols/hard-drive";
 import iconHistory from "@ktibow/iconset-material-symbols/history";
 import iconHomeRounded from "@ktibow/iconset-material-symbols/home-rounded";
 import iconInfo from "@ktibow/iconset-material-symbols/info";
@@ -55,6 +57,7 @@ import iconInventory from "@ktibow/iconset-material-symbols/inventory";
 import iconLink from "@ktibow/iconset-material-symbols/link";
 import iconLock from "@ktibow/iconset-material-symbols/lock";
 import iconLockOpen from "@ktibow/iconset-material-symbols/lock-open";
+import iconMemory from "@ktibow/iconset-material-symbols/memory";
 import iconMergeType from "@ktibow/iconset-material-symbols/merge-type";
 import iconMoreHoriz from "@ktibow/iconset-material-symbols/more-horiz";
 import iconMoreVert from "@ktibow/iconset-material-symbols/more-vert";
@@ -115,6 +118,7 @@ export const MATERIAL_SYMBOLS_ICONS: Record<string, IconifyIcon> = {
 	"cloud-upload": iconCloudUpload,
 	"collapse-all": iconCollapseAll,
 	"compare-arrows": iconCompareArrows,
+	"cpu": iconDeveloperBoard,
 	"create-new-folder": iconCreateNewFolder,
 	"dark-mode": iconDarkMode,
 	"delete": iconDelete,
@@ -135,6 +139,7 @@ export const MATERIAL_SYMBOLS_ICONS: Record<string, IconifyIcon> = {
 	"folder-open": iconFolderOpen,
 	"folder-special": iconFolderSpecial,
 	"fork-right": iconForkRight,
+	"hard-drive": iconHardDrive,
 	"history": iconHistory,
 	"home-rounded": iconHomeRounded,
 	"info": iconInfo,
@@ -142,6 +147,7 @@ export const MATERIAL_SYMBOLS_ICONS: Record<string, IconifyIcon> = {
 	"link": iconLink,
 	"lock": iconLock,
 	"lock-open": iconLockOpen,
+	"memory": iconMemory,
 	"merge-type": iconMergeType,
 	"more-horiz": iconMoreHoriz,
 	"more-vert": iconMoreVert,

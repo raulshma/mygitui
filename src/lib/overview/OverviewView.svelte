@@ -45,6 +45,7 @@
   import OverviewRow from "./OverviewRow.svelte";
   import OverviewChatRail from "./OverviewChatRail.svelte";
   import OverviewToggle from "./OverviewToggle.svelte";
+  import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";
   import {
     runBatchAction,
     specLabel,
@@ -334,6 +335,7 @@
       <span class="flex flex-none items-center gap-1.5">
         <UpdateChip compact />
         <AiHealthChip compact />
+        <CommandPaletteButton />
         <OverviewToggle />
         {#if onOpenSettings}
           <Hint label="Settings (Ctrl+,)">

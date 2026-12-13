@@ -57,9 +57,21 @@ import { emitUiEvent } from "$lib/palette/events";
 import {
   closeTab,
   openTab,
+  recentRepos,
   refreshStatus,
   tabStore,
 } from "$lib/stores/tabs.svelte";
+import { overviewStore } from "$lib/overview/overviewStore.svelte";
+import { OVERVIEW_FILTERS } from "$lib/overview/overviewModel";
+import {
+  diffPrefs,
+  setContextLines,
+  setWsMode,
+  WHITESPACE_MODES,
+  WHITESPACE_MODE_LABELS,
+  type WhitespaceMode,
+} from "$lib/diff/diffPrefs.svelte";
+import { terminals } from "$lib/terminal/terminalStore.svelte";
 import { pickExportDestination } from "$lib/stores/hostClone";
 import { busy as opBusy, kindLabel, runUndoFor, undoCountFor } from "$lib/stores/ops.svelte";
 import { openSwitcher, toggleSwitcher } from "$lib/stores/switcher.svelte";
@@ -102,6 +114,12 @@ export interface Command {
   keywords?: string[];
   /** Visibility predicate (default: always visible). */
   when?: (ctx: CommandCtx) => boolean;
+  /**
+   * Go-to entry (dynamic tab/repository jumps): hidden from the default
+   * command list, shown only under the `@` prefix mode. Panel-focus
+   * commands are go-to by id prefix (see `isGotoCommand`).
+   */
+  goto?: boolean;
   /** The action. Errors propagate to the palette (which toasts). */
   run: (ctx: CommandCtx) => void | Promise<void>;
   /** Default keybinding (canonical combo), when the command has one. */
@@ -231,6 +249,45 @@ async function runPush(ctx: CommandCtx): Promise<void> {
 /** Focuses a panel via the documented `focus-panel` event. */
 function focusPanel(panel: string, ctx: CommandCtx): void {
   dispatchFocusPanel(panel, ctx.repoId);
+}
+
+/**
+ * Loads the Overview data manager lazily: the registry stays out of the
+ * Overview chunk graph (the manager pulls the forge/host lanes), and
+ * Overview commands run only on demand.
+ */
+async function loadOverviewData() {
+  const { overviewData } = await import("$lib/overview/overviewData.svelte");
+  return overviewData;
+}
+
+/** Shows the Overview (zero-tabs landing already shows it) before a data op. */
+function showOverview(): void {
+  overviewStore.enable();
+}
+
+/** The ws mode a cycle command switches TO (next in toolbar order). */
+function nextWsMode(): WhitespaceMode {
+  const index = WHITESPACE_MODES.indexOf(diffPrefs.wsMode);
+  return WHITESPACE_MODES[(index + 1) % WHITESPACE_MODES.length]!;
+}
+
+/** Applies a diff-prefs change and notifies streaming parents (RepoView). */
+function applyDiffPrefs(): void {
+  emitUiEvent("diff-prefs-changed", {
+    wsMode: diffPrefs.wsMode,
+    contextLines: diffPrefs.contextLines,
+  });
+}
+
+/** Context presets the cycle command walks (toolbar parity: 3/5/10/All). */
+const CONTEXT_CYCLE = [3, 5, 10, 1_000_000] as const;
+
+/** The context size a cycle switches TO (next preset, wrapping). */
+function nextContextLines(): number {
+  const current = diffPrefs.contextLines;
+  const next = CONTEXT_CYCLE.find((n) => n > current);
+  return next ?? CONTEXT_CYCLE[0]!;
 }
 
 /**
@@ -436,6 +493,90 @@ export const COMMANDS: Command[] = [
     },
   },
 
+  // -- Overview (multi-repo dashboard) ---------------------------------------
+  {
+    id: "overview.toggle",
+    title: "Toggle Overview (all repositories)",
+    section: "Overview",
+    keywords: ["dashboard", "home", "library", "all repos", "recents"],
+    shortcut: "ctrl+shift+o",
+    run: () => {
+      overviewStore.toggle();
+    },
+  },
+  {
+    id: "overview.refresh",
+    title: "Overview: Refresh scan",
+    section: "Overview",
+    keywords: ["rescan", "reload", "repo_summary", "status"],
+    run: async () => {
+      showOverview();
+      const data = await loadOverviewData();
+      await data.refresh();
+    },
+  },
+  {
+    id: "overview.add-folder",
+    title: "Overview: Add folder to library…",
+    section: "Overview",
+    keywords: ["library", "add repo", "track"],
+    run: async () => {
+      const path = await pickFolder();
+      if (path === null) return;
+      showOverview();
+      const data = await loadOverviewData();
+      const added = await data.addFolder(path);
+      if (added) ok(`Added ${path} to the library`);
+      else toast(`${path} is not a git repository — not added`, { kind: "error" });
+    },
+  },
+  {
+    id: "overview.remove-current",
+    title: "Overview: Remove current repository from library",
+    section: "Overview",
+    keywords: ["library", "remove", "forget", "hide repo"],
+    when: (ctx) => ctx.root !== null,
+    run: async (ctx) => {
+      const data = await loadOverviewData();
+      data.removeFromLibrary(ctx.root!);
+      ok("Removed from the Overview library (tab stays open)");
+    },
+  },
+  {
+    id: "overview.discover-devices",
+    title: "Overview: Discover repositories on connected devices",
+    section: "Overview",
+    keywords: ["scan", "ssh", "remote", "devices", "enumerate"],
+    run: async () => {
+      showOverview();
+      toast("Scanning connected devices for repositories…", { kind: "info" });
+      const data = await loadOverviewData();
+      await data.discoverConnectedDevices();
+    },
+  },
+  ...OVERVIEW_FILTERS.map(
+    (filter): Command => ({
+      id: `overview.filter-${filter.id}`,
+      title: `Overview: Show only — ${filter.label}`,
+      section: "Overview",
+      keywords: ["filter", "preset", filter.id],
+      run: () => {
+        showOverview();
+        overviewStore.setFilter(filter.id);
+      },
+    }),
+  ),
+  {
+    id: "overview.filter-clear",
+    title: "Overview: Clear filter (show all)",
+    section: "Overview",
+    keywords: ["filter", "reset", "all repositories"],
+    run: () => {
+      showOverview();
+      overviewStore.setFilter(null);
+    },
+  },
+
   // -- Status ---------------------------------------------------------------
   {
     id: "status.stage-all",
@@ -490,6 +631,20 @@ export const COMMANDS: Command[] = [
       await stashApply(repoId, 0, true);
       await refreshStatus(repoId);
       ok("Popped stash@{0}");
+    },
+  },
+
+  {
+    // Focuses the Status panel, then the CommitBar moves the caret into
+    // the commit message box (`commit-focus` event; CommitBar listens).
+    id: "status.commit-focus",
+    title: "Commit: Focus commit message",
+    section: "Status",
+    keywords: ["write commit", "message", "composer", "ctrl+enter"],
+    when: (ctx) => ctx.repoId !== null,
+    run: (ctx) => {
+      focusPanel("status", ctx);
+      emitUiEvent("commit-focus");
     },
   },
 
@@ -711,6 +866,38 @@ export const COMMANDS: Command[] = [
     run: () => dispatch("diff-first-change"),
   },
 
+  {
+    get title() {
+      return `Diff: Switch whitespace handling to “${WHITESPACE_MODE_LABELS[nextWsMode()]}”`;
+    },
+    id: "diff.cycle-ws-mode",
+    section: "Diff",
+    keywords: ["whitespace", "ignore", "ws", "eol", "blank lines", "mode"],
+    when: (ctx) => ctx.repoId !== null,
+    run: () => {
+      setWsMode(nextWsMode());
+      applyDiffPrefs();
+      ok(`Diff whitespace: ${WHITESPACE_MODE_LABELS[diffPrefs.wsMode]}`);
+    },
+  },
+  {
+    get title() {
+      const next = nextContextLines();
+      return `Diff: Switch context lines to ${next >= 1_000_000 ? "All" : next}`;
+    },
+    id: "diff.cycle-context",
+    section: "Diff",
+    keywords: ["context", "hunk", "unified", "lines", "3", "5", "10"],
+    when: (ctx) => ctx.repoId !== null,
+    run: () => {
+      setContextLines(nextContextLines());
+      applyDiffPrefs();
+      ok(
+        `Diff context: ${diffPrefs.contextLines >= 1_000_000 ? "All" : diffPrefs.contextLines} lines`,
+      );
+    },
+  },
+
   // -- Conflicts ------------------------------------------------------------
   {
     id: "conflicts.open",
@@ -794,6 +981,32 @@ export const COMMANDS: Command[] = [
     keywords: ["github", "browse", "issue"],
     when: (ctx) => ctx.repoId !== null,
     run: (ctx) => emitUiEvent("issues-open", { repoId: ctx.repoId! }),
+  },
+
+  // -- Terminal ---------------------------------------------------------------
+  {
+    id: "terminal.new",
+    title: "Terminal: New terminal",
+    section: "Terminal",
+    keywords: ["shell", "console", "pty", "xterm", "new tab"],
+    when: (ctx) => ctx.repoId !== null,
+    run: (ctx) => {
+      focusPanel("terminal", ctx);
+      const remote = (tabStore.active?.deviceId ?? null) !== null;
+      terminals.create(ctx.repoId!, remote);
+    },
+  },
+  {
+    id: "terminal.restart",
+    title: "Terminal: Restart active terminal",
+    section: "Terminal",
+    keywords: ["shell", "console", "respawn", "reload"],
+    when: (ctx) => ctx.repoId !== null,
+    run: (ctx) => {
+      focusPanel("terminal", ctx);
+      const remote = (tabStore.active?.deviceId ?? null) !== null;
+      terminals.restart(ctx.repoId!, remote);
+    },
   },
 
   // -- Files (workdir browser / viewer / editor) -----------------------------
@@ -933,6 +1146,14 @@ export const COMMANDS: Command[] = [
     },
   },
   {
+    id: "ai.open-activity",
+    title: "AI: Open activity (runs & usage)",
+    section: "AI",
+    keywords: ["activity", "history", "jobs", "usage", "tokens"],
+    when: (ctx) => ctx.repoId !== null && ai.isEnabled(),
+    run: () => emitUiEvent("ai-open-activity"),
+  },
+  {
     id: "ai.settings",
     title: "AI: Settings",
     section: "AI",
@@ -1023,7 +1244,46 @@ export const COMMANDS: Command[] = [
     shortcut: "ctrl+comma",
     // Same routing as open-appearance: App.svelte owns the dialog; the
     // typed bus keeps the registry import-cycle-free.
-    run: () => emitUiEvent("open-settings"),
+    run: () => emitUiEvent("open-settings", {}),
+  },
+  ...(
+    [
+      ["general", "General", "preferences"],
+      ["appearance", "Appearance", "theme style fonts"],
+      ["repo", "Repository", "autofetch history pins"],
+      ["git", "Git", "checkpoints commit template"],
+      ["forge", "GitHub / Forge", "pull requests actions issues cadence"],
+      ["editor", "Editor", "files editing view"],
+      ["terminal", "Terminal", "shell font"],
+      ["openwith", "Open With", "custom apps"],
+      ["ai", "AI", "provider model prompts"],
+      ["updates", "Updates", "version upgrade"],
+      ["keybinds", "Keyboard Shortcuts", "keybindings rebind hotkeys"],
+      ["performance", "Performance", "host resources footer polls"],
+      ["advanced", "Advanced", "experimental flags"],
+    ] as const
+  ).map(([section, label, words]): Command => ({
+    id: `settings.section-${section}`,
+    title: `Settings: ${label}`,
+    section: "Settings",
+    keywords: ["preferences", "options", "configuration", ...words.split(" ")],
+    run: () => emitUiEvent("open-settings", { section }),
+  })),
+  {
+    id: "app.open-updates",
+    title: "Check for updates",
+    section: "App",
+    keywords: ["update", "upgrade", "version", "release"],
+    // UpdateChip owns the popover (mounted in the tab strip / Overview
+    // header); the event opens it wherever it is mounted.
+    run: () => emitUiEvent("open-updates"),
+  },
+  {
+    id: "app.add-device",
+    title: "Add device…",
+    section: "App",
+    keywords: ["ssh", "remote", "device", "machine", "connect"],
+    run: () => emitUiEvent("open-add-device"),
   },
   {
     id: "app.keybinds-reset",
@@ -1092,13 +1352,63 @@ function customPromptCommands(): Command[] {
   }));
 }
 
+/** Max dynamic repository jumps in the `@` go-to list (recents tail). */
+export const GOTO_REPOSITORY_CAP = 25;
+
+/**
+ * Dynamic go-to entries (query-time, like custom prompts): one per open
+ * tab, then favorites + recents not already open. Tagged `goto` so they
+ * surface only under `@` (plus panel jumps). Titles carry the root path
+ * in keywords so `@ alpha` / `@ repos/alpha` find the repository.
+ */
+function gotoCommands(): Command[] {
+  const commands: Command[] = [];
+  const openRoots = new Set<string>();
+  for (const tab of tabStore.tabs) {
+    openRoots.add(tab.root.toLowerCase());
+    commands.push({
+      id: `goto.tab.${tab.id}`,
+      title: `Tab: ${tab.name}`,
+      section: "Go to",
+      goto: true,
+      keywords: ["tab", "switch", "repository", tab.root],
+      run: () => {
+        tabStore.setActive(tab.id);
+      },
+    });
+  }
+  let repositories = 0;
+  const pushRepository = (root: string): void => {
+    if (repositories >= GOTO_REPOSITORY_CAP) return;
+    const key = root.toLowerCase();
+    if (openRoots.has(key)) return;
+    openRoots.add(key);
+    repositories += 1;
+    const name = root.split(/[\\/]/).filter(Boolean).pop() ?? root;
+    commands.push({
+      id: `goto.repo.${repositories}`,
+      title: `Repository: ${name}`,
+      section: "Go to",
+      goto: true,
+      keywords: ["repository", "open", "recent", "favorite", root],
+      run: async () => {
+        await openTab(root);
+      },
+    });
+  };
+  for (const favorite of favoriteRepos.favorites) pushRepository(favorite);
+  for (const recent of recentRepos.list()) pushRepository(recent.path);
+  return commands;
+}
+
 /**
  * The full command list: the static builtin registry plus the custom
- * prompt library's run commands (query-time — entries added, renamed,
- * disabled or removed in AI settings appear without a reload).
+ * prompt library's run commands and the dynamic go-to entries
+ * (query-time — tabs/recents/favorites/prompts added, renamed or
+ * removed appear without a reload).
  */
 export function allCommands(): Command[] {
-  return [...COMMANDS, ...customPromptCommands()];
+  return [...COMMANDS, ...customPromptCommands(), ...gotoCommands()];
 }
 
 // ---------------------------------------------------------------------------

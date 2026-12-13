@@ -34,11 +34,14 @@ import { resetTabStore, tabStore } from "$lib/stores/tabs.svelte";
 import {
   COMMANDS,
   activeCtx,
+  allCommands,
   commandById,
   visibleCommands,
   type Command,
   type CommandCtx,
 } from "$lib/palette/commands";
+import { overviewStore } from "$lib/overview/overviewStore.svelte";
+import { recentRepos } from "$lib/stores/tabs.svelte";
 import {
   PALETTE_RECENTS_KEY,
   RECENTS_LIMIT,
@@ -47,9 +50,11 @@ import {
   flattenSections,
   fuzzyScore,
   getRecents,
+  isGotoCommand,
   isPaletteOpen,
   openPalette,
   paletteSections,
+  parsePaletteQuery,
   paletteSnapshot,
   rankCommands,
   recordRecent,
@@ -292,6 +297,138 @@ describe("ranking + sections", () => {
     const sections: PaletteSection[] = paletteSections(commands, REPO, "stash");
     expect(sections.length).toBe(1);
     expect(sections[0]!.commands[0]!.command.id).toBe("b");
+  });
+
+  it("multi-term queries require every term, in any order/field", () => {
+    const commands = [
+      cmd("a", "Pop latest stash", "Status"),
+      cmd("b", "Stage all changes", "Status"),
+      cmd("c", "Commit message", "Status", { keywords: ["stash"] }),
+    ];
+    // Reversed word order still finds the stash-pop command…
+    expect(rankCommands(commands, "stash pop").map((r) => r.command.id)).toEqual(["a"]);
+    // …terms may spread across title + keywords…
+    expect(rankCommands(commands, "commit stash").map((r) => r.command.id)).toEqual(["c"]);
+    // …and one unmatched term drops the command entirely.
+    expect(rankCommands(commands, "stash zzz")).toEqual([]);
+  });
+});
+
+describe("palette prefix modes (@ go-to / > commands)", () => {
+  const commands = [
+    cmd("panel.focus-status", "Focus Status panel", "Panels"),
+    cmd("status.stage-all", "Stage all changes", "Status"),
+    cmd("goto.tab.t1", "Tab: alpha", "Go to", { goto: true }),
+    cmd("goto.repo.1", "Repository: beta", "Go to", {
+      goto: true,
+      keywords: ["/repos/beta"],
+    }),
+  ];
+
+  it("parsePaletteQuery strips the prefix and picks the mode", () => {
+    expect(parsePaletteQuery("stage")).toEqual({ mode: "command", text: "stage" });
+    expect(parsePaletteQuery("> stage")).toEqual({ mode: "command", text: "stage" });
+    expect(parsePaletteQuery("@ alpha")).toEqual({ mode: "goto", text: "alpha" });
+    expect(parsePaletteQuery("@")).toEqual({ mode: "goto", text: "" });
+    expect(parsePaletteQuery("  @beta ")).toEqual({ mode: "goto", text: "beta" });
+  });
+
+  it("default + > modes exclude go-to entries; @ shows only go-to + panels", () => {
+    const flat = (q: string) =>
+      flattenSections(paletteSections(commands, REPO, q)).map((r) => r.command.id);
+    expect(flat("")).toEqual(["panel.focus-status", "status.stage-all"]);
+    expect(flat("> ")).toEqual(["panel.focus-status", "status.stage-all"]);
+    expect(flat("@")).toEqual(["panel.focus-status", "goto.tab.t1", "goto.repo.1"]);
+    expect(flat("@ beta")).toEqual(["goto.repo.1"]);
+    expect(flat("@ stage")).toEqual([]);
+    expect(isGotoCommand(commands[2]!)).toBe(true);
+    expect(isGotoCommand(commands[1]!)).toBe(false);
+  });
+});
+
+describe("dynamic go-to commands (allCommands)", () => {
+  afterEach(() => {
+    for (const entry of recentRepos.list()) recentRepos.remove(entry.path);
+  });
+
+  it("generates tab + repository jumps tagged goto (hidden from default list)", () => {
+    seedTab("t-goto");
+    recentRepos.add("/repos/goto-alpha");
+    const all = allCommands();
+    const tabJump = all.find((c) => c.id === "goto.tab.t-goto");
+    expect(tabJump).toBeDefined();
+    expect(tabJump!.goto).toBe(true);
+    expect(tabJump!.title).toContain("r1");
+    const repoJump = all.find((c) => c.keywords?.includes("/repos/goto-alpha"));
+    expect(repoJump?.goto).toBe(true);
+    // The active tab's own root (/repos/r1, open) must not duplicate as a repo jump.
+    expect(all.some((c) => c.keywords?.includes("/repos/r1") && c.id.startsWith("goto.repo."))).toBe(false);
+    // Default palette list excludes them; @ includes them.
+    const defaultIds = flattenSections(paletteSections(all, REPO, "")).map(
+      (r) => r.command.id,
+    );
+    expect(defaultIds).not.toContain("goto.tab.t-goto");
+    const gotoIds = flattenSections(paletteSections(all, REPO, "@")).map(
+      (r) => r.command.id,
+    );
+    expect(gotoIds).toContain("goto.tab.t-goto");
+  });
+});
+
+describe("new registry commands (overview / terminal / diff / settings)", () => {
+  afterEach(() => {
+    overviewStore.disable();
+  });
+
+  it("registers the Overview set with the Ctrl+Shift+O binding", () => {
+    const toggle = commandById(COMMANDS, "overview.toggle")!;
+    expect(toggle.title).toContain("Overview");
+    expect(toggle.shortcut).toBe("ctrl+shift+o");
+    expect(DEFAULT_BINDINGS["overview.toggle"]).toBe("ctrl+shift+o");
+    for (const id of [
+      "overview.refresh",
+      "overview.add-folder",
+      "overview.remove-current",
+      "overview.discover-devices",
+      "overview.filter-clear",
+      "overview.filter-needs-push",
+    ]) {
+      expect(commandById(COMMANDS, id), id).toBeDefined();
+    }
+  });
+
+  it("overview.toggle flips the overview store", async () => {
+    const toggle = commandById(COMMANDS, "overview.toggle")!;
+    const before = overviewStore.enabled;
+    await toggle.run(HOME);
+    expect(overviewStore.enabled).toBe(!before);
+  });
+
+  it("overview.remove-current needs a repository root", () => {
+    const remove = commandById(COMMANDS, "overview.remove-current")!;
+    expect(remove.when?.(REPO)).toBe(true);
+    expect(remove.when?.(HOME)).toBe(false);
+  });
+
+  it("registers terminal, commit-focus, diff-cycle and settings-section commands", () => {
+    for (const id of [
+      "terminal.new",
+      "terminal.restart",
+      "status.commit-focus",
+      "diff.cycle-ws-mode",
+      "diff.cycle-context",
+      "ai.open-activity",
+      "app.open-updates",
+      "app.add-device",
+      "settings.section-general",
+      "settings.section-keybinds",
+      "settings.section-performance",
+    ]) {
+      expect(commandById(COMMANDS, id), id).toBeDefined();
+    }
+    // Getter titles stay live (they read the diff prefs at render time).
+    expect(commandById(COMMANDS, "diff.cycle-ws-mode")!.title).toContain("Diff:");
+    expect(commandById(COMMANDS, "diff.cycle-context")!.title).toContain("Diff:");
   });
 });
 

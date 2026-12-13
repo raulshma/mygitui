@@ -53,6 +53,18 @@ const BY_ID: Record<string, string> = {
   "app.theme-seed-set": "palette",
   "app.theme-seed-reset": "restart-alt",
   "app.keybinds-reset": "restart-alt",
+  "overview.toggle": "home-rounded",
+  "overview.refresh": "refresh",
+  "overview.add-folder": "create-new-folder",
+  "overview.remove-current": "delete",
+  "overview.discover-devices": "devices",
+  "overview.filter-clear": "filter-list-off",
+  "status.commit-focus": "edit",
+  "terminal.new": "terminal",
+  "terminal.restart": "restart-alt",
+  "app.open-updates": "download",
+  "app.add-device": "devices",
+  "ai.open-activity": "history",
 };
 
 /** Command id prefix → semantic icon name (first match wins). */
@@ -67,6 +79,11 @@ const BY_PREFIX: Array<[string, string]> = [
   ["conflicts.", "fork-right"],
   ["safety.", "backup"],
   ["app.", "bolt"],
+  ["overview.", "folder-code"],
+  ["goto.", "alt-route"],
+  ["terminal.", "terminal"],
+  ["settings.", "tune"],
+  ["ai.", "agent"],
 ];
 
 /** Leading icon for a command row (`null` = render without one). */

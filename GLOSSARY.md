@@ -52,6 +52,14 @@ _Avoid_: calling any AI capability "agent mode"
 A Client view onto one **Repository**, attached to one **Session** of its active **Checkout**; switching the active **Host** reattaches the tab to another **Checkout**'s **Session** without closing either.
 _Avoid_: per-host tab, repo window
 
+**Library**:
+The Client's explicit Overview membership: repositories the user opened (recents), favorited, or added via "Add folder…", plus currently open Tabs. Discovered Checkouts (Host cache, Device scans) are not Library members — they surface only as grouped siblings of a member Repository.
+_Avoid_: all repositories on disk, discovered repos
+
+**Library exclusion**:
+A persisted per-Checkout tombstone recorded by "Remove from library" (for the row's root and every grouped sibling root). While excluded, no discovery path (Host cache, identity cache, open Tab, session restore) recreates the Overview row; only an explicit re-add (new Tab open, favorite, "Add folder…") clears it. The open Tab itself is never closed by an exclusion.
+_Avoid_: hidden repo, removed checkout (the Checkout still exists on its Host)
+
 ### Multi-machine
 
 **Host**:

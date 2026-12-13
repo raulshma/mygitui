@@ -40,6 +40,7 @@ import { workspaceSession } from "$lib/stores/workspaceSession.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { evictFileIndex } from "$lib/components/files/QuickOpen.svelte";
 import { favoriteRepos, FAVORITES_LAUNCH_CAP } from "$lib/stores/favoriteRepos.svelte";
+import { libraryExclusions } from "$lib/stores/libraryExclusions.svelte";
 import { appSettings } from "$lib/state/appSettings.svelte";
 import { statusIgnoredPrefs } from "$lib/components/panels/statusTreePrefs.svelte";
 import { runRepoEvictors } from "$lib/state/repoEvictors";
@@ -711,6 +712,18 @@ export class TabStore {
     await this.#attachRepositoryIdentity(tab);
   }
 
+  /**
+   * Records an explicit open in the recents list AND clears any Overview
+   * library exclusion for the root: opening a repository is the explicit
+   * re-add that ends a removal. Session restore (`persist: false`) never
+   * reaches this, so exclusions survive relaunches. Every explicit-open
+   * path routes through here alongside the session write.
+   */
+  #addRecent(path: string): void {
+    this.#recents.add(path);
+    libraryExclusions.forget(path);
+  }
+
   /** Writes the current open-tab roots + focused root to storage. */
   #persistSession(): void {
     if (!this.#sessionStorage) return;
@@ -849,7 +862,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(path);
+        this.#addRecent(path);
         this.#persistSession();
       }
       return byPath;
@@ -864,7 +877,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(path);
+        this.#addRecent(path);
         this.#persistSession();
       }
       return byRoot;
@@ -889,7 +902,7 @@ export class TabStore {
       this.#leaveOverview();
     }
     if (persist) {
-      this.#recents.add(path);
+      this.#addRecent(path);
       this.#persistSession();
     }
 
@@ -927,7 +940,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
       }
       return byUri;
@@ -992,7 +1005,7 @@ export class TabStore {
           this.#leaveOverview();
         }
         if (persist) {
-          this.#recents.add(uri);
+          this.#addRecent(uri);
           this.#persistSession();
         }
         return existing;
@@ -1009,7 +1022,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
       }
       void this.refreshStatus(tab.id);
@@ -1041,7 +1054,7 @@ export class TabStore {
           this.#leaveOverview();
         }
         if (persist) {
-          this.#recents.add(uri);
+          this.#addRecent(uri);
           this.#persistSession();
         }
         return existing;
@@ -1057,7 +1070,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
       }
       return tab;
@@ -1104,7 +1117,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
       }
       return byUri;
@@ -1116,7 +1129,7 @@ export class TabStore {
         this.#leaveOverview();
       }
       if (persist) {
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
       }
     };
@@ -1254,7 +1267,7 @@ export class TabStore {
         this.#removeTabRecord(tab, true);
         this.activeId = other.id;
         this.#leaveOverview();
-        this.#recents.add(info.root);
+        this.#addRecent(info.root);
         this.#persistSession();
         void this.refreshStatus(other.id);
         return other;
@@ -1272,7 +1285,7 @@ export class TabStore {
         repositoryDisplayName: tab.repositoryDisplayName ?? null,
       });
       await detachOld();
-      this.#recents.add(info.root);
+      this.#addRecent(info.root);
     } else if (!targetDeviceId) {
       const { hostOpenSession } = await import("$lib/ipc/hosts");
       const opened = await hostOpenSession(target.hostId!, target.path);
@@ -1286,7 +1299,7 @@ export class TabStore {
         this.#removeTabRecord(tab, true);
         this.activeId = other.id;
         this.#leaveOverview();
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
         return other;
       }
@@ -1303,7 +1316,7 @@ export class TabStore {
         repositoryDisplayName: identity?.display_name ?? tab.repositoryDisplayName ?? null,
       });
       await detachOld();
-      this.#recents.add(uri);
+      this.#addRecent(uri);
     } else {
       // Legacy Device target (ADR 0009 Phase 2): attach-first via
       // `remote_repo_open` — it must succeed before the tab moves, so
@@ -1329,7 +1342,7 @@ export class TabStore {
         this.#removeTabRecord(tab, true);
         this.activeId = other.id;
         this.#leaveOverview();
-        this.#recents.add(uri);
+        this.#addRecent(uri);
         this.#persistSession();
         void this.refreshStatus(other.id);
         return other;
@@ -1352,7 +1365,7 @@ export class TabStore {
           identity?.display_name ?? tab.repositoryDisplayName ?? null,
       });
       await detachOld();
-      this.#recents.add(uri);
+      this.#addRecent(uri);
       // Learn/record this Device Checkout's identity when uncached
       // (best-effort; merges into a duplicate tab if one appears).
       void this.#attachRepositoryIdentity(tab);

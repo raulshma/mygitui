@@ -1,7 +1,7 @@
 /**
  * Overview data manager (Svelte 5 runes) — builds the Overview rows from the
- * library (recents ∪ open tabs ∪ favorites) and keeps them fresh per the
- * three data tiers:
+ * library (recents ∪ open tabs ∪ favorites, minus persisted removals) and
+ * keeps them fresh per the three data tiers:
  *
  * - Open tabs: LIVE — the row reads the tab's already-maintained
  *   `tab.status` (watchers + repo-changed events via `startTabEvents`) and
@@ -11,11 +11,20 @@
  *   managed by {@link OverviewWarmer}. Its status refreshes through
  *   `repo_status` on `repo-changed` events, exactly like a tab; leaving the
  *   Overview closes warmed sessions again (`repo_close`) except roots that
- *   are genuine tabs.
+ *   are genuine tabs. Warming is ONLY ever user-driven (row expand):
+ *   refresh/scan never opens sessions in the background.
  * - Everything else: scanned ONLY while the Overview is visible (become-
  *   visible, window focus, manual Refresh) through the read-only
  *   `repo_summary` command, concurrency-capped, rows updating in place.
  *   No persistent watchers for non-open repos.
+ *
+ * Membership is explicit: a repository gets a row only when the user added
+ * it to the library (opened it, favorited it, or "Add folder…"). Host /
+ * Device discovery NEVER creates rows — discovered Checkouts join only as
+ * grouped siblings (host badges) of a library Repository whose identity
+ * they share. "Remove from library" also records a persisted exclusion
+ * tombstone (`libraryExclusions`) so no rediscovery path (Host cache,
+ * identity cache, still-open tab, session restore) resurrects the row.
  */
 
 import {
@@ -44,6 +53,10 @@ import {
 } from "$lib/state/githubGate";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
 import {
+  libraryExclusions as defaultLibraryExclusions,
+  type LibraryExclusionsStore,
+} from "$lib/stores/libraryExclusions.svelte";
+import {
   parseHostUri,
   parseSshUri,
   recentRepos,
@@ -65,6 +78,7 @@ import type {
 } from "$lib/ipc/types";
 import {
   buildRepositoryGroups,
+  groupingKeyOf,
   identityFromRemotes,
   type RepositoryGroup,
   type RepositoryMember,
@@ -88,7 +102,6 @@ import {
   matchesFilter,
   type OverviewRowData,
   repoKey,
-  repoName,
   rowFailingChecks,
   sortRows,
   totalsOf,
@@ -97,9 +110,6 @@ import {
 
 /** Max in-flight `repo_summary` scans (spec: 4). */
 export const SCAN_CONCURRENCY = 4;
-
-/** Max in-flight background warms spawned by refresh/scan. */
-export const WARM_CONCURRENCY = 3;
 
 // ---------------------------------------------------------------------------
 // Warming manager (own class, injected IPC for tests)
@@ -214,6 +224,22 @@ export class OverviewWarmer {
           });
         }),
     );
+  }
+
+  /**
+   * Cools one warmed root (library removal): forgets the session and
+   * closes it best-effort. Returns whether the root was warmed.
+   */
+  async closeRoot(root: string): Promise<boolean> {
+    const repoId = this.#warmed.get(root);
+    if (repoId === undefined) return false;
+    this.#warmed.delete(root);
+    forgeStore.registerRepoDevice(repoId, null);
+    runRepoEvictors(repoId);
+    await this.#ipc.close(repoId).catch((err: unknown) => {
+      console.warn(`[overview] cooling removed ${repoId} failed:`, err);
+    });
+    return true;
   }
 
   /** Forgets the map without closing (test reset). */
@@ -362,6 +388,11 @@ export interface OverviewDataOptions {
    * the remote-devices store). `null` disables Device enumeration.
    */
   deviceIds?: (() => string[]) | null;
+  /**
+   * Library-removal tombstones seam (tests inject an isolated store;
+   * `null` disables exclusions — every library source shows).
+   */
+  exclusions?: LibraryExclusionsStore | null;
 }
 
 export class OverviewData {
@@ -393,6 +424,7 @@ export class OverviewData {
     | ((deviceId: string, root: string | null) => Promise<DeviceRepoCandidate[]>)
     | null;
   readonly #deviceIds: (() => string[]) | null;
+  readonly #exclusions: LibraryExclusionsStore | null;
   /** Wall-clock of the last completed Host enumeration (0 = never). */
   #lastEnumeratedAt = 0;
   /** In-flight Host enumeration, coalesced. */
@@ -409,11 +441,6 @@ export class OverviewData {
   /** Bumped whenever a scan pass is superseded (deactivate): callbacks of a
    *  stale generation drop their results instead of writing hidden rows. */
   #scanGen = 0;
-  /** Bounded background warm queue (prevents unbounded warm storms on refresh). */
-  #warmQueue: string[] = [];
-  /** Root → scanGen that enqueued/is warming it (guards stale-gen cleanup). */
-  #warmQueued = new Map<string, number>();
-  #warmInFlight = 0;
   /** Per-root coalesced status refreshes for warmed rows. */
   #warmRefresh = new Map<
     string,
@@ -440,6 +467,8 @@ export class OverviewData {
       options.deviceIds === undefined
         ? () => remoteDevices.devices.map((d) => d.profile.id)
         : options.deviceIds;
+    this.#exclusions =
+      options.exclusions === undefined ? defaultLibraryExclusions : options.exclusions;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -462,18 +491,18 @@ export class OverviewData {
    * ADR 0009 background Host enumeration: refreshes the paired-Host
    * list and every Host's Checkout cache (coalesced; skipped when the
    * last enumeration is fresher than a minute unless forced), then
-   * re-syncs rows so Host-only repositories appear grouped. Failures
-   * keep the previous cache — enumeration never blocks the Overview.
+   * re-syncs rows so discovered Checkouts can group as host badges on
+   * library rows. Host enumeration reads the daemon's persisted
+   * Checkout registry (no disk scan), so it stays automatic; Device
+   * enumeration walks a machine over SSH and is NOT automatic — see
+   * {@link discoverConnectedDevices}. Failures keep the previous
+   * cache — enumeration never blocks the Overview.
    */
   async enumerateHosts(force = false): Promise<void> {
     if (this.#enumerating) return this.#enumerating;
     if (!force && this.#lastEnumeratedAt > 0 && this.#now() - this.#lastEnumeratedAt < 60_000) {
       return;
     }
-    // ADR 0009 follow-up: connected-Device enumeration is independent
-    // of the Host list (and never connects a disconnected Device), so
-    // it kicks off even when Host enumeration is disabled.
-    void this.#enumerateConnectedDevices();
     if (this.#hostsList === null) return;
     const listHosts = this.#hostsList;
     this.#enumerating = (async () => {
@@ -493,11 +522,24 @@ export class OverviewData {
   }
 
   /**
+   * Explicit "discover repositories on connected devices" (palette
+   * command): the ONLY trigger for the SSH device scan — enumeration
+   * never walks a Device unprompted. Forces a fresh pass (bypasses
+   * the throttle) and re-syncs so discovered Checkouts group as host
+   * badges on matching library rows. Never connects a Device.
+   */
+  async discoverConnectedDevices(): Promise<void> {
+    this.#lastDeviceEnumeratedAt = 0;
+    await this.#enumerateConnectedDevices();
+    this.sync();
+  }
+
+  /**
    * ADR 0009 follow-up: enumerate repositories on already-connected
    * Devices (never connects one on enumeration's behalf — the scan
    * and remotes reads ride the live session), learning their
    * identities so undiscovered Device checkouts appear grouped.
-   * Coalesced + throttled like Host enumeration; best effort.
+   * Coalesced + throttled; driven only by {@link discoverConnectedDevices}.
    */
   async #enumerateConnectedDevices(): Promise<void> {
     if (this.#deviceIds === null) return;
@@ -626,46 +668,21 @@ export class OverviewData {
    */
   sync(): void {
     const tabsByRoot = new Map(tabStore.tabs.map((tab) => [tab.root, tab]));
+    // Persisted removals win over EVERY library source (incl. a still-open
+    // tab): excluded roots get no row and do not group back in.
+    const excludedKeys = new Set(
+      (this.#exclusions?.list() ?? []).map((root) => repoKey(root)),
+    );
+    const isExcluded = (root: string): boolean => excludedKeys.has(repoKey(root));
     const library = buildLibrary(
       recentRepos.list(),
       [...tabsByRoot.keys()],
       favoriteRepos.favorites,
-    );
-    // ADR 0009: Host-cache Checkouts that were never opened here still
-    // join the library (synthetic entries), then — grouping on — the
-    // library collapses to one representative entry per Repository.
+    ).filter((entry) => !isExcluded(entry.root));
+    // Discovered Checkouts (Host cache) NEVER become rows on their own —
+    // below they join only as grouped siblings of a library Repository
+    // whose identity they share (host badges), never as synthetic entries.
     const cacheMembers = this.#cache.members(this.hosts, this.localHostId);
-    const knownRoots = new Set(library.map((e) => repoKey(e.root)));
-    for (const member of cacheMembers) {
-      if (knownRoots.has(repoKey(member.root))) continue;
-      library.push({
-        root: member.root,
-        name: member.identity?.display_name ?? repoName(member.path),
-        pinned: false,
-        favorite: false,
-        lastOpened: member.lastOpened ?? 0,
-        open: false,
-      });
-      knownRoots.add(repoKey(member.root));
-    }
-    // ADR 0009 follow-up: Device roots learned into the identity
-    // cache (connected-Device enumeration, tab attach) join the
-    // library like Host-cache members, so their rows group without
-    // needing a recents entry. Local roots stay recents-driven.
-    for (const root of Object.keys(this.#identityCache.entries)) {
-      if (knownRoots.has(repoKey(root))) continue;
-      const parsed = parseSshUri(root);
-      if (!parsed) continue;
-      library.push({
-        root,
-        name: repoName(parsed.path),
-        pinned: false,
-        favorite: false,
-        lastOpened: 0,
-        open: false,
-      });
-      knownRoots.add(repoKey(root));
-    }
     let display: { entry: LibraryEntry; group: RepositoryGroup | null }[] = library.map(
       (entry) => ({ entry, group: null }),
     );
@@ -675,17 +692,61 @@ export class OverviewData {
       for (const tab of tabStore.tabs) {
         if (tab.repositoryKey) lastUsedByKey.set(tab.repositoryKey, tab.root);
       }
+      const libraryMembers = library.map((entry) =>
+        this.#entryMember(entry, memberByRoot.get(entry.root), tabsByRoot.get(entry.root)),
+      );
+      const libraryKeys = new Set(
+        libraryMembers
+          .map((m) => groupingKeyOf(m.identity))
+          .filter((key): key is string => key !== null),
+      );
+      const libraryRootKeys = new Set(library.map((e) => repoKey(e.root)));
+      const siblings: RepositoryMember[] = [];
+      if (libraryKeys.size > 0) {
+        for (const member of cacheMembers) {
+          if (libraryRootKeys.has(repoKey(member.root)) || isExcluded(member.root)) continue;
+          const key = groupingKeyOf(member.identity);
+          if (key !== null && libraryKeys.has(key)) siblings.push(member);
+        }
+        // Device/local roots known only to the identity cache join the
+        // same way: as siblings of a matching library Repository.
+        for (const [root, identity] of Object.entries(this.#identityCache.entries)) {
+          if (libraryRootKeys.has(repoKey(root)) || isExcluded(root)) continue;
+          const key = groupingKeyOf(identity);
+          if (key === null || !libraryKeys.has(key)) continue;
+          const parsed = parseSshUri(root);
+          const facts = parsed ? this.#deviceInfo?.(parsed.deviceId) ?? null : null;
+          siblings.push({
+            root,
+            source: parsed ? "device" : "local",
+            hostId: null,
+            deviceId: parsed?.deviceId ?? null,
+            checkoutId: null,
+            path: parsed?.path ?? root,
+            label: facts?.label ?? "this machine",
+            identity,
+            lastOpened: 0,
+            online: facts?.online,
+            pinned: false,
+            favorite: false,
+            open: false,
+          });
+        }
+      }
       const groups = buildRepositoryGroups(
-        library.map((entry) =>
-          this.#entryMember(entry, memberByRoot.get(entry.root), tabsByRoot.get(entry.root)),
-        ),
+        [...libraryMembers, ...siblings],
         { localHostId: this.localHostId, lastUsedRootByKey: lastUsedByKey },
       );
       const entryByRoot = new Map(library.map((e) => [e.root, e] as const));
-      display = groups.map((group) => ({
-        entry: entryByRoot.get(group.representative.root)!,
-        group,
-      }));
+      display = groups.map((group) => {
+        // The representative may be a discovered sibling (a local-Host
+        // Checkout of a Device-only library Repository); the row still
+        // belongs to the first library member of the group.
+        const entry =
+          entryByRoot.get(group.representative.root) ??
+          library.find((e) => group.members.some((m) => m.root === e.root))!;
+        return { entry, group };
+      });
     }
     const previous = new Map(this.rows.map((row) => [row.root, row]));
     this.rows = display.map(({ entry, group }) => {
@@ -845,8 +906,6 @@ export class OverviewData {
     this.#active = false;
     this.#scanGen += 1;
     this.scanning = false;
-    this.#warmQueue.length = 0;
-    this.#warmQueued.clear();
     this.#unlisten?.();
     this.#unlisten = null;
     const keep = tabStore.tabs.map((tab) => tab.root);
@@ -1015,42 +1074,6 @@ export class OverviewData {
     return repoId;
   }
 
-  /**
-   * Schedules a background warm capped at {@link WARM_CONCURRENCY} workers so
-   * opening the Overview with many GitHub/remote repos never spawns an
-   * unbounded burst of watchers and `gh` subprocesses.
-   */
-  #enqueueBackgroundWarm(root: string, gen: number): void {
-    if (gen !== this.#scanGen) return;
-    if (this.#warmer.isWarmed(root) || this.#warmQueued.get(root) === gen) return;
-    this.#warmQueued.set(root, gen);
-    this.#warmQueue.push(root);
-    this.#drainWarmQueue(gen);
-  }
-
-  #drainWarmQueue(gen: number): void {
-    while (
-      this.#warmInFlight < WARM_CONCURRENCY &&
-      this.#warmQueue.length > 0 &&
-      gen === this.#scanGen
-    ) {
-      const root = this.#warmQueue.shift()!;
-      this.#warmInFlight += 1;
-      void (async () => {
-        try {
-          if (gen !== this.#scanGen || this.#warmer.isWarmed(root)) return;
-          await this.warmRow(root);
-        } finally {
-          this.#warmInFlight -= 1;
-          if (this.#warmQueued.get(root) === gen) {
-            this.#warmQueued.delete(root);
-          }
-          this.#drainWarmQueue(this.#scanGen);
-        }
-      })();
-    }
-  }
-
   /** PRs + head checks for a warmed/open repo (silent, cached lanes). */
   async refreshForgeRow(root: string, repoId: RepoId): Promise<void> {
     try {
@@ -1096,8 +1119,6 @@ export class OverviewData {
     this.sync();
     this.#applyTabData();
     const gen = ++this.#scanGen;
-    this.#warmQueue.length = 0;
-    this.#warmQueued.clear();
 
     for (const row of this.rows) {
       if (row.open && row.repoId) {
@@ -1117,8 +1138,10 @@ export class OverviewData {
         continue;
       }
       if (row.isRemoteDevice || row.root.startsWith("ssh://")) {
-        row.refreshing = true;
-        this.#enqueueBackgroundWarm(row.root, gen);
+        // Device rows have no summary tier and are NOT warmed implicitly:
+        // expanding the row warms it (user-driven), which also teaches
+        // its identity. Until then the row stays a settled skeleton.
+        row.refreshing = false;
         continue;
       }
       if (parseHostUri(row.root)) {
@@ -1156,9 +1179,10 @@ export class OverviewData {
               this.#identityCache.recordRemoteUrl(root, summary.remote_url) ||
               identityRecorded;
           }
-          if (row.hasRemote && (row.remoteUrl?.toLowerCase().includes("github") || row.isRemoteDevice)) {
-            this.#enqueueBackgroundWarm(root, gen);
-          }
+          // No implicit warming for GitHub-backed rows either: PR/check
+          // lanes spawn `gh` subprocesses and watchers per session, so a
+          // session opens only on row expand (or tab open). Until then
+          // the PR cells stay em-dash — the deliberate perf tradeoff.
         },
         onError: (root) => {
           if (gen !== this.#scanGen) return;
@@ -1183,18 +1207,33 @@ export class OverviewData {
       return false;
     }
     recentRepos.add(path);
+    // Explicit re-add: ends any removal tombstone for this root.
+    this.#exclusions?.forget(path);
     this.sync();
     return true;
   }
 
   /**
-   * "Remove from library": drops the root from recents AND favorites. An
-   * open tab stays until closed (the row just loses its library entry).
+   * "Remove from library": drops the row's roots (the representative plus
+   * every grouped sibling Checkout) from recents AND favorites, records
+   * a persisted exclusion tombstone per root so no rediscovery path
+   * resurrects them, forgets their cached identities, and cools any
+   * warmed sessions. An open tab stays open and usable — it just loses
+   * its Overview row until the repository is explicitly re-added
+   * (opened as a new tab, favorited, or "Add folder…").
    */
   removeFromLibrary(root: string): void {
-    recentRepos.remove(root);
-    favoriteRepos.remove(root);
-    this.rows = this.rows.filter((row) => row.root !== root);
+    const row = this.rowFor(root);
+    const roots = [root, ...(row?.hostBadges.map((b) => b.root) ?? [])];
+    for (const target of roots) {
+      recentRepos.remove(target);
+      favoriteRepos.remove(target);
+      this.#exclusions?.add(target);
+      this.#identityCache.forget(target);
+      void this.#warmer.closeRoot(target);
+    }
+    this.#warmRefresh.delete(root);
+    this.sync();
   }
 
   // -- view derivations ------------------------------------------------------
@@ -1218,8 +1257,6 @@ export class OverviewData {
     this.rows = [];
     this.scanning = false;
     this.lastRefreshAt = null;
-    this.#warmQueue.length = 0;
-    this.#warmQueued.clear();
   }
 }
 

@@ -10,12 +10,12 @@ import {
   prsForRepo,
   SCAN_CONCURRENCY,
   scanRepoSummaries,
-  WARM_CONCURRENCY,
   type OverviewDataOptions,
   type WarmerIpc,
 } from "./overviewData.svelte";
 import { forgeStore } from "$lib/stores/forge.svelte";
 import { HostCheckoutsStore } from "$lib/stores/hostCheckouts.svelte";
+import { LibraryExclusionsStore } from "$lib/stores/libraryExclusions.svelte";
 import { RepositoryIdentityCacheStore } from "$lib/stores/repositoryIdentityCache.svelte";
 import type { DeviceRemote, DeviceRepoCandidate } from "$lib/ipc/types";
 
@@ -198,6 +198,8 @@ describe("OverviewData", () => {
     warmer?: OverviewWarmer;
     now?: () => number;
     identityCache?: RepositoryIdentityCacheStore;
+    exclusions?: LibraryExclusionsStore;
+    cache?: HostCheckoutsStore;
     deviceInfo?: ((deviceId: string) => { label: string; online: boolean } | null) | null;
     deviceRemotes?: ((deviceId: string, path: string) => Promise<DeviceRemote[]>) | null;
     deviceScan?:
@@ -226,7 +228,8 @@ describe("OverviewData", () => {
       // Isolated grouping seams by default (no daemon, no singleton
       // caches leaking between tests).
       hostsList: null,
-      cache: new HostCheckoutsStore(null),
+      cache: overrides.cache ?? new HostCheckoutsStore(null),
+      exclusions: overrides.exclusions ?? new LibraryExclusionsStore(null),
       identityCache: overrides.identityCache ?? new RepositoryIdentityCacheStore(null),
       deviceInfo: overrides.deviceInfo === undefined ? null : overrides.deviceInfo,
       deviceRemotes: overrides.deviceRemotes ?? null,
@@ -592,7 +595,7 @@ describe("OverviewData", () => {
     }
   });
 
-  it("warms remote device repositories directly without calling repoSummary", async () => {
+  it("does not call repoSummary on — or warm — ssh:// roots during activate; expanding warms", async () => {
     const fetched: string[] = [];
     const warmed: string[] = [];
     const data = new OverviewData({
@@ -600,7 +603,7 @@ describe("OverviewData", () => {
         fetched.push(root);
         return summary(root);
       },
-      status: async () => status(),
+      status: async () => status({ branch: "device-branch" }),
       onChange: async () => () => {},
       warmer: new OverviewWarmer({
         open: async (path) => {
@@ -610,17 +613,25 @@ describe("OverviewData", () => {
         close: async () => {},
       }),
       now: () => 1_000,
+      exclusions: new LibraryExclusionsStore(null),
     });
 
     recentRepos.add("ssh://vps-server/srv/repo");
     await data.activate();
 
-    // Should NOT call repoSummary on ssh:// roots (which would fail in git2 discover)
+    // No repoSummary on ssh:// roots (would fail in git2 discover), and
+    // NO implicit warm: a session opens only when the user expands the row.
     expect(fetched).not.toContain("ssh://vps-server/srv/repo");
-    // Should warm it directly
-    expect(warmed).toContain("ssh://vps-server/srv/repo");
+    expect(warmed).toEqual([]);
     const row = data.rowFor("ssh://vps-server/srv/repo")!;
     expect(row.missing).toBe(false);
+    expect(row.refreshing).toBe(false);
+    expect(row.loaded).toBe(false);
+
+    await data.warmRow("ssh://vps-server/srv/repo");
+    expect(warmed).toEqual(["ssh://vps-server/srv/repo"]);
+    expect(data.rowFor("ssh://vps-server/srv/repo")!.loaded).toBe(true);
+    expect(data.rowFor("ssh://vps-server/srv/repo")!.branch).toBe("device-branch");
   });
 
   it("closeExcept invokes repo evictors for evicted warmed repos and never for keepRoots", async () => {
@@ -641,9 +652,7 @@ describe("OverviewData", () => {
     }
   });
 
-  it("caps background warming concurrency when scanning many GitHub repos", async () => {
-    let inFlight = 0;
-    let peak = 0;
+  it("scanning many GitHub-backed repos opens NO sessions (no background warming)", async () => {
     const roots = Array.from({ length: 10 }, (_, i) => `/repos/gh-${i}`);
     const opened: string[] = [];
 
@@ -657,23 +666,22 @@ describe("OverviewData", () => {
       onChange: async () => () => {},
       warmer: new OverviewWarmer({
         open: async (path) => {
-          inFlight += 1;
-          peak = Math.max(peak, inFlight);
-          await new Promise((resolve) => setTimeout(resolve, 5));
-          inFlight -= 1;
           opened.push(path);
           return { repo_id: `warm-${path}`, root: path };
         },
         close: async () => {},
       }),
       now: () => 1_000,
+      exclusions: new LibraryExclusionsStore(null),
     });
 
     for (const root of roots) recentRepos.add(root);
     await data.activate();
-    await expect.poll(() => opened.length).toBe(roots.length);
-    expect(peak).toBeLessThanOrEqual(WARM_CONCURRENCY);
-    expect(peak).toBeGreaterThan(0);
+    // Summary scan landed for every row, but no repo_open / watcher / gh
+    // session was spawned behind the user's back.
+    expect(data.rows.every((row) => row.loaded)).toBe(true);
+    expect(opened).toEqual([]);
+    expect(data.rows.every((row) => row.repoId === null)).toBe(true);
   });
 
   it("warmRow skips redundant sync when the row already exists", async () => {
@@ -739,57 +747,6 @@ describe("OverviewData", () => {
     emitChange({ repo_id: "warm-/repos/watched", paths: ["d.ts"], head_moved: true, full: false });
     await expect.poll(() => calls.length).toBe(3);
     expect(calls[2]).toEqual({ repoId: "warm-/repos/watched", paths: undefined });
-  });
-
-  it("drains new-generation warm queue items once stale-generation in-flight warms finish", async () => {
-    const gen1Roots = Array.from({ length: WARM_CONCURRENCY }, (_, i) => `ssh://host/gen1-${i}`);
-    const gen2Extra = "ssh://host/gen2-extra";
-    const pendingOpens: Array<{ path: string; resolve: () => void }> = [];
-    const completedGen2: string[] = [];
-    let phase = 1;
-
-    const data = new OverviewData({
-      summarize: async (root) => summary(root),
-      status: async () => status(),
-      onChange: async () => () => {},
-      warmer: new OverviewWarmer({
-        open: async (path) => {
-          if (phase === 1) {
-            await new Promise<void>((resolve) => {
-              pendingOpens.push({ path, resolve });
-            });
-          } else {
-            completedGen2.push(path);
-          }
-          return { repo_id: `warm-${phase}-${path}`, root: path };
-        },
-        close: async () => {},
-      }),
-      now: () => 1_000,
-    });
-
-    for (const root of gen1Roots) recentRepos.add(root);
-    await data.activate();
-    // All WARM_CONCURRENCY slots are now occupied by gen-1 warms.
-    await expect.poll(() => pendingOpens.length).toBe(WARM_CONCURRENCY);
-
-    // Deactivate + activate bumps generation and queues gen-2 warms (including
-    // re-enqueued roots and a new root) while gen-1 workers are still in flight.
-    await data.deactivate();
-    phase = 2;
-    recentRepos.add(gen2Extra);
-    await data.activate();
-    expect(completedGen2).toEqual([]);
-
-    // Release the stale gen-1 warms: their finally blocks must drain the gen-2 queue
-    // without deleting gen-2 #warmQueued entries.
-    for (const op of pendingOpens) op.resolve();
-
-    const expectedGen2 = [...gen1Roots, gen2Extra].sort();
-    await expect.poll(() => [...completedGen2].sort()).toEqual(expectedGen2);
-    for (const root of expectedGen2) {
-      expect(data.warmer.isWarmed(root)).toBe(true);
-    }
   });
 
   // -- Device grouping (ADR 0009 Phase 2) ------------------------------------
@@ -870,7 +827,7 @@ describe("OverviewData", () => {
     expect(data.rows[0]!.hostBadges).toHaveLength(2);
   });
 
-  it("connected-Device enumeration discovers checkouts and groups them", async () => {
+  it("explicit device discovery groups checkouts as badges; enumerateHosts never scans", async () => {
     const identityCache = new RepositoryIdentityCacheStore(null);
     identityCache.record(LOCAL_ROOT, JELLYPLAY);
     const scanCalls: string[] = [];
@@ -887,18 +844,23 @@ describe("OverviewData", () => {
         { name: "origin", url: "https://github.com/acme/jellyplay.git" },
       ],
     });
-    // The Device root is NOT in recents — enumeration must surface it.
+    // The Device root is NOT in recents — automatic enumeration must NOT
+    // scan for it, and it must not become a row of its own.
     recentRepos.add(LOCAL_ROOT);
     data.sync();
     expect(data.rows).toHaveLength(1);
     expect(data.rows[0]!.hostBadges).toHaveLength(0);
 
     await data.enumerateHosts(true);
+    expect(scanCalls).toEqual([]);
 
-    await vi.waitFor(() => {
-      expect(data.rows).toHaveLength(1);
-      expect(data.rows[0]!.hostBadges).toHaveLength(2);
-    });
+    // Only the explicit discovery pass scans; the checkout then groups
+    // as a host badge on the library row (still one row, no device row).
+    await data.discoverConnectedDevices();
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.hostBadges).toHaveLength(2);
+    expect(data.rowFor(DEVICE_ROOT)).toBeNull();
     expect(scanCalls).toEqual(["dev-1"]);
     expect(identityCache.keyFor(DEVICE_ROOT)).toBe(JELLYPLAY.canonical_key);
     const deviceBadge = data.rows[0]!.hostBadges.find((b) => b.root === DEVICE_ROOT);
@@ -919,7 +881,8 @@ describe("OverviewData", () => {
     recentRepos.add(LOCAL_ROOT);
     data.sync();
 
-    await data.enumerateHosts(true);
+    // Even the explicit discovery pass never connects/scans an offline Device.
+    await data.discoverConnectedDevices();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(scan).not.toHaveBeenCalled();
@@ -927,9 +890,10 @@ describe("OverviewData", () => {
     expect(data.rowFor(DEVICE_ROOT)).toBeNull();
   });
 
-  it("enumeration skips remotes reads for already-known Device roots", async () => {
+  it("discovery skips remotes reads for already-known Device roots; identity alone creates no row", async () => {
     const identityCache = new RepositoryIdentityCacheStore(null);
     identityCache.record(DEVICE_ROOT, JELLYPLAY);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
     const remotes = vi.fn(
       async (): Promise<DeviceRemote[]> => [
         { name: "origin", url: "https://github.com/acme/jellyplay.git" },
@@ -942,17 +906,139 @@ describe("OverviewData", () => {
       deviceScan: async () => [{ path: "/home/u/jellyplay", name: "jellyplay" }],
       deviceRemotes: remotes,
     });
+    recentRepos.add(LOCAL_ROOT);
 
-    await data.enumerateHosts(true);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await data.discoverConnectedDevices();
     expect(remotes).not.toHaveBeenCalled();
 
-    // The learned root surfaces as its own grouped row via sync's
-    // identity-cache synthetic entries (no recents entry needed).
+    // The known Device root groups as a badge on the library row; it
+    // never becomes a row of its own without library membership.
     data.sync();
-    const row = data.rowFor(DEVICE_ROOT);
+    expect(data.rowFor(DEVICE_ROOT)).toBeNull();
+    const row = data.rowFor(LOCAL_ROOT)!;
     expect(row).not.toBeNull();
-    expect(row!.repositoryKey).toBe(JELLYPLAY.canonical_key);
+    expect(row.repositoryKey).toBe(JELLYPLAY.canonical_key);
+    expect(row.hostBadges.map((b) => b.root)).toContain(DEVICE_ROOT);
+  });
+
+  it("Host-cache checkouts never added to the library get no row (badge only on a library twin)", () => {
+    const cache = new HostCheckoutsStore(null);
+    cache.entries = {
+      "host-1": {
+        fetchedAt: 1_000,
+        online: true,
+        error: null,
+        checkouts: [
+          {
+            checkout_id: "co-remote-only",
+            path: "/srv/remote-only",
+            display_name: "remote-only",
+            last_opened: "",
+            identity: {
+              canonical_key: "github.com/x/remote-only",
+              display_name: "x/remote-only",
+              origin_key: null,
+              remote_url: "https://github.com/x/remote-only.git",
+            },
+          },
+          {
+            checkout_id: "co-twin",
+            path: "/srv/jellyplay",
+            display_name: "jellyplay",
+            last_opened: "",
+            identity: JELLYPLAY,
+          },
+        ],
+        sessions: [],
+      },
+    };
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
+    const data = makeData({ cache, identityCache });
+    data.hosts = [
+      {
+        host_id: "host-0",
+        display_name: "this machine",
+        endpoints: [{ transport: "local" }],
+      },
+      {
+        host_id: "host-1",
+        display_name: "server",
+        endpoints: [{ transport: "tcp", address: "192.0.2.1" }],
+      },
+    ] as never;
+    recentRepos.add(LOCAL_ROOT);
+
+    data.sync();
+
+    // Only the library repository has a row; the never-added Host
+    // checkout has none. Its twin groups as a badge instead.
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.root).toBe(LOCAL_ROOT);
+    const badgeRoots = data.rows[0]!.hostBadges.map((b) => b.root);
+    expect(badgeRoots).toContain("host://host-1/srv/jellyplay");
+    expect(badgeRoots).not.toContain("host://host-1/srv/remote-only");
+  });
+
+  it("removeFromLibrary tombstone survives sync (open tab + Host cache) until explicit re-add", async () => {
+    const exclusions = new LibraryExclusionsStore(null);
+    const closed: string[] = [];
+    const data = makeData({
+      exclusions,
+      warmer: new OverviewWarmer({
+        open: async (path) => ({ repo_id: `warm-${path}`, root: path }),
+        close: async (repoId) => {
+          closed.push(repoId);
+        },
+      }),
+    });
+    recentRepos.add("/repos/sticky");
+    pushTab("t-sticky", "/repos/sticky");
+    await data.activate();
+    await data.warmRow("/repos/sticky");
+    expect(data.rowFor("/repos/sticky")).not.toBeNull();
+
+    data.removeFromLibrary("/repos/sticky");
+
+    // Row gone, warmed session cooled, tab itself untouched.
+    expect(data.rowFor("/repos/sticky")).toBeNull();
+    expect(closed).toEqual(["warm-/repos/sticky"]);
+    expect(tabStore.tabs.map((t) => t.root)).toEqual(["/repos/sticky"]);
+    expect(exclusions.has("/repos/sticky")).toBe(true);
+
+    // Rediscovery paths must not resurrect it: a re-sync (what next
+    // launch's activate does, tab still open) keeps it gone.
+    data.sync();
+    expect(data.rowFor("/repos/sticky")).toBeNull();
+
+    // Explicit re-add (Add folder…) clears the tombstone; row returns.
+    await expect(data.addFolder("/repos/sticky")).resolves.toBe(true);
+    expect(exclusions.has("/repos/sticky")).toBe(false);
+    expect(data.rowFor("/repos/sticky")).not.toBeNull();
+  });
+
+  it("removing a grouped row tombstones every sibling Checkout root", () => {
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
+    identityCache.record(DEVICE_ROOT, JELLYPLAY);
+    const exclusions = new LibraryExclusionsStore(null);
+    const data = makeData({
+      identityCache,
+      exclusions,
+      deviceInfo: (deviceId) =>
+        deviceId === "dev-1" ? { label: "oldbox", online: true } : null,
+    });
+    recentRepos.add(LOCAL_ROOT);
+    recentRepos.add(DEVICE_ROOT);
+    data.sync();
+    expect(data.rows).toHaveLength(1);
+
+    data.removeFromLibrary(data.rows[0]!.root);
+    data.sync();
+
+    expect(data.rows).toHaveLength(0);
+    expect(exclusions.has(LOCAL_ROOT)).toBe(true);
+    expect(exclusions.has(DEVICE_ROOT)).toBe(true);
   });
 
   it("refreshForgeRow probes gh via forgeStore.ensureStatus", async () => {

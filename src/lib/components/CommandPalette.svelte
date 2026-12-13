@@ -12,8 +12,11 @@
    * filtered by the active-tab context, section-grouped results with a
    * "Recent" block (last 5 runs, localStorage), keyboard navigation
    * (↑/↓/Home/End/Enter/Esc) and per-command shortcut hints from the
-   * effective keybind map. Running a command closes the palette; failures
-   * toast (see `runCommand`).
+   * effective keybind map. VS Code-style prefix modes: `>` commands
+   * (default), `@` go-to (tabs, recent/favorite repositories, panel
+   * jumps — dynamic entries from `allCommands()`), multi-term queries
+   * match every term against title/keywords/section. Running a command
+   * closes the palette; failures toast (see `runCommand`).
    *
  * Accessibility mirrors the quick switcher: a combobox input driving a
  * grouped `listbox` via `aria-activedescendant` (flat option indexes), and
@@ -27,6 +30,8 @@
     currentRecents,
     isPaletteOpen,
     paletteSections,
+    parsePaletteQuery,
+    queryTerms,
     runCommand,
     shortcutHint,
     fuzzyScore,
@@ -66,12 +71,26 @@
    * Coalesces contiguous matched / unmatched character runs in `title`.
    * Returns `null` when the query is empty or does not match the title, so
    * the template renders plain text without per-character `<span>` wrappers.
+   *
+   * Highlight source: a whole-query fuzzy hit when it matches the title;
+   * otherwise the union of per-term substring hits (multi-term queries
+   * like `stash pop` match fields the title alone only partially shows).
    */
   function titleRuns(title: string, q: string): TitleRun[] | null {
     if (q.trim() === "") return null;
-    const match = fuzzyScore(q, title);
-    if (match === null || match.positions.length === 0) return null;
-    const pos = match.positions;
+    let pos = fuzzyScore(q, title)?.positions ?? [];
+    if (pos.length === 0) {
+      const lower = title.toLowerCase();
+      const hits = new Set<number>();
+      for (const term of queryTerms(q)) {
+        const at = lower.indexOf(term.toLowerCase());
+        if (at >= 0) {
+          for (let i = at; i < at + term.length; i++) hits.add(i);
+        }
+      }
+      pos = [...hits].sort((a, b) => a - b);
+    }
+    if (pos.length === 0) return null;
     const runs: TitleRun[] = [];
     let cursor = 0;
     let pi = 0;
@@ -105,6 +124,7 @@
     // allCommands() re-merges the custom prompt library on every render, so
     // AI-settings edits surface immediately.
     const secs = paletteSections(allCommands(), ctx, query, currentRecents());
+    const effectiveQuery = parsePaletteQuery(query).text;
     const flat: RankedCommand[] = [];
     const rows: PaletteRow[] = [];
     for (const section of secs) {
@@ -120,7 +140,7 @@
           index,
           icon: commandIcon(entry.command),
           shortcut: shortcutHint(entry.command),
-          runs: titleRuns(entry.command.title, query),
+          runs: titleRuns(entry.command.title, effectiveQuery),
         });
       }
     }
@@ -239,12 +259,14 @@
         aria-activedescendant={flat.length > 0 ? optionId(activeIndex) : undefined}
         aria-label="Search commands"
         aria-autocomplete="list"
-        placeholder={t("palette.searchPlaceholder", {
+        placeholder={`${
+          parsePaletteQuery(query).mode === "goto" ? "@ go to: " : "> "
+        }${t("palette.searchPlaceholder", {
           repo:
             tabStore.tabs.length > 0
               ? (tabStore.active?.name ?? "")
               : t("common.noRepository"),
-        })}
+        })} · @ toggle go-to · > commands`}
         bind:value={query}
         bind:ref={inputEl}
         onkeydown={onInputKeydown}
@@ -315,7 +337,7 @@
           </li>
         {/if}
       </ul>
-      <footer class="hintbar px-4 pt-2 pb-3 border-t border-border text-muted-foreground text-ui-micro">↑↓ navigate · ↵ run · esc close</footer>
+      <footer class="hintbar px-4 pt-2 pb-3 border-t border-border text-muted-foreground text-ui-micro">↑↓ navigate · ↵ run · esc close · @ go to tab/repo/panel · &gt; commands</footer>
     </div>
   </div>
 {/if}

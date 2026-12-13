@@ -183,6 +183,14 @@
     "phosphor": "arrows-left-right",
     "ri": "arrow-left-right-line"
   },
+  "cpu": {
+    "lucide": "cpu",
+    "tabler": "cpu",
+    "hugeicons": "cpu",
+    "phosphor": "cpu",
+    "ri": "cpu-line",
+    "material-symbols": "developer-board"
+  },
   "create-new-folder": {
     "lucide": "folder-plus",
     "tabler": "folder-plus",
@@ -312,6 +320,13 @@
     "phosphor": "git-fork",
     "ri": "git-fork-line"
   },
+  "hard-drive": {
+    "lucide": "hard-drive",
+    "hugeicons": "hard-drive",
+    "phosphor": "hard-drive",
+    "ri": "hard-drive-2-line",
+    "material-symbols": "hard-drive"
+  },
   "history": {
     "lucide": "history",
     "tabler": "history",
@@ -353,6 +368,14 @@
     "hugeicons": "git-merge",
     "phosphor": "git-merge",
     "ri": "git-merge-line"
+  },
+  "memory": {
+    "lucide": "memory-stick",
+    "tabler": "memory",
+    "hugeicons": "memory-stick",
+    "phosphor": "memory",
+    "ri": "ram-line",
+    "material-symbols": "memory"
   },
   "more-horiz": {
     "lucide": "ellipsis",

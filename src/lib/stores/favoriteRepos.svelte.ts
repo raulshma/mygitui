@@ -22,6 +22,7 @@
 
 import { loadVersioned, writeEnvelope, type StorageLike } from "$lib/state/persist";
 import { normalizeRepoPath } from "$lib/stores/switcher.svelte";
+import { libraryExclusions } from "$lib/stores/libraryExclusions.svelte";
 
 /** Storage key for the favorite-repo list. */
 export const FAVORITE_REPOS_KEY = "mygitui.favoriteRepos";
@@ -71,6 +72,9 @@ export class FavoriteReposStore {
     if (root === "" || this.has(root)) return false;
     this.favorites = [root, ...this.favorites];
     this.#persist();
+    // Favoriting is an explicit library (re)add: it ends any Overview
+    // removal tombstone for the root (see libraryExclusions).
+    libraryExclusions.forget(root);
     return true;
   }
 

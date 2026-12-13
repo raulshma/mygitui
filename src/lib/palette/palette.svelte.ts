@@ -86,28 +86,80 @@ export interface PaletteSection {
   commands: RankedCommand[];
 }
 
-/** What the scorer ranks against: title, section and keywords. */
-function searchHaystack(command: Command): string {
-  return [command.section, command.title, ...(command.keywords ?? [])].join(" ");
+/**
+ * The fields a query term ranks against: title, keywords and section.
+ * A term matches when it is a fuzzy subsequence of ANY field (best field
+ * wins) — so `stash pop` finds "Pop latest stash" even though the words
+ * are reversed, and `repo alpha` finds a repository command by path.
+ */
+function searchFields(command: Command): string[] {
+  return [command.title, (command.keywords ?? []).join(" "), command.section];
+}
+
+/** Query split into terms (whitespace-separated; empty query = no terms). */
+export function queryTerms(query: string): string[] {
+  return query.trim().split(/\s+/).filter((term) => term !== "");
 }
 
 /**
  * Ranks `commands` against `query`, dropping non-matches and sorting by
- * score descending (stable: ties keep registry order). An empty query keeps
+ * score descending (stable: ties keep registry order). Multi-term
+ * queries require EVERY term to match some field; scores sum the
+ * per-term best-field hits (title hits get a small positional bonus via
+ * the scorer's word-start/consecutive bonuses). An empty query keeps
  * everything at score 0.
  */
 export function rankCommands(
   commands: readonly Command[],
   query: string,
 ): RankedCommand[] {
+  const terms = queryTerms(query);
   const ranked: RankedCommand[] = [];
   for (const command of commands) {
-    const hit = fuzzyScore(query, searchHaystack(command));
-    if (hit === null) continue;
-    ranked.push({ command, score: hit.score });
+    if (terms.length === 0) {
+      ranked.push({ command, score: 0 });
+      continue;
+    }
+    const fields = searchFields(command);
+    let score = 0;
+    let matched = true;
+    for (const term of terms) {
+      let best: number | null = null;
+      for (const field of fields) {
+        const hit = fuzzyScore(term, field);
+        if (hit !== null && (best === null || hit.score > best)) best = hit.score;
+      }
+      if (best === null) {
+        matched = false;
+        break;
+      }
+      score += best;
+    }
+    if (matched) ranked.push({ command, score });
   }
   ranked.sort((a, b) => b.score - a.score);
   return ranked;
+}
+
+/** Palette query modes, VS Code style: `>` commands, `@` go-to targets. */
+export type PaletteMode = "command" | "goto";
+
+/**
+ * Splits a raw palette query into its mode + searchable text: a leading
+ * `@` selects go-to entries (open tabs, recent/favorite repositories,
+ * panel jumps); a leading `>` (or no prefix) selects commands. The
+ * prefix is stripped so term matching/ranking sees only the text.
+ */
+export function parsePaletteQuery(query: string): { mode: PaletteMode; text: string } {
+  const trimmed = query.trim();
+  if (trimmed.startsWith("@")) return { mode: "goto", text: trimmed.slice(1).trim() };
+  if (trimmed.startsWith(">")) return { mode: "command", text: trimmed.slice(1).trim() };
+  return { mode: "command", text: trimmed };
+}
+
+/** True for go-to entries: tagged `goto` commands + the panel jumps. */
+export function isGotoCommand(command: Command): boolean {
+  return command.goto === true || command.id.startsWith("panel.focus-");
 }
 
 /**
@@ -115,7 +167,9 @@ export function rankCommands(
  * with a query — ranked matches grouped under their section headings
  * (registry order); without — the full registry grouped, optionally with a
  * "Recent" block on top (recents that still exist, recency order) and those
- * commands removed from their home sections.
+ * commands removed from their home sections. The `@`/`>` prefix modes
+ * (see {@link parsePaletteQuery}) pool either go-to entries or commands;
+ * dynamic go-to entries never pollute the default command list.
  */
 export function paletteSections(
   commands: readonly Command[],
@@ -123,9 +177,12 @@ export function paletteSections(
   query: string,
   recents: readonly string[] = [],
 ): PaletteSection[] {
-  const visible = commands.filter((command) => command.when?.(ctx) ?? true);
+  const { mode, text } = parsePaletteQuery(query);
+  const visible = commands
+    .filter((command) => command.when?.(ctx) ?? true)
+    .filter((command) => (mode === "goto" ? isGotoCommand(command) : !command.goto));
 
-  if (query.trim() === "") {
+  if (text === "") {
     const recentIds = new Set(
       recents.filter((id) => visible.some((command) => command.id === id)),
     );
@@ -144,7 +201,7 @@ export function paletteSections(
     return sections;
   }
 
-  return groupByRanked(rankCommands(visible, query));
+  return groupByRanked(rankCommands(visible, text));
 }
 
 /** Groups registry-ordered commands, keeping order inside each section. */

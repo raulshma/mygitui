@@ -4,13 +4,20 @@
    * (ADR 0010): ONE persistent chip in the StatusBar extras cluster.
    *
    * Host target: always labelled with the Host's name plus compact
-   * live segments (`CPU % · RAM used/total · Disk free`); at Narrow
-   * width the RAM/disk segments hide (name + CPU remain). A non-dismissed
-   * `severe` Host-pressure kind tones the chip; `elevated` never does.
-   * Clicking opens the popover: raw gauges (pressure-toned), per-disk
-   * table, severe-kind explanations with the T3 dismissal row, and —
-   * when the Host is unreachable — an explicit unavailable state with
-   * no numbers (a stale sample is never shown as current).
+   * ICON segments (cpu / memory / hard-drive glyph + value, no text
+   * labels); at Narrow width the RAM/disk segments hide (name + CPU
+   * remain). There is deliberately NO tooltip — the values speak for
+   * themselves (`aria-label` still spells them out for assistive tech)
+   * and clicking opens the popover: raw gauges (pressure-toned),
+   * per-disk table, severe-kind explanations with the T3 dismissal
+   * row, and — when the Host is unreachable — an explicit unavailable
+   * state with no numbers (a stale sample is never shown as current).
+   *
+   * Pressure toning: a non-dismissed `severe` kind tones the chip AND
+   * its segment red; any `elevated` kind tones its segment (and, when
+   * nothing is severe, the chip) amber — so the current pressure is
+   * readable at a glance without opening the popover. Dismissed severe
+   * kinds render neutral (the warning was silenced on purpose).
    *
    * Legacy Device target: perf is probed over SSH (same gauges/popover
    * once a sample lands); before that — or when the probe fails — the
@@ -33,7 +40,6 @@
   import type { HostResources, PressureKind, PressureLevel } from "$lib/ipc/hosts";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
-  import { Hint } from "$lib/components/ui/tooltip/index.js";
   import { floating } from "$lib/components/overlay/floating";
 
   let {
@@ -57,12 +63,35 @@
   const iconCloud = $derived(appIcon("cloud")!);
   const iconClose = $derived(appIcon("close")!);
   const iconRefresh = $derived(appIcon("refresh")!);
+  const iconCpu = $derived(appIcon("cpu")!);
+  const iconMemory = $derived(appIcon("memory")!);
+  const iconDisk = $derived(appIcon("hard-drive")!);
 
   const target = $derived(hostResources.target);
   const resources = $derived(hostResources.resources);
   const isDevice = $derived(target?.kind === "device");
   const severe = $derived(hostResources.severeKinds());
   const elevated = $derived(elevatedKinds(resources));
+
+  /**
+   * Effective pressure level for a footer segment: raw level, except a
+   * dismissed severe renders neutral (its warning was silenced). The
+   * popover gauges keep the RAW levels — only the chip tones down.
+   */
+  function segmentLevel(kind: PressureKind): PressureLevel {
+    if (resources === null) return "none";
+    const raw = resources.pressure[kind];
+    if (raw === "severe") {
+      return severe.includes(kind) ? "severe" : "none";
+    }
+    return raw;
+  }
+
+  const worstLevel = $derived.by((): PressureLevel => {
+    if (severe.length > 0) return "severe";
+    if (elevated.length > 0) return "elevated";
+    return "none";
+  });
 
   // -- copy helpers ------------------------------------------------------------
 
@@ -198,75 +227,106 @@
 {#if target !== null}
   {#if isDevice && resources === null}
     <!-- Legacy Device without a live sample yet: probed over SSH, so
-         this state is transient (loading) or an honest failure with the
-         probe error in the hint — never a permanent "unavailable". -->
-    <Hint label={hostResources.error ?? deviceHint}>
-      {#snippet child({ props })}
-        <span
-          {...props}
-          class="sb-device inline-flex flex-none items-center gap-ui-2 px-ui-1"
-          class:text-foreground={deviceConnected}
-          data-status={deviceConnected ? "connected" : "disconnected"}
-        >
-          <span
-            class="inline-flex flex-none items-center"
-            class:text-primary-ink={deviceConnected}
-            class:opacity-50={!deviceConnected}
-            aria-hidden="true"
-          >
-            <Icon icon={iconCloud} size={12} />
-          </span>
-          {#if deviceLabel !== null}
-            <span class="sb-device-name min-w-0 max-w-56 truncate">{deviceLabel}</span>
-          {/if}
-          <span class="flex-none">{deviceStatusWord}</span>
-          <span class="sb-host-perf-na flex-none text-muted-foreground wm-narrow:hidden">
-            {hostResources.error !== null ? "· perf unavailable" : "· perf via SSH…"}
-          </span>
-        </span>
-      {/snippet}
-    </Hint>
+         this state is transient (loading) or an honest failure — never a
+         permanent "unavailable", and no tooltip: the state is printed
+         inline (`perf unavailable` / `perf via SSH…`). -->
+    <span
+      class="sb-device inline-flex flex-none items-center gap-ui-2 px-ui-1"
+      class:text-foreground={deviceConnected}
+      data-status={deviceConnected ? "connected" : "disconnected"}
+      role="status"
+      aria-label={hostResources.error ?? deviceHint}
+    >
+      <span
+        class="inline-flex flex-none items-center"
+        class:text-primary-ink={deviceConnected}
+        class:opacity-50={!deviceConnected}
+        aria-hidden="true"
+      >
+        <Icon icon={iconCloud} size={12} />
+      </span>
+      {#if deviceLabel !== null}
+        <span class="sb-device-name min-w-0 max-w-56 truncate">{deviceLabel}</span>
+      {/if}
+      <span class="flex-none">{deviceStatusWord}</span>
+      <span class="sb-host-perf-na flex-none text-muted-foreground wm-narrow:hidden">
+        {hostResources.error !== null ? "· perf unavailable" : "· perf via SSH…"}
+      </span>
+    </span>
   {:else}
     <span class="sb-host relative inline-flex flex-none items-center">
-      <Hint label={chipAria}>
-        {#snippet child({ props })}
-          <button
-            {...props}
-            class="sb-host-chip inline-flex h-full flex-none items-center gap-ui-2 rounded-full px-ui-2 tabular-nums transition-colors duration-[120ms] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary {severe.length >
-            0
-              ? 'bg-destructive/15 font-medium text-destructive'
-              : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground'}"
-            type="button"
-            aria-label={chipAria}
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            data-host={target.hostId ?? ""}
-            onclick={toggle}
+      <!-- No tooltip on the perf chip (click opens the details popover);
+          the aria-label still spells out every value for assistive tech. -->
+      <button
+        class="sb-host-chip inline-flex h-full flex-none items-center gap-ui-2 rounded-full px-ui-2 tabular-nums transition-colors duration-[120ms] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary {worstLevel ===
+        'severe'
+          ? 'bg-destructive/15 font-medium text-destructive'
+          : worstLevel === 'elevated'
+            ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400'
+            : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground'}"
+        type="button"
+        aria-label={chipAria}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        data-host={target.hostId ?? ""}
+        data-pressure={worstLevel}
+        onclick={toggle}
+      >
+        <span
+          class="inline-flex flex-none items-center"
+          class:text-primary-ink={worstLevel === 'none'}
+          aria-hidden="true"
+        >
+          {#if severe.length > 0}
+            <Icon icon={iconAlert} size={12} />
+          {:else}
+            <Icon icon={iconHost} size={12} />
+          {/if}
+        </span>
+        <span class="sb-host-name min-w-0 max-w-40 truncate">{target.label}</span>
+        {#if resources !== null}
+          {@const segClass = (kind: PressureKind) =>
+            segmentLevel(kind) === 'severe'
+              ? 'text-destructive'
+              : segmentLevel(kind) === 'elevated'
+                ? 'text-amber-600 dark:text-amber-400'
+                : ''}
+          <span
+            class="sb-host-seg flex-none inline-flex items-center gap-ui-1 {segClass('cpu')}"
+            data-kind="cpu"
+            data-level={segmentLevel('cpu')}
           >
-            <span
-              class="inline-flex flex-none items-center"
-              class:text-primary-ink={severe.length === 0}
-              aria-hidden="true"
-            >
-              {#if severe.length > 0}
-                <Icon icon={iconAlert} size={12} />
-              {:else}
-                <Icon icon={iconHost} size={12} />
-              {/if}
+            <span class="inline-flex flex-none items-center" aria-hidden="true">
+              <Icon icon={iconCpu} size={12} />
             </span>
-            <span class="sb-host-name min-w-0 max-w-40 truncate">{target.label}</span>
-            {#if resources !== null}
-              <span class="flex-none">CPU {formatCpuPercent(resources.cpuPercent)}</span>
-              <span class="flex-none wm-narrow:hidden">RAM {memoryText(resources)}</span>
-              <span class="flex-none wm-narrow:hidden">Disk {storageText(resources)}</span>
-            {:else if hostResources.error !== null}
-              <span class="flex-none">unavailable</span>
-            {:else}
-              <span class="flex-none opacity-70">…</span>
-            {/if}
-          </button>
-        {/snippet}
-      </Hint>
+            <span>{formatCpuPercent(resources.cpuPercent)}</span>
+          </span>
+          <span
+            class="sb-host-seg flex-none inline-flex items-center gap-ui-1 wm-narrow:hidden {segClass('memory')}"
+            data-kind="memory"
+            data-level={segmentLevel('memory')}
+          >
+            <span class="inline-flex flex-none items-center" aria-hidden="true">
+              <Icon icon={iconMemory} size={12} />
+            </span>
+            <span>{memoryText(resources)}</span>
+          </span>
+          <span
+            class="sb-host-seg flex-none inline-flex items-center gap-ui-1 wm-narrow:hidden {segClass('disk')}"
+            data-kind="disk"
+            data-level={segmentLevel('disk')}
+          >
+            <span class="inline-flex flex-none items-center" aria-hidden="true">
+              <Icon icon={iconDisk} size={12} />
+            </span>
+            <span>{storageText(resources)}</span>
+          </span>
+        {:else if hostResources.error !== null}
+          <span class="flex-none">unavailable</span>
+        {:else}
+          <span class="flex-none opacity-70">…</span>
+        {/if}
+      </button>
       {#if open}
         <div
           bind:this={popEl}

@@ -34,6 +34,7 @@
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { syncGithubSettings } from "$lib/state/githubSync";
   import OverviewToggle from "$lib/overview/OverviewToggle.svelte";
+  import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";
   import { overviewStore, wipeLegacyAgentKeys } from "$lib/overview/overviewStore.svelte";
   import {
     deviceInputFromProfile,
@@ -872,9 +873,16 @@
     );
 
     cleanups.push(
-      onUiEvent("open-settings", () => {
-        settingsSection = "general";
+      onUiEvent("open-settings", (detail) => {
+        settingsSection = (detail?.section as SectionId | undefined) ?? "general";
         settingsOpen = true;
+      }),
+    );
+
+    // Palette "Add device…" (App owns the dialog state).
+    cleanups.push(
+      onUiEvent("open-add-device", () => {
+        openAddDevice();
       }),
     );
 
@@ -898,6 +906,7 @@
              update state, so it stays a visible attention badge. -->
         <UpdateChip compact />
         <AiHealthChip compact />
+        <CommandPaletteButton />
         <OverviewToggle />
         <AppBarMenu onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }} />
       {/snippet}

@@ -1,9 +1,11 @@
 /**
  * HostStatusChip tests (ADR 0010): host target renders name + live
- * segments; popover carries gauges/disks and, at severe pressure, the
- * explanation + dismissal row (dismissing tones the chip down);
- * unreachable Host renders an explicit unavailable state; legacy
- * Device targets render the degraded device chip with no popover.
+ * ICON segments (no text labels, no tooltip — the aria-label spells
+ * the values out); popover carries gauges/disks and, at severe
+ * pressure, the explanation + dismissal row (dismissing tones the
+ * chip down); elevated pressure tones the chip amber; unreachable
+ * Host renders an explicit unavailable state; legacy Device targets
+ * render the degraded device chip with no popover.
  */
 import {
   cleanup,
@@ -84,9 +86,22 @@ describe("HostStatusChip", () => {
     render(HostStatusChip);
 
     const chip = await screen.findByRole("button", { name: /minipc/ });
-    await waitFor(() => expect(chip.textContent).toContain("CPU 23%"));
-    expect(chip.textContent).toContain("RAM 9 GiB / 16 GiB");
-    expect(chip.textContent).toContain("Disk 412 GiB free");
+    // Icon segments: glyph + bare value (no "CPU"/"RAM"/"Disk" text)…
+    await waitFor(() => expect(chip.textContent).toContain("23%"));
+    expect(chip.textContent).toContain("9 GiB / 16 GiB");
+    expect(chip.textContent).toContain("412 GiB free");
+    expect(chip.textContent).not.toContain("CPU");
+    expect(chip.textContent).not.toContain("RAM");
+    // …each led by its icon, tagged by kind + level for styling/tests,
+    // and the accessible name still spells every value out.
+    for (const kind of ["cpu", "memory", "disk"]) {
+      const seg = chip.querySelector<HTMLElement>(`[data-kind="${kind}"]`);
+      expect(seg).not.toBeNull();
+      expect(seg!.querySelector("svg")).not.toBeNull();
+      expect(seg!.dataset.level).toBe("none");
+    }
+    expect(chip.getAttribute("aria-label")).toContain("CPU 23%");
+    expect(chip.dataset.pressure).toBe("none");
 
     await fireEvent.click(chip);
     const popover = await screen.findByRole("dialog", { name: /Host resources for minipc/ });
@@ -126,8 +141,38 @@ describe("HostStatusChip", () => {
     await fireEvent.click(within(popover).getByRole("button", { name: "Until it clears" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(chip.className).not.toContain("text-destructive");
+    expect(chip.dataset.pressure).toBe("none");
     // Numbers stay after dismissal.
-    expect(chip.textContent).toContain("CPU 23%");
+    expect(chip.textContent).toContain("23%");
+  });
+
+  it("elevated pressure tones the chip + segment amber (no popover needed)", async () => {
+    hostResources.fetcher = vi.fn(async () =>
+      sample({
+        pressure: {
+          cpu: "elevated",
+          memory: "none",
+          io: "none",
+          disk: "none",
+          cpuSevereSinceMs: null,
+          memorySevereSinceMs: null,
+          ioSevereSinceMs: null,
+          diskSevereSinceMs: null,
+        },
+      }),
+    );
+    hostResources.sync(HOST, true);
+    render(HostStatusChip);
+
+    const chip = await screen.findByRole("button", { name: /minipc/ });
+    await waitFor(() => expect(chip.dataset.pressure).toBe("elevated"));
+    expect(chip.className).toContain("text-amber-700");
+    expect(chip.className).not.toContain("text-destructive");
+    const cpuSeg = chip.querySelector<HTMLElement>('[data-kind="cpu"]');
+    expect(cpuSeg!.dataset.level).toBe("elevated");
+    expect(cpuSeg!.className).toContain("text-amber-600");
+    const memSeg = chip.querySelector<HTMLElement>('[data-kind="memory"]');
+    expect(memSeg!.dataset.level).toBe("none");
   });
 
   it("unreachable Host: explicit unavailable state, no stale numbers", async () => {

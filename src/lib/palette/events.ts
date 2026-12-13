@@ -112,8 +112,21 @@ export interface UiEventMap {
   "open-ai-settings": undefined;
   /** Open the appearance customizer (App owns the dialog). */
   "open-appearance": undefined;
-  /** Open the settings hub (App owns the dialog). */
-  "open-settings": undefined;
+  /**
+   * Open the settings hub (App owns the dialog), optionally landing on a
+   * section (`general` | `appearance` | `repo` | `git` | `forge` |
+   * `editor` | `terminal` | `openwith` | `ai` | `updates` | `keybinds` |
+   * `performance` | `advanced` — the SettingsDialog `SectionId` union,
+   * kept a plain string here so this types-only module stays cycle-free).
+   */
+  "open-settings": { section?: string };
+  /** Open the Add-device dialog (App owns it; palette command). */
+  "open-add-device": undefined;
+  /**
+   * Focus the commit message box: the Status panel's CommitBar moves the
+   * caret into its textarea (and the palette first focuses the panel).
+   */
+  "commit-focus": undefined;
   /** M12: open the accent-seed picker (App owns the dialog). */
   "open-seed-dialog": undefined;
   /** Open the clone-repository dialog (App owns the dialog; palette command). */

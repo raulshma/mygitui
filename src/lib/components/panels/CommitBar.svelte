@@ -90,6 +90,7 @@
   import { submoduleChangeCounts } from "./statusModel";
   import { untrack } from "svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
+  import { onUiEvent } from "$lib/palette/events";
 
   let {
     repoId,
@@ -180,6 +181,17 @@
 
   let message = $state("");
   let messageEl = $state<HTMLTextAreaElement | null>(null);
+
+  // Palette "Commit: Focus commit message": the panel focus lands first
+  // (the palette dispatches `focus-panel` before this event), then the
+  // caret moves into the message box. The panel switch may mount this
+  // composer after the event fires — the focus call is then a no-op and
+  // the user simply lands on the Status panel with the composer visible.
+  $effect(() => {
+    return onUiEvent("commit-focus", () => {
+      messageEl?.focus();
+    });
+  });
   let amend = $state(false);
   let signoff = $state(false);
   let noVerify = $state(false);

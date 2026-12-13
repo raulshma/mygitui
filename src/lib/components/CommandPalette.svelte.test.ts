@@ -116,10 +116,34 @@ describe("CommandPalette", () => {
     openPalette();
     await tick();
     expect(screen.getByRole("dialog", { name: "Command palette" })).toBeTruthy();
-    // The combobox carries the active tab in its placeholder and has focus.
+    // The combobox carries the mode prefix + the active tab in its
+    // placeholder and has focus.
     const input = searchInput();
-    expect(input.placeholder).toBe("Type a command… (r1)");
+    expect(input.placeholder).toContain("Type a command… (r1)");
+    expect(input.placeholder).toContain("@");
     expect(document.activeElement).toBe(input);
+  });
+
+  it("@ prefix switches to go-to entries (tabs/panels), > back to commands", async () => {
+    await openRendered();
+    const list = () => document.getElementById("palette-list")!.textContent ?? "";
+
+    // Default (command) mode: stage exists, the seeded tab jump does not.
+    expect(list()).toContain("Stage all changes");
+    expect(list()).not.toContain("Tab: r1");
+
+    await fireEvent.input(searchInput(), { target: { value: "@" } });
+    // Go-to mode: the open tab + panel jumps, no plain commands.
+    expect(list()).toContain("Tab: r1");
+    expect(list()).toContain("Focus Status panel");
+    expect(list()).not.toContain("Stage all changes");
+
+    await fireEvent.input(searchInput(), { target: { value: "@ r1" } });
+    expect(list()).toContain("Tab: r1");
+
+    await fireEvent.input(searchInput(), { target: { value: "> stage" } });
+    expect(list()).toContain("Stage all changes");
+    expect(list()).not.toContain("Tab: r1");
   });
 
   it("filters commands per keystroke (fuzzy scorer behavior)", async () => {

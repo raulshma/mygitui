@@ -51,6 +51,9 @@ export const DEFAULT_BINDINGS: Record<string, string> = {
   "app.palette": "ctrl+k",
   "app.quick-switcher": "ctrl+shift+k",
   "app.settings": "ctrl+comma",
+  // The multi-repo dashboard (VS Code's Explorer-overview analog):
+  // "O" for Overview; ctrl+shift+o was unbound across the registry.
+  "overview.toggle": "ctrl+shift+o",
   "repo.refresh": "f5",
   "tab.next": "ctrl+alt+arrowright",
   "tab.prev": "ctrl+alt+arrowleft",

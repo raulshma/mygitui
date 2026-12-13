@@ -36,6 +36,7 @@ import {
 } from "$lib/stores/tabs.svelte";
 import { hostOpenSession, protocolRequest } from "$lib/ipc/hosts";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
+import { libraryExclusions } from "$lib/stores/libraryExclusions.svelte";
 
 vi.mock("$lib/ipc/client", () => ({
   openRepo: vi.fn(),
@@ -186,6 +187,28 @@ describe("openTab", () => {
       expect(store.tabs[0]?.status).toEqual(STATUS_1);
     });
     expect(recents.list().map((entry) => entry.path)).toEqual(["C:/repos/alpha"]);
+  });
+
+  it("explicit open clears a library exclusion; persist:false (restore) does not", async () => {
+    const recents = new RecentRepoStore(noStorage);
+    const store = new TabStore(recents);
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    mockRepoStatus.mockResolvedValue(STATUS_1);
+    try {
+      libraryExclusions.clear();
+      libraryExclusions.add("C:/repos/alpha");
+
+      // Session-restore semantics: persist:false must NOT clear the
+      // tombstone, so a removed repository stays removed across relaunch.
+      await store.openTab("C:/repos/alpha", { activate: false, persist: false });
+      expect(libraryExclusions.has("C:/repos/alpha")).toBe(true);
+
+      // An explicit open (persisted) is the re-add that clears it.
+      await store.openTab("C:/repos/alpha");
+      expect(libraryExclusions.has("C:/repos/alpha")).toBe(false);
+    } finally {
+      libraryExclusions.clear();
+    }
   });
 
   it("dedupes by exact path: focuses the existing tab without re-opening", async () => {
