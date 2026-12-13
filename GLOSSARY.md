@@ -82,6 +82,14 @@ _Avoid_: replica, workspace
 The Host-owned live working state bound to a **Checkout** — its tabs, terminals, running jobs, and chats — to which **Clients** attach and detach.
 _Avoid_: local session, tab session
 
+**Host resources**:
+A **Host**'s raw live capacity snapshot — CPU utilization, memory used/total, and disk free/total — as numbers making no judgement about overload.
+_Avoid_: host stats, machine load, telemetry
+
+**Host pressure**:
+A **Host**'s derived stall judgement per resource kind (CPU, memory, I/O, disk), graded none / elevated / severe; a Host is **overloaded** only at severe, and a merely busy Host is not overloaded.
+_Avoid_: overload (unqualified), load
+
 **Device**:
 The legacy term for a client-configured SSH endpoint to a remote machine, superseded by **Host** for paired machines. A Device **Checkout** joins **Repository** grouping through a Client-derived identity (its remotes read over the SSH session; ADR 0009 Phase 2).
 _Avoid_: using "device" for a paired Host

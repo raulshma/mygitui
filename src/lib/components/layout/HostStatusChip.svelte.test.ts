@@ -1,0 +1,167 @@
+/**
+ * HostStatusChip tests (ADR 0010): host target renders name + live
+ * segments; popover carries gauges/disks and, at severe pressure, the
+ * explanation + dismissal row (dismissing tones the chip down);
+ * unreachable Host renders an explicit unavailable state; legacy
+ * Device targets render the degraded device chip with no popover.
+ */
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostResources } from "$lib/ipc/hosts";
+
+// The store singleton binds the IPC host fns at module load; tests
+// assign the store's fetcher seam instead of invoking them.
+vi.mock("$lib/ipc/hosts", () => ({
+  hostLocalStatus: vi.fn(async () => ({ host_id: "local-1", display_name: "this machine" })),
+  hostResources: vi.fn(),
+}));
+
+import HostStatusChip from "./HostStatusChip.svelte";
+import {
+  hostResources,
+  type HostTarget,
+} from "$lib/stores/hostResources.svelte";
+
+function sample(overrides: Partial<HostResources> = {}): HostResources {
+  return {
+    sampledAtMs: 1_700_000_000_000,
+    cpuPercent: 23.4,
+    cpuCount: 8,
+    memoryUsedBytes: 9 * 1024 ** 3,
+    memoryTotalBytes: 16 * 1024 ** 3,
+    loadAverageOne: 1.2,
+    storage: { mount: "/home", freeBytes: 412 * 1024 ** 3, totalBytes: 1024 ** 4 },
+    disks: [
+      { mount: "/home", label: null, freeBytes: 412 * 1024 ** 3, totalBytes: 1024 ** 4 },
+      { mount: "/mnt/data", label: "data", freeBytes: 100 * 1024 ** 3, totalBytes: 500 * 1024 ** 3 },
+    ],
+    pressure: {
+      cpu: "none",
+      memory: "none",
+      io: "none",
+      disk: "none",
+      cpuSevereSinceMs: null,
+      memorySevereSinceMs: null,
+      ioSevereSinceMs: null,
+      diskSevereSinceMs: null,
+    },
+    os: "linux",
+    ...overrides,
+  };
+}
+
+const HOST: HostTarget = {
+  key: "host:a:/repo",
+  kind: "host",
+  hostId: "a",
+  path: "/repo",
+  label: "minipc",
+};
+
+beforeEach(() => {
+  localStorage.clear();
+  hostResources.dismissals = {};
+  hostResources.sync(null, false);
+  hostResources.fetcher = vi.fn(async () => sample());
+});
+
+afterEach(() => {
+  cleanup();
+  hostResources.sync(null, false);
+});
+
+describe("HostStatusChip", () => {
+  it("host target: name + CPU/RAM/disk segments, popover gauges + disks", async () => {
+    hostResources.sync(HOST, true);
+    render(HostStatusChip);
+
+    const chip = await screen.findByRole("button", { name: /minipc/ });
+    await waitFor(() => expect(chip.textContent).toContain("CPU 23%"));
+    expect(chip.textContent).toContain("RAM 9 GiB / 16 GiB");
+    expect(chip.textContent).toContain("Disk 412 GiB free");
+
+    await fireEvent.click(chip);
+    const popover = await screen.findByRole("dialog", { name: /Host resources for minipc/ });
+    expect(within(popover).getByText("23%")).toBeTruthy();
+    expect(within(popover).getByText(/9 GiB \/ 16 GiB/)).toBeTruthy();
+    // Full per-disk table in the popover (labels + mounts).
+    expect(within(popover).getByText(/\/mnt\/data/)).toBeTruthy();
+    expect(within(popover).getByText(/400 GiB \/ 500 GiB used/)).toBeTruthy();
+  });
+
+  it("severe pressure tones the chip; popover explains + dismisses", async () => {
+    hostResources.fetcher = vi.fn(async () =>
+      sample({
+        pressure: {
+          cpu: "none",
+          memory: "severe",
+          io: "none",
+          disk: "none",
+          cpuSevereSinceMs: null,
+          memorySevereSinceMs: 4242,
+          ioSevereSinceMs: null,
+          diskSevereSinceMs: null,
+        },
+      }),
+    );
+    hostResources.sync(HOST, true);
+    render(HostStatusChip);
+
+    const chip = await screen.findByRole("button", { name: /low on memory/ });
+    expect(chip.className).toContain("text-destructive");
+
+    await fireEvent.click(chip);
+    const popover = await screen.findByRole("dialog", { name: /Host resources for minipc/ });
+    const alert = within(popover).getByRole("alert");
+    expect(alert.textContent).toContain("minipc is low on memory");
+
+    await fireEvent.click(within(popover).getByRole("button", { name: "Until it clears" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(chip.className).not.toContain("text-destructive");
+    // Numbers stay after dismissal.
+    expect(chip.textContent).toContain("CPU 23%");
+  });
+
+  it("unreachable Host: explicit unavailable state, no stale numbers", async () => {
+    hostResources.fetcher = vi.fn(async () => {
+      throw new Error("connection refused");
+    });
+    hostResources.sync(HOST, true);
+    render(HostStatusChip);
+
+    const chip = await screen.findByRole("button", { name: /unavailable/ });
+    expect(chip.textContent).toContain("unavailable");
+    expect(chip.textContent).not.toContain("CPU");
+
+    await fireEvent.click(chip);
+    const popover = await screen.findByRole("dialog", { name: /Host resources for minipc/ });
+    expect(within(popover).getByText("Host unavailable")).toBeTruthy();
+    expect(within(popover).getByText(/connection refused/)).toBeTruthy();
+  });
+
+  it("device target: degraded device chip, perf labelled unavailable", async () => {
+    hostResources.sync(
+      { key: "device:d1", kind: "device", hostId: null, path: null, label: "nas" },
+      true,
+    );
+    const { container } = render(HostStatusChip, {
+      props: {
+        deviceLabel: "nas · 192.168.1.9",
+        deviceStatusWord: "connected",
+        deviceConnected: true,
+        deviceHint: "Remote: nas — connected",
+      },
+    });
+    expect(container.querySelector(".sb-device")).not.toBeNull();
+    expect(container.textContent).toContain("nas · 192.168.1.9");
+    expect(container.textContent).toContain("perf unavailable");
+    expect(screen.queryByRole("button", { name: /nas/ })).toBeNull();
+  });
+});

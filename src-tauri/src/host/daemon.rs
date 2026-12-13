@@ -115,6 +115,9 @@ pub struct Daemon {
     pub op_cancels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// creds prompt answers waiting (requestId -> value)
     creds_answers: Arc<Mutex<HashMap<String, String>>>,
+    /// Host resources/pressure sampler (ADR 0010): daemon-resident 5 s
+    /// sampling behind the sessionless `host.resources` op.
+    pub resources: Arc<super::resources::ResourceSampler>,
     pub display_name: String,
 }
 
@@ -181,6 +184,9 @@ impl Daemon {
             ai_job_cancels: Mutex::new(HashMap::new()),
             editor_staging: Mutex::new(HashMap::new()),
             stream_cancels: Mutex::new(HashMap::new()),
+            resources: Arc::new(super::resources::ResourceSampler::new(
+                config.data_dir.clone(),
+            )),
             display_name,
         }))
     }
@@ -399,7 +405,12 @@ const PREAUTH_OPS: &[&str] = &["host.info", "pair.begin", "pair.confirm", "pair.
 /// reachable post-auth (non-PREAUTH ops require an authenticated
 /// connection at the conn layer), and a paired Client is already
 /// trusted to open Sessions and run ops on every Checkout.
-const SESSIONLESS_HOST_OPS: &[&str] = &["host.cloneCheckout", "host.cloneCancel", "host.createDir"];
+const SESSIONLESS_HOST_OPS: &[&str] = &[
+    "host.cloneCheckout",
+    "host.cloneCancel",
+    "host.createDir",
+    "host.resources",
+];
 
 pub async fn handle_connection(
     daemon: Arc<Daemon>,
@@ -1751,6 +1762,18 @@ async fn dispatch(
                 Err(e) => Response::err("invalid", e),
             }
         }
+        "host.resources" => {
+            // Live Host resources + pressure (ADR 0010): sessionless
+            // read (SESSIONLESS_HOST_OPS) — the footer chip polls it for
+            // the active Tab's Host, including before/without any
+            // Session. `path` optionally names the active Checkout on
+            // this Host so `storage` is that Checkout's volume.
+            let path = p["path"].as_str();
+            match serde_json::to_value(daemon.resources.snapshot(path)) {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err("internal", e.to_string()),
+            }
+        }
         other => {
             let (op_id, token) = daemon.register_op();
             let repo_id_val = p["repo_id"].clone();
@@ -1854,6 +1877,7 @@ fn is_mutating_op(op: &str) -> bool {
             | "host.listSessions"
             | "host.listCheckouts"
             | "host.listDir"
+            | "host.resources"
     )
 }
 
@@ -6723,6 +6747,10 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
     let _ = args;
     let lock_path = acquire_lockfile(&config.data_dir)?;
     let daemon = Daemon::new(&config)?;
+    // Host resources/pressure sampler (ADR 0010): 5 s daemon-resident
+    // sampling so `host.resources` reads are cache hits and CPU% is a
+    // true interval average.
+    daemon.resources.start();
     tracing::info!(
         "mygitui host daemon {} host={} fp={}",
         DAEMON_VERSION,
@@ -7866,6 +7894,27 @@ mod e2e_tests {
         .expect("paired connect (challenge-response)");
         let info = conn3.request("host.info", None, json!({})).await.unwrap();
         assert_eq!(info["hostId"], daemon.identity.host_id());
+
+        // 3b) Sessionless host.resources (ADR 0010): sampled reply with
+        // pressure levels, advertised as a Hello capability.
+        assert!(
+            conn3
+                .hello_ack
+                .capabilities
+                .iter()
+                .any(|c| c == "host.resources.v1"),
+            "host.resources.v1 capability advertised"
+        );
+        let resources = conn3
+            .request("host.resources", None, json!({"path": "/"}))
+            .await
+            .unwrap();
+        assert!(
+            resources["sampledAtMs"].as_u64().unwrap_or(0) > 0,
+            "sampledAtMs present: {resources}"
+        );
+        assert!(resources["pressure"]["cpu"].is_string(), "{resources}");
+        assert!(resources["os"].is_string(), "{resources}");
 
         // 4) Static bundle route answers (404 JSON until a bundle is
         // installed on the Host — spec 05.5 — but the TLS HTTP surface

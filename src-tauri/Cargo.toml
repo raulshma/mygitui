@@ -73,6 +73,9 @@ ts-rs = { version = "12.0.1", features = ["serde-compat"] }
 russh-sftp = "3.0.1"
 russh = { version = "0.65.0", default-features = false, features = ["flate2", "ring", "rsa"] }
 futures-util = "0.3.34"
+# Host resources/pressure sampler (host/resources.rs, ADR 0010): declared
+# dev-only for benches before; promoted so the daemon can sample live.
+sysinfo = "0.33"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gdk = "0.18"

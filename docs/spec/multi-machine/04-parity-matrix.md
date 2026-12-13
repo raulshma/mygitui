@@ -51,6 +51,7 @@ All filesystem destination choices in daemon context (clone dest, worktree add, 
 | AI agentic runs + tool approvals + budgets | D | D | **absent today** (tools ran on Client FS) → **fixed** | Host opencode; approvals broadcast (§03.6) |
 | AI chat panel/activity/jobs | D (Session Tier-1) | D | local-only today → **moved** | threads keyed by CheckoutId |
 | Autofetch | D (daemon timers) | D | dies with Client today → **fixed** | |
+| Host resources + pressure readout (footer chip/popover) | D | D | absent (no daemon; chip degraded, perf labelled unavailable) | sessionless `host.resources`, daemon-sampled (ADR 0010); Windows CPU/IO pressure `none` (no stall signal) — labelled in popover, gauges live |
 | Bisect/rebase `exec`, hooks, custom actions shell | D | D | partial today → **fixed** | Host user shell/env |
 
 ## 4. Client-local (C) — labelled in UI, never proxied

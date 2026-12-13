@@ -1102,6 +1102,16 @@
           set: (value) => settings.update({ openFavoritesOnLaunch: value }),
         },
         {
+          kind: "toggle",
+          id: "host-resources-footer",
+          title: "Host resources in the status bar",
+          description:
+            "Live CPU, memory and disk readout for the active repository's Host in the footer, with an overload warning when the Host is stalling (ADR 0010). Turning this off hides the chip, stops its polling, and suppresses those warnings.",
+          keywords: "host resources cpu memory disk storage performance footer status bar overload pressure machine load",
+          get: () => settings.hostResourcesFooterEnabled,
+          set: (value) => settings.update({ hostResourcesFooterEnabled: value }),
+        },
+        {
           kind: "action",
           id: "about",
           title: "mygitui",
