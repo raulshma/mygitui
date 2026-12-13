@@ -91,6 +91,28 @@
    *  of buttons per row; the header's count chips carry the real totals. */
   const FILE_GROUP_CAP = 30;
 
+  /**
+   * Host badges are capped + shortened (`minipc · 192.168.1.201` →
+   * `minipc`; full label in the title): up to four pill badges per row
+   * at full length were the readability killer — the name, branch, and
+   * status cluster all competed with them for the same pixels.
+   */
+  const visibleBadges = $derived((row.hostBadges ?? []).slice(0, 3));
+  const overflowBadgeCount = $derived(
+    Math.max(0, (row.hostBadges ?? []).length - visibleBadges.length),
+  );
+  function shortHostLabel(label: string): string {
+    return label.split(" · ")[0] ?? label;
+  }
+
+  /** `owner/repo` → muted owner prefix + full-size repo (tab-strip idiom). */
+  function splitRowName(name: string): { owner: string | null; repo: string } {
+    const slash = name.lastIndexOf("/");
+    if (slash <= 0 || slash === name.length - 1) return { owner: null, repo: name };
+    return { owner: name.slice(0, slash), repo: name.slice(slash + 1) };
+  }
+  const nameParts = $derived(splitRowName(row.name));
+
   const groups = $derived(groupStatusEntries(row.entries));
   const isDirty = $derived(rowDirty(row) || row.entries.length > 0);
   const provider = $derived(repoProvider(row));
@@ -181,8 +203,12 @@
     }}
     oncontextmenu={rowMenu}
   >
-    <!-- Left Section: Selection checkbox, Expand icon, Provider icon, Repo Name, Badges, Branch -->
-    <div class="flex min-w-0 items-center gap-2">
+    <!-- Left Section: Selection checkbox, Expand icon, Provider icon, Repo Name, Badges, Branch.
+         The name is flex-none (capped by its own max-w): it outranks
+         the badges, which clip at the overflow edge — never the other
+         way round (a squeezed name at width 0 was the grouped row's
+         presenting symptom). -->
+    <div class="flex min-w-0 items-center gap-2 overflow-hidden">
       {#if selectable}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -227,10 +253,8 @@
         {/if}
       </span>
 
-      <!-- Repository Name -->
-      <span class="row-name min-w-0 max-w-[16rem] truncate text-sm font-semibold tracking-tight text-foreground">
-        {row.name}
-      </span>
+      <!-- Repository Name: owner small + muted, repo full-size semibold -->
+      <span class="row-name flex max-w-[13rem] flex-none items-baseline overflow-hidden whitespace-nowrap text-sm tracking-tight">{#if nameParts.owner}<span class="flex-none text-[11px] font-normal text-muted-foreground/70">{nameParts.owner}/</span>{/if}<span class="min-w-0 truncate font-semibold text-foreground">{nameParts.repo}</span></span>
 
       <!-- Favorite & Pinned -->
       {#if row.favorite}
@@ -244,11 +268,12 @@
         </Badge>
       {/if}
 
-      <!-- ADR 0009: every Host holding this Repository; click opens that member -->
-      {#each row.hostBadges ?? [] as badge (badge.root)}
+      <!-- ADR 0009: Hosts holding this Repository (capped at 3 visible,
+           short labels; click opens that member) -->
+      {#each visibleBadges as badge (badge.root)}
         <button
           type="button"
-          class="inline-flex flex-none items-center gap-1 rounded-full border px-2 py-0.5 text-ui-micro font-medium {badge.current
+          class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-ui-micro font-medium {badge.current
             ? 'border-primary/40 bg-primary/10 text-primary-ink'
             : 'border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted'} {badge.online ? '' : 'opacity-50'}"
           title={badge.current
@@ -261,27 +286,26 @@
           }}
         >
           <Icon icon={iconDevice} size={11} />
-          {badge.label}
+          {shortHostLabel(badge.label)}
         </button>
       {/each}
+      {#if overflowBadgeCount > 0}
+        <span
+          class="flex-none whitespace-nowrap text-ui-micro text-muted-foreground/80"
+          title={(row.hostBadges ?? []).map((b) => b.label).join(", ")}
+        >+{overflowBadgeCount} more</span>
+      {/if}
 
-      <!-- Provider Type Badge -->
+      <!-- Provider kind: quiet plain text (the leading icon already
+           carries it; a bordered pill here was pure noise). -->
       {#if provider === "github"}
-        <span class="inline-flex flex-none items-center rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-ui-micro font-medium text-muted-foreground">
-          GitHub
-        </span>
+        <span class="flex-none whitespace-nowrap text-ui-micro text-muted-foreground/70">GitHub</span>
       {:else if provider === "gitlab"}
-        <span class="inline-flex flex-none items-center rounded-full border border-orange-500/25 bg-orange-500/10 px-2 py-0.5 text-ui-micro font-medium text-orange-600 dark:text-orange-400">
-          GitLab
-        </span>
+        <span class="flex-none whitespace-nowrap text-ui-micro text-orange-600/90 dark:text-orange-400/90">GitLab</span>
       {:else if provider === "remote-device"}
-        <span class="inline-flex flex-none items-center rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-ui-micro font-medium text-sky-600 dark:text-sky-400">
-          SSH Device
-        </span>
+        <span class="flex-none whitespace-nowrap text-ui-micro text-sky-600/90 dark:text-sky-400/90">SSH Device</span>
       {:else if provider === "local"}
-        <span class="inline-flex flex-none items-center rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-ui-micro font-medium text-muted-foreground">
-          Local only
-        </span>
+        <span class="flex-none whitespace-nowrap text-ui-micro text-muted-foreground/70">Local only</span>
       {/if}
 
       <!-- Branch Badge -->
@@ -294,9 +318,12 @@
           detached
         </Badge>
       {:else if row.branch}
-        <span class="inline-flex flex-none items-center gap-1 rounded-full border border-border/80 bg-muted/40 px-2 py-0.5 font-mono text-ui-micro text-muted-foreground">
+        <span
+          class="inline-flex min-w-0 max-w-40 flex-none items-center gap-1 font-mono text-ui-micro whitespace-nowrap text-muted-foreground"
+          title={row.branch}
+        >
           <Icon icon={iconBranch} size={11} />
-          {row.branch}
+          <span class="min-w-0 truncate">{row.branch}</span>
         </span>
       {/if}
     </div>
@@ -305,11 +332,14 @@
          min-w-0 + nowrap + hidden: this section absorbs any shrink
          (badges arriving async — PR pills, CI, count chips — clip at
          the edge instead of wrapping the header to a second line and
-         shoving every row below it down). The name truncates in the
+         shoving every row below it down). Every pill is flex-none +
+         whitespace-nowrap: without that, a squeezed pill SHRANK and
+         wrapped its text into a tall two-line blob overlapping its
+         neighbours (the unreadable row). The name truncates in the
          left section; the expanded row shows everything. -->
     <div class="flex min-w-0 flex-nowrap items-center gap-2 overflow-hidden">
       {#if batchStatus === "running"}
-        <span class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-ui-micro font-medium text-primary-ink">
+        <span class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-ui-micro font-medium text-primary-ink">
           <Spinner class="size-3" role="presentation" aria-hidden="true" />
           Running…
         </span>
@@ -318,38 +348,34 @@
       {#if row.loaded && !row.missing}
         {#if (row.ahead > 0 && row.behind > 0) || syncInfo.status === "diverged"}
           <span
-            class="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-amber-600 dark:text-amber-400"
+            class="inline-flex flex-none items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-amber-600 dark:text-amber-400"
           >
             <span title={`${row.ahead} ahead`} aria-label={`${row.ahead} ahead`}>↑{row.ahead}</span>
             <span title={`${row.behind} behind`} aria-label={`${row.behind} behind`}>↓{row.behind}</span>
           </span>
         {:else if row.ahead > 0 || syncInfo.status === "needs-push"}
           <span
-            class="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-sky-600 dark:text-sky-400"
+            class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-sky-600 dark:text-sky-400"
             title={`${row.ahead} ahead`}
             aria-label={`${row.ahead} ahead`}
           >
-            ↑{row.ahead} to push
+            ↑{row.ahead} push
           </span>
         {:else if row.behind > 0 || syncInfo.status === "needs-pull"}
           <span
-            class="inline-flex items-center gap-1 rounded-full border border-orange-500/30 bg-orange-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-orange-600 dark:text-orange-400"
+            class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-orange-500/30 bg-orange-500/10 px-2.5 py-0.5 font-mono text-ui-micro font-medium text-orange-600 dark:text-orange-400"
             title={`${row.behind} behind`}
             aria-label={`${row.behind} behind`}
           >
-            ↓{row.behind} to pull
+            ↓{row.behind} pull
           </span>
         {:else if syncInfo.status === "in-sync" || row.hasRemote}
           <span
-            class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-ui-micro font-medium text-emerald-600 dark:text-emerald-400"
+            class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-ui-micro font-medium text-emerald-600 dark:text-emerald-400"
             title="In sync with remote"
           >
             <Icon icon={iconCheck} size={11} />
             In sync with remote
-          </span>
-        {:else if provider !== "local"}
-          <span class="inline-flex items-center rounded-full border border-border/70 bg-muted/40 px-2.5 py-0.5 text-ui-micro font-medium text-muted-foreground">
-            Local only
           </span>
         {/if}
       {/if}
@@ -357,7 +383,7 @@
       <!-- Git Changes status -->
       {#if row.loaded && !row.missing}
         {#if !isDirty}
-          <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-ui-micro font-medium text-emerald-600 dark:text-emerald-400">
+          <span class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-0.5 text-ui-micro font-medium text-emerald-600 dark:text-emerald-400">
             <Icon icon={iconCheck} size={10} />
             Clean
           </span>
@@ -432,7 +458,7 @@
       <!-- CI checks signals -->
       {#if ciState === "fail"}
         <span
-          class="inline-flex items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-ui-micro font-medium text-destructive"
+          class="inline-flex flex-none items-center gap-1 whitespace-nowrap rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-ui-micro font-medium text-destructive"
           title="Failing CI checks on the branch head"
         >
           <Icon icon={iconCiFail} size={11} />

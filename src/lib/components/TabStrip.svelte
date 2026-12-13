@@ -179,6 +179,30 @@
     return hostId ? hostCheckouts.labelFor(hostId) : null;
   }
 
+  /**
+   * Short Host label for the width-tight tab chip: enumeration labels
+   * can carry the address (`minipc · 192.168.1.201`) — the name alone
+   * identifies the machine in the row; the full label stays in the
+   * tooltip / accessible name.
+   */
+  function shortHostLabelFor(hostId: string | null): string | null {
+    const label = hostLabelFor(hostId);
+    return label ? (label.split(" · ")[0] ?? label) : null;
+  }
+
+  /**
+   * Splits a tab display name for the two-tier title: the project name
+   * renders at full size (the scan target), the owner rides along
+   * smaller + muted (`acme/` + `jellyplay`) so more tabs fit the
+   * strip without losing the disambiguating owner. Names without a
+   * `owner/repo` shape render whole.
+   */
+  function splitTabName(name: string): { owner: string | null; repo: string } {
+    const slash = name.lastIndexOf("/");
+    if (slash <= 0 || slash === name.length - 1) return { owner: null, repo: name };
+    return { owner: name.slice(0, slash), repo: name.slice(slash + 1) };
+  }
+
   const inactiveHostActivity: Record<string, { count: number; title: string }> = $derived.by(
     () => {
       const map: Record<string, { count: number; title: string }> = {};
@@ -565,7 +589,8 @@
               `text-current ${remoteDevices.statusOf(activeTab.deviceId) === "connected" ? "opacity-80" : "opacity-45"}`,
             )}
           {/if}
-          <span class="name block min-w-0 truncate">{activeTab.name}</span>
+          {@const activeName = splitTabName(activeTab.name)}
+          <span class="name flex min-w-0 items-baseline overflow-hidden whitespace-nowrap">{#if activeName.owner}<span class="flex-none text-[10px] leading-none opacity-55">{activeName.owner}/</span>{/if}<span class="min-w-0 truncate">{activeName.repo}</span></span>
           <!-- Dot only when dirty — same no-space-when-clean rule as the
                tab cells. -->
           {@const activeChanged = tabBadge(activeTab.status).changed}
@@ -637,6 +662,7 @@
     >
       {#snippet tab(item, cell)}
       {@const isActive = cell.active}
+      {@const titleParts = splitTabName(item.name)}
       {@const dropping = dropTargetId === item.id && dragTabId !== null}
       {@const deviceConnected =
         item.deviceId !== null && remoteDevices.statusOf(item.deviceId) === "connected"}
@@ -647,10 +673,10 @@
            plain click target. The cell is flex-none (never shrinks): a
            shrinkable cell lets the strip squeeze every name to an ellipsis
            instead of scrolling / overflowing (the UnifiedTabStrip ⋯ menu);
-           the name slot truncates only at the max-w-64 cap. -->
+           the name slot truncates only at the max-w-56 cap. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="tab relative flex flex-none max-w-64 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
+        class="tab relative flex flex-none max-w-56 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
           ? 'bg-accent text-accent-foreground border-b-primary'
           : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}"
         class:active={isActive}
@@ -672,7 +698,7 @@
         <Hint label={tabTooltip(item)} side="bottom">
           {#snippet child({ props })}
             <button
-              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-3.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
+              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-2.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
                 ? 'text-accent-foreground'
                 : 'text-muted-foreground hover:text-foreground'}"
               type="button"
@@ -704,14 +730,19 @@
                   `${isActive ? "text-accent-foreground" : "text-muted-foreground"} ${deviceConnected ? (isActive ? "opacity-85" : "") : "opacity-50"}`,
                 )}
               {/if}
-              <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
+              <!-- Two-tier title: project name full-size (the scan
+                   target), owner small + muted beside it — the full
+                   `owner/repo` stays in the tooltip / accessible name;
+                   the repo segment truncates with an ellipsis at the
+                   cell cap. -->
+              <span class="name flex min-w-0 items-baseline overflow-hidden whitespace-nowrap">{#if titleParts.owner}<span class="tab-owner flex-none text-[10px] leading-none opacity-55">{titleParts.owner}/</span>{/if}<span class="tab-repo min-w-0 truncate">{titleParts.repo}</span></span>
               <!-- Paired-Host chip (ADR 0009): which Host this tab is
                    attached to, plus the silent activity count from the
                    same Repository's Sessions on other Hosts. -->
               {#if item.hostId}
                 {@const hostActivity = inactiveHostActivity[item.id]}
                 <span
-                  class="host-chip ml-0.5 inline-flex max-w-24 flex-none items-center gap-0.5 truncate rounded-full border border-border/70 px-1.5 py-px text-[10px] leading-[1.5] font-medium tabular-nums {isActive
+                  class="host-chip ml-0.5 inline-flex max-w-20 flex-none items-center gap-0.5 truncate rounded-full border border-border/70 px-1.5 py-px text-[10px] leading-[1.5] font-medium tabular-nums {isActive
                     ? 'text-accent-foreground/80'
                     : 'text-muted-foreground'}"
                   role="img"
@@ -719,7 +750,7 @@
                   title={`On ${hostLabelFor(item.hostId)}${hostActivity ? `\n${hostActivity.title}` : ""}`}
                 >
                   <Icon icon={iconHost} size={10} />
-                  <span class="truncate">{hostLabelFor(item.hostId)}</span>
+                  <span class="truncate">{shortHostLabelFor(item.hostId)}</span>
                   {#if hostActivity}
                     <span class="flex-none text-primary">●{hostActivity.count}</span>
                   {/if}
