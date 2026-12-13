@@ -25,8 +25,13 @@
    *
    * Remote tabs (`deviceId` set) lead with a small cloud glyph — dimmed while
    * the device is offline (`remoteDevices.statusOf`, unknown ids report
-   * "disconnected") — so a repository living on another machine is
-   * identifiable at a glance; the tooltip's `ssh://` root says the same.
+   * "disconnected") — plus a muted `<device name> · <host/IP>` chip naming
+   * the exact machine the repository lives on, so two same-named repos on
+   * different devices never read as one tab. The glyph takes the device's
+   * custom color (`DeviceProfile.color`) when the user set one, else the
+   * theme tint. The tooltip and accessible name spell out
+   * `<device name> (<user>@<host>:<port>) — <status>` over the `ssh://`
+   * root, and the ⋯ overflow menu repeats the chip for hidden tabs.
    *
    * Status badges (`tabBadge.ts`, the status bar's derivation): a dirty
    * repository shows a small dot after its name (tooltip "N changed") and a
@@ -63,7 +68,12 @@
   import { issueActivity } from "$lib/issues/activity.svelte";
   import { normalizeIssueRoot } from "$lib/issues/prefs";
   import { showMenuAt, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
-  import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
+  import {
+    normalizeRemoteDeviceColor,
+    remoteDeviceChipLabel,
+    remoteDeviceTitle,
+    remoteDevices,
+  } from "$lib/stores/remoteDevices.svelte";
   import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
   import { isTauri } from "$lib/entry/dragdrop";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -139,6 +149,56 @@
       label: entry.name,
     })),
   );
+
+  // -- remote-device identity (name + host/IP, custom icon color) -------------
+  //
+  // Reads go through `remoteDevices.byId` at render time (not into
+  // `stripTabs`): a device rename/recolor replaces the registry array, which
+  // re-renders the cells like the existing `statusOf` reads do, without
+  // re-deriving the strip items on every registry churn.
+
+  /** The owning device's profile for a tab (null for local/unknown). */
+  function deviceProfileFor(deviceId: string | null) {
+    return deviceId !== null
+      ? (remoteDevices.byId(deviceId)?.profile ?? null)
+      : null;
+  }
+
+  /** The device's custom icon color, validated (`null` = theme tint). */
+  function deviceColorFor(deviceId: string | null): string | null {
+    return normalizeRemoteDeviceColor(deviceProfileFor(deviceId)?.color);
+  }
+
+  /** `<device name> · <host/IP>` chip text for a tab, or `null`. */
+  function deviceChipFor(deviceId: string | null): string | null {
+    return remoteDeviceChipLabel(deviceProfileFor(deviceId));
+  }
+
+  /** `<device name> (<user>@<host>:<port>)` for tooltips/aria, or `null`. */
+  function deviceTitleFor(deviceId: string | null): string | null {
+    return remoteDeviceTitle(deviceProfileFor(deviceId));
+  }
+
+  /** Tooltip body of a tab button: device identity + status over the root. */
+  function tabTooltip(
+    tab: Pick<Tab, "root" | "deviceId">,
+  ): string {
+    if (tab.deviceId === null) return tab.root;
+    const title = deviceTitleFor(tab.deviceId);
+    if (title === null) return tab.root;
+    return `${title} — ${remoteDevices.statusOf(tab.deviceId)}\n${tab.root}`;
+  }
+
+  /** Accessible name of a tab button (label-in-name: device identity in). */
+  function tabAriaLabel(
+    tab: Pick<Tab, "name" | "root" | "deviceId">,
+    suffix: string,
+  ): string {
+    const title = tab.deviceId !== null ? deviceTitleFor(tab.deviceId) : null;
+    return title !== null
+      ? `${tab.name} — ${title} — ${tab.root}${suffix}`
+      : `${tab.name} — ${tab.root}${suffix}`;
+  }
 
   // -- GitHub attention badges (E1, §9.2) --------------------------------------
 
@@ -305,7 +365,19 @@
    */
   function tabMenu(event: MouseEvent, tab: RepoStripTab): void {
     const others = tabStore.tabs.filter((entry) => entry.id !== tab.id);
+    const deviceTitle = deviceTitleFor(tab.deviceId);
     const entries: MenuEntry[] = [
+      ...(deviceTitle !== null
+        ? [
+            {
+              id: "remote-device",
+              label: `Remote: ${deviceTitle}`,
+              disabled: true,
+              run: () => {},
+            } satisfies MenuEntry,
+            { separator: true } satisfies MenuEntry,
+          ]
+        : []),
       { id: "close", label: "Close", run: () => void closeTab(tab.id) },
       {
         id: "close-others",
@@ -360,6 +432,45 @@
   }
 </script>
 
+{#snippet remoteMark(deviceId: string, className: string)}
+  {@const color = deviceColorFor(deviceId)}
+  <span
+    class="remote-mark inline-flex flex-none items-center justify-center {className}"
+    style={color !== null ? `color: ${color}` : undefined}
+    data-remote-color={color ?? undefined}
+    aria-hidden="true"
+  >
+    <Icon icon={iconCloud} size={13} />
+  </span>
+{/snippet}
+
+{#snippet remoteDeviceChip(deviceId: string, className: string)}
+  {@const chip = deviceChipFor(deviceId)}
+  {#if chip !== null}
+    <span class="remote-device {className}">{chip}</span>
+  {/if}
+{/snippet}
+
+{#snippet overflowRemoteItem(tab: RepoStripTab)}
+  <span class="flex min-w-0 items-center gap-1.5">
+    {#if tab.deviceId !== null}
+      {@render remoteMark(
+        tab.deviceId,
+        remoteDevices.statusOf(tab.deviceId) === "connected"
+          ? "text-muted-foreground"
+          : "text-muted-foreground opacity-50",
+      )}
+    {/if}
+    <span class="min-w-0 truncate">{tab.name}</span>
+    {#if tab.deviceId !== null}
+      {@render remoteDeviceChip(
+        tab.deviceId,
+        "min-w-0 truncate font-mono text-[10px] text-muted-foreground",
+      )}
+    {/if}
+  </span>
+{/snippet}
+
 {#snippet repoAttentionBadge(tabId: string)}
   {@const attention = attentionById[tabId]}
   {#if attention !== null && attention !== undefined}
@@ -399,21 +510,23 @@
       <DropdownMenu.Trigger
         class="repo-menu ml-1 inline-flex h-7 min-w-0 max-w-[16rem] cursor-pointer items-center gap-1 rounded-lg px-2 text-sm font-medium text-muted-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-expanded:bg-secondary aria-expanded:text-secondary-foreground"
         aria-label={activeTab !== null
-          ? `Open repositories — ${activeTab.name}`
+          ? `Open repositories — ${tabAriaLabel(activeTab, "")}`
           : "Open repositories"}
       >
         {#if activeTab !== null}
           {#if activeTab.deviceId !== null}
-            <span
-              class="remote-mark inline-flex flex-none items-center justify-center text-current {remoteDevices.statusOf(activeTab.deviceId) === 'connected'
-                ? 'opacity-80'
-                : 'opacity-45'}"
-              aria-hidden="true"
-            >
-              <Icon icon={iconCloud} size={13} />
-            </span>
+            {@render remoteMark(
+              activeTab.deviceId,
+              `text-current ${remoteDevices.statusOf(activeTab.deviceId) === "connected" ? "opacity-80" : "opacity-45"}`,
+            )}
           {/if}
           <span class="name block min-w-0 truncate">{activeTab.name}</span>
+          {#if activeTab.deviceId !== null}
+            {@render remoteDeviceChip(
+              activeTab.deviceId,
+              "min-w-0 truncate font-mono text-[10px] text-muted-foreground",
+            )}
+          {/if}
           <!-- Dot only when dirty — same no-space-when-clean rule as the
                tab cells. -->
           {@const activeChanged = tabBadge(activeTab.status).changed}
@@ -441,16 +554,18 @@
           >
             <span class="flex min-w-0 items-center gap-1.5">
               {#if tab.deviceId !== null}
-                <span
-                  class="remote-mark inline-flex flex-none items-center justify-center {isCurrentTab ? 'text-current' : 'text-muted-foreground'} {remoteDevices.statusOf(tab.deviceId) === 'connected'
-                    ? ''
-                    : 'opacity-50'}"
-                  aria-hidden="true"
-                >
-                  <Icon icon={iconCloud} size={13} />
-                </span>
+                {@render remoteMark(
+                  tab.deviceId,
+                  `${isCurrentTab ? "text-current" : "text-muted-foreground"} ${remoteDevices.statusOf(tab.deviceId) === "connected" ? "" : "opacity-50"}`,
+                )}
               {/if}
               <span class="min-w-0 truncate">{tab.name}</span>
+              {#if tab.deviceId !== null}
+                {@render remoteDeviceChip(
+                  tab.deviceId,
+                  "ml-0.5 min-w-0 truncate font-mono text-[10px] text-muted-foreground",
+                )}
+              {/if}
               {#if tabBadge(tab.status).changed > 0}
                 <span
                   class="dirty-mark inline-block size-1.5 flex-none rounded-full {isCurrentTab ? 'bg-accent-foreground' : 'bg-primary'}"
@@ -479,6 +594,7 @@
   {:else}
     <UnifiedTabStrip
       tabs={stripTabs}
+      overflowItem={overflowRemoteItem}
       activeId={tabStore.activeId}
       label="Open repositories"
       class="flex-1"
@@ -520,7 +636,7 @@
         <!-- font-weight stays constant across active/inactive: a
              selected-state weight bump widens the label, resizing the tab
              and shifting every sibling tab. -->
-        <Hint label={item.root} side="bottom">
+        <Hint label={tabTooltip(item)} side="bottom">
           {#snippet child({ props })}
             <button
               class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-3.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
@@ -529,7 +645,7 @@
               type="button"
               {...props}
               {...cell.triggerProps}
-              aria-label={`${item.name} — ${item.root}${tabAriaSuffix(badge)}`}
+              aria-label={tabAriaLabel(item, tabAriaSuffix(badge))}
               draggable="true"
               onclick={() => setActive(item.id)}
               onauxclick={(event) => onAuxClick(event, item.id)}
@@ -544,18 +660,22 @@
             >
               {#if item.deviceId !== null}
                 <!-- Remote repository: the cloud marks tabs living on a
-                     device; dimmed while that device is not connected
-                     (unknown ids report "disconnected"). -->
-                <span
-                  class="remote-mark inline-flex flex-none items-center justify-center {isActive
-                    ? 'text-accent-foreground'
-                    : 'text-muted-foreground'} {deviceConnected ? (isActive ? 'opacity-85' : '') : 'opacity-50'}"
-                  aria-hidden="true"
-                >
-                  <Icon icon={iconCloud} size={13} />
-                </span>
+                     device (in the device's custom color when one is set);
+                     dimmed while that device is not connected (unknown ids
+                     report "disconnected"). The chip after the name names
+                     the exact device — its given name and host/IP. -->
+                {@render remoteMark(
+                  item.deviceId,
+                  `${isActive ? "text-accent-foreground" : "text-muted-foreground"} ${deviceConnected ? (isActive ? "opacity-85" : "") : "opacity-50"}`,
+                )}
               {/if}
               <span class="name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>
+              {#if item.deviceId !== null}
+                {@render remoteDeviceChip(
+                  item.deviceId,
+                  "ml-0.5 max-w-32 flex-none truncate font-mono text-[10px] leading-none text-muted-foreground",
+                )}
+              {/if}
               <!-- Dirty mark: dot only (a count would resize the strip);
                    the number lives in the tooltip / accessible name. Renders
                    ONLY when dirty — a clean tab takes no badge space, so

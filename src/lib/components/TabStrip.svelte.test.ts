@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openTab, resetTabStore, setActive, tabStore, type Tab } from "$lib/stores/tabs.svelte";
 import { tabBadge } from "./tabBadge";
 import { resetTransport, setTransport } from "$lib/ipc/client";
-import type { RepoStatus } from "$lib/ipc/types";
+import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
+import type { DeviceProfile, RepoStatus } from "$lib/ipc/types";
 import TabStrip from "./TabStrip.svelte";
 
 function tab(index: number): Tab {
@@ -89,6 +90,7 @@ afterEach(() => {
   cleanup();
   resetTabStore();
   resetTransport();
+  remoteDevices.devices = [];
 });
 
 describe("TabStrip overflow", () => {
@@ -248,6 +250,89 @@ describe("TabStrip status badges", () => {
     expect(chips[3]!.textContent!.replace(/\s/g, "")).toBe("↑99+");
     expect(chips[3]!.title).toBe("120 ahead");
     expect(screen.getByLabelText("repo 3 — /repos/3, 1 ahead / 4 behind")).toBeTruthy();
+  });
+});
+
+describe("TabStrip remote-device identity", () => {
+  const piProfile: DeviceProfile = {
+    id: "dev-1",
+    name: "Pi server",
+    host: "192.168.1.42",
+    port: 22,
+    username: "raul",
+    auth: { kind: "password", key_path: null, has_passphrase: false },
+    poll_secs: 5,
+    auto_connect: false,
+    color: "#38bdf8",
+  };
+
+  function remoteTab(): Tab {
+    return {
+      ...tab(5),
+      name: "widget",
+      root: "ssh://dev-1/home/raul/widget",
+      deviceId: "dev-1",
+    };
+  }
+
+  it("shows the device name and host/IP chip, colored icon, and names the device in the accessible name", async () => {
+    remoteDevices.devices = [{ profile: piProfile, status: "connected" }];
+    tabStore.tabs = [remoteTab()];
+    tabStore.activeId = "repo-5";
+    render(TabStrip);
+    await tick();
+
+    // Visible chip: the name given to the device + its IP/host.
+    const chip = document.querySelector<HTMLElement>(".remote-device");
+    expect(chip).not.toBeNull();
+    expect(chip!.textContent).toBe("Pi server · 192.168.1.42");
+
+    // The cloud takes the device's custom color (inline style wins over
+    // the theme tint classes).
+    const mark = document.querySelector<HTMLElement>(".remote-mark");
+    expect(mark).not.toBeNull();
+    expect(mark!.style.color).toBe("rgb(56, 189, 248)");
+    expect(mark!.dataset.remoteColor).toBe("#38bdf8");
+
+    // Accessible name carries device name + user@host:port + root.
+    expect(
+      screen.getByLabelText(
+        "widget — Pi server (raul@192.168.1.42:22) — ssh://dev-1/home/raul/widget",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("falls back to the theme tint (no inline color) when the device has no custom color", async () => {
+    remoteDevices.devices = [
+      { profile: { ...piProfile, color: null }, status: "connected" },
+    ];
+    tabStore.tabs = [remoteTab()];
+    tabStore.activeId = "repo-5";
+    render(TabStrip);
+    await tick();
+
+    const mark = document.querySelector<HTMLElement>(".remote-mark");
+    expect(mark).not.toBeNull();
+    expect(mark!.style.color).toBe("");
+    expect(mark!.dataset.remoteColor).toBeUndefined();
+    // Identity is still shown.
+    expect(document.querySelector(".remote-device")!.textContent).toBe(
+      "Pi server · 192.168.1.42",
+    );
+  });
+
+  it("keeps the cloud and root accessible name when the device profile is unknown", async () => {
+    remoteDevices.devices = [];
+    tabStore.tabs = [remoteTab()];
+    tabStore.activeId = "repo-5";
+    render(TabStrip);
+    await tick();
+
+    expect(document.querySelector(".remote-mark")).not.toBeNull();
+    expect(document.querySelector(".remote-device")).toBeNull();
+    expect(
+      screen.getByLabelText("widget — ssh://dev-1/home/raul/widget"),
+    ).toBeTruthy();
   });
 });
 

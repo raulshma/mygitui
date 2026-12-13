@@ -21,4 +21,14 @@ poll_secs: number,
  * all-or-nothing, so a required field would silently wipe every saved
  * device.
  */
-auto_connect: boolean, };
+auto_connect: boolean, 
+/**
+ * Custom color for this device's remote (cloud) icon in the repository
+ * tab header row, as a `#rrggbb` hex string (normalized by
+ * [`sanitize_profile`] / [`normalize_device_color`]); `None` = follow
+ * the theme (the default muted/foreground tint). `serde(default)` keeps
+ * pre-field `devices.json` files parsing with the theme default — the
+ * store's load is all-or-nothing, so a required field would silently
+ * wipe every saved device.
+ */
+color: string | null, };

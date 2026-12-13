@@ -295,6 +295,7 @@ fn test_profile(port: u16) -> DeviceProfile {
         },
         poll_secs: 5,
         auto_connect: false,
+        color: None,
     }
 }
 

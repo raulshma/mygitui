@@ -17,6 +17,8 @@
     POLL_SECS_DEFAULT,
     POLL_SECS_MAX,
     POLL_SECS_MIN,
+    REMOTE_DEVICE_COLOR_PRESETS,
+    normalizeRemoteDeviceColor,
     parsePollSecs,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
@@ -27,6 +29,7 @@
   import { appIcon } from "$lib/components/icons/library.svelte";
 
   const iconClose = $derived(appIcon("close")!);
+  const iconCloud = $derived(appIcon("cloud")!);
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -53,6 +56,10 @@
   /** Poll-interval draft: blank = the global default (parsed by parsePollSecs). */
   let pollText = $state("");
   let autoConnect = $state(false);
+  /** Whether a custom tab-bar icon color is set (off = follow the theme). */
+  let customColor = $state(false);
+  /** The custom-color draft (`#rrggbb` for the native color input). */
+  let colorValue = $state("#38bdf8");
 
   let busy = $state(false);
   let testing = $state(false);
@@ -89,6 +96,9 @@
       password = "";
       pollText = edit !== null ? String(edit.poll_secs) : "";
       autoConnect = edit?.auto_connect ?? false;
+      const existingColor = normalizeRemoteDeviceColor(edit?.color);
+      customColor = existingColor !== null;
+      colorValue = existingColor ?? "#38bdf8";
       error = "";
       testResult = "";
       testError = "";
@@ -130,6 +140,8 @@
       // null = the global default (the backend clamps 2-300 when set).
       poll_secs: parsePollSecs(pollText),
       auto_connect: autoConnect,
+      // null = follow the theme in the tab header row's remote icon.
+      color: customColor ? normalizeRemoteDeviceColor(colorValue) : null,
     };
   }
 
@@ -374,6 +386,64 @@
         />
         <span>Auto-connect on launch</span>
       </Label>
+
+      <div class="field flex flex-col items-start gap-1">
+        <span class="field-label text-muted-foreground text-xs font-medium">
+          Remote icon color (tab bar)
+        </span>
+        <span class="flex flex-wrap items-center gap-1.5">
+          <span
+            class="remote-color-preview mr-1 inline-flex items-center {customColor
+              ? ''
+              : 'text-muted-foreground'}"
+            style={customColor ? `color: ${normalizeRemoteDeviceColor(colorValue) ?? colorValue}` : undefined}
+            aria-hidden="true"
+          >
+            <Icon icon={iconCloud} size={18} />
+          </span>
+          {#each REMOTE_DEVICE_COLOR_PRESETS as preset (preset)}
+            <button
+              class="color-swatch size-6 flex-none cursor-pointer rounded-full border border-border {customColor &&
+              normalizeRemoteDeviceColor(colorValue) === preset
+                ? 'ring-2 ring-primary ring-offset-1 ring-offset-background'
+                : ''}"
+              type="button"
+              style={`background: ${preset}`}
+              aria-label={`Use ${preset} for the remote icon`}
+              aria-pressed={customColor &&
+                normalizeRemoteDeviceColor(colorValue) === preset}
+              disabled={busy}
+              onclick={() => {
+                colorValue = preset;
+                customColor = true;
+              }}
+            ></button>
+          {/each}
+          <label class="ml-1 inline-flex cursor-pointer items-center gap-1 text-xs text-muted-foreground">
+            Custom
+            <input
+              class="h-7 w-9 cursor-pointer rounded border border-border bg-transparent p-0.5"
+              type="color"
+              bind:value={colorValue}
+              oninput={() => (customColor = true)}
+              aria-label="Custom remote icon color"
+              disabled={busy}
+            />
+          </label>
+          <button
+            class="cursor-pointer rounded px-1.5 py-0.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            type="button"
+            disabled={busy || !customColor}
+            onclick={() => (customColor = false)}
+          >
+            Default
+          </button>
+        </span>
+        <span class="text-muted-foreground text-ui-meta">
+          Colors the cloud icon on this device's repository tabs in the tab
+          header row; Default follows the theme.
+        </span>
+      </div>
 
       <div class="test-row flex flex-wrap items-center gap-2.5">
         <Button

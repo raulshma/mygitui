@@ -893,6 +893,24 @@ existing field changed meaning.
   `DeviceInput.poll_secs: Option<u32>` (`None` = default) round-trips
   through `device_add` / `device_update`, and `remote_repo_open` starts the
   poller with the persisted value.
+- **`DeviceProfile.color`** — custom color for the device's remote (cloud)
+  icon in the repository tab header row (`TabStrip`), as `#rrggbb`;
+  `None` = follow the theme tint. Normalized on write (`sanitize_profile`)
+  and read (store load) by `normalize_device_color`: `#rgb` expands,
+  case/whitespace canonicalize, anything else drops to `None` so a broken
+  style value can never reach the strip. `#[serde(default)]` keeps
+  pre-field store files parsing with the theme default instead of wiping
+  them; `DeviceInput.color: Option<String>` (`None` = theme) round-trips
+  through `device_add` / `device_update` (the add/edit dialog and the
+  device-detail quick picker are the FE writers; `deviceInputFromProfile`
+  carries it so unrelated saves don't clear it). Remote tabs also name
+  their device in the strip: a `<name> · <host/IP>` chip after the repo
+  name (stacked dropdown + ⋯ overflow included), a
+  `<name> (<user>@<host>:<port>) — <status>` tooltip/accessible name over
+  the `ssh://` root, and the same identity in the repo header's chip +
+  path-info popover (the `ssh://` authority is the device id, never a
+  host — the profile lookup replaces the old authority parse, which
+  remains the unknown-device fallback).
 - **Remote-device status re-sync at launch (FE)** — `remoteDevices.load()`
   now lands before session restore starts dialing, and re-runs once
   restore settles; a `device-status` event for a device the list doesn't

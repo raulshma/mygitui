@@ -96,6 +96,10 @@ pub struct DeviceInput {
     pub poll_secs: Option<u32>,
     /// Connect this device automatically on app launch (None = off).
     pub auto_connect: Option<bool>,
+    /// Custom color (`#rrggbb`) for this device's remote icon in the tab
+    /// header row (None = follow the theme; invalid values are dropped by
+    /// `sanitize_profile`).
+    pub color: Option<String>,
 }
 
 fn profile_from_input(input: &DeviceInput, id: String) -> DeviceProfile {
@@ -112,6 +116,7 @@ fn profile_from_input(input: &DeviceInput, id: String) -> DeviceProfile {
         },
         poll_secs: input.poll_secs.unwrap_or(profiles::DEFAULT_POLL_SECS),
         auto_connect: input.auto_connect.unwrap_or(false),
+        color: input.color.clone(),
     })
 }
 

@@ -81,6 +81,15 @@ pub struct DeviceProfile {
     /// device.
     #[serde(default)]
     pub auto_connect: bool,
+    /// Custom color for this device's remote (cloud) icon in the repository
+    /// tab header row, as a `#rrggbb` hex string (normalized by
+    /// [`sanitize_profile`] / [`normalize_device_color`]); `None` = follow
+    /// the theme (the default muted/foreground tint). `serde(default)` keeps
+    /// pre-field `devices.json` files parsing with the theme default — the
+    /// store's load is all-or-nothing, so a required field would silently
+    /// wipe every saved device.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 impl DeviceProfile {
@@ -125,6 +134,7 @@ impl DeviceStore {
                 let mut file: DeviceFile = serde_json::from_slice(&bytes).unwrap_or_default();
                 for device in &mut file.devices {
                     device.poll_secs = clamp_poll_secs(device.poll_secs);
+                    device.color = normalize_device_color(device.color.as_deref());
                 }
                 file
             }
@@ -187,6 +197,31 @@ pub fn clamp_poll_secs(secs: u32) -> u32 {
     secs.clamp(MIN_POLL_SECS, MAX_POLL_SECS)
 }
 
+/// Normalize a custom remote-icon color to its canonical `#rrggbb`
+/// lowercase form. Accepts `#rgb` (expanded) and `#rrggbb` in any case,
+/// ignoring surrounding whitespace; anything else (blank, named colors,
+/// malformed hex) resolves to `None` = follow the theme, so a hand-edited
+/// `devices.json` or a stale FE payload can never smuggle a broken style
+/// value into the tab strip.
+pub fn normalize_device_color(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim();
+    let hex = value.strip_prefix('#')?;
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", hex.to_ascii_lowercase()))
+    } else if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut expanded = String::with_capacity(7);
+        expanded.push('#');
+        for b in hex.bytes() {
+            let c = b.to_ascii_lowercase() as char;
+            expanded.push(c);
+            expanded.push(c);
+        }
+        Some(expanded)
+    } else {
+        None
+    }
+}
+
 /// Normalize a user-supplied profile before persisting: trim whitespace,
 /// default the port to 22, clamp the poll interval to 2-300s.
 pub fn sanitize_profile(mut profile: DeviceProfile) -> DeviceProfile {
@@ -200,6 +235,7 @@ pub fn sanitize_profile(mut profile: DeviceProfile) -> DeviceProfile {
         *p = p.trim().to_string();
     }
     profile.poll_secs = clamp_poll_secs(profile.poll_secs);
+    profile.color = normalize_device_color(profile.color.as_deref());
     if profile.name.is_empty() {
         profile.name = format!("{}@{}", profile.username, profile.host);
     }
@@ -270,6 +306,7 @@ mod tests {
             },
             poll_secs: DEFAULT_POLL_SECS,
             auto_connect: false,
+            color: None,
         }
     }
 
@@ -428,6 +465,61 @@ mod tests {
         let reloaded = DeviceStore::at(store.path.clone());
         assert_eq!(reloaded.get("a").unwrap().poll_secs, 42);
         assert_eq!(reloaded.get("b").unwrap().poll_secs, DEFAULT_POLL_SECS);
+    }
+
+    /// A `devices.json` written before `color` existed parses with the
+    /// theme default (`None`) instead of failing the whole-file load.
+    #[test]
+    fn legacy_profile_json_defaults_color() {
+        let store = temp_store("legacy-color");
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store.path,
+            r#"{"devices":[{"id":"a","name":"pi","host":"192.168.1.42","port":22,"username":"raul","auth":{"kind":"key_file","key_path":"k","has_passphrase":true},"poll_secs":5,"auto_connect":false}]}"#,
+        )
+        .unwrap();
+        let devices = store.list();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].color, None);
+    }
+
+    #[test]
+    fn device_color_normalizes_hex_and_rejects_junk() {
+        assert_eq!(
+            normalize_device_color(Some("#38BDF8")).as_deref(),
+            Some("#38bdf8")
+        );
+        assert_eq!(
+            normalize_device_color(Some(" #Ab3 ")).as_deref(),
+            Some("#aabb33")
+        );
+        assert_eq!(
+            normalize_device_color(Some("#aabbcc")).as_deref(),
+            Some("#aabbcc")
+        );
+        assert_eq!(normalize_device_color(Some("")), None);
+        assert_eq!(normalize_device_color(Some("   ")), None);
+        assert_eq!(normalize_device_color(Some("red")), None);
+        assert_eq!(normalize_device_color(Some("#12345")), None);
+        assert_eq!(normalize_device_color(Some("#1234567")), None);
+        assert_eq!(normalize_device_color(Some("#gggggg")), None);
+        assert_eq!(normalize_device_color(None), None);
+
+        // Sanitized on write and normalized again on read.
+        let mut p = sample("colored");
+        p.color = Some("#F59E0B".to_string());
+        let sanitized = sanitize_profile(p);
+        assert_eq!(sanitized.color.as_deref(), Some("#f59e0b"));
+        let store = temp_store("color-roundtrip");
+        store.upsert(sanitized).unwrap();
+        assert_eq!(
+            store.get("colored").unwrap().color.as_deref(),
+            Some("#f59e0b")
+        );
+
+        let mut junk = sample("junk-color");
+        junk.color = Some("not-a-color".to_string());
+        assert_eq!(sanitize_profile(junk).color, None);
     }
 
     #[test]

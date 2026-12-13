@@ -13,7 +13,9 @@
    * - `OpenWithButton` → "Open with" submenu in the overflow (detected +
    *   custom apps, "Manage custom apps…"), via `openWithApps.svelte.ts`.
    * - remote connection badge → removed; the status bar owns connection
-   *   state (plan §5.3 / §8.6), and remote tabs carry a cloud glyph.
+   *   state (plan §5.3 / §8.6), remote tabs carry a cloud glyph, and a
+   *   muted chip here names the exact device (name · host/IP) a remote
+   *   repository lives on.
    * - history toggle + terminal stay one-click.
    *
    * The "More repository actions" menu itself replaced the plain overflow
@@ -58,6 +60,11 @@
   } from "./openWithApps.svelte";
   import { appIcons } from "./appIcons";
   import { parseSshUri, tabStore } from "$lib/stores/tabs.svelte";
+  import {
+    remoteDeviceChipLabel,
+    remoteDeviceTitle,
+    remoteDevices,
+  } from "$lib/stores/remoteDevices.svelte";
 
   let {
     repoId,
@@ -205,6 +212,26 @@
    * instead of a toast after a failed launch. Custom apps stay enabled —
    * the user's own command lines may well know how to reach the device.
    */
+  /**
+   * The remote device this repository lives on (profile behind
+   * `openWithDeviceId`), when the registry knows it: the header names the
+   * exact machine — the name the user gave the device plus its host/IP —
+   * instead of leaving the opaque `ssh://<device-id>/…` root (whose
+   * "authority" is the device id, NOT a host) as the only identity. The
+   * `rootHost` parse above remains the fallback for unknown devices.
+   */
+  const remoteProfile = $derived(
+    openWithDeviceId !== null
+      ? (remoteDevices.byId(openWithDeviceId)?.profile ?? null)
+      : null,
+  );
+  const remoteChip = $derived(remoteDeviceChipLabel(remoteProfile));
+  const remoteTitle = $derived(remoteDeviceTitle(remoteProfile));
+  const pathInfoHint = $derived.by(() => {
+    if (remoteTitle !== null) return `Remote: ${remoteTitle}\n${root}`;
+    return root.startsWith("ssh://") ? `Remote host: ${rootHost}` : root;
+  });
+
   const SSH_REMOTE_APPS = ["vscode", "vscode-insiders", "vscodium", "cursor", "windsurf"];
   const appNeedsLocal = (id: string): boolean =>
     openWithDeviceId !== null && !SSH_REMOTE_APPS.includes(id);
@@ -381,9 +408,15 @@
         >{name}</span>
       {/snippet}
     </Hint>
+    {#if remoteChip !== null}
+      <span
+        class="remote-device-chip hidden max-w-56 min-w-0 flex-none items-center truncate rounded-full bg-muted px-2 py-px font-mono text-[10px] leading-[1.5] text-muted-foreground wm-medium:inline-flex wm-wide:inline-flex"
+        title={remoteTitle ?? undefined}
+      >{remoteChip}</span>
+    {/if}
     <BranchSwitcher {repoId} {status} onMutated={onMutated} />
     <RepoQuickActions {repoId} {status} onMutated={onMutated} />
-    <Hint label={root.startsWith("ssh://") ? `Remote host: ${rootHost}` : root}>
+    <Hint label={pathInfoHint}>
       {#snippet child({ props })}
         <Button
           bind:ref={pathInfoAnchor}
@@ -612,6 +645,17 @@
     aria-label="Repository path"
     use:floating={{ anchor: pathInfoAnchor ?? undefined, gap: 6 }}
   >
+    {#if remoteProfile !== null}
+      <div class="remote-popover-device flex flex-col gap-0.5 text-ui-meta">
+        <span class="overflow-hidden text-ellipsis whitespace-nowrap">
+          <span class="text-muted-foreground">Device:</span>
+          {remoteProfile.name}
+        </span>
+        <span class="overflow-hidden font-mono text-ellipsis whitespace-nowrap text-muted-foreground">
+          {remoteProfile.username}@{remoteProfile.host}:{remoteProfile.port}
+        </span>
+      </div>
+    {/if}
     <div class="flex items-center gap-2">
       <span class="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-meta">
         {root}

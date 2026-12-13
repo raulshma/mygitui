@@ -37,6 +37,7 @@
   import { overviewStore, wipeLegacyAgentKeys } from "$lib/overview/overviewStore.svelte";
   import {
     deviceInputFromProfile,
+    normalizeRemoteDeviceColor,
     parsePollSecs,
     remoteDevices,
     startRemoteDeviceEvents,
@@ -44,6 +45,7 @@
     POLL_SECS_MAX,
     POLL_SECS_MIN,
     PROMPT_TIMEOUT_MS,
+    REMOTE_DEVICE_COLOR_PRESETS,
   } from "$lib/stores/remoteDevices.svelte";
   import { toast } from "$lib/toast";
   import Toaster from "$lib/components/Toaster.svelte";
@@ -316,6 +318,12 @@
   /** Draft of the detail view's auto-connect-on-launch toggle. */
   let autoConnectDraft = $state(false);
   /**
+   * Draft of the detail view's custom tab-bar icon color (`#rrggbb` for the
+   * native color input; the stored `null` = theme default shows as the first
+   * preset but is only saved once the user actually picks a color).
+   */
+  let colorDraft = $state("#38bdf8");
+  /**
    * Sync-status detail rows (item 60): which device list rows are expanded
    * (deviceId → open). Per-row richer state: last status change, poll
    * interval, auth kind, open repo tabs, last connection error.
@@ -331,6 +339,12 @@
   // toggle never shows a stale value while the detail view is open.
   $effect(() => {
     autoConnectDraft = deviceDetail?.profile.auto_connect ?? false;
+  });
+
+  // Keep the detail color draft in step with the stored profile color.
+  $effect(() => {
+    colorDraft =
+      normalizeRemoteDeviceColor(deviceDetail?.profile.color) ?? "#38bdf8";
   });
 
   /** Upgrade-to-Host assisted install (spec 05.4.1/06.2): probe shows the
@@ -423,6 +437,35 @@
     } catch (err) {
       // Revert the visual toggle — the backend kept the old value.
       autoConnectDraft = profile.auto_connect;
+      const message = describeError(err);
+      toast(`Failed to update ${profile.name}: ${message}`, { kind: "error" });
+    }
+  }
+
+  /**
+   * Persists the detail view's custom tab-bar icon color via device_update
+   * (`null` resets to the theme tint). The tab strip reads the color from
+   * the reactive registry, so open tabs recolor immediately.
+   */
+  async function saveDeviceColor(color: string | null): Promise<void> {
+    const profile = deviceDetail?.profile;
+    if (!profile) return;
+    const normalized = normalizeRemoteDeviceColor(color);
+    if (normalized === (profile.color ?? null)) return;
+    try {
+      await remoteDevices.update({
+        ...deviceInputFromProfile(profile),
+        color: normalized,
+      });
+      toast(
+        normalized !== null
+          ? `Tab icon color for ${profile.name} updated`
+          : `Tab icon color for ${profile.name} reset to the theme default`,
+        { kind: "success" },
+      );
+    } catch (err) {
+      // Revert the draft — the backend kept the old stored color.
+      colorDraft = normalizeRemoteDeviceColor(profile.color) ?? "#38bdf8";
       const message = describeError(err);
       toast(`Failed to update ${profile.name}: ${message}`, { kind: "error" });
     }
@@ -1161,6 +1204,48 @@
                       >Auto-connect on launch</span
                     >
                   </label>
+                  <span class="color-field flex flex-col gap-0.5">
+                    <span
+                      class="field-label text-ui-micro text-muted-foreground"
+                      >Tab icon color</span
+                    >
+                    <span class="flex items-center gap-1 pb-[0.1rem]">
+                      {#each REMOTE_DEVICE_COLOR_PRESETS as preset (preset)}
+                        <button
+                          class="color-swatch size-5 flex-none cursor-pointer rounded-full border border-border {deviceDetail.profile.color ===
+                          preset
+                            ? 'ring-2 ring-primary ring-offset-1 ring-offset-background'
+                            : ''}"
+                          type="button"
+                          style={`background: ${preset}`}
+                          aria-label={`Use ${preset} for ${deviceDetail.profile.name}'s tab icon`}
+                          aria-pressed={deviceDetail.profile.color ===
+                            preset}
+                          onclick={() => {
+                            colorDraft = preset;
+                            void saveDeviceColor(preset);
+                          }}
+                        ></button>
+                      {/each}
+                      <input
+                        class="ml-0.5 h-6 w-8 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                        type="color"
+                        bind:value={colorDraft}
+                        onchange={() =>
+                          void saveDeviceColor(normalizeRemoteDeviceColor(colorDraft))}
+                        aria-label={`Custom tab icon color for ${deviceDetail.profile.name}`}
+                      />
+                      {#if deviceDetail.profile.color !== null}
+                        <button
+                          class="cursor-pointer rounded px-1 py-0.5 text-ui-micro text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                          type="button"
+                          onclick={() => void saveDeviceColor(null)}
+                        >
+                          Default
+                        </button>
+                      {/if}
+                    </span>
+                  </span>
                   <button
                     class="detail-btn pill-btn pill-btn-sm pill-btn-ghost"
                     type="button"

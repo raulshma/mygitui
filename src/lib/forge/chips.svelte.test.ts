@@ -118,6 +118,7 @@ function device(id: string, status: DeviceInfo["status"]): DeviceInfo {
       auth: { kind: "key_file", key_path: "/keys/id_ed25519", has_passphrase: false },
       poll_secs: 5,
       auto_connect: false,
+      color: null,
     },
     status,
   };

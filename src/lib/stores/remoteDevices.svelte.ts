@@ -90,6 +90,70 @@ export const POLL_SECS_MAX = 300;
 export const POLL_SECS_DEFAULT = 5;
 
 /**
+ * Preset swatches offered for a device's remote-icon color (the tab header
+ * row's cloud glyph). Purely a starting palette — the native color input in
+ * the dialogs accepts any `#rrggbb`, and {@link normalizeRemoteDeviceColor}
+ * is the only validator (mirrored backend-side by `normalize_device_color`).
+ */
+export const REMOTE_DEVICE_COLOR_PRESETS = [
+  "#f59e0b",
+  "#10b981",
+  "#38bdf8",
+  "#818cf8",
+  "#e879f9",
+  "#fb7185",
+] as const;
+
+/**
+ * Normalizes a custom remote-icon color to canonical lowercase `#rrggbb`
+ * (`#rgb` expands, surrounding whitespace ignored). Anything else — blank,
+ * a named color, malformed hex — resolves to `null` = follow the theme, so
+ * a corrupt stored value can never render a broken style.
+ */
+export function normalizeRemoteDeviceColor(
+  raw: string | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const match = raw.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!match) return null;
+  const hex = match[1]!.toLowerCase();
+  return hex.length === 3
+    ? `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`
+    : `#${hex}`;
+}
+
+/**
+ * Compact one-line identity of the device a repository lives on —
+ * `<name> · <host>` (the name the user gave the device, then its IP/host).
+ * Shown as a chip on remote tabs so two repositories with the same name on
+ * different machines never read as the same tab. `null` for an unknown
+ * device (deleted profile, registry not loaded yet) — callers fall back to
+ * the `ssh://` root.
+ */
+export function remoteDeviceChipLabel(
+  profile: DeviceProfile | null | undefined,
+): string | null {
+  if (!profile) return null;
+  const name = profile.name.trim();
+  const host = profile.host.trim();
+  if (name !== "" && host !== "") return `${name} · ${host}`;
+  return name !== "" ? name : host !== "" ? host : null;
+}
+
+/**
+ * Full one-line identity for tooltips/accessible names:
+ * `<name> (<username>@<host>:<port>)`. `null` for an unknown device.
+ */
+export function remoteDeviceTitle(
+  profile: DeviceProfile | null | undefined,
+): string | null {
+  if (!profile) return null;
+  const name = profile.name.trim();
+  const authority = `${profile.username}@${profile.host}:${profile.port}`;
+  return name !== "" ? `${name} (${authority})` : authority;
+}
+
+/**
  * Parses the dialogs' poll-interval field: blank = the global default
  * (`null` — `DeviceInput.poll_secs` is `Option<u32>`), otherwise the input
  * clamped to 2–300 s (the backend clamps `DeviceProfile.poll_secs` to the
@@ -126,6 +190,7 @@ export function deviceInputFromProfile(profile: DeviceProfile): DeviceInput {
     passphrase: null,
     poll_secs: profile.poll_secs,
     auto_connect: profile.auto_connect,
+    color: profile.color ?? null,
   };
 }
 

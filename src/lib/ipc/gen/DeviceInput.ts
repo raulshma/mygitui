@@ -17,4 +17,10 @@ passphrase: string | null, poll_secs: number | null,
 /**
  * Connect this device automatically on app launch (None = off).
  */
-auto_connect: boolean | null, };
+auto_connect: boolean | null, 
+/**
+ * Custom color (`#rrggbb`) for this device's remote icon in the tab
+ * header row (None = follow the theme; invalid values are dropped by
+ * `sanitize_profile`).
+ */
+color: string | null, };

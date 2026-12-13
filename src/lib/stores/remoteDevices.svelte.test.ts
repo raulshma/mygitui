@@ -22,11 +22,15 @@ import {
   POLL_SECS_MAX,
   POLL_SECS_MIN,
   PROMPT_TIMEOUT_MS,
+  REMOTE_DEVICE_COLOR_PRESETS,
   RESYNC_DEBOUNCE_MS,
   RemoteDeviceStore,
   autoConnectBackoffMs,
   deviceInputFromProfile,
+  normalizeRemoteDeviceColor,
   parsePollSecs,
+  remoteDeviceChipLabel,
+  remoteDeviceTitle,
 } from "$lib/stores/remoteDevices.svelte";
 import type {
   DeviceInfo,
@@ -70,6 +74,7 @@ function profile(id: string, name = id): DeviceProfile {
     auth: { kind: "password", key_path: null, has_passphrase: false },
     poll_secs: 5,
     auto_connect: false,
+    color: null,
   };
 }
 
@@ -283,6 +288,44 @@ describe("registry (load / add / update / remove)", () => {
       deviceInputFromProfile({ ...profile("d1"), auto_connect: true })
         .auto_connect,
     ).toBe(true);
+  });
+
+  it("deviceInputFromProfile carries the custom icon color", () => {
+    expect(deviceInputFromProfile(profile("d1")).color).toBeNull();
+    expect(
+      deviceInputFromProfile({ ...profile("d1"), color: "#F59E0B" }).color,
+    ).toBe("#F59E0B");
+  });
+
+  it("normalizeRemoteDeviceColor canonicalizes hex and rejects junk", () => {
+    expect(normalizeRemoteDeviceColor("#38BDF8")).toBe("#38bdf8");
+    expect(normalizeRemoteDeviceColor(" #Ab3 ")).toBe("#aabb33");
+    expect(normalizeRemoteDeviceColor("")).toBeNull();
+    expect(normalizeRemoteDeviceColor("red")).toBeNull();
+    expect(normalizeRemoteDeviceColor("#12345")).toBeNull();
+    expect(normalizeRemoteDeviceColor("#gggggg")).toBeNull();
+    expect(normalizeRemoteDeviceColor(null)).toBeNull();
+    expect(normalizeRemoteDeviceColor(undefined)).toBeNull();
+    for (const preset of REMOTE_DEVICE_COLOR_PRESETS) {
+      expect(normalizeRemoteDeviceColor(preset)).toBe(preset);
+    }
+  });
+
+  it("remoteDeviceChipLabel / remoteDeviceTitle name the device and its host", () => {
+    const p = {
+      ...profile("d1", "Pi server"),
+      host: "192.168.1.42",
+      port: 2222,
+      username: "raul",
+    };
+    expect(remoteDeviceChipLabel(p)).toBe("Pi server · 192.168.1.42");
+    expect(remoteDeviceTitle(p)).toBe("Pi server (raul@192.168.1.42:2222)");
+    expect(remoteDeviceChipLabel(null)).toBeNull();
+    expect(remoteDeviceTitle(undefined)).toBeNull();
+    expect(remoteDeviceChipLabel({ ...p, name: "  " })).toBe("192.168.1.42");
+    expect(remoteDeviceTitle({ ...p, name: "  " })).toBe(
+      "raul@192.168.1.42:2222",
+    );
   });
 
   it("forgetHostKey reports forgotten / none / failed and never throws", async () => {
