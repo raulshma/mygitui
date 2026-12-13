@@ -1525,6 +1525,45 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         return Promise.resolve(typeof hit?.message === "string" ? hit.message : null);
       }
 
+      // Paired-Host `protocol_request` (ADR 0009 routing): the Host tab's
+      // commands arrive here with an `op`; a spec may set
+      // `protocol_request: { byOp: { repo_status: {...}, ... } }` to give
+      // the "other machine" its own replies. Streams get the collected-
+      // pages envelope the remote lane expects; anything else is null
+      // (session.detach etc. are fire-and-forget).
+      if (cmd === "protocol_request") {
+        const op = String((args as { op?: unknown })?.op ?? "");
+        const raw = commandMocks.protocol_request as
+          | { byOp?: Record<string, unknown> }
+          | undefined;
+        const byOp =
+          raw !== null && typeof raw === "object" && "byOp" in raw ? raw.byOp : undefined;
+        if (byOp && op in byOp) {
+          const value = byOp[op];
+          if (
+            value !== null &&
+            typeof value === "object" &&
+            "__error__" in (value as Record<string, unknown>)
+          ) {
+            return Promise.reject(mockRejection(value));
+          }
+          return Promise.resolve(op === "repo_status" ? cloneWire(value) : value);
+        }
+        if (op === "repo_log_stream" || op === "repo_file_history") {
+          return Promise.resolve({ pages: [EMPTY_LOG_PAGE] });
+        }
+        if (op === "repo_diff_stream") return Promise.resolve({ pages: [[]] });
+        // A spec-level mock for the op's own command name wins next
+        // (e.g. `hooks_list: []`).
+        if (op in commandMocks) return Promise.resolve(commandMocks[op]);
+        // List-shaped ops answer [] (and signing_info its valid shape) so
+        // routed panels don't receive nulls the real daemon never sends.
+        if (LIST_COMMANDS.has(op)) return Promise.resolve([]);
+        if (op === "signing_info") return Promise.resolve({ state: "valid" });
+        if (op === "repo_read_file") return Promise.resolve([]);
+        return Promise.resolve(null);
+      }
+
       if (cmd in commandMocks) {
         const value = commandMocks[cmd];
         if (

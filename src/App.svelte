@@ -999,13 +999,13 @@
             <Icon icon={iconDevices} size={26} />
           </span>
           <h2 class="offline-title m-0 text-base font-medium text-foreground">
-            {active.name} is not reachable
+            {active?.name ?? ""} is not reachable
           </h2>
-          <Hint label={active.root} side="bottom">
+          <Hint label={active?.root ?? ""} side="bottom">
             {#snippet child({ props })}
               <span
                 class="offline-path max-w-[min(32rem,80vw)] overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs opacity-75"
-                {...props}>{active.root}</span
+                {...props}>{active?.root ?? ""}</span
               >
             {/snippet}
           </Hint>
@@ -1013,12 +1013,14 @@
             class="offline-msg mb-2 max-w-[min(32rem,80vw)] text-ui-base [overflow-wrap:anywhere]"
             role="alert"
           >
-            {active.openError}
+            {active?.openError ?? ""}
           </p>
           <button
             class="add-btn pill-btn pill-btn-md pill-btn-primary"
             type="button"
-            onclick={() => void retryRemoteTab(active.root)}
+            onclick={() => {
+              if (active) void retryRemoteTab(active.root);
+            }}
           >
             <Icon icon={iconAdd} size={14} />
             Retry
@@ -1039,12 +1041,19 @@
                 <span>Loading workspace…</span>
               </div>
             {:then RepoViewModule}
+              <!-- `active?.` guards: Svelte prop getters are lazy and
+                   re-evaluate during teardown; if a retarget/removal
+                   flush lands mid-destroy, `active` can momentarily be
+                   null and an unguarded `active.id` throws INSIDE the
+                   flush, wedging the workspace (the host-switch black
+                   screen). The `{#if active}` around this block means
+                   the fallbacks never render. -->
               <RepoViewModule.default
-                repoId={active.id}
-                name={active.name}
-                root={active.root}
-                status={active.status}
-                deviceId={active.deviceId}
+                repoId={active?.id ?? ""}
+                name={active?.name ?? ""}
+                root={active?.root ?? ""}
+                status={active?.status ?? null}
+                deviceId={active?.deviceId ?? null}
               />
             {:catch}
               <p

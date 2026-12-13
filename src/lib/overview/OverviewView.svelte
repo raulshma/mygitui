@@ -234,9 +234,16 @@
   }
 
   async function openRepo(root: string): Promise<void> {
-    exitOverview();
+    // Open FIRST, exit after: leaving the Overview up front unmounted it
+    // (deactivate → warmer closeExcept against tabs that did not yet
+    // include the target root) and flashed the still-old workspace while
+    // the (possibly cross-Host) open was in flight. `openTab` activates
+    // the tab and leaves the Overview itself; the explicit exit after
+    // covers paths that resolve without activation, and on failure the
+    // user stays on the Overview with the toast instead of a vanished list.
     try {
       await openTab(root);
+      exitOverview();
     } catch (err) {
       toast(`Failed to open ${repoName(root)}`, { kind: "error" });
       console.warn("[overview] open failed:", err);

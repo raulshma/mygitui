@@ -1801,6 +1801,34 @@ describe("paired-Host tabs (ADR 0009)", () => {
     expect(store.tabs).toHaveLength(1);
   });
 
+  it("a pre-switch status fetch landing after retarget does not stamp the old Checkout's status", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    // Gate the local tab's first status fetch so it lands AFTER the switch.
+    let releaseOld: (value: ReturnType<typeof status>) => void = () => {};
+    const oldFetch = new Promise<ReturnType<typeof status>>((resolve) => {
+      releaseOld = resolve;
+    });
+    mockRepoStatus.mockReturnValueOnce(oldFetch as never);
+    const tab = await store.openTab(ALPHA.root);
+
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+    mockRepoStatus.mockResolvedValue(status("host-branch", 0, 0) as never);
+    const switched = await store.switchTabHost(tab.id, {
+      hostId: "host_1",
+      path: "/home/u/jellyplay",
+    });
+    await flushAsync();
+    expect(switched.status?.branch).toBe("host-branch");
+
+    // The stale fetch resolves now: same tab object, old repo id — its
+    // payload must be discarded, not written over the new Checkout's.
+    releaseOld(status("main", 0, 0));
+    await flushAsync();
+    expect(switched.status?.branch).toBe("host-branch");
+    expect(switched.statusError).toBeNull();
+  });
+
   it("switches to a Host and back to local, detaching the old Session", async () => {
     const store = freshStore();
     mockOpenRepo.mockResolvedValue(ALPHA);

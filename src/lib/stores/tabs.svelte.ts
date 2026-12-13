@@ -146,80 +146,112 @@ interface TabCheckoutFields {
  * both guarantees:
  *   1. `TabEntry` is a class instance, so `tabs: Tab[] = $state([])` never
  *      deep-proxies `tab.status`.
- *   2. `{ ...tab }` copies every field (`status`, `statusError`, `generation`,
- *      `openError`) and subscribes to their signals inside `$derived`.
+ *   2. `{ ...tab }` copies every field and subscribes to their signals
+ *      inside `$derived`.
+ *
+ * EVERY field is reactive-backed, identity fields included: a Host
+ * switch retargets the SAME tab object in place, and readers of plain
+ * `id`/`root`/`name` fields are never invalidated by the swap (the
+ * `active` derived returns the same object reference, and lazy prop
+ * getters subscribe per-field) — RepoView kept the old host's
+ * repoId/root/name while `status` (reactive) updated, so panels ran
+ * the new status against the old repo id until a full reload.
  */
 class TabEntry implements Tab {
-  id: RepoId;
-  name: string;
-  root: string;
-  deviceId: string | null;
-  hostId: string | null = null;
-  checkoutId: string | null = null;
-  sessionId: string | null = null;
-  repositoryKey: string | null = null;
-  repositoryDisplayName: string | null = null;
-  checkoutPath: string | null = null;
+  declare id: RepoId;
+  declare name: string;
+  declare root: string;
+  declare deviceId: string | null;
+  declare hostId: string | null;
+  declare checkoutId: string | null;
+  declare sessionId: string | null;
+  declare repositoryKey: string | null;
+  declare repositoryDisplayName: string | null;
+  declare checkoutPath: string | null;
   declare status: RepoStatus | null;
   declare statusError: string | null;
   declare generation: number;
   declare openError: string | null;
 
+  #id: RepoId = $state("");
+  #name: string = $state("");
+  #root: string = $state("");
+  #deviceId: string | null = $state(null);
+  #hostId: string | null = $state(null);
+  #checkoutId: string | null = $state(null);
+  #sessionId: string | null = $state(null);
+  #repositoryKey: string | null = $state(null);
+  #repositoryDisplayName: string | null = $state(null);
+  #checkoutPath: string | null = $state(null);
   #status: RepoStatus | null = $state.raw(null);
   #statusError: string | null = $state(null);
   #generation: number = $state(0);
   #openError: string | null = $state(null);
 
   constructor(init: Tab) {
-    this.id = init.id;
-    this.name = init.name;
-    this.root = init.root;
-    this.deviceId = init.deviceId;
+    this.#id = init.id;
+    this.#name = init.name;
+    this.#root = init.root;
+    this.#deviceId = init.deviceId;
     this.#status = init.status;
     this.#statusError = init.statusError;
     this.#generation = init.generation;
     this.#openError = init.openError;
-    this.hostId = init.hostId ?? null;
-    this.checkoutId = init.checkoutId ?? null;
-    this.sessionId = init.sessionId ?? null;
-    this.repositoryKey = init.repositoryKey ?? null;
-    this.repositoryDisplayName = init.repositoryDisplayName ?? null;
-    this.checkoutPath = init.checkoutPath ?? null;
+    this.#hostId = init.hostId ?? null;
+    this.#checkoutId = init.checkoutId ?? null;
+    this.#sessionId = init.sessionId ?? null;
+    this.#repositoryKey = init.repositoryKey ?? null;
+    this.#repositoryDisplayName = init.repositoryDisplayName ?? null;
+    this.#checkoutPath = init.checkoutPath ?? null;
 
-    Object.defineProperties(this, {
-      status: {
-        enumerable: true,
-        configurable: true,
-        get: () => this.#status,
-        set: (value: RepoStatus | null) => {
-          this.#status = value;
-        },
-      },
-      statusError: {
-        enumerable: true,
-        configurable: true,
-        get: () => this.#statusError,
-        set: (value: string | null) => {
-          this.#statusError = value;
-        },
-      },
-      generation: {
-        enumerable: true,
-        configurable: true,
-        get: () => this.#generation,
-        set: (value: number) => {
-          this.#generation = value;
-        },
-      },
-      openError: {
-        enumerable: true,
-        configurable: true,
-        get: () => this.#openError,
-        set: (value: string | null) => {
-          this.#openError = value;
-        },
-      },
-    });
+    // One accessor pair per field over its private rune (see the class
+    // doc: enumerable for `{ ...tab }`, reactive for every reader).
+    const fields = {
+      id: () => this.#id,
+      name: () => this.#name,
+      root: () => this.#root,
+      deviceId: () => this.#deviceId,
+      hostId: () => this.#hostId,
+      checkoutId: () => this.#checkoutId,
+      sessionId: () => this.#sessionId,
+      repositoryKey: () => this.#repositoryKey,
+      repositoryDisplayName: () => this.#repositoryDisplayName,
+      checkoutPath: () => this.#checkoutPath,
+      status: () => this.#status,
+      statusError: () => this.#statusError,
+      generation: () => this.#generation,
+      openError: () => this.#openError,
+    } as const;
+    const setters = {
+      id: (v: RepoId) => { this.#id = v; },
+      name: (v: string) => { this.#name = v; },
+      root: (v: string) => { this.#root = v; },
+      deviceId: (v: string | null) => { this.#deviceId = v; },
+      hostId: (v: string | null) => { this.#hostId = v; },
+      checkoutId: (v: string | null) => { this.#checkoutId = v; },
+      sessionId: (v: string | null) => { this.#sessionId = v; },
+      repositoryKey: (v: string | null) => { this.#repositoryKey = v; },
+      repositoryDisplayName: (v: string | null) => { this.#repositoryDisplayName = v; },
+      checkoutPath: (v: string | null) => { this.#checkoutPath = v; },
+      status: (v: RepoStatus | null) => { this.#status = v; },
+      statusError: (v: string | null) => { this.#statusError = v; },
+      generation: (v: number) => { this.#generation = v; },
+      openError: (v: string | null) => { this.#openError = v; },
+    } as const;
+    Object.defineProperties(
+      this,
+      Object.fromEntries(
+        (Object.keys(fields) as Array<keyof typeof fields>).map((key) => [
+          key,
+          {
+            enumerable: true,
+            configurable: true,
+            get: fields[key],
+            set: setters[key],
+          },
+        ]),
+      ),
+    );
   }
 }
 
@@ -503,7 +535,15 @@ export class TabStore {
     const entry = tab as TabEntry;
     const oldId = entry.id;
     const oldRoot = entry.root;
+    const wasActive = this.activeId === oldId;
     if (oldId !== next.id) {
+      // Evictors first, while the tab still answers to `oldId` and
+      // `activeId` still points at it: `active` must never resolve to
+      // null mid-retarget. (It did: `activeId` was flipped to the new
+      // id before `entry.id` caught up, a flush landing in between
+      // made App's `active` null, and a lazy prop getter (`active.id`
+      // in RepoView's teardown chain) threw, wedging the whole flush —
+      // the workspace kept the old host's DOM until a full reload.)
       runRepoEvictors(oldId);
       terminals.dispose(oldId);
       opStore.clearLogs(oldId);
@@ -513,8 +553,10 @@ export class TabStore {
       workspaceSession.forget(oldRoot);
       hiddenPending.delete(oldId);
       this.#statusRefresh.delete(oldId);
-      if (this.activeId === oldId) this.activeId = next.id;
     }
+    // Plain-field identity swap + the `activeId` flip in ONE
+    // uninterrupted segment (no calls between): at every observable
+    // instant `activeId` matches `entry.id`.
     entry.id = next.id;
     entry.root = next.root;
     entry.name = next.name;
@@ -525,6 +567,8 @@ export class TabStore {
     entry.checkoutPath = next.checkoutPath;
     entry.repositoryKey = next.repositoryKey;
     entry.repositoryDisplayName = next.repositoryDisplayName;
+    if (wasActive && oldId !== next.id) this.activeId = next.id;
+    // Reactive resets last, once the identity is consistent.
     entry.status = null;
     entry.statusError = null;
     entry.openError = null;
@@ -652,6 +696,19 @@ export class TabStore {
       this.#persistSession();
       void this.refreshStatus(dup.id);
     }
+  }
+
+  /**
+   * Ensures a tab's Repository grouping identity is attached (ADR 0009):
+   * the Host switcher calls this on mount/repo-change so a tab whose
+   * fire-and-forget attach raced (or failed transiently) still lists its
+   * sibling Hosts instead of silently showing only itself. No-op when
+   * the identity is known or the tab is gone; never throws.
+   */
+  async ensureRepositoryIdentity(id: RepoId): Promise<void> {
+    const tab = this.tabs.find((entry) => entry.id === id);
+    if (!tab || tab.repositoryKey || tab.hostId) return;
+    await this.#attachRepositoryIdentity(tab);
   }
 
   /** Writes the current open-tab roots + focused root to storage. */
@@ -1505,6 +1562,14 @@ export class TabStore {
             batch === null
               ? await repoStatus(id, undefined, { includeIgnored })
               : await repoStatus(id, [...batch], { includeIgnored });
+          // The tab may have been retargeted to another Host's Checkout
+          // while this fetch was in flight (host switch deletes only the
+          // coalescing entry, not the in-flight promise): the tab object
+          // is the same, so writing `next` now would stamp the OLD
+          // Checkout's status onto the new one — the "switch shows the
+          // wrong host's state until reload" bug. Discard and let the
+          // post-switch refresh (keyed by the new id) land instead.
+          if (tab.id !== id) return;
           // Keep the previous object (and its identity) when the rescan
           // found nothing new: an equal swap would invalidate every
           // status reader and twitch the workspace for no visible
@@ -1515,6 +1580,7 @@ export class TabStore {
           }
           tab.statusError = null;
         } catch (err) {
+          if (tab.id !== id) return; // retargeted mid-flight; see above
           console.warn(`[tabs] repo_status failed for ${id}:`, err);
           // A failed refresh on a loaded tab keeps the previous status
           // (tests pin that); but a repo that has NEVER loaded must not
