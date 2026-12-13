@@ -110,9 +110,42 @@
         ...recentRepos.list().map((r) => r.path),
         ...tabStore.tabs.map((t) => t.root),
       ]);
+      // Local-machine Checkouts the Host cache hasn't enumerated (the
+      // Local Host's daemon registry only knows Checkouts opened
+      // through it): plain-path roots with a matching cached identity
+      // are members too — without this, "This machine" silently drops
+      // out of the menu whenever the cache lacks the Local entry.
+      // Skipped when the Local Host entry already covers the path.
+      const localHostId =
+        knownHosts.find((h) => h.endpoints?.some((e) => e.transport === "local"))
+          ?.host_id ?? null;
       for (const root of deviceRoots) {
         const parsed = parseSshUri(root);
-        if (!parsed) continue;
+        if (!parsed) {
+          if (root.includes("://")) continue;
+          if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
+          if (
+            localHostId !== null &&
+            out.some((m) => m.hostId === localHostId && m.path === root)
+          ) {
+            continue;
+          }
+          const key = `local\n${root}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            hostId: null,
+            deviceId: null,
+            path: root,
+            label: "This machine",
+            online: true,
+            current:
+              currentHostId === null &&
+              currentDeviceId === null &&
+              checkoutPathOf(current) === root,
+          });
+          continue;
+        }
         if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
         const key = `device:${parsed.deviceId}\n${parsed.path}`;
         if (seen.has(key)) continue;
@@ -309,18 +342,32 @@
   }
 
   onMount(() => {
-    // Always learn the paired-Host list (clone targets); enumerate
-    // checkouts only on a cold cache (Overview never activated) so
-    // the switcher can list sibling Hosts.
+    // Always learn the paired-Host list (clone targets) and refresh
+    // stale/missing cache entries (throttled in the store). The old
+    // "only when the cache is completely empty" rule left sibling
+    // Hosts out of the menu whenever a persisted cache existed but
+    // was stale or lacked a newly paired Host.
     void hostsList()
       .then((list) => {
         knownHosts = list.hosts;
-        if (Object.keys(hostCheckouts.entries).length === 0) {
-          return hostCheckouts.refreshAll(list.hosts);
-        }
-        return undefined;
+        return hostCheckouts.refreshAllIfStale(list.hosts);
       })
       .catch(() => undefined);
+  });
+
+  // Repo-change reconcile (this component persists across tab/host
+  // switches): attach a missing grouping identity so members can be
+  // derived at all, and kick a throttled Host refresh so newly paired
+  // or newly online Hosts join the menu without an Overview visit.
+  $effect(() => {
+    const current = tab;
+    if (!current) return;
+    if (!current.hostId && !current.repositoryKey) {
+      void tabStore.ensureRepositoryIdentity(current.id);
+    }
+    if (knownHosts.length > 0) {
+      void hostCheckouts.refreshAllIfStale(knownHosts);
+    }
   });
 </script>
 

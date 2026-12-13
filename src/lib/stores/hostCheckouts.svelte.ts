@@ -111,8 +111,13 @@ export class HostCheckoutsStore {
   labels: Record<string, string> = $state({});
   /** "Group repositories across Hosts" (ADR 0009; default on). */
   groupingEnabled: boolean = $state(true);
+  /** ms epoch of the last {@link refreshAll} completion (0 = never). */
+  lastRefreshAt: number = $state(0);
 
   readonly #storage: CacheStorage | null;
+  /** In-flight {@link refreshAll} (coalesced; the switcher's effect
+   *  re-triggers on every cache write while a refresh runs). */
+  #refreshing: Promise<void> | null = null;
 
   constructor(storage: CacheStorage | null = defaultStorage()) {
     this.#storage = storage;
@@ -202,6 +207,7 @@ export class HostCheckoutsStore {
    * unreachable (its stale snapshot keeps the last label).
    */
   async refreshAll(hosts: readonly PairedHost[]): Promise<void> {
+    if (this.#refreshing) return this.#refreshing;
     const labels = { ...this.labels };
     for (const host of hosts) {
       const label = host.display_name || host.host_id;
@@ -209,7 +215,37 @@ export class HostCheckoutsStore {
     }
     this.labels = labels;
     this.#persist();
-    await Promise.allSettled(hosts.map((host) => this.refreshHost(host.host_id)));
+    this.#refreshing = (async () => {
+      try {
+        await Promise.allSettled(hosts.map((host) => this.refreshHost(host.host_id)));
+        this.lastRefreshAt = Date.now();
+      } finally {
+        this.#refreshing = null;
+      }
+    })();
+    return this.#refreshing;
+  }
+
+  /**
+   * {@link refreshAll} throttled to `maxAgeMs` (and skipped when every
+   * given Host already has a fresh entry): the Host switcher refreshes
+   * on mount/repo-change through here, so a persisted cache that is
+   * merely old — or missing a Host paired since — can no longer leave
+   * sibling Hosts out of the "Run on" menu until the Overview happens
+   * to re-enumerate. Resolves whether a refresh ran; never throws.
+   */
+  async refreshAllIfStale(
+    hosts: readonly PairedHost[],
+    maxAgeMs = 60_000,
+  ): Promise<boolean> {
+    if (hosts.length === 0) return false;
+    const fresh =
+      this.lastRefreshAt > 0 &&
+      Date.now() - this.lastRefreshAt < maxAgeMs &&
+      hosts.every((h) => this.entries[h.host_id] !== undefined);
+    if (fresh) return false;
+    await this.refreshAll(hosts);
+    return true;
   }
 
   /**
