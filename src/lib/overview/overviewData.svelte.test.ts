@@ -17,7 +17,7 @@ import {
 import { forgeStore } from "$lib/stores/forge.svelte";
 import { HostCheckoutsStore } from "$lib/stores/hostCheckouts.svelte";
 import { RepositoryIdentityCacheStore } from "$lib/stores/repositoryIdentityCache.svelte";
-import type { DeviceRemote } from "$lib/ipc/types";
+import type { DeviceRemote, DeviceRepoCandidate } from "$lib/ipc/types";
 
 function status(patch: Partial<RepoStatus> = {}): RepoStatus {
   return {
@@ -200,6 +200,10 @@ describe("OverviewData", () => {
     identityCache?: RepositoryIdentityCacheStore;
     deviceInfo?: ((deviceId: string) => { label: string; online: boolean } | null) | null;
     deviceRemotes?: ((deviceId: string, path: string) => Promise<DeviceRemote[]>) | null;
+    deviceScan?:
+      | ((deviceId: string, root: string | null) => Promise<DeviceRepoCandidate[]>)
+      | null;
+    deviceIds?: (() => string[]) | null;
   } = {}): OverviewData {
     const summaries = new Map(overrides.summaries ?? []);
     const statuses = overrides.statuses ?? new Map();
@@ -226,6 +230,8 @@ describe("OverviewData", () => {
       identityCache: overrides.identityCache ?? new RepositoryIdentityCacheStore(null),
       deviceInfo: overrides.deviceInfo === undefined ? null : overrides.deviceInfo,
       deviceRemotes: overrides.deviceRemotes ?? null,
+      deviceScan: overrides.deviceScan ?? null,
+      deviceIds: overrides.deviceIds === undefined ? null : overrides.deviceIds,
     };
     return new OverviewData(options);
   }
@@ -862,6 +868,91 @@ describe("OverviewData", () => {
     expect(identityCache.keyFor(DEVICE_ROOT)).toBe(JELLYPLAY.canonical_key);
     expect(data.rows[0]!.repositoryKey).toBe(JELLYPLAY.canonical_key);
     expect(data.rows[0]!.hostBadges).toHaveLength(2);
+  });
+
+  it("connected-Device enumeration discovers checkouts and groups them", async () => {
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(LOCAL_ROOT, JELLYPLAY);
+    const scanCalls: string[] = [];
+    const data = makeData({
+      identityCache,
+      deviceInfo: (deviceId) =>
+        deviceId === "dev-1" ? { label: "oldbox", online: true } : null,
+      deviceIds: () => ["dev-1"],
+      deviceScan: async (deviceId) => {
+        scanCalls.push(deviceId);
+        return [{ path: "/home/u/jellyplay", name: "jellyplay" }];
+      },
+      deviceRemotes: async () => [
+        { name: "origin", url: "https://github.com/acme/jellyplay.git" },
+      ],
+    });
+    // The Device root is NOT in recents — enumeration must surface it.
+    recentRepos.add(LOCAL_ROOT);
+    data.sync();
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.hostBadges).toHaveLength(0);
+
+    await data.enumerateHosts(true);
+
+    await vi.waitFor(() => {
+      expect(data.rows).toHaveLength(1);
+      expect(data.rows[0]!.hostBadges).toHaveLength(2);
+    });
+    expect(scanCalls).toEqual(["dev-1"]);
+    expect(identityCache.keyFor(DEVICE_ROOT)).toBe(JELLYPLAY.canonical_key);
+    const deviceBadge = data.rows[0]!.hostBadges.find((b) => b.root === DEVICE_ROOT);
+    expect(deviceBadge?.label).toBe("oldbox");
+  });
+
+  it("enumeration never scans disconnected Devices", async () => {
+    const scan = vi.fn(
+      async (): Promise<DeviceRepoCandidate[]> => [
+        { path: "/home/u/jellyplay", name: "jellyplay" },
+      ],
+    );
+    const data = makeData({
+      deviceInfo: () => ({ label: "oldbox", online: false }),
+      deviceIds: () => ["dev-1"],
+      deviceScan: scan,
+    });
+    recentRepos.add(LOCAL_ROOT);
+    data.sync();
+
+    await data.enumerateHosts(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(scan).not.toHaveBeenCalled();
+    expect(data.rows).toHaveLength(1);
+    expect(data.rowFor(DEVICE_ROOT)).toBeNull();
+  });
+
+  it("enumeration skips remotes reads for already-known Device roots", async () => {
+    const identityCache = new RepositoryIdentityCacheStore(null);
+    identityCache.record(DEVICE_ROOT, JELLYPLAY);
+    const remotes = vi.fn(
+      async (): Promise<DeviceRemote[]> => [
+        { name: "origin", url: "https://github.com/acme/jellyplay.git" },
+      ],
+    );
+    const data = makeData({
+      identityCache,
+      deviceInfo: () => ({ label: "oldbox", online: true }),
+      deviceIds: () => ["dev-1"],
+      deviceScan: async () => [{ path: "/home/u/jellyplay", name: "jellyplay" }],
+      deviceRemotes: remotes,
+    });
+
+    await data.enumerateHosts(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(remotes).not.toHaveBeenCalled();
+
+    // The learned root surfaces as its own grouped row via sync's
+    // identity-cache synthetic entries (no recents entry needed).
+    data.sync();
+    const row = data.rowFor(DEVICE_ROOT);
+    expect(row).not.toBeNull();
+    expect(row!.repositoryKey).toBe(JELLYPLAY.canonical_key);
   });
 
   it("refreshForgeRow probes gh via forgeStore.ensureStatus", async () => {

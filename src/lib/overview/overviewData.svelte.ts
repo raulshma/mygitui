@@ -48,6 +48,7 @@ import {
   parseSshUri,
   recentRepos,
   refreshStatus,
+  sshUri,
   tabStore,
   type Tab,
 } from "$lib/stores/tabs.svelte";
@@ -56,7 +57,12 @@ import {
   hostCheckouts,
   type HostCheckoutsStore,
 } from "$lib/stores/hostCheckouts.svelte";
-import type { DeviceRemote, PairedHost, RepositoryIdentity } from "$lib/ipc/types";
+import type {
+  DeviceRemote,
+  DeviceRepoCandidate,
+  PairedHost,
+  RepositoryIdentity,
+} from "$lib/ipc/types";
 import {
   buildRepositoryGroups,
   identityFromRemotes,
@@ -343,6 +349,19 @@ export interface OverviewDataOptions {
   deviceInfo?: ((deviceId: string) => { label: string; online: boolean } | null) | null;
   /** Device remotes seam (Phase 2 identity fetch; tests inject fakes). */
   deviceRemotes?: ((deviceId: string, path: string) => Promise<DeviceRemote[]>) | null;
+  /**
+   * Connected-Device repository scan seam (ADR 0009 follow-up; tests
+   * inject fakes). Enumeration only ever scans already-connected
+   * Devices — it never connects one.
+   */
+  deviceScan?:
+    | ((deviceId: string, root: string | null) => Promise<DeviceRepoCandidate[]>)
+    | null;
+  /**
+   * Registered Device ids seam (enumeration candidates; default reads
+   * the remote-devices store). `null` disables Device enumeration.
+   */
+  deviceIds?: (() => string[]) | null;
 }
 
 export class OverviewData {
@@ -370,10 +389,18 @@ export class OverviewData {
   readonly #deviceRemotes:
     | ((deviceId: string, path: string) => Promise<DeviceRemote[]>)
     | null;
+  readonly #deviceScan:
+    | ((deviceId: string, root: string | null) => Promise<DeviceRepoCandidate[]>)
+    | null;
+  readonly #deviceIds: (() => string[]) | null;
   /** Wall-clock of the last completed Host enumeration (0 = never). */
   #lastEnumeratedAt = 0;
   /** In-flight Host enumeration, coalesced. */
   #enumerating: Promise<void> | null = null;
+  /** Wall-clock of the last completed Device enumeration (0 = never). */
+  #lastDeviceEnumeratedAt = 0;
+  /** In-flight Device enumeration, coalesced. */
+  #deviceEnumerating: Promise<void> | null = null;
   /** Unlisten for the warmed repos' repo-changed events (while active). */
   #unlisten: (() => void) | null = null;
   /** True between activate() and deactivate(); checked after awaits so an
@@ -408,6 +435,11 @@ export class OverviewData {
       options.deviceInfo === undefined ? defaultDeviceInfo : options.deviceInfo;
     this.#deviceRemotes =
       options.deviceRemotes === undefined ? null : options.deviceRemotes;
+    this.#deviceScan = options.deviceScan === undefined ? null : options.deviceScan;
+    this.#deviceIds =
+      options.deviceIds === undefined
+        ? () => remoteDevices.devices.map((d) => d.profile.id)
+        : options.deviceIds;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -434,11 +466,15 @@ export class OverviewData {
    * keep the previous cache — enumeration never blocks the Overview.
    */
   async enumerateHosts(force = false): Promise<void> {
-    if (this.#hostsList === null) return;
     if (this.#enumerating) return this.#enumerating;
     if (!force && this.#lastEnumeratedAt > 0 && this.#now() - this.#lastEnumeratedAt < 60_000) {
       return;
     }
+    // ADR 0009 follow-up: connected-Device enumeration is independent
+    // of the Host list (and never connects a disconnected Device), so
+    // it kicks off even when Host enumeration is disabled.
+    void this.#enumerateConnectedDevices();
+    if (this.#hostsList === null) return;
     const listHosts = this.#hostsList;
     this.#enumerating = (async () => {
       try {
@@ -454,6 +490,57 @@ export class OverviewData {
       }
     })();
     return this.#enumerating;
+  }
+
+  /**
+   * ADR 0009 follow-up: enumerate repositories on already-connected
+   * Devices (never connects one on enumeration's behalf — the scan
+   * and remotes reads ride the live session), learning their
+   * identities so undiscovered Device checkouts appear grouped.
+   * Coalesced + throttled like Host enumeration; best effort.
+   */
+  async #enumerateConnectedDevices(): Promise<void> {
+    if (this.#deviceIds === null) return;
+    if (this.#deviceEnumerating) return this.#deviceEnumerating;
+    if (
+      this.#lastDeviceEnumeratedAt > 0 &&
+      this.#now() - this.#lastDeviceEnumeratedAt < 60_000
+    ) {
+      return;
+    }
+    const deviceIds = this.#deviceIds;
+    this.#deviceEnumerating = (async () => {
+      try {
+        for (const deviceId of deviceIds()) {
+          if (this.#deviceInfo?.(deviceId)?.online !== true) continue;
+          let candidates: DeviceRepoCandidate[];
+          try {
+            candidates = await this.#scanDevice(deviceId);
+          } catch {
+            continue;
+          }
+          for (const candidate of candidates) {
+            const root = sshUri(deviceId, candidate.path);
+            if (this.#identityCache.identityFor(root)) continue;
+            await this.#fetchDeviceIdentity(root);
+          }
+        }
+        this.#lastDeviceEnumeratedAt = this.#now();
+      } catch {
+        // Enumeration input only; rows keep prior state.
+      } finally {
+        this.#deviceEnumerating = null;
+      }
+    })();
+    return this.#deviceEnumerating;
+  }
+
+  /** Device repo scan seam (dynamic import mirrors #fetchDeviceIdentity). */
+  async #scanDevice(deviceId: string): Promise<DeviceRepoCandidate[]> {
+    if (this.#deviceScan) return this.#deviceScan(deviceId, null);
+    const { deviceScanRepos } = await import("$lib/ipc/client");
+    if (typeof deviceScanRepos !== "function") return [];
+    return deviceScanRepos(deviceId, null);
   }
 
   /** Adapts one library entry (+ its cache/tab facts) to a group member. */
@@ -560,6 +647,24 @@ export class OverviewData {
         open: false,
       });
       knownRoots.add(repoKey(member.root));
+    }
+    // ADR 0009 follow-up: Device roots learned into the identity
+    // cache (connected-Device enumeration, tab attach) join the
+    // library like Host-cache members, so their rows group without
+    // needing a recents entry. Local roots stay recents-driven.
+    for (const root of Object.keys(this.#identityCache.entries)) {
+      if (knownRoots.has(repoKey(root))) continue;
+      const parsed = parseSshUri(root);
+      if (!parsed) continue;
+      library.push({
+        root,
+        name: repoName(parsed.path),
+        pinned: false,
+        favorite: false,
+        lastOpened: 0,
+        open: false,
+      });
+      knownRoots.add(repoKey(root));
     }
     let display: { entry: LibraryEntry; group: RepositoryGroup | null }[] = library.map(
       (entry) => ({ entry, group: null }),
