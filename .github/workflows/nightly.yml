@@ -27,17 +27,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
+      # invalidates every cache the day a new Rust releases.
+      - name: Setup Rust (pinned)
+        uses: dtolnay/rust-toolchain@master
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: nightly-cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          toolchain: "1.100.1"
+
+      # Per-job swatinem cache (see ci.yml): partial restore across lockfile
+      # changes instead of a total cold rebuild, incremental artifacts
+      # cleaned before save.
+      - name: Cache cargo (dependencies only)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       # Perf gates (plan §19) measured in release mode. Each run downloads
       # the previous nightly's criterion data and saves the new results under
@@ -178,21 +181,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
+      # invalidates every cache the day a new Rust releases.
+      - name: Setup Rust (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
       # git for the test suite's real-repo fixtures; GTK/WebKit for the Tauri build.
       - name: Install system packages
         run: sudo apt-get update && sudo apt-get install -y git libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      - name: Cache cargo (dependencies only)
+        uses: swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: soak-cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          workspaces: src-tauri
 
       - name: Generate test fixtures
         shell: bash

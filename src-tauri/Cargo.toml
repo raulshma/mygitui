@@ -94,11 +94,26 @@ windows-core = "0.62.2"
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 # unwinding (not abort) is required: the op-queue contains panics via
 # catch_unwind so a worker panic cannot take down the whole app.
+#
+# Thin LTO + codegen-units=16 instead of the size-maximal fat LTO + 1 unit:
+# fat LTO made the workspace-crate compile the release critical path
+# (8-14 min of the ~19 min release-profile compile on GitHub runners, and
+# the workspace crate is never cacheable). Thin LTO keeps nearly all of
+# the size/perf benefit at a fraction of the compile time; expect the
+# binary to grow by a few percent. Revert to `lto = true` +
+# `codegen-units = 1` if binary size ever matters more than release latency.
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 strip = true
+
+# Full debuginfo (the default) makes the test binary ~900 MB and linking
+# it dominates every CI test leg; debug=1 keeps file:line backtraces while
+# cutting most of that codegen/link/cache cost. CI additionally builds
+# with CARGO_INCREMENTAL=0 (set by swatinem/rust-cache).
+[profile.test]
+debug = 1
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

@@ -1,0 +1,11 @@
+# Pinned toolchain: local dev, CI, and the swatinem cache key (which hashes
+# `rustc -vV`) all agree. An unpinned `stable` silently invalidates every
+# cache on each Rust release (~6-weekly cold rebuilds).
+#
+# Bump deliberately: change `channel` here AND the `toolchain:` input in
+# .github/workflows/{ci,release,nightly,cache-warm}.yml (dtolnay/rust-toolchain
+# does not read this file when given an explicit input, hence both places).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

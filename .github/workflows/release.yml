@@ -32,19 +32,59 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
       - name: Install Linux build dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf lld
+          sudo apt-get install -y mold || echo "mold unavailable in apt repos; lld fallback already installed"
+
+      # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
+      # invalidates every cache the day a new Rust releases.
+      - name: Setup Rust (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      # Linking is a large slice of a cold release build on Linux; mold/lld
+      # beat GNU ld several-fold. RUSTFLAGS goes to GITHUB_ENV before the
+      # cache step because it is part of the swatinem cache-key env hash.
+      - name: Select fast linker
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          if command -v mold >/dev/null 2>&1; then
+            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+          elif command -v ld.lld >/dev/null 2>&1; then
+            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+          fi
+
+      # GitHub cache scoping: a run triggered by tag `vX` can restore caches
+      # saved on the default branch, but NEVER caches saved under another
+      # tag — so the release workflow's own cache saves were write-only
+      # (every release logged "No cache found" and cold-built ~740 crates,
+      # while ~700 MB × 3 OS of unrestorable entries accumulated per tag
+      # against the shared 10 GB quota). The cache-warm workflow
+      # (cache-warm.yml) pre-builds release-profile dependencies on main
+      # under this shared key; tag runs restore from there.
+      #
+      # `save-if` keeps tag runs from paying the ~30–50 s upload for a
+      # tag-scoped entry nobody can ever restore. A workflow_dispatch from
+      # main still saves (and warms the cache the same way cache-warm does).
+      - name: Rust cache (dependencies only, shared with cache-warm)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: release-deps
+          save-if: ${{ github.ref_name == 'main' }}
+
+      # Same node_modules cache shape as ci.yml (shared entries per OS).
+      - name: Cache node_modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-${{ runner.os }}-
 
       - name: Install frontend dependencies
         run: npm ci

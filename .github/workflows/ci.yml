@@ -99,19 +99,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
-      - name: Setup Rust (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
+      # invalidates every cache the day a new Rust releases.
+      - name: Setup Rust (pinned + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # swatinem/rust-cache: per-job key (job id + OS/arch + rustc + lock
+      # hash), partial restore across Cargo.lock changes, incremental and
+      # workspace artifacts cleaned before save. Replaces the hand-rolled
+      # actions/cache whose single shared key (this job + rust-ubuntu) was
+      # poisoned by whichever job saved first: the test job then restored
+      # clippy-only artifacts and recompiled all ~520 dependency crates on
+      # every run, and any lockfile change was a total cold rebuild because
+      # there were no restore-keys.
+      - name: Cache cargo (dependencies only)
+        uses: swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          workspaces: src-tauri
 
       - name: Format check
         run: cargo fmt --check
@@ -123,7 +130,9 @@ jobs:
 
   rust:
     name: Rust (${{ matrix.os }})
-    needs: fast-checks
+    # No `needs: fast-checks`: that serialized every OS leg behind the lint
+    # job for no benefit — Linux clippy is covered by fast-checks running in
+    # parallel, and a red fast-checks still fails the run.
     strategy:
       fail-fast: false
       matrix:
@@ -141,28 +150,41 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf lld
+          sudo apt-get install -y mold || echo "mold unavailable in apt repos; lld fallback already installed"
 
-      - name: Setup Rust (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (pinned + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
-      # Cargo registry/git sources + build cache, keyed on Cargo.lock.
-      #
+      # Linking the large debug test binary is a big slice of this leg on
+      # Linux; mold/lld are several times faster than GNU ld. RUSTFLAGS is
+      # written to GITHUB_ENV before the cache step because it is part of
+      # the swatinem cache-key env hash (different linker = different cache).
+      - name: Select fast linker
+        if: runner.os == 'Linux'
+        run: |
+          if command -v mold >/dev/null 2>&1; then
+            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+          elif command -v ld.lld >/dev/null 2>&1; then
+            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+          fi
+
       # NOTE(M1): the git2 crate (libgit2) lands in M1. It vendors its own
       # libgit2 via cc/cmake and needs no extra system packages, but CMake and
       # a C toolchain are required on all three OS images (already present on
       # GitHub runners). If we later switch to the system libgit2, ubuntu will
       # need `apt-get install -y libgit2-dev cmake` here.
-      - name: Cache cargo
-        uses: actions/cache@v4
+      #
+      # Per-job/per-OS swatinem cache (see fast-checks for why the old shared
+      # actions/cache key was poisoned). Restores across Cargo.lock changes:
+      # only changed dependencies rebuild instead of a full cold rebuild.
+      - name: Cache cargo (dependencies only)
+        uses: swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          workspaces: src-tauri
 
       # fmt lives in fast-checks (platform-independent); Linux clippy too.
       # Windows/macOS clippy stays here: lints can be cfg-dependent (an
@@ -190,6 +212,11 @@ jobs:
       - name: Tests
         shell: bash
         run: |
+          # build.rs emits rerun-if-changed=../dist; with dist absent (this
+          # job builds no frontend) cargo treats the build script as dirty on
+          # every invocation and recompiles the whole crate. An empty dist
+          # keeps the placeholder embed and a stable fingerprint.
+          mkdir -p ../dist
           if [ "$RUNNER_OS" = "Linux" ]; then
             dbus-run-session -- bash -c 'eval "$(printf "" | gnome-keyring-daemon --unlock --components=secrets)"; cargo test'
           else
@@ -197,14 +224,17 @@ jobs:
           fi
 
       # Types are single-sourced: the ts-rs export tests (part of `cargo
-      # test`) regenerate `src/lib/ipc/gen/*.ts` from the Rust definitions.
-      # A diff here means the committed bindings are stale — run
-      # `npm run gen:types` and commit the result. Linux-only: the generated
-      # files are OS-independent, and Windows checkouts may carry CRLF line
-      # endings that would show up as phantom diffs.
+      # test` above) regenerate `src/lib/ipc/gen/*.ts` from the Rust
+      # definitions. A diff here means the committed bindings are stale —
+      # run `npm run gen:types` and commit the result. Linux-only: the
+      # generated files are OS-independent, and Windows checkouts may carry
+      # CRLF line endings that would show up as phantom diffs.
+      #
+      # Do NOT re-run `cargo test export_bindings` here: the tests already
+      # ran inside the full suite above, and the second invocation cost a
+      # full crate recompile + relink (~2 min) for zero extra signal.
       - name: Type bindings drift gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo test export_bindings
           git diff --exit-code -- ../src/lib/ipc/gen
