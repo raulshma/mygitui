@@ -210,13 +210,49 @@ export function joinHostPath(dir: string, name: string): string {
 }
 
 /**
- * The destination a picker choice produces: the picked directory with
- * the leaf folder appended, unless the picked directory already IS
- * the leaf (the user navigated into the would-be clone folder).
+ * Segments of a picker relative suffix (`new/nested/repo` → three
+ * segments), or `null` when invalid: empty, absolute (leading
+ * separator or drive prefix), or containing `.`/`..`/`.git` segments.
+ * Either separator style splits; the destination join re-separates in
+ * the picked directory's style.
  */
-export function destinationFromPickedDir(dir: string, leafName: string): string {
-  if (!leafName || basenameOfHostPath(dir) === leafName) return dir;
-  return joinPath(dir, leafName);
+export function relativeSuffixSegments(suffix: string): string[] | null {
+  const trimmed = suffix.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    return null;
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.some((s) => s === "" || s === "." || s === ".." || s === ".git")) {
+    return null;
+  }
+  return segments;
+}
+
+/** True when `suffix` is a usable picker relative suffix. */
+export function isValidRelativeSuffix(suffix: string): boolean {
+  return relativeSuffixSegments(suffix) !== null;
+}
+
+/**
+ * The destination a picker choice produces: the picked directory with
+ * the relative suffix appended (multi-segment suffixes create their
+ * intermediate folders at clone time — the daemon creates parents),
+ * unless the suffix is exactly the picked directory's own leaf (the
+ * user navigated into the would-be clone folder). An invalid suffix
+ * yields the directory unchanged (the picker disables picking then;
+ * this helper stays total).
+ */
+export function destinationFromPickedDir(dir: string, suffix: string): string {
+  const segments = relativeSuffixSegments(suffix);
+  if (segments === null) return dir;
+  if (segments.length === 1 && basenameOfHostPath(dir) === segments[0]) return dir;
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  return joinPath(dir, segments.join(sep));
 }
 
 /**

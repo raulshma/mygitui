@@ -86,6 +86,49 @@ describe("HostPathPicker", () => {
     expect(onPick).toHaveBeenCalledWith("/home/u/projects/jellyplay");
   });
 
+  it("multi-segment suffix resolves under the picked folder", async () => {
+    const onPick = renderPicker();
+    await tick();
+    await waitFor(() => expect(screen.getByText("projects")).toBeTruthy());
+
+    await fireEvent.click(screen.getByText("projects"));
+    await waitFor(() => expect(screen.getByText("web")).toBeTruthy());
+
+    const suffixInput = screen.getByLabelText("Relative folder path");
+    await fireEvent.input(suffixInput, {
+      target: { value: "new/nested/jellyplay" },
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText("/home/u/projects/new/nested/jellyplay"),
+      ).toBeTruthy(),
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect(onPick).toHaveBeenCalledWith(
+      "/home/u/projects/new/nested/jellyplay",
+    );
+  });
+
+  it("invalid suffix disables picking with an explanation", async () => {
+    const onPick = renderPicker();
+    await tick();
+    await waitFor(() => expect(screen.getByText("projects")).toBeTruthy());
+
+    const suffixInput = screen.getByLabelText("Relative folder path");
+    await fireEvent.input(suffixInput, { target: { value: "../escape" } });
+
+    const useButton = await screen.findByRole("button", {
+      name: "Use this folder",
+    });
+    await waitFor(() =>
+      expect((useButton as HTMLButtonElement).disabled).toBe(true),
+    );
+    expect(screen.getByText(/without/)).toBeTruthy();
+    await fireEvent.click(useButton);
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
   it("walks up past missing start levels to a listable ancestor", async () => {
     renderPicker(vi.fn(), "/missing/deep/jellyplay");
     await tick();

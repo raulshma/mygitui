@@ -8,8 +8,10 @@
    *
    * Starts at the parent of `startPath`; unreadable/missing levels
    * walk up toward the root instead of dead-ending. "Use this folder"
-   * resolves the picked directory + `leafName` into the full
-   * destination (a directory already ending in the leaf is used
+   * resolves the picked directory + the editable relative suffix
+   * (initialized from `leafName`; multi-segment suffixes create their
+   * intermediate folders at clone time) into the full destination (a
+   * directory already ending in the suffix's single segment is used
    * as-is).
    */
   import { onMount } from "svelte";
@@ -22,6 +24,7 @@
   import {
     basenameOfHostPath,
     destinationFromPickedDir,
+    isValidRelativeSuffix,
     parentHostPath,
   } from "$lib/stores/hostClone";
 
@@ -37,7 +40,7 @@
     targetLabel: string;
     /** Full destination to start from (its parent is listed first). */
     startPath: string;
-    /** Clone folder leaf appended to the picked directory. */
+    /** Initial relative suffix (clone folder leaf) under the picked directory. */
     leafName: string;
     onPick: (destination: string) => void;
     onCancel: () => void;
@@ -47,6 +50,8 @@
 
   let currentPath = $state("");
   let pathInput = $state("");
+  // svelte-ignore state_referenced_locally -- remounted per open by the caller (#key), so the leaf name is the initial suffix.
+  let suffix = $state(leafName);
   let entries = $state<HostListDirEntry[]>([]);
   let loading = $state(true);
   let error = $state("");
@@ -54,8 +59,9 @@
   let navGen = 0;
 
   const parent = $derived(currentPath ? parentHostPath(currentPath) : null);
+  const suffixValid = $derived(isValidRelativeSuffix(suffix));
   const preview = $derived(
-    currentPath ? destinationFromPickedDir(currentPath, leafName) : "",
+    currentPath && suffixValid ? destinationFromPickedDir(currentPath, suffix) : "",
   );
 
   async function load(path: string): Promise<void> {
@@ -170,7 +176,22 @@
     {/if}
   </div>
 
-  {#if preview}
+  <div class="flex items-center gap-2">
+    <span class="shrink-0 text-xs text-muted-foreground">Folder path under picked folder</span>
+    <Input
+      class="min-w-0 flex-1 font-mono"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      bind:value={suffix}
+      aria-label="Relative folder path"
+    />
+  </div>
+  {#if !suffixValid}
+    <p class="text-xs text-destructive">
+      Use a relative path without <code>..</code> or <code>.git</code> segments.
+    </p>
+  {:else if preview}
     <p class="text-xs text-muted-foreground">
       Clone to <span class="font-mono text-foreground">{preview}</span>
     </p>
@@ -183,8 +204,8 @@
     <Button
       type="button"
       size="sm"
-      disabled={loading || !currentPath}
-      onclick={() => onPick(preview)}
+      disabled={loading || !currentPath || !suffixValid}
+      onclick={() => preview && onPick(preview)}
     >
       Use this folder
     </Button>

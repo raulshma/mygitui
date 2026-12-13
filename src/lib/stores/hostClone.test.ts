@@ -17,7 +17,9 @@ import {
   detectRelayCandidates,
   destinationFromPickedDir,
   isRelayBasename,
+  isValidRelativeSuffix,
   parentHostPath,
+  relativeSuffixSegments,
   readRelayFiles,
   relayCandidatesFromStatus,
   sourceRemoteUrlForTab,
@@ -258,6 +260,41 @@ describe("Host path picker helpers", () => {
     );
     expect(destinationFromPickedDir("/", "jellyplay")).toBe("/jellyplay");
     expect(destinationFromPickedDir("/home/u", "")).toBe("/home/u");
+  });
+
+  it("relativeSuffixSegments validates multi-segment suffixes", () => {
+    expect(relativeSuffixSegments("new/nested/repo")).toEqual([
+      "new",
+      "nested",
+      "repo",
+    ]);
+    expect(relativeSuffixSegments("new\\nested")).toEqual(["new", "nested"]);
+    expect(relativeSuffixSegments("repo/")).toEqual(["repo"]);
+    expect(isValidRelativeSuffix("a/b")).toBe(true);
+    expect(isValidRelativeSuffix("../escape")).toBe(false);
+    expect(isValidRelativeSuffix("a/../b")).toBe(false);
+    expect(isValidRelativeSuffix("/absolute")).toBe(false);
+    expect(isValidRelativeSuffix("C:\\abs")).toBe(false);
+    expect(isValidRelativeSuffix(".git/evil")).toBe(false);
+    expect(isValidRelativeSuffix("")).toBe(false);
+    expect(isValidRelativeSuffix("   ")).toBe(false);
+    expect(isValidRelativeSuffix("./repo")).toBe(false);
+  });
+
+  it("destinationFromPickedDir joins multi-segment suffixes in the dir's style", () => {
+    expect(destinationFromPickedDir("/home/u/projects", "new/nested/repo")).toBe(
+      "/home/u/projects/new/nested/repo",
+    );
+    expect(destinationFromPickedDir("C:\\repos", "new\\nested\\repo")).toBe(
+      "C:\\repos\\new\\nested\\repo",
+    );
+    expect(destinationFromPickedDir("/home/u/projects", "new\\nested")).toBe(
+      "/home/u/projects/new/nested",
+    );
+    // Invalid suffixes yield the directory unchanged (picker disables).
+    expect(destinationFromPickedDir("/home/u/projects", "../escape")).toBe(
+      "/home/u/projects",
+    );
   });
 });
 
