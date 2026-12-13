@@ -3462,11 +3462,13 @@ async fn dispatch_engine_op2(
             let (repo, ov) = forge_repo(p, &handle);
             let ov = ov.or_else(|| remote_override(p));
             Some(
-                match run_blocking(move || {
-                    crate::forge::context_sync(&repo, ov.as_deref()).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::context_sync(&repo, ov.as_deref())) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3478,12 +3480,15 @@ async fn dispatch_engine_op2(
             let (repo, ov) = forge_repo(p, &handle);
             let ov = ov.or_else(|| remote_override(p));
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::forge_snapshot_sync(&repo, ov.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3495,11 +3500,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let sha = sp(p, "sha");
             Some(
-                match run_blocking(move || {
-                    crate::forge::forge_commit_checks_sync(&repo, &sha).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::forge_commit_checks_sync(&repo, &sha)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3511,11 +3518,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let number = uparam(p, "number", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::forge_pr_files_sync(&repo, number).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::forge_pr_files_sync(&repo, number)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3527,12 +3536,15 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let number = uparam(p, "number", 0);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::forge_pr_review_threads_sync(&repo, number)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3544,11 +3556,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let state = sp_opt(p, "state_filter").unwrap_or_else(|| "open".to_string());
             Some(
-                match run_blocking(move || {
-                    crate::forge::pr_list_sync(&repo, &state).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::pr_list_sync(&repo, &state)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3563,12 +3577,15 @@ async fn dispatch_engine_op2(
             let body = sp(p, "body");
             let draft = bparam(p, "draft", false);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_create_sync(&repo, &base, &title, &body, draft)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3580,11 +3597,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let number = uparam(p, "number", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::pr_checks_sync(&repo, number).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::pr_checks_sync(&repo, number)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3599,12 +3618,15 @@ async fn dispatch_engine_op2(
             let delete_branch = bparam(p, "delete_branch", false);
             let auto = bparam(p, "auto", false);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_merge_sync(&repo, number, &method, delete_branch, auto)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3617,12 +3639,15 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             let comment = sp_opt(p, "comment");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_close_sync(&repo, number, comment.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3635,12 +3660,15 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             let comment = sp_opt(p, "comment");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_reopen_sync(&repo, number, comment.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3653,11 +3681,13 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             let ready = bparam(p, "ready", true);
             Some(
-                match run_blocking(move || {
-                    crate::forge::pr_ready_sync(&repo, number, ready).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::pr_ready_sync(&repo, number, ready)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3669,11 +3699,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let number = uparam(p, "number", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::pr_checkout_sync(&repo, number).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::pr_checkout_sync(&repo, number)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3686,11 +3718,13 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             let body = sp(p, "body");
             Some(
-                match run_blocking(move || {
-                    crate::forge::pr_comment_sync(&repo, number, &body).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::pr_comment_sync(&repo, number, &body)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3704,12 +3738,15 @@ async fn dispatch_engine_op2(
             let action = sp(p, "action");
             let body = sp(p, "body");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_review_sync(&repo, number, &action, &body)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3723,12 +3760,15 @@ async fn dispatch_engine_op2(
             let title = sp_opt(p, "title");
             let body = sp_opt(p, "body");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::pr_edit_sync(&repo, number, title.as_deref(), body.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3752,11 +3792,13 @@ async fn dispatch_engine_op2(
             };
             let (repo, _) = forge_repo(p, &handle);
             Some(
-                match run_blocking(move || {
-                    crate::forge::notifications_list_sync(&repo).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::notifications_list_sync(&repo)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3768,11 +3810,13 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let id = uparam(p, "id", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::notification_mark_read_sync(&repo, id).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::notification_mark_read_sync(&repo, id)) {
                     Ok(()) => Response::ok(json!(null)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3783,11 +3827,14 @@ async fn dispatch_engine_op2(
             };
             let (repo, _) = forge_repo(p, &handle);
             Some(
-                match run_blocking(move || {
-                    crate::forge::notifications_mark_all_read_sync(&repo).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::notifications_mark_all_read_sync(&repo))
+                {
                     Ok(()) => Response::ok(json!(null)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3802,7 +3849,7 @@ async fn dispatch_engine_op2(
             let status_filter = sp(p, "status_filter");
             let workflow = sp(p, "workflow");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::workflow_runs_sync(
                         &repo,
                         limit,
@@ -3810,10 +3857,13 @@ async fn dispatch_engine_op2(
                         &status_filter,
                         &workflow,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3825,11 +3875,14 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let run_id = uparam(p, "run_id", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::workflow_run_detail_sync(&repo, run_id).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::workflow_run_detail_sync(&repo, run_id))
+                {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3843,12 +3896,15 @@ async fn dispatch_engine_op2(
             let job_id = p["job_id"].as_u64();
             let failed_only = bparam(p, "failed_only", false);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::workflow_run_logs_sync(&repo, run_id, job_id, failed_only)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3860,11 +3916,14 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let run_id = uparam(p, "run_id", 0);
             Some(
-                match run_blocking(move || {
-                    crate::forge::workflow_run_cancel_sync(&repo, run_id).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::workflow_run_cancel_sync(&repo, run_id))
+                {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3877,12 +3936,15 @@ async fn dispatch_engine_op2(
             let run_id = uparam(p, "run_id", 0);
             let failed_only = bparam(p, "failed_only", false);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::workflow_run_rerun_sync(&repo, run_id, failed_only)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3900,12 +3962,15 @@ async fn dispatch_engine_op2(
                     Err(e) => return Some(Response::err("invalid", e.to_string())),
                 };
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::workflow_dispatch_sync(&repo, &workflow, &git_ref, &inputs)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3916,11 +3981,13 @@ async fn dispatch_engine_op2(
             };
             let (repo, _) = forge_repo(p, &handle);
             Some(
-                match run_blocking(move || {
-                    crate::forge::workflow_list_sync(&repo).map_err(|e| e.to_string())
-                }) {
+                match forge_blocking(move || crate::forge::workflow_list_sync(&repo)) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3932,12 +3999,15 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let ov = remote_override(p);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_identity_sync(&repo, ov.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3954,12 +4024,15 @@ async fn dispatch_engine_op2(
                     Err(e) => return Some(Response::err("invalid", e.to_string())),
                 };
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_list_sync(&repo, ov.as_deref(), query)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3972,12 +4045,15 @@ async fn dispatch_engine_op2(
             let ov = remote_override(p);
             let number = uparam(p, "number", 0);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_detail_sync(&repo, ov.as_deref(), number)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -3992,7 +4068,7 @@ async fn dispatch_engine_op2(
             let page = p["page"].as_u64().map(|v| v as u32);
             let per_page = uparam(p, "per_page", 30) as u32;
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_comments_sync(
                         &repo,
                         ov.as_deref(),
@@ -4000,10 +4076,13 @@ async fn dispatch_engine_op2(
                         page,
                         per_page,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4015,12 +4094,15 @@ async fn dispatch_engine_op2(
             let (repo, _) = forge_repo(p, &handle);
             let ov = remote_override(p);
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_metadata_sync(&repo, ov.as_deref())
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4037,7 +4119,7 @@ async fn dispatch_engine_op2(
             let assignees = vstr(p, "assignees");
             let milestone = p["milestone"].as_u64();
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_create_sync(
                         &repo,
                         ov.as_deref(),
@@ -4047,10 +4129,13 @@ async fn dispatch_engine_op2(
                         assignees,
                         milestone,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4068,7 +4153,7 @@ async fn dispatch_engine_op2(
             let assignees = vstr(p, "assignees");
             let milestone = p["milestone"].as_u64();
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_update_sync(
                         &repo,
                         ov.as_deref(),
@@ -4079,10 +4164,13 @@ async fn dispatch_engine_op2(
                         assignees,
                         milestone,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4096,12 +4184,15 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             let body = sp(p, "body");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_comment_sync(&repo, ov.as_deref(), number, body)
-                        .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4116,7 +4207,7 @@ async fn dispatch_engine_op2(
             let state = sp(p, "state");
             let comment = sp_opt(p, "comment");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_set_state_sync(
                         &repo,
                         ov.as_deref(),
@@ -4124,10 +4215,13 @@ async fn dispatch_engine_op2(
                         state,
                         comment,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -4141,17 +4235,20 @@ async fn dispatch_engine_op2(
             let issue_since = sp_opt(p, "issue_since");
             let comment_since = sp_opt(p, "comment_since");
             Some(
-                match run_blocking(move || {
+                match forge_blocking(move || {
                     crate::forge::issues::issue_activity_sync(
                         &repo,
                         ov.as_deref(),
                         issue_since,
                         comment_since,
                     )
-                    .map_err(|e| e.to_string())
                 }) {
                     Ok(v) => Response::ok(json!(v)),
-                    Err(e) => Response::err("engine", e),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
                 },
             )
         }
@@ -6151,6 +6248,28 @@ where
             .join()
             .map_err(|_| "op thread panicked".to_string())?,
         Err(e) => Err(format!("spawn op thread: {e}")),
+    }
+}
+
+/// [`run_blocking`] twin for forge ops: keeps the structured
+/// `ForgeError` intact so dispatch arms attach it as the response
+/// `detail` (full metadata — url, http_status, request id — crosses
+/// to the Client instead of the Display-flattened string).
+fn forge_blocking<T, F>(f: F) -> Result<T, crate::forge::ForgeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, crate::forge::ForgeError> + Send + 'static,
+{
+    match std::thread::Builder::new()
+        .name("mygitui-daemon-forge-op".into())
+        .spawn(f)
+    {
+        Ok(handle) => handle
+            .join()
+            .map_err(|_| crate::forge::ForgeError::other("op thread panicked"))?,
+        Err(e) => Err(crate::forge::ForgeError::other(format!(
+            "spawn op thread: {e}"
+        ))),
     }
 }
 

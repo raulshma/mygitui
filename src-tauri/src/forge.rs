@@ -385,6 +385,15 @@ impl ForgeError {
             ..Self::default()
         }
     }
+
+    /// `gh` binary not found on PATH (or otherwise unspawnable).
+    pub fn no_gh(message: impl Into<String>) -> Self {
+        Self {
+            kind: KIND_NO_GH.to_string(),
+            message: message.into(),
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Display for ForgeError {
@@ -2168,20 +2177,22 @@ pub fn pr_list_args(state: &str) -> Result<Vec<String>, String> {
 }
 
 /// Body of `pr_list`: `gh pr list --state <state> --json … --limit 50`.
-pub fn pr_list_sync(repo: &ForgeRepo, state: &str) -> Result<Vec<PrInfo>, String> {
-    let args = pr_list_args(state)?;
+pub fn pr_list_sync(repo: &ForgeRepo, state: &str) -> Result<Vec<PrInfo>, ForgeError> {
+    let args = pr_list_args(state).map_err(ForgeError::other)?;
     let outcome = repo.run_gh(&args, LIST_TIMEOUT);
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         return Ok(parse_pr_list_json(&outcome.stdout));
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
-    Err(trim_message(&combined))
+    Err(ForgeError::other(trim_message(&combined)))
 }
 
 /// Shared runner for mutating gh commands: classify spawn failures, timeouts
@@ -2433,13 +2444,15 @@ pub fn pr_template_sync(root: &Path) -> Option<String> {
 fn pr_checks_with_runners(
     run_json: impl FnOnce() -> ProcOutcome,
     run_table: impl FnOnce() -> ProcOutcome,
-) -> Result<Vec<CheckInfo>, String> {
+) -> Result<Vec<CheckInfo>, ForgeError> {
     let outcome = run_json();
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         // Valid JSON array (including `[]`) means `--json` succeeded and no
@@ -2453,21 +2466,23 @@ fn pr_checks_with_runners(
     let outcome = run_table();
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         return Ok(parse_pr_checks_table(&outcome.stdout));
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
-    Err(trim_message(&combined))
+    Err(ForgeError::other(trim_message(&combined)))
 }
 
 /// Body of `pr_checks`: JSON mode first (`gh pr checks <n> --json
 /// name,state,bucket`); when that invocation fails (older gh, unknown flag),
 /// fall back to table output and parse the ✓/✗/- columns.
-pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, String> {
+pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, ForgeError> {
     let json_args = vec![
         "pr".to_string(),
         "checks".to_string(),
@@ -2488,7 +2503,7 @@ pub fn pr_checks_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<CheckInfo>, S
 
 /// Body of `notifications_list`: the user's unread notification threads
 /// (`gh api notifications`).
-pub fn notifications_list_sync(repo: &ForgeRepo) -> Result<Vec<ForgeNotification>, String> {
+pub fn notifications_list_sync(repo: &ForgeRepo) -> Result<Vec<ForgeNotification>, ForgeError> {
     let args = vec!["api".to_string(), "notifications".to_string()];
     let output = read_gh(repo, &args, NOTIFICATIONS_TIMEOUT)?;
     Ok(parse_notifications_json(&output))
@@ -2572,25 +2587,27 @@ pub fn workflow_runs_args(
 
 /// Run one read-only gh command in the repo cwd; errors are trimmed and
 /// spawn failures say the CLI is missing.
-fn read_gh(repo: &ForgeRepo, args: &[String], timeout: Duration) -> Result<String, String> {
+fn read_gh(repo: &ForgeRepo, args: &[String], timeout: Duration) -> Result<String, ForgeError> {
     let outcome = repo.run_gh(args, timeout);
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         return Ok(outcome.stdout);
     }
     if outcome.timed_out {
-        return Err(format!(
+        return Err(ForgeError::other(format!(
             "gh timed out after {} s and was killed",
             timeout.as_secs()
-        ));
+        )));
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
-    Err(trim_message(&combined))
+    Err(ForgeError::other(trim_message(&combined)))
 }
 
 /// Body of `workflow_runs`: recent Actions runs, newest first.
@@ -2600,8 +2617,8 @@ pub fn workflow_runs_sync(
     branch: &str,
     status: &str,
     workflow: &str,
-) -> Result<Vec<WorkflowRun>, String> {
-    let args = workflow_runs_args(limit, branch, status, workflow)?;
+) -> Result<Vec<WorkflowRun>, ForgeError> {
+    let args = workflow_runs_args(limit, branch, status, workflow).map_err(ForgeError::other)?;
     let output = read_gh(repo, &args, RUNS_TIMEOUT)?;
     Ok(parse_workflow_runs_json(&output))
 }
@@ -2610,7 +2627,7 @@ pub fn workflow_runs_sync(
 pub fn workflow_run_detail_sync(
     repo: &ForgeRepo,
     run_id: u64,
-) -> Result<WorkflowRunDetail, String> {
+) -> Result<WorkflowRunDetail, ForgeError> {
     let args = vec![
         "run".to_string(),
         "view".to_string(),
@@ -2620,7 +2637,7 @@ pub fn workflow_run_detail_sync(
     ];
     let output = read_gh(repo, &args, RUNS_TIMEOUT)?;
     parse_workflow_run_detail_json(&output)
-        .ok_or_else(|| "could not parse `gh run view --json` output".to_string())
+        .ok_or_else(|| ForgeError::other("could not parse `gh run view --json` output"))
 }
 
 /// Bound huge log payloads at a char boundary.
@@ -2759,7 +2776,7 @@ pub fn workflow_run_logs_sync(
     run_id: u64,
     job_id: Option<u64>,
     failed_only: bool,
-) -> Result<String, String> {
+) -> Result<String, ForgeError> {
     let mut args = vec!["run".to_string(), "view".to_string(), run_id.to_string()];
     if let Some(job_id) = job_id {
         args.push("--job".to_string());
@@ -2880,7 +2897,7 @@ pub fn workflow_dispatch_sync(
 }
 
 /// Body of `workflow_list`: workflow files, including disabled ones.
-pub fn workflow_list_sync(repo: &ForgeRepo) -> Result<Vec<WorkflowInfo>, String> {
+pub fn workflow_list_sync(repo: &ForgeRepo) -> Result<Vec<WorkflowInfo>, ForgeError> {
     let args = vec![
         "workflow".to_string(),
         "list".to_string(),
@@ -3641,30 +3658,32 @@ pub fn forge_snapshot_sync(
 
 /// Body of `forge_commit_checks`: commit-level check-runs for an arbitrary
 /// sha (E2's commit surfaces; also the snapshot's part reader).
-pub fn forge_commit_checks_sync(repo: &ForgeRepo, sha: &str) -> Result<Vec<CheckInfo>, String> {
-    let resolved = resolve_remote(repo, None).map_err(|e| e.to_string())?;
+pub fn forge_commit_checks_sync(repo: &ForgeRepo, sha: &str) -> Result<Vec<CheckInfo>, ForgeError> {
+    let resolved = resolve_remote(repo, None)?;
     let slug = format!("{}/{}", resolved.owner, resolved.repo);
-    commit_check_runs_sync(repo, &slug, sha.trim()).map_err(|e| e.to_string())
+    commit_check_runs_sync(repo, &slug, sha.trim())
 }
 
 /// Body of `forge_pr_files`: the PR's changed files with their patches
 /// (E2's PR diff view).
-pub fn forge_pr_files_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<ForgePrFile>, String> {
-    let resolved = resolve_remote(repo, None).map_err(|e| e.to_string())?;
+pub fn forge_pr_files_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<ForgePrFile>, ForgeError> {
+    let resolved = resolve_remote(repo, None)?;
     let slug = format!("{}/{}", resolved.owner, resolved.repo);
     let args = pr_files_args(&slug, number);
     let outcome = repo.run_gh(&args, LIST_TIMEOUT);
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         return Ok(parse_pr_files_json(&outcome.stdout));
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
-    Err(trim_message(&combined))
+    Err(ForgeError::other(trim_message(&combined)))
 }
 
 /// Body of `forge_pr_review_threads`: the PR's review threads, read-only
@@ -3672,16 +3691,18 @@ pub fn forge_pr_files_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<ForgePrF
 pub fn forge_pr_review_threads_sync(
     repo: &ForgeRepo,
     number: u64,
-) -> Result<Vec<ForgeReviewThread>, String> {
-    let resolved = resolve_remote(repo, None).map_err(|e| e.to_string())?;
+) -> Result<Vec<ForgeReviewThread>, ForgeError> {
+    let resolved = resolve_remote(repo, None)?;
     let slug = format!("{}/{}", resolved.owner, resolved.repo);
     let args = review_threads_args(&slug, number);
     let outcome = repo.run_gh(&args, LIST_TIMEOUT);
     if let Some(err) = &outcome.spawn_error {
         if err == GITHUB_DISABLED_MESSAGE {
-            return Err(GITHUB_DISABLED_MESSAGE.to_string());
+            return Err(ForgeError::other(GITHUB_DISABLED_MESSAGE));
         }
-        return Err(format!("gh CLI not found on PATH ({err})"));
+        return Err(ForgeError::no_gh(format!(
+            "gh CLI not found on PATH ({err})"
+        )));
     }
     if outcome.code == Some(0) && !outcome.timed_out {
         return Ok(group_review_threads(parse_review_comments_json(
@@ -3689,7 +3710,7 @@ pub fn forge_pr_review_threads_sync(
         )));
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
-    Err(trim_message(&combined))
+    Err(ForgeError::other(trim_message(&combined)))
 }
 
 #[cfg(test)]

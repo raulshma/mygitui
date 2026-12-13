@@ -2519,15 +2519,25 @@ const FORGE_FAILURE_KINDS: readonly string[] = [
  * when the structured kind survives the lane:
  * - direct Tauri lane: the rejection IS the serialized `ForgeError`.
  * - daemon lanes (Local-Host proxy / paired-Host routing): the daemon
- *   flattens `ForgeError` via its Display (`"{kind}: {message}"`) into
- *   the error string; a JSON-stringified failure parses back directly,
- *   and the Display prefix reconstructs kind + message (metadata like
- *   `url`/`http_status` does not survive the daemon hop).
+ *   attaches the serialized `ForgeError` as the response `detail` and
+ *   the Rust client crosses it in the `mygitui_error` envelope, so
+ *   url/http_status/request-id all survive (envelope `detail` on an
+ *   already-normalized `IpcError`, or the raw envelope string).
+ * - older daemons without detail: the Display form
+ *   (`"{kind}: {message}"`, usually behind the transport's
+ *   `"{code}: "` prefix) reconstructs kind + message; metadata does
+ *   not survive that hop.
  * Anything else normalizes to a plain `IpcError` via {@link toIpcError}.
  */
 function toForgeIpcError(command: string, err: unknown): IpcError {
   if (err instanceof ForgeIpcError) return err;
   if (isForgeFailure(err)) return new ForgeIpcError(command, err);
+  // Envelope detail on an already-normalized error (proxy lane threw
+  // via toIpcError, which preserves the envelope detail).
+  if (err instanceof IpcError && typeof err.detail === "string") {
+    const fromDetail = forgeFailureFromJsonText(err.detail);
+    if (fromDetail) return new ForgeIpcError(command, fromDetail);
+  }
   const text =
     err instanceof IpcError
       ? err.message
@@ -2535,26 +2545,45 @@ function toForgeIpcError(command: string, err: unknown): IpcError {
         ? err
         : null;
   if (text !== null) {
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (isForgeFailure(parsed)) return new ForgeIpcError(command, parsed);
-    } catch {
-      // Not JSON — fall through to the Display-prefix reconstruction.
+    // Raw envelope string (paired-Host lane rejects before JS-side
+    // normalization): peel the detail the same way.
+    const envelope = parseIpcErrorEnvelope(text);
+    if (envelope && typeof envelope.detail === "string") {
+      const fromDetail = forgeFailureFromJsonText(envelope.detail);
+      if (fromDetail) return new ForgeIpcError(command, fromDetail);
     }
-    const match = text.match(/^([A-Za-z]+): ([\s\S]+)$/);
-    if (match && FORGE_FAILURE_KINDS.includes(match[1]!)) {
-      return new ForgeIpcError(command, {
-        kind: match[1] as ForgeFailureKind,
-        message: match[2]!,
-        url: null,
-        http_status: null,
-        request_id: null,
-        retry_after_seconds: null,
-        rate_limit_reset_at: null,
-      });
+    // JSON-stringified failure, then Display reconstruction — trying
+    // the raw text first and then with one lowercase "{code}: "
+    // transport prefix stripped (the legacy daemon format).
+    const stripped = text.match(/^[a-z_]+: ([\s\S]+)$/)?.[1];
+    for (const candidate of [text, ...(stripped ? [stripped] : [])]) {
+      const parsed = forgeFailureFromJsonText(candidate);
+      if (parsed) return new ForgeIpcError(command, parsed);
+      const match = candidate.match(/^([A-Za-z]+): ([\s\S]+)$/);
+      if (match && FORGE_FAILURE_KINDS.includes(match[1]!)) {
+        return new ForgeIpcError(command, {
+          kind: match[1] as ForgeFailureKind,
+          message: match[2]!,
+          url: null,
+          http_status: null,
+          request_id: null,
+          retry_after_seconds: null,
+          rate_limit_reset_at: null,
+        });
+      }
     }
   }
   return toIpcError(command, err);
+}
+
+/** Parses a JSON-stringified forge failure, or `null` when it isn't one. */
+function forgeFailureFromJsonText(text: string): ForgeFailure | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isForgeFailure(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -121,11 +121,11 @@ pub async fn forge_commit_checks(
     repo_id: RepoId,
     sha: String,
     state: State<'_, RepoManager>,
-) -> Result<Vec<CheckInfo>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<CheckInfo>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::forge_commit_checks_sync(&repo, &sha))
         .await
-        .map_err(|e| format!("forge_commit_checks task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("forge_commit_checks task failed: {e}")))?
 }
 
 /// The PR's changed files with their patches (E2's PR diff view).
@@ -134,11 +134,11 @@ pub async fn forge_pr_files(
     repo_id: RepoId,
     number: u64,
     state: State<'_, RepoManager>,
-) -> Result<Vec<forge::ForgePrFile>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<forge::ForgePrFile>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::forge_pr_files_sync(&repo, number))
         .await
-        .map_err(|e| format!("forge_pr_files task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("forge_pr_files task failed: {e}")))?
 }
 
 /// The PR's review threads, read-only (E2's review-thread panel).
@@ -147,11 +147,11 @@ pub async fn forge_pr_review_threads(
     repo_id: RepoId,
     number: u64,
     state: State<'_, RepoManager>,
-) -> Result<Vec<forge::ForgeReviewThread>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<forge::ForgeReviewThread>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::forge_pr_review_threads_sync(&repo, number))
         .await
-        .map_err(|e| format!("forge_pr_review_threads task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("forge_pr_review_threads task failed: {e}")))?
 }
 
 /// Create a PR via `gh pr create` (base, title, body via temp file, draft).
@@ -180,12 +180,12 @@ pub async fn pr_list(
     repo_id: RepoId,
     state_filter: Option<String>,
     state: State<'_, RepoManager>,
-) -> Result<Vec<PrInfo>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<PrInfo>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     let filter = state_filter.unwrap_or_else(|| "open".to_string());
     tauri::async_runtime::spawn_blocking(move || forge::pr_list_sync(&repo, &filter))
         .await
-        .map_err(|e| format!("pr_list task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("pr_list task failed: {e}")))?
 }
 
 /// CI checks of one PR (`gh pr checks <n> --json name,state,bucket`, table
@@ -196,11 +196,11 @@ pub async fn pr_checks(
     repo_id: RepoId,
     number: u64,
     state: State<'_, RepoManager>,
-) -> Result<Vec<CheckInfo>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<CheckInfo>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::pr_checks_sync(&repo, number))
         .await
-        .map_err(|e| format!("pr_checks task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("pr_checks task failed: {e}")))?
 }
 
 /// Merge a PR (`merge`/`squash`/`rebase`), optionally deleting the branch or
@@ -367,11 +367,11 @@ pub async fn pr_template(
 pub async fn notifications_list(
     repo_id: RepoId,
     state: State<'_, RepoManager>,
-) -> Result<Vec<forge::ForgeNotification>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<forge::ForgeNotification>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::notifications_list_sync(&repo))
         .await
-        .map_err(|e| format!("notifications_list task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("notifications_list task failed: {e}")))?
 }
 
 /// Mark one notification thread read (`gh api threads/<id> -X PATCH`).
@@ -411,8 +411,8 @@ pub async fn workflow_runs(
     status_filter: Option<String>,
     workflow: Option<String>,
     state: State<'_, RepoManager>,
-) -> Result<Vec<WorkflowRun>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<WorkflowRun>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     let limit = limit.unwrap_or(forge::RUN_LIST_LIMIT);
     let branch = branch.unwrap_or_default();
     let status = status_filter.unwrap_or_default();
@@ -421,7 +421,7 @@ pub async fn workflow_runs(
         forge::workflow_runs_sync(&repo, limit, &branch, &status, &workflow)
     })
     .await
-    .map_err(|e| format!("workflow_runs task failed: {e}"))?
+    .map_err(|e| ForgeError::other(format!("workflow_runs task failed: {e}")))?
 }
 
 /// One workflow run with its jobs and steps (`gh run view --json …jobs…`).
@@ -430,11 +430,11 @@ pub async fn workflow_run_detail(
     repo_id: RepoId,
     run_id: u64,
     state: State<'_, RepoManager>,
-) -> Result<WorkflowRunDetail, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<WorkflowRunDetail, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::workflow_run_detail_sync(&repo, run_id))
         .await
-        .map_err(|e| format!("workflow_run_detail task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("workflow_run_detail task failed: {e}")))?
 }
 
 /// Logs of a whole run or one job (`gh run view <id> [--job <id>] --log`);
@@ -446,13 +446,13 @@ pub async fn workflow_run_logs(
     job_id: Option<u64>,
     failed_only: bool,
     state: State<'_, RepoManager>,
-) -> Result<String, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<String, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || {
         forge::workflow_run_logs_sync(&repo, run_id, job_id, failed_only)
     })
     .await
-    .map_err(|e| format!("workflow_run_logs task failed: {e}"))?
+    .map_err(|e| ForgeError::other(format!("workflow_run_logs task failed: {e}")))?
 }
 
 /// Cancel a queued or running workflow run (`gh run cancel`).
@@ -507,9 +507,9 @@ pub async fn workflow_dispatch(
 pub async fn workflow_list(
     repo_id: RepoId,
     state: State<'_, RepoManager>,
-) -> Result<Vec<WorkflowInfo>, String> {
-    let repo = forge_repo_of(&get_handle(&state, &repo_id)?);
+) -> Result<Vec<WorkflowInfo>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
     tauri::async_runtime::spawn_blocking(move || forge::workflow_list_sync(&repo))
         .await
-        .map_err(|e| format!("workflow_list task failed: {e}"))?
+        .map_err(|e| ForgeError::other(format!("workflow_list task failed: {e}")))?
 }

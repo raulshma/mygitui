@@ -2,8 +2,9 @@
  * Forge routing to paired Hosts (ADR 0009 Phase 3 follow-up):
  * `callForge` now takes the same `protocol_request` remote branch as
  * `call`, so GitHub surfaces execute on the repo's own machine, and
- * daemon-flattened forge failures (`"{kind}: {message}"`) reconstruct
- * into structured {@link ForgeIpcError}s instead of degrading.
+ * forge failures reconstruct into structured {@link ForgeIpcError}s
+ * — full metadata from the envelope `detail`, kind/message from the
+ * legacy Display form for older daemons.
  *
  * The remote branch requires a real Tauri runtime marker (the
  * transport seam disables routing), so this suite mocks
@@ -62,9 +63,11 @@ describe("callForge paired-Host routing", () => {
     });
   });
 
-  it("reconstructs ForgeIpcError kind from the daemon Display error string", async () => {
-    mockInvoke.mockRejectedValue(
-      "NotRepo: `origin` is not a GitHub remote: git@gitlab.com:o/r.git",
+  it("reconstructs ForgeIpcError kind from the legacy daemon Display string", async () => {
+    // Pre-envelope daemons: the transport prefixes "{code}: " onto the
+    // daemon's Display-flattened "{kind}: {message}".
+    mockInvoke.mockRejectedValueOnce(
+      "engine: NotRepo: `origin` is not a GitHub remote: git@gitlab.com:o/r.git",
     );
 
     const failure = await forgeContext("repo-host").catch((err: unknown) => err);
@@ -73,6 +76,47 @@ describe("callForge paired-Host routing", () => {
       kind: "NotRepo",
       message: "`origin` is not a GitHub remote: git@gitlab.com:o/r.git",
       url: null,
+    });
+
+    // Bare Display (no transport prefix) reconstructs the same way.
+    mockInvoke.mockRejectedValueOnce(
+      "NotRepo: `origin` is not a GitHub remote: git@gitlab.com:o/r.git",
+    );
+    const bare = await forgeContext("repo-host").catch((err: unknown) => err);
+    expect(bare).toBeInstanceOf(ForgeIpcError);
+    expect(bare).toMatchObject({ kind: "NotRepo" });
+  });
+
+  it("preserves full forge metadata from the envelope detail (paired-Host lane)", async () => {
+    // The Rust client crosses detail-bearing daemon errors as the
+    // mygitui_error envelope; the serialized ForgeError rides in
+    // `detail` as a JSON string.
+    const detail = JSON.stringify({
+      kind: "RateLimited",
+      message: "API rate limit exceeded",
+      url: null,
+      http_status: 403,
+      request_id: "req-9",
+      retry_after_seconds: 30,
+      rate_limit_reset_at: 1750000000,
+    });
+    mockInvoke.mockRejectedValue(
+      JSON.stringify({
+        mygitui_error: 1,
+        code: "forge",
+        message: "RateLimited: API rate limit exceeded",
+        detail,
+      }),
+    );
+
+    const failure = await forgeContext("repo-host").catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(ForgeIpcError);
+    expect(failure).toMatchObject({
+      kind: "RateLimited",
+      http_status: 403,
+      request_id: "req-9",
+      retry_after_seconds: 30,
+      rate_limit_reset_at: 1750000000,
     });
   });
 

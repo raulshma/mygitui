@@ -564,7 +564,7 @@ async fn connect_over_channels(
                             message: "error".into(),
                             detail: None,
                         });
-                        Err(format!("{}: {}", e.code, e.message))
+                        Err(format_response_error(&e))
                     };
                     let _ = sender.send(value);
                 }
@@ -584,6 +584,37 @@ async fn connect_over_channels(
         host: host_stub,
         event_rx: Mutex::new(Some(ev_rx)),
     })
+}
+
+/// Formats a daemon error for the Tauri boundary: errors carrying
+/// structured `detail` (forge pass-through) cross as the standard
+/// `mygitui_error` envelope JSON — the FE rebuilds typed errors from
+/// it, detail included — while everything else keeps the legacy
+/// `"{code}: {message}"` string.
+fn format_response_error(e: &crate::mgp::ResponseErr) -> String {
+    match &e.detail {
+        Some(detail) => {
+            let detail = match detail {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let code = match e.code.as_str() {
+                "forge" => crate::engine::types::ErrCode::Forge,
+                "cancelled" => crate::engine::types::ErrCode::Cancelled,
+                "cli" => crate::engine::types::ErrCode::Cli,
+                "invalid" => crate::engine::types::ErrCode::Invalid,
+                "not_found" => crate::engine::types::ErrCode::NotFound,
+                "unsupported" => crate::engine::types::ErrCode::Unsupported,
+                "timeout" => crate::engine::types::ErrCode::Timeout,
+                "io" => crate::engine::types::ErrCode::Io,
+                _ => crate::engine::types::ErrCode::Engine,
+            };
+            crate::engine::types::IpcErrorEnvelope::new(code, e.message.clone())
+                .with_detail(detail)
+                .to_json()
+        }
+        None => format!("{}: {}", e.code, e.message),
+    }
 }
 
 async fn recv_hello_ack(rx: &mut mpsc::Receiver<Frame>) -> Result<HelloAck, String> {
@@ -1507,5 +1538,63 @@ mod relay_e2e_tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+}
+
+#[cfg(test)]
+mod response_error_format_tests {
+    use super::*;
+
+    fn forge_detail() -> Value {
+        json!({
+            "kind": "RateLimited",
+            "message": "slow down",
+            "url": null,
+            "http_status": 403,
+            "request_id": "r1",
+            "retry_after_seconds": 42,
+            "rate_limit_reset_at": null,
+        })
+    }
+
+    #[test]
+    fn detail_bearing_errors_cross_as_envelope_json() {
+        let err = crate::mgp::ResponseErr {
+            code: "forge".into(),
+            message: "RateLimited: slow down".into(),
+            detail: Some(forge_detail()),
+        };
+        let wire = format_response_error(&err);
+        let parsed: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed["mygitui_error"], json!(1));
+        assert_eq!(parsed["code"], json!("forge"));
+        assert_eq!(parsed["message"], json!("RateLimited: slow down"));
+        let detail: Value = serde_json::from_str(parsed["detail"].as_str().unwrap()).unwrap();
+        assert_eq!(detail["kind"], json!("RateLimited"));
+        assert_eq!(detail["http_status"], json!(403));
+        assert_eq!(detail["retry_after_seconds"], json!(42));
+    }
+
+    #[test]
+    fn string_detail_passes_through_unchanged() {
+        let raw = forge_detail().to_string();
+        let err = crate::mgp::ResponseErr {
+            code: "forge".into(),
+            message: "RateLimited: slow down".into(),
+            detail: Some(Value::String(raw.clone())),
+        };
+        let wire = format_response_error(&err);
+        let parsed: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed["detail"], json!(raw));
+    }
+
+    #[test]
+    fn detail_less_errors_keep_legacy_format() {
+        let err = crate::mgp::ResponseErr {
+            code: "engine".into(),
+            message: "boom".into(),
+            detail: None,
+        };
+        assert_eq!(format_response_error(&err), "engine: boom");
     }
 }
