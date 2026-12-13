@@ -2494,29 +2494,101 @@ export class ForgeIpcError extends IpcError {
   }
 }
 
+/** Forge failure kinds (the `ForgeError.kind` string-literal union). */
+const FORGE_FAILURE_KINDS: readonly string[] = [
+  "NoGh",
+  "NotAuthed",
+  "AlreadyExists",
+  "NotRepo",
+  "RateLimited",
+  "Offline",
+  "Other",
+];
+
+/**
+ * Normalizes a forge failure from any lane into a {@link ForgeIpcError}
+ * when the structured kind survives the lane:
+ * - direct Tauri lane: the rejection IS the serialized `ForgeError`.
+ * - daemon lanes (Local-Host proxy / paired-Host routing): the daemon
+ *   flattens `ForgeError` via its Display (`"{kind}: {message}"`) into
+ *   the error string; a JSON-stringified failure parses back directly,
+ *   and the Display prefix reconstructs kind + message (metadata like
+ *   `url`/`http_status` does not survive the daemon hop).
+ * Anything else normalizes to a plain `IpcError` via {@link toIpcError}.
+ */
+function toForgeIpcError(command: string, err: unknown): IpcError {
+  if (err instanceof ForgeIpcError) return err;
+  if (isForgeFailure(err)) return new ForgeIpcError(command, err);
+  const text =
+    err instanceof IpcError
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : null;
+  if (text !== null) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (isForgeFailure(parsed)) return new ForgeIpcError(command, parsed);
+    } catch {
+      // Not JSON — fall through to the Display-prefix reconstruction.
+    }
+    const match = text.match(/^([A-Za-z]+): ([\s\S]+)$/);
+    if (match && FORGE_FAILURE_KINDS.includes(match[1]!)) {
+      return new ForgeIpcError(command, {
+        kind: match[1] as ForgeFailureKind,
+        message: match[2]!,
+        url: null,
+        http_status: null,
+        request_id: null,
+        retry_after_seconds: null,
+        rate_limit_reset_at: null,
+      });
+    }
+  }
+  return toIpcError(command, err);
+}
+
 /**
  * `call` variant that preserves the structured `ForgeError` rejection of the
  * forge commands: a rejection shaped `{kind, message, url, …metadata}` becomes a
  * {@link ForgeIpcError}; anything else normalizes to a plain `IpcError`.
+ * Paired-Host tabs route through `protocol_request` like {@link call}
+ * (ADR 0009), so GitHub surfaces run on the repo's own machine.
  */
 async function callForge<T>(
   command: string,
   args: Record<string, unknown>,
 ): Promise<T> {
   assertGithubAllowed(command);
+  const remote = remoteRouteFor(command, args);
+  if (remote) {
+    try {
+      return (await invoke("protocol_request", {
+        host_id: remote.hostId,
+        op: command,
+        session_id: remote.sessionId,
+        params: args ?? {},
+      })) as T;
+    } catch (err) {
+      throw toForgeIpcError(command, err);
+    }
+  }
   // Eligibility checked inline first: when not proxying, the transport
   // is invoked in the same tick as before (stream tests script exact
   // tick counts); attemptLocalProxy re-checks harmlessly.
   if (proxyEligible(command)) {
-    const proxied = await attemptLocalProxy<T>(command, args);
-    if (proxied.proxied) return proxied.value;
+    try {
+      const proxied = await attemptLocalProxy<T>(command, args);
+      if (proxied.proxied) return proxied.value;
+    } catch (err) {
+      throw toForgeIpcError(command, err);
+    }
   }
   const transport = transportOverride ?? defaultTransport;
   try {
     return (await transport(command, args)) as T;
   } catch (err) {
-    if (isForgeFailure(err)) throw new ForgeIpcError(command, err);
-    throw toIpcError(command, err);
+    throw toForgeIpcError(command, err);
   }
 }
 
