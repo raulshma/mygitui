@@ -72,6 +72,7 @@ All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values wit
 | `ai.job.run` / `ai.job.cancel` / `ai.context` | (§03.6) | daemon-hosted execution against the daemon-managed opencode serve |
 | `host.listDir` | `{path}` | in-app Host path picker listing (§04.1.1) |
 | `host.createDir` | `{path}` | picker "new folder" creation (sessionless, §04.1.1) |
+| `host.resources` | `{path?}` | live Host resources + derived pressure (sessionless, ADR 0010): `{sampledAtMs, cpuPercent, cpuCount, memoryUsedBytes, memoryTotalBytes, loadAverageOne, storage{freeBytes,totalBytes,mount} (volume holding `path`, else the daemon data volume), disks[{mount,label,freeBytes,totalBytes}], pressure{cpu,memory,io,disk: none\|elevated\|severe, per-kind severeSinceMs}, os}`; sampled daemon-side every 5 s, capability `host.resources.v1`. Windows reports CPU/IO pressure `none` (no stall signal; gauges live) — labelled, §04 |
 | `creds.promptAnswer` | `{requestId, kind, value?}` | answers daemon-raised credential prompts (§07.5) |
 
 ## 3. Errors

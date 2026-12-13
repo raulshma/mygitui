@@ -215,6 +215,89 @@ export async function hostCreateDir(
   return { path: result?.path ?? path };
 }
 
+/** One derived Host-pressure level for a resource kind (ADR 0010):
+ * `severe` is the only level the footer warns on. */
+export type PressureLevel = "none" | "elevated" | "severe";
+
+/** Resource kinds pressure is graded per (daemon `host.resources`). */
+export type PressureKind = "cpu" | "memory" | "io" | "disk";
+
+/** Derived per-kind stall levels + severe-episode stamps (epoch ms). */
+export interface HostPressure {
+  cpu: PressureLevel;
+  memory: PressureLevel;
+  io: PressureLevel;
+  disk: PressureLevel;
+  cpuSevereSinceMs: number | null;
+  memorySevereSinceMs: number | null;
+  ioSevereSinceMs: number | null;
+  diskSevereSinceMs: number | null;
+}
+
+/** One volume's capacity in a `host.resources` snapshot. */
+export interface HostDiskResource {
+  mount: string;
+  label: string | null;
+  freeBytes: number;
+  totalBytes: number;
+}
+
+/** The snapshot's headline storage figure (Checkout volume). */
+export interface HostStorageResource {
+  mount: string;
+  freeBytes: number;
+  totalBytes: number;
+}
+
+/**
+ * One `host.resources` reply (ADR 0010): raw Host resources plus the
+ * derived Host pressure. `cpuPercent` is whole-machine % of total
+ * capacity; `os` lets the Client label platform signal gaps (e.g.
+ * Windows CPU/IO pressure parity) instead of hiding them.
+ */
+export interface HostResources {
+  sampledAtMs: number;
+  cpuPercent: number | null;
+  cpuCount: number;
+  memoryUsedBytes: number;
+  memoryTotalBytes: number;
+  loadAverageOne: number | null;
+  storage: HostStorageResource | null;
+  disks: HostDiskResource[];
+  pressure: HostPressure;
+  os: string;
+}
+
+/** Minimal shape of the browser MGP client stashed by `main.ts`. */
+interface BrowserMgpClient {
+  request(op: string, params?: unknown, sessionId?: string): Promise<unknown>;
+}
+
+/**
+ * Live Host resources + pressure (ADR 0010): sessionless daemon read.
+ * Desktop rides `protocol_request` to the Host daemon (Local Host stub
+ * included); a browser Client rides its MGP-over-WSS connection to the
+ * daemon serving the bundle — `hostId` is that daemon either way, so
+ * the browser path ignores it. `path` is the active Checkout's path
+ * **on that Host** and selects the headline storage volume.
+ */
+export async function hostResources(
+  hostId: string,
+  path?: string | null,
+): Promise<HostResources> {
+  const params: Record<string, unknown> = path ? { path } : {};
+  if (isTauri()) {
+    return (await protocolRequest(hostId, "host.resources", params)) as HostResources;
+  }
+  const client = (
+    globalThis as unknown as { __mygituiWsClient?: BrowserMgpClient }
+  ).__mygituiWsClient;
+  if (!client) {
+    throw new Error("Host resources require the desktop Client or a daemon-served browser bundle");
+  }
+  return (await client.request("host.resources", params)) as HostResources;
+}
+
 /** Parity-matrix label for a feature in the current Client (spec 04):
  * desktop gets full parity; browser gets labelled degradations. */
 export function parityLabel(feature: string): string | null {

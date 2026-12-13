@@ -82,6 +82,7 @@ describe("parseAppSettings", () => {
       unmountInactivePanels: true,
       unmountClosedOverlays: false,
       graphMaxDpr: 1,
+      hostResourcesFooterEnabled: true,
     });
   });
 

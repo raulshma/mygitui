@@ -134,6 +134,12 @@ export interface AppSettingsData {
    * (`0` = native display DPR; `1` / `1.5` / `2` = capped to save GPU VRAM).
    */
   graphMaxDpr: number;
+  /**
+   * Show the footer Host readout (live resources + overload warnings
+   * for the active Tab's Host, ADR 0010). Off hides the whole chip and
+   * its polling lane; overload warnings are then deliberately absent.
+   */
+  hostResourcesFooterEnabled: boolean;
 }
 
 export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
@@ -160,6 +166,7 @@ export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
   unmountInactivePanels: false,
   unmountClosedOverlays: true,
   graphMaxDpr: 1.5,
+  hostResourcesFooterEnabled: true,
 };
 
 /** Commit-history cap bounds (`0` = unlimited). */
@@ -288,6 +295,9 @@ export function parseAppSettings(data: unknown): AppSettingsData {
     (GRAPH_MAX_DPR_OPTIONS as readonly number[]).includes(raw.graphMaxDpr)
   ) {
     out.graphMaxDpr = raw.graphMaxDpr;
+  }
+  if (typeof raw.hostResourcesFooterEnabled === "boolean") {
+    out.hostResourcesFooterEnabled = raw.hostResourcesFooterEnabled;
   }
   return out;
 }
@@ -424,6 +434,11 @@ export class AppSettingsStore {
   /** Max backing-store DPR for GraphCanvas (`0` = native DPR). */
   get graphMaxDpr(): number {
     return this.#value.graphMaxDpr;
+  }
+
+  /** Footer Host readout chip + polling (ADR 0010; default on). */
+  get hostResourcesFooterEnabled(): boolean {
+    return this.#value.hostResourcesFooterEnabled;
   }
 
   /** Patch settings and persist (partial update, validated on write). */

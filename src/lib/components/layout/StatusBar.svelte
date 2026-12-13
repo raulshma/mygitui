@@ -29,6 +29,11 @@
    * remote device connection — for a remote repo that chip also names the
    * device (`<name> · <host/IP>`), the persistent home for the identity
    * the tab row and repo header deliberately do not print.
+   * Rightmost (ADR 0010): the Host readout chip — the active Tab's
+   * Host name + live resources (CPU/RAM/disk) with severe-pressure
+   * toning and a details/dismissal popover; with the feature on it
+   * also covers paired-Host tabs (which previously showed no footer
+   * host identity) and renders legacy Device tabs degraded.
    *
    * §10 Stacked (<800): the matrix trims the bar to "branch + changes
    * only" — the sync item, the ops/AI rows and the whole extras cluster
@@ -54,6 +59,11 @@
     remoteDeviceTitle,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
+  import {
+    hostResources,
+    resolveHostTarget,
+  } from "$lib/stores/hostResources.svelte";
+  import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
   import {
     startWatchHealth,
     watchChipKind,
@@ -89,6 +99,7 @@
   import { floating } from "$lib/components/overlay/floating";
   import { Button } from "$lib/components/ui/button/index.js";
   import ForgeChips from "$lib/components/forge/ForgeChips.svelte";
+  import HostStatusChip from "$lib/components/layout/HostStatusChip.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
   import type { ChipId } from "$lib/forge/indication.svelte";
   import {
@@ -190,6 +201,9 @@
    */
   let openChip = $state<ChipId | null>(null);
 
+  /** The Host readout popover (ADR 0010): same one-at-a-time rule. */
+  let hostPopOpen = $state(false);
+
   /** Minutes options (0 = off); the radio rows of the git-fetch section. */
   const CADENCE_OPTIONS = [0, 1, 5, 15, 30, 60] as const;
 
@@ -199,6 +213,7 @@
   function toggleCadence(event: MouseEvent): void {
     const trigger = event.currentTarget as HTMLElement;
     openChip = null; // one popover at a time across the right cluster
+    hostPopOpen = false;
     if (cadenceOpen) {
       cadenceOpen = false;
       cadenceAnchor?.focus();
@@ -210,7 +225,18 @@
 
   // A chip popover opened by the chips component closes the cadence popover.
   $effect(() => {
-    if (openChip !== null) cadenceOpen = false;
+    if (openChip !== null) {
+      cadenceOpen = false;
+      hostPopOpen = false;
+    }
+  });
+
+  // Opening the Host readout popover closes the others (same rule).
+  $effect(() => {
+    if (hostPopOpen) {
+      cadenceOpen = false;
+      openChip = null;
+    }
   });
 
   /** Writes the per-repo override (0 clears it — the app default applies). */
@@ -382,6 +408,30 @@
       : deviceStatus === "connecting"
         ? "Remote repository — device connecting…"
         : "Remote repository — device offline";
+  });
+
+  // -- Host readout chip (ADR 0010) ---------------------------------------------
+  //
+  // The chip describes the active Tab's Host (paired `hostId`, else the
+  // Local Host — also the no-tab fallback), or the legacy Device
+  // (degraded). The store owns the 15 s lane keyed by that target; this
+  // effect only resolves + syncs, and re-runs when the Local Host id,
+  // Host labels, or the feature toggle change.
+
+  const hostTarget = $derived(
+    resolveHostTarget({
+      tab: active,
+      localHostId: hostResources.localHostId,
+      localLabel: hostResources.localLabel,
+      labels: hostCheckouts.labels,
+      deviceLabel: deviceChip,
+    }),
+  );
+
+  $effect(() => {
+    hostResources.ensureLocalHost();
+    if (!appSettings.hostResourcesFooterEnabled) hostPopOpen = false;
+    hostResources.sync(hostTarget, appSettings.hostResourcesFooterEnabled);
   });
 
   // -- watcher health chip (item 62) --------------------------------------------
@@ -1308,7 +1358,20 @@
         {/snippet}
       </Hint>
     {/if}
-    {#if deviceStatus !== null}
+    {#if appSettings.hostResourcesFooterEnabled}
+      <!-- ADR 0010: the Host readout chip (live resources + overload
+           popover for the active Tab's Host; legacy Devices render
+           degraded inside it). The store sync effect above owns its
+           lane; exclusivity with the cadence/forge popovers is the
+           hostPopOpen effect. -->
+      <HostStatusChip
+        bind:open={hostPopOpen}
+        deviceLabel={deviceChip}
+        deviceStatusWord={deviceStatusWord}
+        deviceConnected={deviceStatus === "connected"}
+        deviceHint={deviceHint}
+      />
+    {:else if deviceStatus !== null}
       <Hint label={deviceHint}>
         {#snippet child({ props })}
           <span
