@@ -1,12 +1,13 @@
 /**
- * Promise-based Host export-destination requests (ADR 0009 Phase 3
- * follow-up): archive/bundle exports from a paired-Host tab must land
- * on the Host, so the destination is picked in-app over `host.listDir`
- * instead of via the Client-local native save dialog. The single
- * mounted `ExportDestinationDialog` (App-level, like the context menu)
- * settles the pending request; one request at a time (a second caller
- * gets `null` immediately — export surfaces are user-gesture driven
- * and never overlap in practice).
+ * Promise-based Host destination requests (ADR 0009 Phase 3
+ * follow-up): archive/bundle exports and worktree-add destinations
+ * from a paired-Host tab must land on the Host, so they are picked
+ * in-app over `host.listDir` instead of via the Client-local native
+ * dialog (whose path the daemon would interpret on the Host). The
+ * single mounted `ExportDestinationDialog` (App-level, like the
+ * context menu) settles the pending request; one request at a time
+ * (a second caller gets `null` immediately — destination surfaces
+ * are user-gesture driven and never overlap in practice).
  */
 export interface HostExportRequest {
   hostId: string;
@@ -14,6 +15,13 @@ export interface HostExportRequest {
   /** Full suggested destination on the Host (parent listed first). */
   suggestedPath: string;
   title: string;
+  /**
+   * Picker suffix mode: `true` (default) restricts the suffix to ONE
+   * segment (a plain file name — export files); `false` allows a
+   * multi-segment relative folder path whose intermediate folders
+   * are created at use time (worktree-add destinations).
+   */
+  singleSegmentSuffix?: boolean;
 }
 
 export class ExportDestinationStore {

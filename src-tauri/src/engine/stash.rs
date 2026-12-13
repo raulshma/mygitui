@@ -1022,6 +1022,21 @@ impl Libgit2Engine {
             }
         };
 
+        // The git CLI creates missing intermediate directories for
+        // `worktree add <path>`; libgit2 does not (it fails with
+        // "failed to make directory"). Create the parent chain here
+        // so multi-segment picker destinations work on every lane.
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    EngineError::Invalid(format!(
+                        "cannot create worktree parent directory `{}`: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
         let mut opts = WorktreeAddOptions::new();
         opts.reference(Some(&reference));
         repo.worktree(name, path, Some(&opts))?;

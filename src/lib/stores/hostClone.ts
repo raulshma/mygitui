@@ -9,7 +9,7 @@
  * are read here (after the user confirms in the dialog) and travel to
  * the target daemon as base64; they are never displayed or logged.
  */
-import { pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
+import { pickFolder, pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
 import { protocolRequest, type CloneRelayFile } from "$lib/ipc/hosts";
 import type { StatusEntry } from "$lib/ipc/types";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
@@ -296,7 +296,39 @@ export async function pickExportDestination(args: {
       label: hostCheckouts.labelFor(tab.hostId),
       suggestedPath: joinPath(parentDirOf(sourcePath), args.defaultFilename),
       title: args.title,
+      singleSegmentSuffix: true,
     });
   }
   return pickSaveFile(args.title, args.defaultFilename, args.filters);
+}
+
+/**
+ * Picks a worktree-add destination folder for the repo identified by
+ * `repoId` (ADR 0009 Phase 3 follow-up; spec 04 §1.1): a paired-Host
+ * tab picks on the Host via the in-app picker in multi-segment folder
+ * mode (the new worktree directory is created there — intermediate
+ * folders included, like clone), suggested beside the tab's Checkout
+ * as `<parent>/<leafName>`. Local tabs keep the native folder picker;
+ * legacy Device tabs keep it too for now (their lane has no Host
+ * picker — a typed absolute path still works over SSH). Resolves
+ * `null` when the user cancels.
+ */
+export async function pickWorktreeDestination(args: {
+  repoId: string;
+  leafName: string;
+}): Promise<string | null> {
+  const tab = tabStore.tabs.find((entry) => entry.id === args.repoId);
+  if (tab?.hostId) {
+    const sourcePath = tab.checkoutPath ?? tab.root;
+    const leaf =
+      args.leafName.trim() || `${basenameOfHostPath(sourcePath)}-worktree`;
+    return exportDestination.pick({
+      hostId: tab.hostId,
+      label: hostCheckouts.labelFor(tab.hostId),
+      suggestedPath: joinPath(parentDirOf(sourcePath), leaf),
+      title: "Worktree folder",
+      singleSegmentSuffix: false,
+    });
+  }
+  return pickFolder();
 }

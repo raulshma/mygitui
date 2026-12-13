@@ -93,6 +93,32 @@ describe("ExportDestinationDialog", () => {
     await expect(pending).resolves.toBeNull();
   });
 
+  it("folder mode accepts multi-segment suffixes (worktree destinations)", async () => {
+    const pending = exportDestination.pick({
+      hostId: "host_a",
+      label: "minipc",
+      suggestedPath: "/home/u/feature-wt",
+      title: "Worktree folder",
+      singleSegmentSuffix: false,
+    });
+    render(ExportDestinationDialog);
+    await tick();
+    await waitFor(() => expect(screen.getByText("projects")).toBeTruthy());
+    expect(screen.getByText(/Worktree folder on minipc/)).toBeTruthy();
+
+    const suffixInput = screen.getByLabelText("Relative folder path");
+    await fireEvent.input(suffixInput, { target: { value: "deep/feature" } });
+
+    await waitFor(() =>
+      expect(screen.getByText("/home/u/deep/feature")).toBeTruthy(),
+    );
+    expect(screen.queryByText(/plain file name/)).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    await expect(pending).resolves.toBe("/home/u/deep/feature");
+    expect(exportDestination.request).toBeNull();
+  });
+
   it("cancel resolves null", async () => {
     const pending = exportDestination.pick(REQUEST);
     render(ExportDestinationDialog);

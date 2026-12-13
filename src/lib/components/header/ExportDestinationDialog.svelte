@@ -2,8 +2,9 @@
   /**
    * ExportDestinationDialog — the App-mounted host for
    * {@link exportDestination} requests: shows the Host path picker
-   * (single-segment suffix = plain file name; the daemon archive/
-   * bundle writers create files, not intermediate folders) and
+   * (single-segment suffix = plain file name for export files, whose
+   * daemon writers create files not intermediate folders;
+   * multi-segment folder suffixes for worktree destinations) and
    * settles the pending promise with the picked absolute path on the
    * Host, or `null` on cancel.
    */
@@ -64,7 +65,7 @@
         targetLabel={request.label}
         startPath={request.suggestedPath}
         leafName={basenameOfHostPath(request.suggestedPath)}
-        singleSegmentSuffix
+        singleSegmentSuffix={request.singleSegmentSuffix ?? true}
         onPick={(path) => exportDestination.settle(path)}
         onCancel={cancel}
       />

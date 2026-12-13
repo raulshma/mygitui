@@ -655,6 +655,33 @@ fn worktree_add_list_remove_roundtrip() {
 }
 
 #[test]
+fn worktree_add_creates_missing_parent_dirs() {
+    // The Host destination picker (multi-segment folder suffixes) and
+    // typed deep paths rely on `git worktree add` semantics: missing
+    // intermediate directories are created, like the CLI does.
+    let (dir, repo) = repo_with_feature_branch("wt-deep");
+    let wt_path = dir.sub("deep/nested/wt-feature");
+    assert!(!wt_path.parent().expect("parent").exists());
+
+    ENGINE
+        .worktree_add_impl(
+            &repo,
+            wt_path.to_str().unwrap(),
+            Some("feature"),
+            None,
+            None,
+        )
+        .expect("worktree add with missing parents");
+    assert!(wt_path.join(".git").is_file(), "worktree checked out");
+
+    let wts = ENGINE.worktrees_impl(&repo).expect("worktrees");
+    assert!(
+        wts.iter().any(|w| w.name == "wt-feature" && !w.is_main),
+        "linked entry present: {wts:?}"
+    );
+}
+
+#[test]
 fn worktree_remove_rejects_dirty_linked_worktrees_without_losing_data() {
     for dirty in ["staged", "unstaged", "untracked", "mixed"] {
         let (dir, repo) = repo_with_feature_branch(&format!("wt-dirty-{dirty}"));

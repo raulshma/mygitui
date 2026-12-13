@@ -8,8 +8,10 @@
    * and locked/prunable/detached badges, with Open (opens the worktree as
    * a repository tab) and Remove (confirm; a force checkbox appears when
    * the worktree is locked or prunable). The add form takes a path (text
-   * input + native folder picker), then either an existing not-checked-out
-   * branch or a new branch name.
+   * input + folder picker — the in-app Host picker for paired-Host tabs,
+   * whose worktree will be created on the Host; the native folder picker
+   * otherwise), then either an existing not-checked-out branch or a new
+   * branch name.
    *
    * The branch feed for the add form comes from the shared refs cache
    * (`$lib/stores/refs.svelte`) — the four other ref-listing surfaces use
@@ -18,7 +20,6 @@
    * debounced repo-change effect below.
    */
   import {
-    pickFolder,
     remoteBranches,
     worktreeAdd,
     worktreeLock,
@@ -31,6 +32,7 @@
   import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
   import { branchesFor, invalidateRefs } from "$lib/stores/refs.svelte";
   import { openTab } from "$lib/stores/tabs.svelte";
+  import { pickWorktreeDestination } from "$lib/stores/hostClone";
   import { toast } from "$lib/toast";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import Icon from "$lib/components/icons/Icon.svelte";
@@ -287,8 +289,28 @@
     }
   }
 
+  /**
+   * Suggested worktree folder leaf for the Host picker: the branch the
+   * new worktree will sit on (slashes flattened to `-` so the leaf
+   * stays one segment), falling back to `<repo>-worktree`. Only used
+   * to seed the picker on paired-Host tabs; local tabs ignore it.
+   */
+  function suggestedLeaf(): string {
+    const branch =
+      addMode === "existing"
+        ? addBranch
+        : addMode === "new"
+          ? addNewBranch.trim()
+          : addRemoteBranch.split("/").slice(1).join("/");
+    const slug = branch.replace(/[\\/]+/g, "-");
+    return slug || `${baseName(root)}-worktree`;
+  }
+
   async function browse(): Promise<void> {
-    const dir = await pickFolder();
+    const dir = await pickWorktreeDestination({
+      repoId,
+      leafName: suggestedLeaf(),
+    });
     if (dir) addPath = dir;
   }
 

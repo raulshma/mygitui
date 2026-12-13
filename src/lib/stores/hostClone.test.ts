@@ -5,7 +5,7 @@
  * suggestion. The IPC client + hosts surfaces are mocked.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
+import { pickFolder, pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
 import { protocolRequest } from "$lib/ipc/hosts";
 import { tabStore } from "$lib/stores/tabs.svelte";
 import { exportDestination } from "$lib/stores/exportDestination.svelte";
@@ -22,6 +22,7 @@ import {
   isValidRelativeSuffix,
   parentHostPath,
   pickExportDestination,
+  pickWorktreeDestination,
   relativeSuffixSegments,
   readRelayFiles,
   relayCandidatesFromStatus,
@@ -34,6 +35,7 @@ vi.mock("$lib/ipc/client", () => ({
   repoStatus: vi.fn(),
   readFile: vi.fn(),
   pickSaveFile: vi.fn(),
+  pickFolder: vi.fn(),
 }));
 
 vi.mock("$lib/stores/tabs.svelte", () => ({
@@ -50,6 +52,7 @@ vi.mock("$lib/ipc/hosts", () => ({
 const mockRepoStatus = vi.mocked(repoStatus);
 const mockReadFile = vi.mocked(readFile);
 const mockPickSaveFile = vi.mocked(pickSaveFile);
+const mockPickFolder = vi.mocked(pickFolder);
 const mockProtocolRequest = vi.mocked(protocolRequest);
 
 function entry(path: string, worktree = "ignored"): StatusEntry {
@@ -70,6 +73,7 @@ beforeEach(() => {
   (tabStore.tabs as unknown[]).length = 0;
   exportDestination.settle(null);
   mockPickSaveFile.mockReset();
+  mockPickFolder.mockReset();
   mockRepoStatus.mockReset();
   mockReadFile.mockReset();
   mockProtocolRequest.mockReset();
@@ -368,6 +372,7 @@ describe("pickExportDestination", () => {
       label: "minipc",
       suggestedPath: "/home/u/archive.zip",
       title: "Export archive",
+      singleSegmentSuffix: true,
     });
     expect(mockPickSaveFile).not.toHaveBeenCalled();
 
@@ -425,6 +430,80 @@ describe("pickExportDestination", () => {
         filters: FILTERS,
       }),
     ).resolves.toBe("/tmp/a.zip");
+    expect(exportDestination.request).toBeNull();
+  });
+});
+
+describe("pickWorktreeDestination", () => {
+  it("opens the Host picker in folder mode for a paired-Host tab (no native folder dialog)", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-host",
+      root: "host://host_a/home/u/jellyplay",
+      hostId: "host_a",
+      checkoutId: "co-a",
+      checkoutPath: "/home/u/jellyplay",
+    });
+    hostCheckouts.labels = { host_a: "minipc" };
+
+    const pending = pickWorktreeDestination({
+      repoId: "repo-host",
+      leafName: "feature",
+    });
+
+    expect(exportDestination.request).toEqual({
+      hostId: "host_a",
+      label: "minipc",
+      suggestedPath: "/home/u/feature",
+      title: "Worktree folder",
+      singleSegmentSuffix: false,
+    });
+    expect(mockPickFolder).not.toHaveBeenCalled();
+
+    exportDestination.settle("/srv/wts/feature");
+    await expect(pending).resolves.toBe("/srv/wts/feature");
+    expect(exportDestination.request).toBeNull();
+  });
+
+  it("falls back to a <repo>-worktree leaf when the caller suggests none", async () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "repo-host",
+      root: "host://host_a/home/u/jellyplay",
+      hostId: "host_a",
+      checkoutId: "co-a",
+      checkoutPath: "/home/u/jellyplay",
+    });
+
+    const pending = pickWorktreeDestination({ repoId: "repo-host", leafName: " " });
+    expect(exportDestination.request?.suggestedPath).toBe(
+      "/home/u/jellyplay-worktree",
+    );
+
+    exportDestination.settle(null);
+    await expect(pending).resolves.toBeNull();
+  });
+
+  it("uses the native folder picker for local, Device and unknown tabs", async () => {
+    (tabStore.tabs as unknown[]).push(
+      { id: "repo-1", root: "/home/u/jellyplay", hostId: null },
+      {
+        id: "repo-dev",
+        root: "ssh://dev-1/home/u/jellyplay",
+        hostId: null,
+        deviceId: "dev-1",
+      },
+    );
+    mockPickFolder.mockResolvedValue("/tmp/picked-wt");
+
+    await expect(
+      pickWorktreeDestination({ repoId: "repo-1", leafName: "feature" }),
+    ).resolves.toBe("/tmp/picked-wt");
+    await expect(
+      pickWorktreeDestination({ repoId: "repo-dev", leafName: "feature" }),
+    ).resolves.toBe("/tmp/picked-wt");
+    await expect(
+      pickWorktreeDestination({ repoId: "repo-gone", leafName: "feature" }),
+    ).resolves.toBe("/tmp/picked-wt");
+    expect(mockPickFolder).toHaveBeenCalledTimes(3);
     expect(exportDestination.request).toBeNull();
   });
 });

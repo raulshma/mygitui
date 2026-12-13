@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeInfo } from "$lib/ipc/types";
 
 const mocks = vi.hoisted(() => ({
   branches: vi.fn(),
-  pickFolder: vi.fn(),
+  pickWorktreeDestination: vi.fn(),
   worktreeAdd: vi.fn(),
   worktreePrune: vi.fn(),
   worktreeRemove: vi.fn(),
@@ -25,9 +25,12 @@ const mocks = vi.hoisted(() => ({
   onDeviceStatus: vi.fn(),
 }));
 
+vi.mock("$lib/stores/hostClone", () => ({
+  pickWorktreeDestination: mocks.pickWorktreeDestination,
+}));
+
 vi.mock("$lib/ipc/client", () => ({
   branches: mocks.branches,
-  pickFolder: mocks.pickFolder,
   worktreeAdd: mocks.worktreeAdd,
   worktreePrune: mocks.worktreePrune,
   worktreeRemove: mocks.worktreeRemove,
@@ -80,6 +83,7 @@ function linkedWorktree(patch: Partial<WorktreeInfo> = {}): WorktreeInfo {
 // the next test's panel (stop() drops the invalidation listener too; the
 // next read re-registers lazily).
 afterEach(() => {
+  cleanup();
   refsCache.stop();
 });
 
@@ -159,5 +163,70 @@ describe("WorktreePanel remove flow", () => {
 
     settleRemove?.();
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+});
+
+describe("WorktreePanel add flow", () => {
+  it("browse fills the path via pickWorktreeDestination and submit adds at that path", async () => {
+    mocks.worktrees.mockResolvedValue([]);
+    mocks.branches.mockResolvedValue([{ name: "feature", is_head: false }]);
+    mocks.pickWorktreeDestination.mockResolvedValue("/picked/feature-wt");
+    mocks.worktreeAdd.mockResolvedValue(undefined);
+
+    render(WorktreePanel, { repoId: "r1", root: "/tmp/repo" });
+    await screen.findByText("No linked worktrees.");
+
+    // Open the add form and browse: the destination helper is called
+    // with the repo id and the branch-seeded leaf suggestion.
+    await fireEvent.click(screen.getByRole("button", { name: "Add worktree" }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Browse for worktree folder" }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.pickWorktreeDestination).toHaveBeenCalledWith({
+        repoId: "r1",
+        leafName: "feature",
+      }),
+    );
+    const pathInput = screen.getByLabelText(
+      "Worktree folder path",
+    ) as HTMLInputElement;
+    await waitFor(() => expect(pathInput.value).toBe("/picked/feature-wt"));
+
+    // Submit in existing-branch mode at the browsed path.
+    await fireEvent.click(screen.getByRole("button", { name: "Create worktree" }));
+    await waitFor(() =>
+      expect(mocks.worktreeAdd).toHaveBeenCalledWith(
+        "r1",
+        "/picked/feature-wt",
+        "feature",
+      ),
+    );
+  });
+
+  it("browse cancel leaves the path untouched", async () => {
+    mocks.worktrees.mockResolvedValue([]);
+    mocks.branches.mockResolvedValue([]);
+    mocks.pickWorktreeDestination.mockResolvedValue(null);
+
+    render(WorktreePanel, { repoId: "r1", root: "/tmp/repo" });
+    await screen.findByText("No linked worktrees.");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Add worktree" }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Browse for worktree folder" }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.pickWorktreeDestination).toHaveBeenCalledWith({
+        repoId: "r1",
+        leafName: "repo-worktree",
+      }),
+    );
+    const pathInput = screen.getByLabelText(
+      "Worktree folder path",
+    ) as HTMLInputElement;
+    expect(pathInput.value).toBe("");
   });
 });
