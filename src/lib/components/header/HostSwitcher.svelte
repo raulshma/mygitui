@@ -33,6 +33,7 @@
   import {
     sourceRemoteUrlForTab,
     suggestCloneDestination,
+    suggestDeviceCloneDestination,
   } from "$lib/stores/hostClone";
   import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
   import { showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
@@ -49,12 +50,12 @@
   let switching = $state(false);
   /** Paired Hosts incl. the Local Host stub (clone-on-target menu). */
   let knownHosts = $state<PairedHost[]>([]);
-  /** Clone-on-target dialog target, set when the menu picks a Host. */
-  let cloneTarget = $state<{
-    hostId: string;
-    label: string;
-    suggested: string;
-  } | null>(null);
+  /** Clone-on-target dialog target, set when the menu picks a machine. */
+  let cloneTarget = $state<
+    | { kind: "host"; hostId: string; label: string; suggested: string }
+    | { kind: "device"; deviceId: string; label: string; suggested: string }
+    | null
+  >(null);
   let cloneOpen = $state(false);
 
   interface MemberOption {
@@ -184,25 +185,72 @@
       }));
   });
 
+  /**
+   * Registered Devices not already holding this Repository — the
+   * SSH-exec clone targets (ADR 0009 follow-up).
+   */
+  const addDeviceTargets = $derived.by(() => {
+    const holderIds = new Set(
+      members
+        .map((m) => m.deviceId)
+        .filter((id): id is string => id !== null),
+    );
+    if (tab?.deviceId) holderIds.add(tab.deviceId);
+    return remoteDevices.devices
+      .map((d) => d.profile.id)
+      .filter((id) => !holderIds.has(id))
+      .map((id) => ({ deviceId: id, label: deviceLabel(id) }));
+  });
+
   const visible = $derived(
     tab !== null &&
       (members.length > 1 ||
         (tab.hostId ?? null) !== null ||
         (tab.repositoryKey ?? null) !== null ||
-        (addTargets.length > 0 && sourceUrl !== null)),
+        ((addTargets.length > 0 || addDeviceTargets.length > 0) &&
+          sourceUrl !== null)),
   );
+
+  function repoBasenameForClone(sourcePath: string): string {
+    if (!tab) return "repository";
+    return (
+      tab.repositoryDisplayName?.split("/").pop() ||
+      sourcePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
+      "repository"
+    );
+  }
 
   function openCloneFor(target: { hostId: string; label: string }): void {
     if (!tab || !sourceUrl) return;
     const sourcePath = checkoutPathOf(tab);
-    const repoName =
-      tab.repositoryDisplayName?.split("/").pop() ||
-      sourcePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
-      "repository";
     cloneTarget = {
+      kind: "host",
       hostId: target.hostId,
       label: target.label,
-      suggested: suggestCloneDestination(target.hostId, sourcePath, repoName),
+      suggested: suggestCloneDestination(
+        target.hostId,
+        sourcePath,
+        repoBasenameForClone(sourcePath),
+      ),
+    };
+    cloneOpen = true;
+  }
+
+  function openCloneForDevice(target: {
+    deviceId: string;
+    label: string;
+  }): void {
+    if (!tab || !sourceUrl) return;
+    const sourcePath = checkoutPathOf(tab);
+    cloneTarget = {
+      kind: "device",
+      deviceId: target.deviceId,
+      label: target.label,
+      suggested: suggestDeviceCloneDestination(
+        target.deviceId,
+        sourcePath,
+        repoBasenameForClone(sourcePath),
+      ),
     };
     cloneOpen = true;
   }
@@ -231,9 +279,10 @@
       disabled: m.current,
       run: () => void pick(m),
     }));
-    // ADR 0009 Phase 3: clone onto a Host that doesn't hold this
-    // Repository yet (daemon-executed; needs a cache-known remote URL).
-    if (addTargets.length > 0) {
+    // ADR 0009 Phase 3: clone onto a machine that doesn't hold this
+    // Repository yet (daemon-executed for Hosts, SSH-exec for Devices;
+    // needs a cache-known remote URL).
+    if (addTargets.length > 0 || addDeviceTargets.length > 0) {
       entries.push({ separator: true });
       for (const target of addTargets) {
         entries.push({
@@ -243,6 +292,16 @@
             : `+ Add to ${target.label} — no remote URL known`,
           disabled: sourceUrl === null,
           run: () => openCloneFor(target),
+        });
+      }
+      for (const target of addDeviceTargets) {
+        entries.push({
+          id: `add-device:${target.deviceId}`,
+          label: sourceUrl
+            ? `+ Add to ${target.label}`
+            : `+ Add to ${target.label} — no remote URL known`,
+          disabled: sourceUrl === null,
+          run: () => openCloneForDevice(target),
         });
       }
     }
@@ -287,13 +346,16 @@
   </Hint>
 
   {#if cloneOpen && cloneTarget && tab && sourceUrl}
-    {#key `${cloneTarget.hostId}:${tab.id}`}
+    {#key `${cloneTarget.kind}:${cloneTarget.kind === "host" ? cloneTarget.hostId : cloneTarget.deviceId}:${tab.id}`}
       <CloneOnTargetDialog
         bind:open={cloneOpen}
         source={tab}
         sourceName={tab.repositoryDisplayName ?? tab.name}
         {sourceUrl}
-        targetHostId={cloneTarget.hostId}
+        targetHostId={cloneTarget.kind === "host" ? cloneTarget.hostId : undefined}
+        targetDeviceId={cloneTarget.kind === "device"
+          ? cloneTarget.deviceId
+          : undefined}
         targetLabel={cloneTarget.label}
         suggestedDestination={cloneTarget.suggested}
         repositoryKey={tab.repositoryKey ?? null}

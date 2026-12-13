@@ -16,7 +16,7 @@ import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 import { exportDestination } from "$lib/stores/exportDestination.svelte";
-import { tabStore } from "$lib/stores/tabs.svelte";
+import { parseSshUri, tabStore } from "$lib/stores/tabs.svelte";
 
 /** Relay caps (mirrored daemon-side in `host.cloneCheckout`). */
 export const RELAY_MAX_FILES = 200;
@@ -270,6 +270,35 @@ export function suggestCloneDestination(
   const sibling = hostCheckouts.entries[targetHostId]?.checkouts[0]?.path;
   const anchor = sibling ?? sourcePath;
   return joinPath(parentDirOf(anchor), repoName);
+}
+
+/**
+ * Suggested clone destination on a target Device: beside a known
+ * Device Checkout (identity-cache roots or an open tab for that
+ * device), else beside the source Checkout — the Device twin of
+ * {@link suggestCloneDestination}.
+ */
+export function suggestDeviceCloneDestination(
+  deviceId: string,
+  sourcePath: string,
+  repoName: string,
+): string {
+  let anchor: string | null = null;
+  for (const root of Object.keys(repositoryIdentityCache.entries)) {
+    const parsed = parseSshUri(root);
+    if (parsed?.deviceId === deviceId) {
+      anchor = parsed.path;
+      break;
+    }
+  }
+  if (anchor === null) {
+    const tab = tabStore.tabs.find((entry) => entry.deviceId === deviceId);
+    if (tab) {
+      anchor =
+        tab.checkoutPath ?? parseSshUri(tab.root)?.path ?? null;
+    }
+  }
+  return joinPath(parentDirOf(anchor ?? sourcePath), repoName);
 }
 
 /**

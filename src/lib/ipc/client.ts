@@ -3584,6 +3584,48 @@ export function deviceBrowseDir(
   });
 }
 
+/** One ignored-env relay file for `device_clone_checkout` (wire shape
+ * mirrors the daemon relay): workdir-relative path + base64 contents. */
+export interface DeviceCloneRelayFile {
+  path: string;
+  contentB64: string;
+}
+
+/** `device_clone_checkout` result (Device lane): the cloned/adopted
+ * path plus relay outcome. Relay failure is non-fatal (`relayError`). */
+export interface DeviceCloneResult {
+  path: string;
+  adopted: boolean;
+  relayed: string[];
+  relaySkipped: string[];
+  relayError?: string | null;
+}
+
+/**
+ * Clone-on-target onto a legacy Device (ADR 0009 follow-up): SSH-exec
+ * `git clone` on the device into an absolute destination (or adoption
+ * of a same-Repository checkout already there), then the ignored-env
+ * relay over SFTP. Client-local command (never proxied); this lane
+ * has no progress streaming or cancellation.
+ */
+export function deviceCloneCheckout(
+  deviceId: string,
+  args: {
+    url: string;
+    destination: string;
+    repositoryKey?: string | null;
+    files?: DeviceCloneRelayFile[];
+  },
+): Promise<DeviceCloneResult> {
+  return call<DeviceCloneResult>("device_clone_checkout", {
+    device_id: deviceId,
+    url: args.url,
+    destination: args.destination,
+    repository_key: args.repositoryKey ?? null,
+    files: args.files ?? null,
+  });
+}
+
 /**
  * Scans `root` (absolute device path; `null` = home) for git repositories.
  */

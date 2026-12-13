@@ -12,6 +12,11 @@
    * dialog cannot be dismissed mid-clone — cancel is the stop path.
    * Relay contents are read after the user confirms here and are
    * never displayed.
+   *
+   * Device targets (`targetDeviceId` instead of `targetHostId`) run
+   * the SSH-exec twin (`device_clone_checkout`): no progress
+   * streaming and no cancel — the dialog only blocks dismissal while
+   * the clone runs (bounded by the exec timeout backend-side).
    */
   import { onMount } from "svelte";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -21,6 +26,7 @@
   import { Label } from "$lib/components/ui/label/index.js";
   import { describeError } from "$lib/errors";
   import { onCloneProgress } from "$lib/events/repoEvents";
+  import { deviceBrowseDir, deviceCloneCheckout } from "$lib/ipc/client";
   import { hostCloneCancel, hostCloneCheckout } from "$lib/ipc/hosts";
   import type { CloneProgressEvent } from "$lib/ipc/types";
   import { isCancellationError } from "$lib/stores/ops.svelte";
@@ -42,7 +48,8 @@
     source,
     sourceName,
     sourceUrl,
-    targetHostId,
+    targetHostId = undefined,
+    targetDeviceId = undefined,
     targetLabel,
     suggestedDestination,
     repositoryKey,
@@ -54,11 +61,31 @@
     sourceName: string;
     /** Cache-sourced clone URL (identity `remote_url`). */
     sourceUrl: string;
-    targetHostId: string;
+    /** Paired-Host target id; set instead of `targetDeviceId`. */
+    targetHostId?: string;
+    /** Legacy Device target id; set instead of `targetHostId`. */
+    targetDeviceId?: string;
     targetLabel: string;
     suggestedDestination: string;
     repositoryKey?: string | null;
   } = $props();
+
+  // svelte-ignore state_referenced_locally -- target kind is fixed per mount (the switcher keys the dialog by target).
+  const isDeviceTarget = targetDeviceId !== undefined;
+
+  /** Device listing adapter for the picker (SFTP browse; dirs only). */
+  // svelte-ignore state_referenced_locally -- see isDeviceTarget.
+  const deviceLister = targetDeviceId
+    ? async (path: string) => {
+        const listing = await deviceBrowseDir(targetDeviceId, path);
+        return {
+          path: listing.path,
+          entries: listing.entries
+            .filter((entry) => entry.kind === "dir")
+            .map((entry) => ({ path: entry.path, isDir: true })),
+        };
+      }
+    : undefined;
 
   // svelte-ignore state_referenced_locally -- remounted per open by the caller (#key), so the initial suggestion is the value.
   let destination = $state(suggestedDestination);
@@ -126,7 +153,12 @@
 
   function close(): void {
     if (cloning) {
-      toast("Clone is still running — cancel it to stop.", { kind: "info" });
+      toast(
+        isDeviceTarget
+          ? "Clone is still running."
+          : "Clone is still running — cancel it to stop.",
+        { kind: "info" },
+      );
       return;
     }
     open = false;
@@ -141,7 +173,7 @@
 
   async function cancelClone(): Promise<void> {
     const runId = activeRunId;
-    if (runId === null || cancelling) return;
+    if (runId === null || cancelling || !targetHostId) return;
     cancelling = true;
     try {
       const accepted = await hostCloneCancel(targetHostId, runId);
@@ -177,13 +209,20 @@
           notes.push("Env-file relay skipped (source files unreadable)");
         }
       }
-      const result = await hostCloneCheckout(targetHostId, {
-        url: sourceUrl,
-        destination: destination.trim(),
-        repositoryKey: repositoryKey ?? undefined,
-        runId,
-        files,
-      });
+      const result = isDeviceTarget
+        ? await deviceCloneCheckout(targetDeviceId!, {
+            url: sourceUrl,
+            destination: destination.trim(),
+            repositoryKey: repositoryKey ?? undefined,
+            files,
+          })
+        : await hostCloneCheckout(targetHostId!, {
+            url: sourceUrl,
+            destination: destination.trim(),
+            repositoryKey: repositoryKey ?? undefined,
+            runId,
+            files,
+          });
       if (result.relayed.length > 0) {
         notes.push(`relayed ${result.relayed.length} env file(s)`);
       }
@@ -202,12 +241,17 @@
       );
       open = false;
       // Refresh the target Host cache so grouping/badges see the new
-      // Checkout, then switch this tab onto it when it still exists.
-      await hostCheckouts.refreshHost(targetHostId).catch(() => false);
+      // Checkout (Device targets have no Host cache; the switch below
+      // re-derives identity from the Device), then switch this tab
+      // onto it when it still exists.
+      if (!isDeviceTarget) {
+        await hostCheckouts.refreshHost(targetHostId!).catch(() => false);
+      }
       if (tabStore.tabs.some((entry) => entry.id === source.id)) {
         try {
           await switchTabHost(source.id, {
-            hostId: targetHostId,
+            hostId: isDeviceTarget ? null : targetHostId!,
+            deviceId: targetDeviceId ?? null,
             path: result.path,
           });
         } catch (err) {
@@ -318,7 +362,8 @@
 
         {#if browseOpen}
           <HostPathPicker
-            hostId={targetHostId}
+            hostId={targetHostId ?? ""}
+            listDir={deviceLister}
             {targetLabel}
             startPath={destination.trim() || suggestedDestination}
             leafName={basenameOfHostPath(suggestedDestination)}
@@ -396,7 +441,7 @@
           <Button class="secondary" variant="outline" type="button" onclick={close} disabled={cloning}>
             Cancel
           </Button>
-          {#if cloning}
+          {#if cloning && !isDeviceTarget}
             <Button
               class="secondary"
               variant="outline"

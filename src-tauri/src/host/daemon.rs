@@ -2288,6 +2288,7 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "device_forget_host_key",
     "device_host_key",
     "device_browse_dir",
+    "device_clone_checkout",
     "device_scan_repos",
     "device_repo_remotes",
     "remote_repo_open",

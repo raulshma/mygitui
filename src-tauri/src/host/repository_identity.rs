@@ -199,21 +199,33 @@ fn primary_candidates(names: &[String]) -> Vec<String> {
 /// is not in a git repository with a usable remote.
 pub fn compute_identity(path: &Path) -> Option<RepositoryIdentity> {
     let repo = git2::Repository::discover(path).ok()?;
-    let mut names: Vec<String> = Vec::new();
+    let mut remotes: Vec<(String, String)> = Vec::new();
     if let Ok(list) = repo.remotes() {
         for name in list.iter().flatten().flatten() {
-            names.push(name.to_string());
+            if let Ok(remote) = repo.find_remote(name) {
+                if let Ok(url) = remote.url() {
+                    remotes.push((name.to_string(), url.trim().to_string()));
+                }
+            }
         }
     }
-    if names.is_empty() {
+    identity_from_remotes(&remotes)
+}
+
+/// Computes the repository identity from `(name, url)` remote pairs —
+/// the shared core of [`compute_identity`], factored out so the
+/// Device lane (remotes read over SSH, ADR 0009 Phase 2/3) derives
+/// the identical grouping key. `None` when no remote normalizes.
+pub fn identity_from_remotes(remotes: &[(String, String)]) -> Option<RepositoryIdentity> {
+    if remotes.is_empty() {
         return None;
     }
+    let names: Vec<String> = remotes.iter().map(|(name, _)| name.clone()).collect();
 
     let remote_normalized = |name: &str| -> Option<(NormalizedRemote, String)> {
-        let remote = repo.find_remote(name).ok()?;
-        let url = remote.url().ok()?.trim().to_string();
-        let normalized = normalize_git_remote(&url)?;
-        Some((normalized, url))
+        let (_, url) = remotes.iter().find(|(n, _)| n == name)?;
+        let normalized = normalize_git_remote(url)?;
+        Some((normalized, url.clone()))
     };
 
     let mut primary: Option<(String, NormalizedRemote, String)> = None;
@@ -364,6 +376,45 @@ mod tests {
         assert_eq!(identity.origin_key, None);
         assert_eq!(identity.grouping_key(), "github.com/acme/jellyplay");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn identity_from_remotes_matches_compute_identity_rules() {
+        // Upstream is primary; a differing origin becomes the grouping
+        // key (fork rule) — same result the on-disk path produces.
+        let fork = identity_from_remotes(&[
+            (
+                "origin".into(),
+                "git@github.com:acme/jellyplay.git".into(),
+            ),
+            (
+                "upstream".into(),
+                "https://github.com/upstream/jellyplay.git".into(),
+            ),
+        ])
+        .expect("identity");
+        assert_eq!(fork.canonical_key, "github.com/upstream/jellyplay");
+        assert_eq!(
+            fork.origin_key.as_deref(),
+            Some("github.com/acme/jellyplay")
+        );
+        assert_eq!(fork.grouping_key(), "github.com/acme/jellyplay");
+
+        // SSH/HTTPS spellings of the same remote collapse (Device lane
+        // reads the URL as configured on the device).
+        let same = identity_from_remotes(&[(
+            "origin".into(),
+            "https://github.com/RaulShma/JellyPlay.git".into(),
+        )])
+        .expect("identity");
+        assert_eq!(same.grouping_key(), "github.com/acme/jellyplay");
+
+        // Local-path-only remotes never group.
+        assert_eq!(
+            identity_from_remotes(&[("origin".into(), "/some/local/path".into())]),
+            None
+        );
+        assert_eq!(identity_from_remotes(&[]), None);
     }
 
     #[test]

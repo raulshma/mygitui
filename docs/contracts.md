@@ -1014,6 +1014,7 @@ interpolated path/ref passes the unit-tested POSIX quoting helper
 | `device_forget_host_key` | `device_id` | `bool` | unpins the host key (next connect re-prompts) |
 | `device_host_key` | `device_id` | `KnownHostKey \| null` | the pinned key for the detail view |
 | `device_browse_dir` | `device_id, path` (`""`/`"~"` = home) | `DirListing` | SFTP listing; entries carry absolute POSIX paths |
+| `device_clone_checkout` | `device_id, url, destination, repository_key?, files?[{path, contentB64}]` | `{path, adopted, relayed, relaySkipped, relayError}` | clone-on-target onto a legacy Device: SSH-exec `git clone` (adopt/refuse classification mirrors `host.cloneCheckout`), env relay over SFTP under the same caps; no progress/cancel in this lane |
 | `device_scan_repos` | `device_id, root?` (default home) | `DeviceRepoCandidate[]` | depth-limited `.git` scan, dependency/build dirs skipped, capped 200 |
 | `remote_repo_open` | `device_id, path` | `RepoInfo` (`device_id` set) | opens the remote repo as a project tab; starts the poller at the device's `poll_secs` |
 | `remote_poll_set_paused` | `paused: bool` | `void` | pause/resume every remote repo poller (FE mirrors `visibilitychange` — polling is "paused when tab hidden") |

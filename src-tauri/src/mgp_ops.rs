@@ -44,6 +44,7 @@ pub const ALL_OPS: &[&str] = &[
     "device_add",
     "device_auth_respond",
     "device_browse_dir",
+    "device_clone_checkout",
     "device_connect",
     "device_disconnect",
     "device_forget_host_key",

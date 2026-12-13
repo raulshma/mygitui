@@ -133,6 +133,7 @@ describe("CloneOnTargetDialog", () => {
     await waitFor(() => expect(switchTabHostMock).toHaveBeenCalledTimes(1));
     expect(switchTabHostMock).toHaveBeenCalledWith("tab-1", {
       hostId: "host_b",
+      deviceId: null,
       path: "/home/u/jellyplay",
     });
     await waitFor(() =>
@@ -185,6 +186,74 @@ describe("CloneOnTargetDialog", () => {
     await waitFor(() =>
       expect(toastMock).toHaveBeenCalledWith(
         expect.stringContaining("Already on laptop"),
+        { kind: "success" },
+      ),
+    );
+  });
+
+  it("device targets clone via device_clone_checkout and switch onto the Device", async () => {
+    const cloneArgs: Record<string, unknown>[] = [];
+    setTransport(async (command, args) => {
+      if (command === "device_clone_checkout") {
+        cloneArgs.push(args ?? {});
+        return {
+          path: "/srv/jellyplay",
+          adopted: false,
+          relayed: [".env"],
+          relaySkipped: [],
+          relayError: null,
+        };
+      }
+      if (command === "repo_status") {
+        return {
+          entries: [
+            { path: ".env", old_path: null, index: "ignored", worktree: "ignored" },
+          ],
+        };
+      }
+      if (command === "repo_read_file") {
+        return new TextEncoder().encode("SECRET=1\n").buffer;
+      }
+      return undefined;
+    });
+
+    render(CloneOnTargetDialog, {
+      open: true,
+      source: SOURCE,
+      sourceName: "acme/jellyplay",
+      sourceUrl: "git@github.com:acme/jellyplay.git",
+      targetDeviceId: "dev-1",
+      targetLabel: "oldserver",
+      suggestedDestination: "/srv/jellyplay",
+      repositoryKey: "github.com/acme/jellyplay",
+    });
+    await tick();
+    await waitFor(() => expect(screen.getByText(".env")).toBeTruthy());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Clone to oldserver" }));
+
+    await waitFor(() => expect(cloneArgs.length).toBe(1));
+    const args = cloneArgs[0]!;
+    expect(args.device_id).toBe("dev-1");
+    expect(args.url).toBe("git@github.com:acme/jellyplay.git");
+    expect(args.destination).toBe("/srv/jellyplay");
+    expect(args.repository_key).toBe("github.com/acme/jellyplay");
+    expect(args.files).toEqual([
+      expect.objectContaining({ path: ".env" }),
+    ]);
+    // The daemon lane stays untouched in Device mode.
+    expect(hostCloneCheckoutMock).not.toHaveBeenCalled();
+
+    await waitFor(() =>
+      expect(switchTabHostMock).toHaveBeenCalledWith("tab-1", {
+        hostId: null,
+        deviceId: "dev-1",
+        path: "/srv/jellyplay",
+      }),
+    );
+    await waitFor(() =>
+      expect(toastMock).toHaveBeenCalledWith(
+        expect.stringContaining("Cloned to oldserver"),
         { kind: "success" },
       ),
     );

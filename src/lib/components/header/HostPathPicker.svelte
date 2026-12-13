@@ -2,7 +2,8 @@
   /**
    * HostPathPicker — in-app destination browser for a paired Host
    * (spec 04 §1.1): lists directories on the target machine over the
-   * sessionless `host.listDir` op so daemon-context destinations are
+   * sessionless `host.listDir` op (or a caller-supplied listing for
+   * legacy Device targets) so daemon-context destinations are
    * picked where they will be created, not typed blind; a "New
    * folder" row creates a folder on the Host (`host.createDir`) and
    * navigates into it. Inline panel (not a modal) so it can live
@@ -39,15 +40,22 @@
   import type { HostDestinationSuffixMode } from "$lib/stores/exportDestination.svelte";
 
   let {
-    hostId,
+    hostId = "",
     targetLabel,
     startPath,
     leafName,
     suffixMode = "folder-path",
+    listDir,
+    createDir,
     onPick,
     onCancel,
   }: {
-    hostId: string;
+    /**
+     * Paired Host whose filesystem is browsed (sessionless
+     * `host.listDir`/`host.createDir`). Unused when `listDir` /
+     * `createDir` overrides are supplied (legacy Device targets).
+     */
+    hostId?: string;
     targetLabel: string;
     /**
      * Full destination to start from (its parent is listed first,
@@ -64,9 +72,31 @@
      * picked directory itself.
      */
     suffixMode?: HostDestinationSuffixMode;
+    /**
+     * Listing override (defaults to `hostListDir(hostId, …)`): the
+     * clone dialog supplies a Device listing adapter for Device
+     * targets, whose machines have no daemon ops.
+     */
+    listDir?: (
+      path: string,
+    ) => Promise<{ path: string; entries: HostListDirEntry[] }>;
+    /**
+     * Folder-creation override (defaults to `hostCreateDir(hostId, …)`
+     * when `hostId` is set). When neither is available the "New
+     * folder" row is hidden.
+     */
+    createDir?: (path: string) => Promise<{ path: string }>;
     onPick: (destination: string) => void;
     onCancel: () => void;
   } = $props();
+
+  // svelte-ignore state_referenced_locally -- listing/create functions are fixed per mount (callers key/remount), so capturing the initial props is intended.
+  const listEntries =
+    listDir ?? ((path: string) => hostListDir(hostId, path));
+  // svelte-ignore state_referenced_locally -- see listEntries.
+  const createDirFn =
+    createDir ??
+    (hostId ? (path: string) => hostCreateDir(hostId, path) : undefined);
 
   const iconFolder = $derived(appIcon("folder-code")!);
 
@@ -104,7 +134,7 @@
     loading = true;
     error = "";
     try {
-      const listing = await hostListDir(hostId, path);
+      const listing = await listEntries(path);
       if (gen !== navGen) return;
       currentPath = listing.path;
       pathInput = listing.path;
@@ -140,12 +170,11 @@
    * point inside not-yet-existing folders.
    */
   async function createFolder(): Promise<void> {
-    if (!currentPath || !newFolderValid || creating) return;
+    if (!currentPath || !newFolderValid || creating || !createDirFn) return;
     creating = true;
     error = "";
     try {
-      const created = await hostCreateDir(
-        hostId,
+      const created = await createDirFn(
         joinHostPath(currentPath, newFolderSegments![0]),
       );
       newFolderName = "";
@@ -246,8 +275,9 @@
     {/if}
   </div>
 
-  <div class="flex items-center gap-2">
-    <span class="shrink-0 text-xs text-muted-foreground">New folder</span>
+  {#if createDirFn}
+    <div class="flex items-center gap-2">
+      <span class="shrink-0 text-xs text-muted-foreground">New folder</span>
     <Input
       class="min-w-0 flex-1 font-mono"
       type="text"
@@ -274,10 +304,11 @@
       Create folder
     </Button>
   </div>
-  {#if newFolderName.trim() && !newFolderValid}
-    <p class="text-xs text-destructive">
-      Use a plain folder name without separators.
-    </p>
+    {#if newFolderName.trim() && !newFolderValid}
+      <p class="text-xs text-destructive">
+        Use a plain folder name without separators.
+      </p>
+    {/if}
   {/if}
 
   {#if suffixMode !== "existing-folder"}

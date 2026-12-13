@@ -231,4 +231,36 @@ describe("HostPathPicker", () => {
     expect(screen.getByText(/plain folder name/)).toBeTruthy();
     expect(hostCreateDirMock).not.toHaveBeenCalled();
   });
+
+  it("custom listDir override replaces the Host listing and hides folder creation", async () => {
+    const onPick = vi.fn();
+    const customListDir = vi.fn(async (path: string) => ({
+      path,
+      entries:
+        path === "/srv"
+          ? [{ path: "/srv/code", isDir: true }]
+          : [{ path: "/srv/code/app", isDir: true }],
+    }));
+    render(HostPathPicker, {
+      targetLabel: "oldserver",
+      startPath: "/srv/code",
+      leafName: "code",
+      listDir: customListDir,
+      onPick,
+      onCancel: vi.fn(),
+    });
+    await tick();
+
+    // Parent of the start path listed via the override (no hostId →
+    // the daemon ops are never touched), and no "New folder" row.
+    await waitFor(() => expect(screen.getByText("code")).toBeTruthy());
+    expect(customListDir).toHaveBeenCalledWith("/srv");
+    expect(hostListDirMock).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("New folder name")).toBeNull();
+
+    await fireEvent.click(screen.getByText("code"));
+    await waitFor(() => expect(screen.getByText("/srv/code")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect(onPick).toHaveBeenCalledWith("/srv/code");
+  });
 });

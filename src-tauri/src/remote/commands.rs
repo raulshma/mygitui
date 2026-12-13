@@ -609,6 +609,423 @@ pub async fn device_repo_remotes(
     Ok(parse_device_remotes(&out.stdout_str()))
 }
 
+// ---------- device clone-on-target (ADR 0009 follow-up) ----------
+
+/// One ignored-env relay file for [`device_clone_checkout`] (wire:
+/// `{path, contentB64}`; path is workdir-relative POSIX).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceCloneRelayFile {
+    pub path: String,
+    #[serde(rename = "contentB64")]
+    pub content_b64: String,
+}
+
+/// Relay caps, mirroring the daemon's `host.cloneCheckout` values
+/// (daemon-enforced there; enforced here as well as Client-side).
+const DEVICE_CLONE_RELAY_MAX_FILES: usize = 200;
+const DEVICE_CLONE_RELAY_MAX_BYTES: usize = 1024 * 1024;
+
+/// Validates/normalizes a clone destination: an absolute POSIX path
+/// (Devices are POSIX SSH machines), trailing slashes trimmed, never
+/// the filesystem root itself.
+fn validate_device_clone_destination(destination: &str) -> Result<String, String> {
+    let dest = destination.trim().trim_end_matches('/');
+    if dest.is_empty() {
+        return Err("clone destination must not be empty".to_string());
+    }
+    if !dest.starts_with('/') {
+        return Err(format!(
+            "clone destination must be an absolute path on the device: `{destination}`"
+        ));
+    }
+    if dest.contains('\0') || dest.contains('\n') {
+        return Err("clone destination contains invalid characters".to_string());
+    }
+    Ok(dest.to_string())
+}
+
+/// What a destination probe found on the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceCloneProbe {
+    Missing,
+    EmptyDir,
+    FullDir,
+    File,
+}
+
+fn parse_device_clone_probe(stdout: &str) -> DeviceCloneProbe {
+    match stdout.trim() {
+        "EMPTY" => DeviceCloneProbe::EmptyDir,
+        "FULL" => DeviceCloneProbe::FullDir,
+        "FILE" => DeviceCloneProbe::File,
+        _ => DeviceCloneProbe::Missing,
+    }
+}
+
+/// What to do about a `device_clone_checkout` destination (mirrors
+/// the daemon's `classify_clone_destination`): clone into a missing
+/// or empty path, adopt a verifiably-identical repository, refuse
+/// everything else rather than merging into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceClonePlan {
+    Clone,
+    Adopt,
+}
+
+fn plan_device_clone(
+    probe: DeviceCloneProbe,
+    identity_key: Option<String>,
+    repository_key: Option<&str>,
+    dest: &str,
+) -> Result<DeviceClonePlan, String> {
+    match probe {
+        DeviceCloneProbe::Missing | DeviceCloneProbe::EmptyDir => Ok(DeviceClonePlan::Clone),
+        DeviceCloneProbe::File => Err(format!(
+            "clone destination `{dest}` exists and is not a directory"
+        )),
+        DeviceCloneProbe::FullDir => match (identity_key, repository_key) {
+            (Some(key), Some(expected)) if key == expected => Ok(DeviceClonePlan::Adopt),
+            (Some(key), Some(expected)) => Err(format!(
+                "clone destination `{dest}` is a different repository ({key}), expected {expected}"
+            )),
+            _ => Err(format!(
+                "clone destination `{dest}` already exists and is not empty"
+            )),
+        },
+    }
+}
+
+/// Decodes relay files under the caps (fatal to the relay as a
+/// whole, never to the clone — mirrors the daemon writer): too many
+/// files, invalid base64, or too many total bytes refuses everything.
+fn decode_device_relay_files(
+    files: &[DeviceCloneRelayFile],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if files.len() > DEVICE_CLONE_RELAY_MAX_FILES {
+        return Err(format!(
+            "relay refused: {} files exceeds the {DEVICE_CLONE_RELAY_MAX_FILES}-file cap",
+            files.len()
+        ));
+    }
+    let mut decoded = Vec::with_capacity(files.len());
+    let mut total = 0usize;
+    for f in files {
+        match crate::host::identity::unb64(&f.content_b64) {
+            Ok(bytes) => {
+                total += bytes.len();
+                decoded.push((f.path.clone(), bytes));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "relay refused: `{}` is not valid base64: {e}",
+                    f.path
+                ));
+            }
+        }
+    }
+    if total > DEVICE_CLONE_RELAY_MAX_BYTES {
+        return Err(format!(
+            "relay refused: {total} total bytes exceeds the {DEVICE_CLONE_RELAY_MAX_BYTES}-byte cap"
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Relays ignored-env files into a freshly cloned/adopted Device
+/// checkout over SFTP, never overwriting existing files. Returns
+/// (relayed, skipped, fatal_error) mirroring the daemon writer:
+/// cap/base64 violations are fatal to the relay only; per-file
+/// failures (existing file, invalid path, write error) skip just
+/// that file.
+async fn relay_to_device(
+    session: &Arc<super::transport::DeviceSession>,
+    dest: &str,
+    files: Option<&[DeviceCloneRelayFile]>,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    let Some(files) = files.filter(|f| !f.is_empty()) else {
+        return (Vec::new(), Vec::new(), None);
+    };
+    let decoded = match decode_device_relay_files(files) {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                Vec::new(),
+                files.iter().map(|f| f.path.clone()).collect(),
+                Some(e),
+            );
+        }
+    };
+    // Parent directories for nested relay paths (one exec).
+    let mut parents: Vec<String> = Vec::new();
+    for (rel, _) in &decoded {
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            if !parent.is_empty() && !parents.iter().any(|p| p == parent) {
+                parents.push(parent.to_string());
+            }
+        }
+    }
+    if !parents.is_empty() {
+        let cmd = parents
+            .iter()
+            .map(|p| {
+                format!(
+                    "mkdir -p {}",
+                    super::quoting::shell_quote(&format!("{dest}/{p}"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let _ = session
+            .exec(&cmd, super::transport::LONG_EXEC_TIMEOUT)
+            .await;
+    }
+    // Never overwrite: pre-stat every target over SFTP.
+    let sftp = match session.sftp().await {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                Vec::new(),
+                decoded.iter().map(|(rel, _)| rel.clone()).collect(),
+                None,
+            );
+        }
+    };
+    let mut skipped: Vec<String> = Vec::new();
+    let mut to_write: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel, bytes) in decoded {
+        let abs = format!("{dest}/{rel}");
+        if sftp.metadata(&abs).await.is_ok() {
+            skipped.push(rel);
+        } else {
+            to_write.push((rel, bytes));
+        }
+    }
+    let mut relayed: Vec<String> = Vec::new();
+    if !to_write.is_empty() {
+        let pending_paths: Vec<String> = to_write.iter().map(|(rel, _)| rel.clone()).collect();
+        let workspace =
+            crate::remote::workspace::RemoteWorkspace::new(session.clone(), dest.to_string());
+        let written = tauri::async_runtime::spawn_blocking(move || {
+            to_write
+                .iter()
+                .map(|(rel, bytes)| {
+                    let ok = workspace.write_file(rel, bytes, None).is_ok();
+                    (rel.clone(), ok)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match written {
+            Ok(list) => {
+                for (rel, ok) in list {
+                    if ok {
+                        relayed.push(rel);
+                    } else {
+                        skipped.push(rel);
+                    }
+                }
+            }
+            Err(_) => skipped.extend(pending_paths),
+        }
+    }
+    (relayed, skipped, None)
+}
+
+/// Clone-on-target onto a legacy Device (ADR 0009 follow-up): the
+/// paired-Host `host.cloneCheckout` twin over SSH — `git clone` via
+/// the exec channel into a user-confirmed absolute destination
+/// (adopting a same-Repository checkout already there), then the
+/// ignored-env relay over SFTP. No progress streaming or cancel in
+/// this lane (the exec runs to the long timeout); relay failure is
+/// non-fatal like the daemon lane.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn device_clone_checkout(
+    device_id: String,
+    url: String,
+    destination: String,
+    repository_key: Option<String>,
+    files: Option<Vec<DeviceCloneRelayFile>>,
+    app: tauri::AppHandle,
+    registry: State<'_, DeviceRegistry>,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let profile = device_store(&app)
+        .get(&device_id)
+        .ok_or_else(|| format!("unknown device: {device_id}"))?;
+    let session = registry
+        .session_for(&profile, &host_key_store(&app))
+        .await?;
+    let dest = validate_device_clone_destination(&destination)?;
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("clone URL must not be empty".to_string());
+    }
+    let quoted_dest = super::quoting::shell_quote(&dest);
+    let probe_cmd = format!(
+        "if [ -d {q} ]; then if [ -z \"$(ls -A {q} 2>/dev/null)\" ]; then echo EMPTY; else echo FULL; fi; elif [ -e {q} ]; then echo FILE; else echo MISSING; fi",
+        q = quoted_dest
+    );
+    let probe_out = session
+        .exec(&probe_cmd, super::transport::LONG_EXEC_TIMEOUT)
+        .await?;
+    let probe = parse_device_clone_probe(&probe_out.stdout_str());
+    let identity_key = if probe == DeviceCloneProbe::FullDir {
+        let out = session
+            .exec(
+                &device_remotes_command(&dest),
+                super::transport::LONG_EXEC_TIMEOUT,
+            )
+            .await?;
+        let remotes: Vec<(String, String)> = if out.exit_code == 0 {
+            parse_device_remotes(&out.stdout_str())
+                .iter()
+                .map(|r| (r.name.clone(), r.url.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::host::repository_identity::identity_from_remotes(&remotes)
+            .map(|identity| identity.grouping_key().to_string())
+    } else {
+        None
+    };
+    let plan = plan_device_clone(probe, identity_key, repository_key.as_deref(), &dest)?;
+    let adopted = plan == DeviceClonePlan::Adopt;
+    if !adopted {
+        if probe == DeviceCloneProbe::Missing {
+            let parent = dest
+                .rsplit_once('/')
+                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                .unwrap_or("/");
+            session
+                .exec(
+                    &format!("mkdir -p {}", super::quoting::shell_quote(parent)),
+                    super::transport::LONG_EXEC_TIMEOUT,
+                )
+                .await?
+                .checked("mkdir")?;
+        }
+        let clone_cmd = format!(
+            "git clone -- {} {}",
+            super::quoting::shell_quote(&url),
+            quoted_dest
+        );
+        session
+            .exec(&clone_cmd, super::transport::LONG_EXEC_TIMEOUT)
+            .await?
+            .checked("git clone")?;
+    }
+    let (relayed, skipped, relay_error) = relay_to_device(&session, &dest, files.as_deref()).await;
+    Ok(json!({
+        "path": dest,
+        "adopted": adopted,
+        "relayed": relayed,
+        "relaySkipped": skipped,
+        "relayError": relay_error,
+    }))
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    fn relay_file(path: &str, content_b64: &str) -> DeviceCloneRelayFile {
+        DeviceCloneRelayFile {
+            path: path.to_string(),
+            content_b64: content_b64.to_string(),
+        }
+    }
+
+    #[test]
+    fn destination_validation_requires_absolute_posix() {
+        assert_eq!(
+            validate_device_clone_destination("/home/u/repo/").unwrap(),
+            "/home/u/repo"
+        );
+        assert_eq!(
+            validate_device_clone_destination("  /srv/x  ").unwrap(),
+            "/srv/x"
+        );
+        assert!(validate_device_clone_destination("").is_err());
+        assert!(validate_device_clone_destination("/").is_err());
+        assert!(validate_device_clone_destination("relative/path").is_err());
+        assert!(validate_device_clone_destination("~/repo").is_err());
+    }
+
+    #[test]
+    fn probe_parsing_and_plan_matrix() {
+        assert_eq!(
+            parse_device_clone_probe("EMPTY\n"),
+            DeviceCloneProbe::EmptyDir
+        );
+        assert_eq!(parse_device_clone_probe("FULL"), DeviceCloneProbe::FullDir);
+        assert_eq!(parse_device_clone_probe("FILE"), DeviceCloneProbe::File);
+        assert_eq!(parse_device_clone_probe("junk"), DeviceCloneProbe::Missing);
+
+        let dest = "/srv/repo";
+        assert_eq!(
+            plan_device_clone(DeviceCloneProbe::Missing, None, None, dest).unwrap(),
+            DeviceClonePlan::Clone
+        );
+        assert_eq!(
+            plan_device_clone(DeviceCloneProbe::EmptyDir, None, None, dest).unwrap(),
+            DeviceClonePlan::Clone
+        );
+        assert!(plan_device_clone(DeviceCloneProbe::File, None, None, dest).is_err());
+        assert_eq!(
+            plan_device_clone(
+                DeviceCloneProbe::FullDir,
+                Some("github.com/o/r".into()),
+                Some("github.com/o/r"),
+                dest,
+            )
+            .unwrap(),
+            DeviceClonePlan::Adopt
+        );
+        let mismatch = plan_device_clone(
+            DeviceCloneProbe::FullDir,
+            Some("github.com/o/other".into()),
+            Some("github.com/o/r"),
+            dest,
+        )
+        .unwrap_err();
+        assert!(mismatch.contains("different repository"), "{mismatch}");
+        let no_key = plan_device_clone(
+            DeviceCloneProbe::FullDir,
+            Some("github.com/o/r".into()),
+            None,
+            dest,
+        )
+        .unwrap_err();
+        assert!(no_key.contains("not empty"), "{no_key}");
+        assert!(plan_device_clone(
+            DeviceCloneProbe::FullDir,
+            None,
+            Some("github.com/o/r"),
+            dest
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn relay_decode_enforces_caps_and_base64() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let ok = decode_device_relay_files(&[relay_file(".env", &STANDARD.encode(b"a=1"))])
+            .expect("decode");
+        assert_eq!(ok, vec![(".env".to_string(), b"a=1".to_vec())]);
+
+        let many: Vec<_> = (0..201)
+            .map(|i| relay_file(&format!(".env{i}"), "YQ=="))
+            .collect();
+        assert!(decode_device_relay_files(&many).is_err());
+
+        assert!(decode_device_relay_files(&[relay_file(".env", "!!not-b64!!")]).is_err());
+
+        let big = STANDARD.encode(vec![0u8; DEVICE_CLONE_RELAY_MAX_BYTES + 1]);
+        assert!(decode_device_relay_files(&[relay_file(".env", &big)]).is_err());
+    }
+}
+
 // ---------- repo open ----------
 
 /// Open a repository that lives on a device (the remote twin of

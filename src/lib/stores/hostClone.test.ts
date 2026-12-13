@@ -29,6 +29,7 @@ import {
   relayCandidatesFromStatus,
   sourceRemoteUrlForTab,
   suggestCloneDestination,
+  suggestDeviceCloneDestination,
   type CloneSourceTab,
 } from "./hostClone";
 
@@ -43,6 +44,15 @@ vi.mock("$lib/stores/tabs.svelte", () => ({
   tabStore: { tabs: [] as unknown[] },
   hostUri: (hostId: string, path: string) =>
     `host://${hostId}/${path.replace(/^\/+/, "")}`,
+  parseSshUri: (uri: string) => {
+    if (!uri.startsWith("ssh://")) return null;
+    const rest = uri.slice("ssh://".length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) return null;
+    const deviceId = rest.slice(0, slash);
+    const path = rest.slice(slash);
+    return deviceId !== "" && path !== "" ? { deviceId, path } : null;
+  },
 }));
 
 vi.mock("$lib/ipc/hosts", () => ({
@@ -564,5 +574,43 @@ describe("pickExistingFolderDestination", () => {
     expect(mockPickFolder).toHaveBeenCalledTimes(3);
     expect(mockPickFolder).toHaveBeenCalledWith("Choose destination folder");
     expect(exportDestination.request).toBeNull();
+  });
+});
+
+describe("suggestDeviceCloneDestination", () => {
+  it("anchors beside a known Device checkout from the identity cache", () => {
+    repositoryIdentityCache.entries = {
+      "ssh://dev-1/srv/code/other": {
+        canonical_key: "github.com/o/other",
+        display_name: "o/other",
+        remote_url: "git@github.com:o/other.git",
+      } as never,
+      "/home/u/jellyplay": {
+        canonical_key: "github.com/o/jellyplay",
+        display_name: "o/jellyplay",
+        remote_url: "git@github.com:o/jellyplay.git",
+      } as never,
+    };
+
+    expect(
+      suggestDeviceCloneDestination("dev-1", "/home/u/jellyplay", "jellyplay"),
+    ).toBe("/srv/code/jellyplay");
+  });
+
+  it("anchors beside an open tab on that device, else beside the source", () => {
+    (tabStore.tabs as unknown[]).push({
+      id: "tab-dev",
+      root: "ssh://dev-2/home/u/work/app",
+      deviceId: "dev-2",
+      hostId: null,
+      checkoutPath: "/home/u/work/app",
+    });
+
+    expect(
+      suggestDeviceCloneDestination("dev-2", "/home/u/jellyplay", "jellyplay"),
+    ).toBe("/home/u/work/jellyplay");
+    expect(
+      suggestDeviceCloneDestination("dev-unknown", "/home/u/jellyplay", "jellyplay"),
+    ).toBe("/home/u/jellyplay");
   });
 });
