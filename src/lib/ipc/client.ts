@@ -574,12 +574,21 @@ async function call<T>(
   assertGithubAllowed(command);
   // Eligibility checked inline first: when not proxying, the transport
   // is invoked in the same tick as before (stream tests script exact
-  // tick counts); attemptLocalProxy re-checks harmlessly.
+  // tick counts); attemptLocalProxy re-checks harmlessly. The direct path
+  // stays INLINE here (not via callDirect): delegating through another
+  // async layer adds a microtask hop to every completion, which breaks
+  // consumers that sequence stream open/cancel on exact ticks
+  // (PopoutDiff's cleanup-cancel guard, CommitDetail's page coalescing).
   if (proxyEligible(command)) {
     const proxied = await attemptLocalProxy<T>(command, args);
     if (proxied.proxied) return proxied.value;
   }
-  return callDirect<T>(command, args);
+  const transport = transportOverride ?? defaultTransport;
+  try {
+    return (await transport(command, args)) as T;
+  } catch (err) {
+    throw toIpcError(command, err);
+  }
 }
 
 // ---------------------------------------------------------------------------
