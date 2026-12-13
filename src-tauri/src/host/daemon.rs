@@ -5803,7 +5803,9 @@ mod relay_op_tests {
         assert_eq!(a.size, 5);
 
         let full = relay_scan_paths(std::slice::from_ref(&top), false).unwrap();
-        assert!(full.iter().any(|e| e.path.contains(".git/config")));
+        assert!(full
+            .iter()
+            .any(|e| e.path.replace('\\', "/").contains(".git/config")));
 
         assert!(relay_scan_paths(&["relative/nope".to_string()], true).is_err());
         assert!(
@@ -9142,7 +9144,12 @@ mod e2e_tests {
             .collect();
         assert_eq!(paths[0], tree.to_string_lossy());
         assert!(paths.iter().any(|p| p.ends_with("a.bin")), "{paths:?}");
-        assert!(paths.iter().any(|p| p.ends_with("sub/b.txt")), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.replace('\\', "/").ends_with("sub/b.txt")),
+            "{paths:?}"
+        );
         assert!(paths.iter().all(|p| !p.contains(".git")), "{paths:?}");
 
         // Chunked write at offsets, then chunked read-back.
