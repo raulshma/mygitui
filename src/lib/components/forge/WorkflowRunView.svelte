@@ -243,8 +243,12 @@
   // Mild polling while the run is active — an E1 scheduler lane
   // (`forge:runview:<repo>:<run>`, 3.5 s): hidden windows skip a beat (the
   // scheduler pauses), and the PAUSE toggle still stops everything (the
-  // lane unregisters when `autoRefresh` flips off). The job/failed-only
-  // scope rides a plain mutable holder the lane work reads untracked, so
+  // lane unregisters when `autoRefresh` flips off). The fetches are
+  // SILENT: they land in the background without flipping the detail/log
+  // entries to `loading`, so neither pane flashes its loading state and
+  // the previous jobs/log stay on screen until fresher data arrives
+  // (stale-while-revalidate in the store). The job/failed-only scope
+  // rides a plain mutable holder the lane work reads untracked, so
   // switching jobs mid-run does not restart the cadence (the old interval
   // re-read its closure the same way). Logs are re-fetched only when the
   // detail's progress signature changed: `gh run view --log` ships the whole
@@ -268,7 +272,9 @@
       {
         intervalMs: 3_500,
         work: async () => {
-          const detail = await forgeStore.loadRunDetail(targetRepo, id);
+          const detail = await forgeStore.loadRunDetail(targetRepo, id, {
+            silent: true,
+          });
           if (detail === null) return;
           const sig = runDetailSignature(detail);
           if (sig === lastLogSig) return;
@@ -278,6 +284,7 @@
             id,
             logScope.jobId,
             logScope.failedOnly,
+            { silent: true },
           );
         },
       },
@@ -298,8 +305,12 @@
   $effect(() => {
     const isActive = active;
     if (wasActive && !isActive) {
-      void forgeStore.loadRunDetail(repoId, runId);
-      void forgeStore.loadRunLogs(repoId, runId, selectedJobId, failedOnly);
+      // Silent like the poll lane: this edge fires while the finished
+      // content is already on screen — it refreshes in place, no loading.
+      void forgeStore.loadRunDetail(repoId, runId, { silent: true });
+      void forgeStore.loadRunLogs(repoId, runId, selectedJobId, failedOnly, {
+        silent: true,
+      });
     }
     wasActive = isActive;
   });

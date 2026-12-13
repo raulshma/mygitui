@@ -56,6 +56,28 @@ describe("AsyncMap", () => {
     });
   });
 
+  it("keeps a failed refresh's previous data in flight on the retry", async () => {
+    const map = new AsyncMap<number>();
+    await map.run("k", () => Promise.resolve(1));
+    await map.run("k", () => Promise.reject(new Error("nope")));
+    expect(map.get("k")).toEqual({
+      state: "error",
+      message: "nope",
+      previous: 1,
+    });
+    // A visible retry after the error must not blank the stale data: the
+    // loading flip carries the error entry's previous along.
+    let release!: (v: number) => void;
+    const inFlight = map.run(
+      "k",
+      () => new Promise<number>((r) => (release = r)),
+    );
+    expect(map.get("k")).toEqual({ state: "loading", previous: 1 });
+    release(2);
+    expect(await inFlight).toBe(2);
+    expect(map.get("k")).toEqual({ state: "ready", data: 2 });
+  });
+
   it("clears a previous error the moment a new run starts", async () => {
     const map = new AsyncMap<number>();
     await map.run("k", () => Promise.reject(new Error("first")));

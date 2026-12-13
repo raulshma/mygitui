@@ -681,7 +681,7 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
           <p class="text-ui-micro text-muted-foreground">
             {runStateLabel(run)} · {run.head_branch}
           </p>
-          {#if runDetailLoading}
+          {#if runDetailLoading && runDetail === null}
             <p class="flex items-center gap-1 text-ui-micro text-muted-foreground">
               <Spinner class="size-2.5" role="presentation" aria-hidden="true" />
               Loading jobs…

@@ -575,12 +575,16 @@ describe("run-view log lane (fake clock)", () => {
     return scheduler.register(`forge:runview:${repoId}:${runId}`, {
       intervalMs: 3_500,
       work: async () => {
-        const detail = await forgeStore.loadRunDetail(repoId, runId);
+        const detail = await forgeStore.loadRunDetail(repoId, runId, {
+          silent: true,
+        });
         if (detail === null) return;
         const sig = runDetailSignature(detail);
         if (sig === lastLogSig) return;
         lastLogSig = sig;
-        await forgeStore.loadRunLogs(repoId, runId, scope.jobId, scope.failedOnly);
+        await forgeStore.loadRunLogs(repoId, runId, scope.jobId, scope.failedOnly, {
+          silent: true,
+        });
       },
     });
   }

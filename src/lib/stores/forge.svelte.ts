@@ -399,11 +399,18 @@ export class ForgeStore {
     }
   }
 
-  /** Ready data, or the data a failed refresh left visible. */
+  /**
+   * Ready data, or the data a refresh left visible: the `previous` an
+   * in-flight (visible) refresh carries, or the data a failed refresh kept
+   * on screen. Stale-while-revalidate — a re-poll must never blank a view
+   * that already has content just because the entry flipped to `loading`.
+   */
   #staleData<T>(map: AsyncMap<T>, key: string): T | null {
     const entry = map.get(key);
     if (entry.state === "ready") return entry.data;
-    return entry.state === "error" ? entry.previous : null;
+    return entry.state === "loading" || entry.state === "error"
+      ? entry.previous
+      : null;
   }
 
   /** The failure message for `key`, or null when its latest fetch succeeded. */
@@ -685,15 +692,27 @@ export class ForgeStore {
       (candidate) => candidate.database_id === run.database_id,
     );
     if (index === -1) return;
+    // Unchanged poll (the detail load's `equals` kept the previous object):
+    // writing the same row back would still churn every runs-list reader.
+    if (entry.data[index] === run) return;
     const next = entry.data.slice();
     next[index] = run;
     this.#runs.set(repoId, next);
   }
 
-  /** Lazily loads one run's jobs/steps (keyed per repo+run). */
+  /**
+   * Lazily loads one run's jobs/steps (keyed per repo+run). Background
+   * pollers pass `silent`: the fetch lands without flipping the entry to
+   * `loading`, so the run view keeps showing the previous detail (and its
+   * loading flag stays down) instead of flashing the jobs pane. An
+   * unchanged payload keeps the previous object — zero reactive writes
+   * for a poll tick that found nothing new (the IPC payload is plain
+   * JSON with serde-fixed key order, so stringified equality is exact).
+   */
   async loadRunDetail(
     repoId: RepoId,
     runId: number,
+    opts: { silent?: boolean } = {},
   ): Promise<WorkflowRunDetail | null> {
     const key = runKey(repoId, runId);
     this.#touchCap(this.#detailsOrder, this.#details, ForgeStore.DETAIL_CACHE_CAP, key);
@@ -701,6 +720,8 @@ export class ForgeStore {
       key,
       () => workflowRunDetail(repoId, runId),
       {
+        silent: opts.silent,
+        equals: (a, b) => JSON.stringify(a) === JSON.stringify(b),
         onError: (err) =>
           console.warn("[forge] workflow run detail failed:", err),
       },
@@ -709,16 +730,24 @@ export class ForgeStore {
     return detail;
   }
 
-  /** Loads a run/job log (cached per view; `jobId` null = whole run). */
+  /**
+   * Loads a run/job log (cached per view; `jobId` null = whole run).
+   * `silent` is the pollers' stale-while-revalidate path (see
+   * {@link loadRunDetail}); an unchanged text likewise skips the write,
+   * so the log viewer does not re-parse an identical payload.
+   */
   async loadRunLogs(
     repoId: RepoId,
     runId: number,
     jobId: number | null = null,
     failedOnly = false,
+    opts: { silent?: boolean } = {},
   ): Promise<string | null> {
     const key = runLogsKey(repoId, runId, jobId, failedOnly);
     this.#touchCap(this.#logsOrder, this.#logs, ForgeStore.LOG_VIEW_CACHE_CAP, key);
     return this.#logs.run(key, () => workflowRunLogs(repoId, runId, jobId, failedOnly), {
+      silent: opts.silent,
+      equals: (a, b) => a === b,
       onError: (err) => console.warn("[forge] workflow run logs failed:", err),
     });
   }
@@ -1031,8 +1060,14 @@ export class ForgeStore {
     return this.#mapError(this.#workflows, repoId);
   }
 
+  /**
+   * Run detail, or the detail a refresh/failure left visible. Stale while
+   * revalidating: a poll tick must not blank the run view (the loading
+   * flag — {@link detailLoadingFor} — still reports the in-flight fetch,
+   * and is only true alongside data on a visible refresh).
+   */
   detailFor(repoId: RepoId, runId: number): WorkflowRunDetail | null {
-    return this.#readyData(this.#details, runKey(repoId, runId));
+    return this.#staleData(this.#details, runKey(repoId, runId));
   }
 
   detailLoadingFor(repoId: RepoId, runId: number): boolean {
@@ -1043,13 +1078,14 @@ export class ForgeStore {
     return this.#mapError(this.#details, runKey(repoId, runId));
   }
 
+  /** Log text, or the text a refresh/failure left visible (see {@link detailFor}). */
   logsFor(
     repoId: RepoId,
     runId: number,
     jobId: number | null,
     failedOnly: boolean,
   ): string | null {
-    return this.#readyData(this.#logs, runLogsKey(repoId, runId, jobId, failedOnly));
+    return this.#staleData(this.#logs, runLogsKey(repoId, runId, jobId, failedOnly));
   }
 
   logsLoadingFor(

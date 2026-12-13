@@ -87,7 +87,15 @@ export class AsyncMap<T> {
     this.#inflight.set(key, (this.#inflight.get(key) ?? 0) + 1);
     if (!opts?.silent) {
       const entry = this.get(key);
-      const previous = entry.state === "ready" ? entry.data : null;
+      // Ready data — or the data a failed refresh left visible — rides
+      // along as `previous`, so a retry after an error does not blank a
+      // view that was showing stale content (mirrors the catch below).
+      const previous =
+        entry.state === "ready"
+          ? entry.data
+          : entry.state === "loading" || entry.state === "error"
+            ? entry.previous
+            : null;
       this.#entries.set(key, { state: "loading", previous });
     }
     try {

@@ -502,6 +502,118 @@ describe("ForgeStore", () => {
     expect(store.runsLoadingFor("r1")).toBe(false);
   });
 
+  it("silent detail/log refreshes keep the previous data visible (no loading flip)", async () => {
+    const store = new ForgeStore();
+    const firstDetail = await store.loadRunDetail("r1", 101);
+    const firstLogs = await store.loadRunLogs("r1", 101);
+    expect(firstDetail).toBe(DETAIL);
+    expect(firstLogs).toBe("line 1\nline 2\n");
+
+    // The polling lane's shape: silent fetches in flight must not surface
+    // as loading, and the readers keep returning the previous payload —
+    // the run view never flashes its jobs/log loading states.
+    let resolveDetail!: (value: WorkflowRunDetail) => void;
+    let resolveLogs!: (value: string) => void;
+    mockRunDetail.mockImplementationOnce(
+      () => new Promise<WorkflowRunDetail>((resolve) => { resolveDetail = resolve; }),
+    );
+    mockRunLogs.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { resolveLogs = resolve; }),
+    );
+    const nextDetail: WorkflowRunDetail = {
+      ...DETAIL,
+      run: run(101, { conclusion: "success" }),
+    };
+    const pendingDetail = store.loadRunDetail("r1", 101, { silent: true });
+    const pendingLogs = store.loadRunLogs("r1", 101, null, false, { silent: true });
+    expect(store.detailLoadingFor("r1", 101)).toBe(false);
+    expect(store.logsLoadingFor("r1", 101, null, false)).toBe(false);
+    expect(store.detailFor("r1", 101)).toBe(firstDetail);
+    expect(store.logsFor("r1", 101, null, false)).toBe(firstLogs);
+
+    resolveDetail(nextDetail);
+    resolveLogs("line 1\nline 2\nline 3\n");
+    expect(await pendingDetail).toBe(nextDetail);
+    expect(await pendingLogs).toBe("line 1\nline 2\nline 3\n");
+    expect(store.detailFor("r1", 101)).toBe(nextDetail);
+    expect(store.logsFor("r1", 101, null, false)).toBe("line 1\nline 2\nline 3\n");
+  });
+
+  it("a visible detail/log refresh keeps the previous data on screen while loading", async () => {
+    const store = new ForgeStore();
+    const firstDetail = await store.loadRunDetail("r1", 101);
+    await store.loadRunLogs("r1", 101);
+
+    let resolveDetail!: (value: WorkflowRunDetail) => void;
+    let resolveLogs!: (value: string) => void;
+    mockRunDetail.mockImplementationOnce(
+      () => new Promise<WorkflowRunDetail>((resolve) => { resolveDetail = resolve; }),
+    );
+    mockRunLogs.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { resolveLogs = resolve; }),
+    );
+    const pendingDetail = store.loadRunDetail("r1", 101);
+    const pendingLogs = store.loadRunLogs("r1", 101);
+    // The loading flags report the fetch (manual refreshes show their own
+    // affordances), but the stale payloads stay readable throughout.
+    expect(store.detailLoadingFor("r1", 101)).toBe(true);
+    expect(store.logsLoadingFor("r1", 101, null, false)).toBe(true);
+    expect(store.detailFor("r1", 101)).toBe(firstDetail);
+    expect(store.logsFor("r1", 101, null, false)).toBe("line 1\nline 2\n");
+
+    resolveDetail(DETAIL);
+    resolveLogs("fresh\n");
+    await Promise.all([pendingDetail, pendingLogs]);
+    expect(store.detailLoadingFor("r1", 101)).toBe(false);
+    expect(store.logsFor("r1", 101, null, false)).toBe("fresh\n");
+  });
+
+  it("an unchanged silent poll keeps the landed detail identity (no reactive write)", async () => {
+    const store = new ForgeStore();
+    const first = await store.loadRunDetail("r1", 101);
+    expect(first).toBe(DETAIL);
+
+    let reads = 0;
+    const dispose = $effect.root(() => {
+      $effect(() => {
+        store.detailFor("r1", 101);
+        store.logsFor("r1", 101, null, false);
+        reads += 1;
+      });
+    });
+    try {
+      flushSync();
+      expect(reads).toBe(1);
+
+      // Byte-identical payload, fresh object: the equals guard returns
+      // the landed detail and readers do not re-run.
+      mockRunDetail.mockResolvedValueOnce(structuredClone(DETAIL));
+      const again = await store.loadRunDetail("r1", 101, { silent: true });
+      flushSync();
+      expect(again).toBe(first);
+      expect(store.detailFor("r1", 101)).toBe(first);
+      expect(reads).toBe(1);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("a failed silent poll keeps the previous detail/logs visible under the error", async () => {
+    const store = new ForgeStore();
+    const firstDetail = await store.loadRunDetail("r1", 101);
+    await store.loadRunLogs("r1", 101);
+
+    mockRunDetail.mockRejectedValueOnce(new Error("poll failed"));
+    mockRunLogs.mockRejectedValueOnce(new Error("log poll failed"));
+    expect(await store.loadRunDetail("r1", 101, { silent: true })).toBeNull();
+    expect(await store.loadRunLogs("r1", 101, null, false, { silent: true })).toBeNull();
+    expect(store.detailFor("r1", 101)).toBe(firstDetail);
+    expect(store.logsFor("r1", 101, null, false)).toBe("line 1\nline 2\n");
+    expect(store.detailErrorFor("r1", 101)).toContain("poll failed");
+    expect(store.logsErrorFor("r1", 101, null, false)).toContain("log poll failed");
+    expect(store.detailLoadingFor("r1", 101)).toBe(false);
+  });
+
   it("cancel and rerun refresh the list/detail and toggle busy", async () => {
     let resolveCancel: (value: string) => void = () => {};
     mockRunCancel.mockImplementationOnce(
