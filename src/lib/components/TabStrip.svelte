@@ -44,6 +44,12 @@
    * widening that one tab). Counts cap at "99+" so a huge number cannot
    * widen the tab unboundedly.
    *
+   * Two-row titles (§10 width pressure): the tab title stacks owner over
+   * project (or wraps a bare name to two lines) inside the title bar's
+   * existing 40px row, so a tab costs its widest title row — not the
+   * whole `owner/repo` side to side — and many more repositories stay
+   * visible without scrolling.
+   *
    * Drag-to-reorder (mouse only, HTML5 dnd — the RebasePlanner idiom, no
    * libraries): the tab label is `draggable`; dragging it over another tab
    * shows an insertion bar on the side of the hovered tab label's midpoint
@@ -191,11 +197,13 @@
   }
 
   /**
-   * Splits a tab display name for the two-tier title: the project name
-   * renders at full size (the scan target), the owner rides along
-   * smaller + muted (`acme/` + `jellyplay`) so more tabs fit the
-   * strip without losing the disambiguating owner. Names without a
-   * `owner/repo` shape render whole.
+   * Splits a tab display name for the two-row title: the owner rides on
+   * the first row, small + muted, and the project name on the second row
+   * at full size (the scan target) — both rows fit inside the title bar's
+   * existing 40px, so the tab only pays the widest row's width instead of
+   * owner + repo side by side, and far more repositories fit the strip
+   * without scrolling. Names without a `owner/repo` shape render whole
+   * and may wrap onto the second row instead (see the cell markup).
    */
   function splitTabName(name: string): { owner: string | null; repo: string } {
     const slash = name.lastIndexOf("/");
@@ -673,7 +681,11 @@
            plain click target. The cell is flex-none (never shrinks): a
            shrinkable cell lets the strip squeeze every name to an ellipsis
            instead of scrolling / overflowing (the UnifiedTabStrip ⋯ menu);
-           the name slot truncates only at the max-w-56 cap. -->
+           The two-row title column caps at max-w-32: an owner/repo title
+           stacks owner over repo (one line each, truncated at the cap)
+           and a bare repo name wraps to at most two lines at the cap,
+           so a tab's width is its widest title row, never the whole
+           name side to side. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="tab relative flex flex-none max-w-56 items-stretch rounded-t-lg border-b-2 transition-colors {isActive
@@ -698,7 +710,7 @@
         <Hint label={tabTooltip(item)} side="bottom">
           {#snippet child({ props })}
             <button
-              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden text-ellipsis whitespace-nowrap rounded-t-lg border-0 bg-transparent py-1 pl-2.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
+              class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden rounded-t-lg border-0 bg-transparent py-0.5 pl-2.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
                 ? 'text-accent-foreground'
                 : 'text-muted-foreground hover:text-foreground'}"
               type="button"
@@ -730,12 +742,15 @@
                   `${isActive ? "text-accent-foreground" : "text-muted-foreground"} ${deviceConnected ? (isActive ? "opacity-85" : "") : "opacity-50"}`,
                 )}
               {/if}
-              <!-- Two-tier title: project name full-size (the scan
-                   target), owner small + muted beside it — the full
-                   `owner/repo` stays in the tooltip / accessible name;
-                   the repo segment truncates with an ellipsis at the
-                   cell cap. -->
-              <span class="name flex min-w-0 items-baseline overflow-hidden whitespace-nowrap">{#if titleParts.owner}<span class="tab-owner flex-none text-[10px] leading-none opacity-55">{titleParts.owner}/</span>{/if}<span class="tab-repo min-w-0 truncate">{titleParts.repo}</span></span>
+              <!-- Two-row title inside the title bar's existing 40px (the
+                   button's tight leading + py-0.5 fit both rows): owner
+                   small + muted on row one, project name full-size on
+                   row two (the scan target) — the full `owner/repo`
+                   stays in the tooltip / accessible name. A bare name
+                   has no owner row to spend, so it wraps onto row two
+                   (line-clamp-2, breaking anywhere if unbroken) instead
+                   of stretching the tab to its full length. -->
+              <span class="name flex min-w-0 max-w-32 flex-col justify-center gap-px text-left">{#if titleParts.owner}<span class="tab-owner min-w-0 truncate text-[10px] leading-[1.15] opacity-55">{titleParts.owner}</span><span class="tab-repo min-w-0 truncate leading-[1.1]">{titleParts.repo}</span>{:else}<span class="tab-repo min-w-0 line-clamp-2 leading-[1.1] [overflow-wrap:anywhere]">{titleParts.repo}</span>{/if}</span>
               <!-- Paired-Host chip (ADR 0009): which Host this tab is
                    attached to, plus the silent activity count from the
                    same Repository's Sessions on other Hosts. -->

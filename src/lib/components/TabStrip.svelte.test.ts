@@ -253,6 +253,42 @@ describe("TabStrip status badges", () => {
   });
 });
 
+describe("TabStrip two-row titles", () => {
+  it("stacks owner over repo in a capped column, keeping the full name accessible", async () => {
+    tabStore.tabs = [{ ...tab(1), name: "acme/jellyplay" }];
+    render(TabStrip);
+    await tick();
+
+    // Row one is the owner (small + muted, no trailing slash), row two
+    // the project at full size — the tab pays the widest row only.
+    const owner = document.querySelector<HTMLElement>(".tab-owner");
+    const repo = document.querySelector<HTMLElement>(".tab-repo");
+    expect(owner?.textContent).toBe("acme");
+    expect(repo?.textContent).toBe("jellyplay");
+    expect(owner?.parentElement?.className).toContain("flex-col");
+    expect(owner?.parentElement?.className).toContain("max-w-32");
+    expect(repo?.className).toContain("truncate");
+    // The full `owner/repo` stays the accessible name.
+    expect(screen.getByLabelText("acme/jellyplay — /repos/1")).toBeTruthy();
+  });
+
+  it("wraps a bare long name onto a second row instead of stretching the tab", async () => {
+    tabStore.tabs = [{ ...tab(1), name: "a-very-long-bare-repository-name" }];
+    render(TabStrip);
+    await tick();
+
+    expect(document.querySelector(".tab-owner")).toBeNull();
+    const repo = document.querySelector<HTMLElement>(".tab-repo")!;
+    // Two rows max (the title bar's existing height), breaking anywhere
+    // an unbroken name needs it; the DOM text itself stays whole.
+    expect(repo.className).toContain("line-clamp-2");
+    expect(repo.textContent).toBe("a-very-long-bare-repository-name");
+    expect(
+      screen.getByLabelText("a-very-long-bare-repository-name — /repos/1"),
+    ).toBeTruthy();
+  });
+});
+
 describe("TabStrip remote-device identity", () => {
   const piProfile: DeviceProfile = {
     id: "dev-1",
