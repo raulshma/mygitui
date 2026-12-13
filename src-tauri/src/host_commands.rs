@@ -5,6 +5,7 @@
 //! (`protocol_request` below is the generic escape hatch).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -112,15 +113,33 @@ async fn connection_for_with_emitter(
         .cloned()
         .or_else(|| local.filter(|l| l.host_id == host_id))
         .ok_or_else(|| format!("unknown host: {host_id}"))?;
-    let conn = if host
+    let is_local = host
         .endpoints
         .iter()
-        .any(|e| e.transport == TransportKind::Local)
-    {
-        crate::host::client::connect_local(&identity, host).await?
+        .any(|e| e.transport == TransportKind::Local);
+    let mut conn = if is_local {
+        crate::host::client::connect_local(&identity, host.clone()).await?
     } else {
         connect_host(&identity, &host).await?
     };
+    // Stale-daemon self-heal (Local Host only): a daemon left running by
+    // an older build answers `capability_missing` for newer ops (e.g.
+    // `host.resources`) forever, because connect-or-spawn only checks
+    // liveness. On a version mismatch in the Hello ack, stop it via its
+    // lockfile pid and respawn from this binary, then reconnect once.
+    if is_local && conn.hello_ack.daemon_version != crate::host::daemon::DAEMON_VERSION {
+        tracing::warn!(
+            daemon_version = %conn.hello_ack.daemon_version,
+            client_version = crate::host::daemon::DAEMON_VERSION,
+            "local daemon is stale; restarting it from the current binary"
+        );
+        if crate::host::daemon::stop_local_daemon() {
+            ensure_local_daemon().await.ok();
+            if let Ok(fresh) = crate::host::client::connect_local(&identity, host.clone()).await {
+                conn = fresh;
+            }
+        }
+    }
     let arc = Arc::new(conn);
     state.map.lock().insert(host_id.to_string(), arc.clone());
     start_event_bridge(state, host_id, &arc, emitter);
@@ -413,12 +432,404 @@ pub async fn protocol_request(
     match conn.request(&op, session_id.as_deref(), params).await {
         Ok(v) => Ok(v),
         Err(e) => {
-            if is_transport_failure(&e) {
+            // Transport failures redial next call; a `capability_missing`
+            // (stale daemon build) also evicts so the redial re-runs the
+            // version check in `connection_for` instead of pinning the
+            // dead-end connection forever.
+            if is_transport_failure(&e) || e.contains("capability_missing") {
                 evict_connection(&state, &host_id);
             }
             Err(e)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inter-host file relay (host.fileRelay.v1): Client-orchestrated
+// cross-machine paste legs. The Client process owns the transfer
+// (progress events + cooperative cancel via `FileTransferRegistry`)
+// and streams bytes chunk-by-chunk through the daemon's sessionless
+// relay ops. Both commands are classified Client-local (never proxied
+// to a daemon — see `CLIENT_LOCAL_OPS` / `LOCAL_ONLY_COMMANDS`).
+// ---------------------------------------------------------------------------
+
+/// Concrete `HostByteLane` over a pooled MGP connection to one Host.
+struct MgpHostLane {
+    conn: Arc<ProtocolConnection>,
+}
+
+impl MgpHostLane {
+    async fn scan_inner(
+        &self,
+        paths: &[String],
+        skip_git: bool,
+    ) -> Result<Vec<crate::file_transfer::HostPathInfo>, String> {
+        let v = self
+            .conn
+            .request(
+                "host.scanPaths",
+                None,
+                json!({"paths": paths, "skipGit": skip_git}),
+            )
+            .await?;
+        let mut out = Vec::new();
+        if let Some(entries) = v["entries"].as_array() {
+            for e in entries {
+                out.push(crate::file_transfer::HostPathInfo {
+                    path: e["path"].as_str().unwrap_or("").to_string(),
+                    is_dir: e["isDir"].as_bool().unwrap_or(false),
+                    size: e["size"].as_u64().unwrap_or(0),
+                    mode: e["mode"].as_u64().map(|m| m as u32),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn read_inner(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let v = self
+            .conn
+            .request(
+                "host.readFileChunk",
+                None,
+                json!({"path": path, "offset": offset, "length": length}),
+            )
+            .await?;
+        let bytes = crate::host::identity::unb64(v["contentB64"].as_str().unwrap_or(""))?;
+        Ok((bytes, v["size"].as_u64().unwrap_or(0)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_inner(
+        &self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        create_parents: bool,
+        truncate: bool,
+        mode: Option<u32>,
+    ) -> Result<(), String> {
+        self.conn
+            .request(
+                "host.writeFileChunk",
+                None,
+                json!({
+                    "path": path,
+                    "offset": offset,
+                    "contentB64": crate::host::identity::b64(data),
+                    "createParents": create_parents,
+                    "truncate": truncate,
+                    "mode": mode,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn ensure_inner(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .request("host.createDir", None, json!({"path": path}))
+            .await
+            .map(|_| ())
+    }
+
+    async fn names_inner(
+        &self,
+        path: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>, String> {
+        match self
+            .conn
+            .request("host.listDir", None, json!({"path": path}))
+            .await
+        {
+            Ok(v) => {
+                let mut names = std::collections::HashSet::new();
+                if let Some(entries) = v["entries"].as_array() {
+                    for e in entries {
+                        if let Some(p) = e["path"].as_str() {
+                            if let Some(base) =
+                                p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()
+                            {
+                                if !base.is_empty() {
+                                    names.insert(base.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Some(names))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn exists_inner(&self, path: &str) -> Result<bool, String> {
+        match self.scan_inner(&[path.to_string()], false).await {
+            Ok(entries) => Ok(!entries.is_empty()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    async fn remove_inner(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .request(
+                "host.removePath",
+                None,
+                json!({"path": path, "recursive": false}),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+impl crate::file_transfer::HostByteLane for MgpHostLane {
+    fn scan_paths<'a>(
+        &'a self,
+        paths: &'a [String],
+        skip_git: bool,
+    ) -> crate::file_transfer::HostScanFuture<'a> {
+        Box::pin(self.scan_inner(paths, skip_git))
+    }
+
+    fn read_chunk<'a>(
+        &'a self,
+        path: &'a str,
+        offset: u64,
+        length: usize,
+    ) -> crate::file_transfer::HostReadFuture<'a> {
+        Box::pin(self.read_inner(path, offset, length))
+    }
+
+    fn write_chunk<'a>(
+        &'a self,
+        path: &'a str,
+        offset: u64,
+        data: &'a [u8],
+        create_parents: bool,
+        truncate: bool,
+        mode: Option<u32>,
+    ) -> crate::file_transfer::HostUnitFuture<'a> {
+        Box::pin(self.write_inner(path, offset, data, create_parents, truncate, mode))
+    }
+
+    fn ensure_dir<'a>(&'a self, path: &'a str) -> crate::file_transfer::HostUnitFuture<'a> {
+        Box::pin(self.ensure_inner(path))
+    }
+
+    fn list_dir_names<'a>(&'a self, path: &'a str) -> crate::file_transfer::HostNamesFuture<'a> {
+        Box::pin(self.names_inner(path))
+    }
+
+    fn path_exists<'a>(&'a self, path: &'a str) -> crate::file_transfer::HostBoolFuture<'a> {
+        Box::pin(self.exists_inner(path))
+    }
+
+    fn remove_file<'a>(&'a self, path: &'a str) -> crate::file_transfer::HostUnitFuture<'a> {
+        Box::pin(self.remove_inner(path))
+    }
+}
+
+/// Relay progress shaping for staged cross-machine pastes: a paste
+/// runs two legs under one `transfer_id` (source → Client staging →
+/// destination), so the first leg scales into the first half of the
+/// percentage and must not emit a terminal event (the store would
+/// retire the row mid-paste); the destination repo id, dest dir,
+/// planned paths, and direction are rewritten to the final leg's
+/// values so placeholder rows fill continuously across both legs.
+#[derive(Debug, Clone)]
+struct RelayProgressOpts {
+    event_repo_id: Option<String>,
+    event_dest_dir: Option<String>,
+    event_created_paths: Option<Vec<String>>,
+    event_direction: Option<crate::file_transfer::FileTransferDirection>,
+    pct_offset: f64,
+    pct_scale: f64,
+    emit_terminal: bool,
+}
+
+impl Default for RelayProgressOpts {
+    fn default() -> Self {
+        Self {
+            event_repo_id: None,
+            event_dest_dir: None,
+            event_created_paths: None,
+            event_direction: None,
+            pct_offset: 0.0,
+            pct_scale: 1.0,
+            emit_terminal: true,
+        }
+    }
+}
+
+fn transform_relay_event(
+    ev: &mut crate::file_transfer::FileTransferProgress,
+    opts: &RelayProgressOpts,
+) {
+    if let Some(repo_id) = &opts.event_repo_id {
+        ev.repo_id = repo_id.clone();
+    }
+    if let Some(direction) = &opts.event_direction {
+        ev.direction = *direction;
+    }
+    if let Some(dest_dir) = &opts.event_dest_dir {
+        ev.dest_dir = dest_dir.clone();
+    }
+    if let Some(paths) = &opts.event_created_paths {
+        if !paths.is_empty() {
+            ev.created_paths = paths.clone();
+        }
+    }
+    if let Some(pct) = ev.pct {
+        ev.pct = Some((opts.pct_offset + pct * opts.pct_scale).clamp(0.0, 100.0));
+    }
+    if ev.done && !opts.emit_terminal {
+        ev.done = false;
+        if ev.phase == crate::file_transfer::FileTransferPhase::Done {
+            ev.phase = crate::file_transfer::FileTransferPhase::Transferring;
+        }
+    }
+}
+
+fn relay_progress_sink(
+    inner: crate::file_transfer::ProgressSink,
+    opts: RelayProgressOpts,
+) -> crate::file_transfer::ProgressSink {
+    Arc::new(move |ev: &crate::file_transfer::FileTransferProgress| {
+        let mut ev = ev.clone();
+        transform_relay_event(&mut ev, &opts);
+        inner(&ev);
+    })
+}
+
+fn ensure_relay_capability(conn: &ProtocolConnection) -> Result<(), String> {
+    if conn
+        .hello_ack
+        .capabilities
+        .iter()
+        .any(|c| c == "host.fileRelay.v1")
+    {
+        Ok(())
+    } else {
+        Err(
+            "this Host's daemon is too old for inter-host file transfers — update the mygitui app running on that Host, then retry"
+                .to_string(),
+        )
+    }
+}
+
+/// Relay-export leg: stream absolute paths from a paired Host's
+/// filesystem into a Client-local directory (staging temp dir or a
+/// user-picked folder) with file-transfer progress + cancel.
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn host_relay_export(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+    transfers: State<'_, crate::file_transfer::FileTransferRegistry>,
+    host_id: String,
+    source_paths: Vec<String>,
+    dest_dir: String,
+    transfer_id: String,
+    conflict_policy: crate::file_transfer::ConflictPolicy,
+    skip_git: Option<bool>,
+    event_repo_id: Option<String>,
+    event_dest_dir: Option<String>,
+    event_created_paths: Option<Vec<String>>,
+    event_direction: Option<crate::file_transfer::FileTransferDirection>,
+    pct_offset: Option<f64>,
+    pct_scale: Option<f64>,
+    emit_terminal: Option<bool>,
+) -> Result<crate::file_transfer::FileTransferResult, String> {
+    let conn = connection_for(&app, &state, &host_id).await?;
+    ensure_relay_capability(&conn)?;
+    let lane = MgpHostLane { conn };
+    let (cancel, _guard) = transfers.register(&transfer_id);
+    let sink = relay_progress_sink(
+        crate::file_transfer::app_sink(app),
+        RelayProgressOpts {
+            event_repo_id: event_repo_id.clone(),
+            event_dest_dir,
+            event_created_paths,
+            event_direction,
+            pct_offset: pct_offset.unwrap_or(0.0),
+            pct_scale: pct_scale.unwrap_or(1.0),
+            emit_terminal: emit_terminal.unwrap_or(true),
+        },
+    );
+    crate::file_transfer::export_host_to_local(
+        &lane,
+        &source_paths,
+        std::path::Path::new(&dest_dir),
+        None,
+        skip_git.unwrap_or(true),
+        conflict_policy,
+        transfer_id,
+        event_repo_id.unwrap_or_default(),
+        crate::file_transfer::FileTransferDirection::FromRepo,
+        cancel,
+        sink,
+    )
+    .await
+}
+
+/// Relay-import leg: stream Client-local files/directories into a
+/// paired Host's absolute destination directory (a repo workdir on
+/// the Host) with file-transfer progress + cancel.
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn host_relay_import(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+    transfers: State<'_, crate::file_transfer::FileTransferRegistry>,
+    host_id: String,
+    sources: Vec<String>,
+    dest_abs_dir: String,
+    dest_dir_rel: String,
+    transfer_id: String,
+    conflict_policy: crate::file_transfer::ConflictPolicy,
+    event_repo_id: Option<String>,
+    event_dest_dir: Option<String>,
+    event_created_paths: Option<Vec<String>>,
+    event_direction: Option<crate::file_transfer::FileTransferDirection>,
+    pct_offset: Option<f64>,
+    pct_scale: Option<f64>,
+    emit_terminal: Option<bool>,
+) -> Result<crate::file_transfer::FileTransferResult, String> {
+    let conn = connection_for(&app, &state, &host_id).await?;
+    ensure_relay_capability(&conn)?;
+    let lane = MgpHostLane { conn };
+    let (cancel, _guard) = transfers.register(&transfer_id);
+    let sink = relay_progress_sink(
+        crate::file_transfer::app_sink(app),
+        RelayProgressOpts {
+            event_repo_id: event_repo_id.clone(),
+            event_dest_dir,
+            event_created_paths,
+            event_direction,
+            pct_offset: pct_offset.unwrap_or(0.0),
+            pct_scale: pct_scale.unwrap_or(1.0),
+            emit_terminal: emit_terminal.unwrap_or(true),
+        },
+    );
+    let source_paths: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
+    crate::file_transfer::import_local_to_host(
+        &lane,
+        &source_paths,
+        &dest_abs_dir,
+        &dest_dir_rel,
+        conflict_policy,
+        transfer_id,
+        event_repo_id.unwrap_or_default(),
+        crate::file_transfer::FileTransferDirection::ToRepo,
+        cancel,
+        sink,
+    )
+    .await
 }
 
 fn local_git_config_get(key: &str) -> Option<String> {
@@ -710,6 +1121,12 @@ pub fn map_daemon_event(event: &crate::mgp::Event) -> Option<(String, Value)> {
         // Clone-on-target progress (ADR 0009 Phase 3): payload already
         // matches the `clone-progress` CloneProgress shape.
         "clone.progress" => Some(("clone-progress".into(), event.data.clone())),
+        // File-transfer progress (daemon lanes serialize the same
+        // FileTransferProgress shape the in-process sink emits).
+        "file.transfer.progress" => Some((
+            crate::file_transfer::FILE_TRANSFER_PROGRESS_EVENT.into(),
+            event.data.clone(),
+        )),
         "editor.externalOpen" => Some(("mgp-editor-external-open".into(), event.data.clone())),
         "approval.raised" => Some(("ai-approval-raised".into(), event.data.clone())),
         "approval.resolved" => Some(("ai-approval-resolved".into(), event.data.clone())),
@@ -908,6 +1325,18 @@ mod bridge_tests {
         .unwrap();
         assert_eq!(name, "pty-exit");
         assert_eq!(payload, json!({"session_id": "pty-9", "code": 3}));
+    }
+
+    #[test]
+    fn file_transfer_progress_maps_verbatim() {
+        let (name, payload) = map_daemon_event(&ev(
+            "file.transfer.progress",
+            json!({"transfer_id": "t1", "pct": 42.0, "created_paths": ["a.txt"]}),
+        ))
+        .unwrap();
+        assert_eq!(name, crate::file_transfer::FILE_TRANSFER_PROGRESS_EVENT);
+        assert_eq!(payload["transfer_id"], "t1");
+        assert_eq!(payload["created_paths"], json!(["a.txt"]));
     }
 
     #[test]
@@ -1270,5 +1699,68 @@ mod invoke_e2e_tests {
             json!({"op": "repo_close", "params": {"repo_id": repo_id}, "session_id": null}),
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relay_progress_scales_first_leg_and_suppresses_terminal() {
+        use crate::file_transfer::{
+            FileTransferDirection, FileTransferPhase, FileTransferProgress,
+        };
+        let mut ev = FileTransferProgress {
+            transfer_id: "tx".into(),
+            repo_id: "src-repo".into(),
+            direction: FileTransferDirection::FromRepo,
+            phase: FileTransferPhase::Transferring,
+            current_file: "a.txt".into(),
+            bytes_transferred: 5,
+            total_bytes: 10,
+            files_completed: 0,
+            total_files: 1,
+            pct: Some(50.0),
+            done: false,
+            error: None,
+            dest_dir: "/tmp/stage".into(),
+            created_paths: vec!["/tmp/stage/a.txt".into()],
+        };
+        let leg_a = RelayProgressOpts {
+            event_repo_id: Some("dest-repo".into()),
+            event_dest_dir: Some("app".into()),
+            event_created_paths: Some(vec!["app/a.txt".into()]),
+            event_direction: Some(FileTransferDirection::WithinRepo),
+            pct_offset: 0.0,
+            pct_scale: 0.5,
+            emit_terminal: false,
+        };
+        transform_relay_event(&mut ev, &leg_a);
+        assert_eq!(ev.repo_id, "dest-repo");
+        assert_eq!(ev.direction, FileTransferDirection::WithinRepo);
+        assert_eq!(ev.dest_dir, "app");
+        assert_eq!(ev.created_paths, vec!["app/a.txt".to_string()]);
+        assert_eq!(ev.pct, Some(25.0));
+
+        // The staging leg's terminal event must not retire the row:
+        // it degrades to a transferring event at the scaled ceiling.
+        ev.phase = FileTransferPhase::Done;
+        ev.done = true;
+        ev.pct = Some(100.0);
+        transform_relay_event(&mut ev, &leg_a);
+        assert!(!ev.done);
+        assert_eq!(ev.phase, FileTransferPhase::Transferring);
+        assert_eq!(ev.pct, Some(50.0));
+
+        // The destination leg scales into the second half and keeps
+        // its terminal event.
+        let leg_b = RelayProgressOpts {
+            pct_offset: 50.0,
+            pct_scale: 0.5,
+            ..RelayProgressOpts::default()
+        };
+        ev.phase = FileTransferPhase::Done;
+        ev.done = true;
+        ev.pct = Some(100.0);
+        transform_relay_event(&mut ev, &leg_b);
+        assert!(ev.done);
+        assert_eq!(ev.phase, FileTransferPhase::Done);
+        assert_eq!(ev.pct, Some(100.0));
     }
 }

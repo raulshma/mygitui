@@ -58,7 +58,7 @@
   } from "$lib/components/diff/virtualizer";
   import { measureLineWidth } from "$lib/components/diff/textWidth";
   import { wrappedHeights, wrapMetrics } from "$lib/components/diff/wrapHeights";
-  import { GUTTER_PX } from "$lib/components/diff/metrics";
+  import { gutterFor } from "$lib/components/diff/metrics";
   import { readWrapPref, writeWrapPref } from "$lib/diff/wrapPref";
   import { readDiffModePref, writeDiffModePref } from "$lib/diff/modePref";
   import { NARROW_PANEL_PX } from "$lib/layout/containerWidth.svelte";
@@ -300,8 +300,14 @@
   /** Measured heights for markdown preview rows, keyed by `${path}\0${mode}` so wrap/width invalidations never drop them. */
   let markdownHeights = $state<Record<string, number>>({});
 
+  /** Compact gutter geometry sized to this diff's largest line number
+   * (a 3-digit diff gets ~29px number cells instead of the legacy 52px). */
+  const gutter = $derived(gutterFor(model.maxLineNo));
+
   /** Wrap metrics for the current viewport width; null = wrap off. */
-  const wrapCtx = $derived(effWrap ? wrapMetrics(viewportW, effMode) : null);
+  const wrapCtx = $derived(
+    effWrap ? wrapMetrics(viewportW, effMode, gutter) : null,
+  );
 
   const rawBaseHeights = $derived(
     wrapCtx ? wrappedHeights(model.rows, wrapCtx) : rowHeights(model.rows),
@@ -717,15 +723,15 @@
     if (effWrap) return "100%";
     const widest = measureLineWidth(model.maxLineText);
     if (effMode === "unified") {
-      return `max(100%, calc(${GUTTER_PX.unified}px + ${widest}px))`;
+      return `max(100%, calc(${gutter.unified}px + ${widest}px))`;
     }
     if (!model.hasSplitRows) {
       // Only one-sided files: rows span the pane with a single gutter.
-      return `max(100%, calc(${GUTTER_PX.splitSide}px + ${widest}px))`;
+      return `max(100%, calc(${gutter.splitSide}px + ${widest}px))`;
     }
     // Both halves as wide as the widest line → the shared scrollbar serves
     // either side.
-    return `max(100%, calc(${2 * GUTTER_PX.splitSide + 1}px + ${2 * widest}px))`;
+    return `max(100%, calc(${2 * gutter.splitSide + 1}px + ${2 * widest}px))`;
   });
 
   function toggleCollapse(path: string): void {
@@ -1810,6 +1816,7 @@
             {#each model.rows.slice(slice.firstRow, slice.firstRow + slice.count) as row, i (slice.firstRow + i)}
               <DiffRow
                 {row}
+                lineNumberW={gutter.lineNumberW}
                 wrap={effWrap}
                 rowIndex={slice.firstRow + i}
                 heightPx={effWrap ? heights[slice.firstRow + i] : undefined}

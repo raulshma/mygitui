@@ -343,6 +343,85 @@ export async function restoreExpanded(
 export interface FlatRow {
   node: FileNode;
   depth: number;
+  /**
+   * Transfer this pending destination row belongs to (the destination
+   * doesn't exist in the tree yet). The panel renders its progress
+   * fill from this id and ignores activation.
+   */
+  pendingDestinationTransferId?: string;
+}
+
+/** One in-flight destination entry a transfer is about to create. */
+export interface PendingDestinationEntry {
+  /** Repo-relative destination path (posix). */
+  path: string;
+  kind: FileEntryKind;
+  transferId: string;
+}
+
+/**
+ * Splice pending destination rows for in-flight transfer destinations
+ * into a flattened row list (overlay — the tree itself is never mutated,
+ * so a watcher refresh can't flicker them away). A pending destination row shows
+ * only when its parent directory is listed AND visible, and only while
+ * the real node hasn't arrived via a listing yet. Sibling order matches
+ * `sortSiblings` (dirs first, natural name order).
+ */
+export function insertPendingDestinationRows(
+  root: FileNode,
+  rows: FlatRow[],
+  pending: PendingDestinationEntry[],
+): FlatRow[] {
+  if (pending.length === 0) return rows;
+  const out = rows.slice();
+  const byPath = pending.slice().sort((a, b) => {
+    const da = a.path.split("/").length;
+    const db = b.path.split("/").length;
+    return da - db || compareNames(a.path, b.path);
+  });
+  for (const entry of byPath) {
+    if (findNode(root, entry.path) !== null) continue; // real node arrived
+    const cut = entry.path.lastIndexOf("/");
+    const parentPath = cut === -1 ? "" : entry.path.slice(0, cut);
+    const name = cut === -1 ? entry.path : entry.path.slice(cut + 1);
+    if (name === "") continue;
+    const parent = parentPath === "" ? root : findNode(root, parentPath);
+    if (!parent || parent.children === null) continue; // parent not listed
+    let parentIndex = -1;
+    let depth = 0;
+    if (parentPath !== "") {
+      parentIndex = out.findIndex((row) => row.node.path === parentPath);
+      if (parentIndex === -1) continue; // parent not visible (collapsed)
+      depth = out[parentIndex]!.depth + 1;
+    }
+    const node: FileNode = {
+      name,
+      path: entry.path,
+      kind: entry.kind,
+      size: entry.kind === "file" ? 0 : null,
+      children: entry.kind === "dir" ? [] : null,
+      expanded: false,
+      truncated: false,
+    };
+    // End of this sibling run: first row after the parent that is NOT a
+    // descendant of the parent (depth < sibling depth) or a later sibling.
+    const start = parentIndex + 1;
+    let end = start;
+    while (end < out.length && out[end]!.depth >= depth) end++;
+    let insertAt = end;
+    for (let i = start; i < end; i++) {
+      const sibling = out[i]!;
+      if (sibling.depth !== depth) continue;
+      const rank = kindRank(node.kind) - kindRank(sibling.node.kind);
+      const cmp = rank !== 0 ? rank : compareNames(node.name, sibling.node.name);
+      if (cmp < 0) {
+        insertAt = i;
+        break;
+      }
+    }
+    out.splice(insertAt, 0, { node, depth, pendingDestinationTransferId: entry.transferId });
+  }
+  return out;
 }
 
 /**

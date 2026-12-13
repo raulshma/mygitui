@@ -24,6 +24,12 @@
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
+  import { Switch } from "$lib/components/ui/switch/index.js";
+  import Icon from "$lib/components/icons/Icon.svelte";
+  import { appIcon } from "$lib/components/icons/library.svelte";
+
+  const iconHost = $derived(appIcon("devices")!);
+  const iconRefresh = $derived(appIcon("refresh")!);
 
   let hosts = $state<PairedHost[]>([]);
   let localFp = $state("");
@@ -162,10 +168,11 @@
 
   let proxyOn = $state(false);
 
-  async function toggleProxy(): Promise<void> {
-    proxyOn = !proxyOn;
+  async function setProxyRouting(on: boolean): Promise<void> {
+    const previous = proxyOn;
+    proxyOn = on;
     try {
-      if (proxyOn) {
+      if (on) {
         // Default is ON: enabling removes the opt-out flag.
         localStorage.removeItem("mygitui.localHostProxy");
         await hostEnsureLocal(true);
@@ -175,7 +182,7 @@
         toast("Repo commands use the in-process engine (daemon routing off).");
       }
     } catch (err) {
-      proxyOn = !proxyOn;
+      proxyOn = previous;
       toast(describeError(err), { kind: "error" });
     }
   }
@@ -188,157 +195,275 @@
   });
 </script>
 
-<section class="hosts-panel" aria-label="Paired hosts">
-  <div class="hosts-head">
-    <h3>Hosts</h3>
-    <span class="hosts-sub">Paired machines run the mygitui Host daemon; Sessions live on the Host and survive disconnects.</span>
+<section class="flex flex-col gap-3 py-2" aria-label="Paired hosts">
+  <div class="flex flex-col gap-0.5">
+    <h3 class="text-ui-lg font-semibold">Hosts</h3>
+    <span class="text-ui-meta text-muted-foreground"
+      >Paired machines run the mygitui Host daemon. Sessions live on the Host and survive
+      disconnects.</span
+    >
   </div>
 
   {#if loadError}
-    <p class="hosts-error">Couldn't load hosts: {loadError}</p>
-    <Button size="sm" onclick={() => void refresh()}>Retry</Button>
+    <div
+      class="flex items-center gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2"
+      role="alert"
+    >
+      <p class="min-w-0 flex-1 text-ui-meta text-destructive">
+        Couldn't load hosts: {loadError}
+      </p>
+      <Button size="sm" variant="outline" class="flex-none" onclick={() => void refresh()}
+        >Retry</Button
+      >
+    </div>
   {/if}
 
-  <div class="local-host">
-    <div>
-      <strong>Local Host</strong>
-      {#if localFp}
-        <span class="fp">{localFp}</span>
-        <span class="meta">{localHostId} · autostart: {autostartLabel}</span>
-      {:else}
-        <span class="meta">daemon not initialised yet</span>
-      {/if}
-    </div>
-    <div class="local-host-actions">
-      <Button size="sm" disabled={busy} onclick={() => void ensureLocal()}>Start / register daemon</Button>
-      <Button size="sm" variant={proxyOn ? "default" : "outline"} disabled={busy} onclick={() => void toggleProxy()}>
-        {proxyOn ? "Daemon routing: ON" : "Route repos via Local Host"}
-      </Button>
-      <Button
-        size="sm"
-        variant={hostCheckouts.groupingEnabled ? "default" : "outline"}
-        disabled={busy}
-        onclick={() => hostCheckouts.setGroupingEnabled(!hostCheckouts.groupingEnabled)}
+  <div class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 px-4 py-3">
+    <div class="flex items-center gap-3">
+      <span
+        class="grid size-10 flex-none place-items-center rounded-[0.625rem] bg-primary/10 text-primary-ink"
+        aria-hidden="true"
       >
-        {hostCheckouts.groupingEnabled ? "Group repos across hosts: ON" : "Group repos across hosts: OFF"}
+        <Icon icon={iconHost} size={18} />
+      </span>
+      <div class="flex min-w-0 flex-1 flex-col">
+        <span class="flex items-center gap-2">
+          <strong class="truncate text-ui-base font-semibold">Local Host</strong>
+          {#if localFp}
+            <span
+              class="inline-flex flex-none items-center gap-1.5 rounded-full border border-border px-2 py-px text-ui-micro font-medium text-muted-foreground"
+            >
+              <span class="size-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+              Daemon registered
+            </span>
+          {/if}
+        </span>
+        {#if localFp}
+          <span
+            class="truncate font-mono text-ui-micro text-muted-foreground"
+            title={`${localFp} · ${localHostId}`}
+          >
+            {localFp.slice(0, 24)}… · autostart {autostartLabel}
+          </span>
+        {:else}
+          <span class="text-ui-micro text-muted-foreground">Daemon not initialised yet</span>
+        {/if}
+      </div>
+      <Button size="sm" variant="outline" class="flex-none" disabled={busy} onclick={() => void ensureLocal()}>
+        Register autostart &amp; start daemon
       </Button>
+    </div>
+
+    <div class="flex items-center justify-between gap-4 border-t border-border/60 pt-3">
+      <span class="flex min-w-0 flex-col">
+        <span id="hosts-proxy-label" class="text-ui-base font-medium"
+          >Route repos via Local Host daemon</span
+        >
+        <span class="text-ui-micro text-muted-foreground"
+          >Repo commands run in the daemon process, so Sessions survive disconnects.</span
+        >
+      </span>
+      <Switch
+        class="flex-none"
+        aria-labelledby="hosts-proxy-label"
+        checked={proxyOn}
+        disabled={busy}
+        onCheckedChange={(checked) => void setProxyRouting(checked)}
+      />
+    </div>
+
+    <div class="flex items-center justify-between gap-4">
+      <span class="flex min-w-0 flex-col">
+        <span id="hosts-group-label" class="text-ui-base font-medium"
+          >Group repositories across hosts</span
+        >
+        <span class="text-ui-micro text-muted-foreground"
+          >One entry per repository, with checkouts from every Host.</span
+        >
+      </span>
+      <Switch
+        class="flex-none"
+        aria-labelledby="hosts-group-label"
+        checked={hostCheckouts.groupingEnabled}
+        disabled={busy}
+        onCheckedChange={(checked) => hostCheckouts.setGroupingEnabled(checked)}
+      />
     </div>
   </div>
 
   {#if hosts.length === 0 && !loadError}
-    <p class="meta">No paired hosts yet. Pair over the LAN below, or upgrade a legacy SSH Device.</p>
+    <p class="text-ui-meta text-muted-foreground">
+      No paired hosts yet. Pair over the LAN below, or upgrade a legacy SSH Device.
+    </p>
   {/if}
 
   {#each hosts as host (host.host_id)}
     {@const data = sessionsByHost[host.host_id]}
-    <article class="host-card">
-      <header>
-        <strong>{host.display_name || host.host_id}</strong>
-        <span class="fp">{host.fingerprint}</span>
-        <span class="meta">
-          {host.endpoints.map((e) => e.transport).join(" · ") || "no endpoints"}
-        </span>
-        <Button size="sm" variant="ghost" disabled={busy} onclick={() => void refreshSessions(host.host_id)}>
-          Sessions
+    {@const hostName = host.display_name || "Unnamed host"}
+    <article class="flex flex-col gap-2.5 rounded-xl border border-border bg-card/40 px-4 py-3">
+      <header class="flex min-w-0 items-center gap-2">
+        <strong class="min-w-0 truncate text-ui-base font-semibold" title={hostName}>{hostName}</strong>
+        {#each host.endpoints ?? [] as endpoint (endpoint.transport + (endpoint.address ?? endpoint.ssh_host ?? ""))}
+          <span
+            class="flex-none rounded-full border border-border px-2 py-px text-ui-micro font-medium text-muted-foreground"
+          >
+            {endpoint.transport}
+          </span>
+        {/each}
+        {#if host.fingerprint}
+          <span
+            class="min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground"
+            title={host.fingerprint}
+          >
+            {host.fingerprint.slice(0, 20)}…
+          </span>
+        {:else}
+          <span class="min-w-0 flex-1"></span>
+        {/if}
+        <Button
+          size="sm"
+          variant="ghost"
+          class="flex-none"
+          disabled={busy}
+          aria-label="Refresh sessions"
+          title="Refresh sessions"
+          onclick={() => void refreshSessions(host.host_id)}
+        >
+          <Icon icon={iconRefresh} size={14} /> Sessions
         </Button>
       </header>
       {#if data}
         {#if data.checkouts.length > 0}
-          <p class="meta">
-            Checkouts:
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-ui-micro font-semibold tracking-[0.06em] text-muted-foreground uppercase"
+              >Checkouts</span
+            >
             {#each data.checkouts as checkout (checkout.checkout_id)}
               <button
                 type="button"
-                class="checkout-link"
+                class="max-w-64 truncate rounded-full border border-border bg-background px-2 py-0.5 text-ui-meta hover:bg-accent disabled:opacity-50"
                 disabled={busy}
                 title={checkout.path}
                 onclick={() => void openCheckout(host.host_id, checkout.path)}
               >
                 {checkout.display_name}
-              </button>{checkout === data.checkouts[data.checkouts.length - 1] ? "" : ", "}
+              </button>
             {/each}
-          </p>
+          </div>
         {/if}
         {#each data.sessions as session (session.session_id)}
-          <div class="session-row">
-            <span>
-              Session {session.session_id.slice(0, 18)}…
-              · {session.closed ? "closed" : "live"}
-              · terminals {session.terminals}
-              · seq {session.last_seq}
-              {#each session.presence as p}
-                <span class="presence">{p.client_name} ({p.role})</span>
-              {/each}
+          <div class="flex items-center gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5">
+            <span
+              class="size-1.5 flex-none rounded-full {session.closed ? 'bg-muted-foreground' : 'bg-emerald-500'}"
+              aria-hidden="true"
+            ></span>
+            <span class="font-mono text-ui-micro" title={session.session_id}>
+              {session.session_id.slice(0, 12)}…
             </span>
+            <span class="text-ui-micro text-muted-foreground">
+              {session.closed ? "closed" : "live"} · {session.terminals} terminals · seq
+              <span class="tabular-nums">{session.last_seq}</span>
+            </span>
+            {#each session.presence as p}
+              <span
+                class="flex-none rounded-full border border-border px-1.5 py-px text-ui-micro text-muted-foreground"
+              >
+                {p.client_name} ({p.role})
+              </span>
+            {/each}
             {#if !session.closed}
-              <Button size="sm" variant="ghost" disabled={busy} onclick={() => void closeSession(host.host_id, session.session_id)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="ml-auto flex-none text-destructive hover:text-destructive"
+                disabled={busy}
+                onclick={() => void closeSession(host.host_id, session.session_id)}
+              >
                 Close
               </Button>
             {/if}
           </div>
         {:else}
-          <p class="meta">No sessions yet.</p>
+          <p class="text-ui-meta text-muted-foreground">No sessions yet.</p>
         {/each}
       {/if}
-      <div class="open-row">
+      <div class="flex items-center gap-2">
+        <label class="sr-only" for={`host-open-path-${host.host_id}`}
+          >Repository path on {hostName}</label
+        >
         <Input
-          placeholder="Repository path on this Host, e.g. /home/you/repo"
+          id={`host-open-path-${host.host_id}`}
+          class="min-w-0 flex-1"
+          placeholder={`Repository path on ${hostName}, e.g. /home/you/repo`}
           bind:value={openPathByHost[host.host_id]}
           onkeydown={(e: KeyboardEvent) => e.key === "Enter" && void openSession(host.host_id)}
         />
-        <Button size="sm" disabled={busy} onclick={() => void openSession(host.host_id)}>Open session</Button>
+        <Button size="sm" class="flex-none" disabled={busy} onclick={() => void openSession(host.host_id)}
+          >Open session</Button
+        >
       </div>
     </article>
   {/each}
 
-  <div class="pair-box">
-    <h4>Pair a Host (direct TCP)</h4>
-    <p class="meta">
-      The Host must run <code>mygitui host daemon</code>. Compare the fingerprint below with the one
-      printed by <code>mygitui host admin fingerprint</code> on the Host before entering the code.
+  <div class="flex flex-col gap-2.5 rounded-xl border border-border bg-card/40 px-4 py-3">
+    <h4 class="text-ui-base font-semibold">Pair a Host <span class="font-normal text-muted-foreground">(direct TCP)</span></h4>
+    <p class="text-ui-meta text-muted-foreground">
+      The Host must run <code class="font-mono text-ui-micro text-foreground">mygitui host daemon</code>.
+      Compare the fingerprint below with the one printed by
+      <code class="font-mono text-ui-micro text-foreground">mygitui host admin fingerprint</code>
+      on the Host before entering its code.
     </p>
-    <div class="pair-row">
-      <Input placeholder="Host address (IP or name)" bind:value={pairAddress} />
-      <Input placeholder="9410" bind:value={pairPort} />
-      <Button size="sm" disabled={busy || !pairAddress.trim()} onclick={() => void startPairing()}>
+    <div class="flex items-center gap-2">
+      <label class="sr-only" for="pair-address">Host address (IP or name)</label>
+      <Input
+        id="pair-address"
+        class="min-w-0 flex-1"
+        placeholder="Host address (IP or name)"
+        bind:value={pairAddress}
+      />
+      <label class="sr-only" for="pair-port">Port</label>
+      <Input id="pair-port" class="w-20 flex-none text-center" placeholder="9410" bind:value={pairPort} />
+      <Button size="sm" class="flex-none" disabled={busy || !pairAddress.trim()} onclick={() => void startPairing()}>
         Begin pairing
       </Button>
     </div>
     {#if pairStep === "await-code"}
-      <p class="meta">
-        Host fingerprint: <span class="fp">{pairFingerprint}</span>
-        · Read the 6-digit code on the Host (<code>mygitui host admin pair-code</code>).
-      </p>
-      <div class="pair-row">
-        <Input placeholder="6-digit code" bind:value={pairCode} />
-        <Button size="sm" disabled={busy || pairCode.trim().length !== 6} onclick={() => void confirmPairing()}>
-          Confirm pairing
-        </Button>
+      <div class="flex flex-col gap-2">
+        <p class="text-ui-meta text-muted-foreground">
+          Read the 6-digit code on the Host
+          (<code class="font-mono text-ui-micro text-foreground">mygitui host admin pair-code</code>)
+          and confirm it matches this fingerprint:
+        </p>
+        <p
+          class="rounded-lg border border-border bg-muted/40 px-3 py-2 font-mono text-ui-meta break-all select-all"
+          title={pairFingerprint}
+        >
+          {pairFingerprint}
+        </p>
+        <div class="flex items-center gap-2">
+          <label class="sr-only" for="pair-code">6-digit code</label>
+          <Input
+            id="pair-code"
+            class="w-36 flex-none text-center tracking-[0.3em]"
+            placeholder="6-digit code"
+            inputmode="numeric"
+            bind:value={pairCode}
+          />
+          <Button size="sm" disabled={busy || pairCode.trim().length !== 6} onclick={() => void confirmPairing()}>
+            Confirm pairing
+          </Button>
+        </div>
       </div>
     {/if}
     {#if pairStep === "done"}
-      <p class="meta">Paired — this Client is now a Driver on the Host.</p>
+      <p class="text-ui-meta font-medium text-[color:var(--app-added)]">
+        Paired — this Client is now a Driver on the Host.
+      </p>
     {/if}
   </div>
 
-  <p class="meta">
+  <p class="text-ui-meta text-muted-foreground">
     Legacy SSH Devices below remain available as “SSH fallback (legacy)”; use
-    <strong>Upgrade to Host…</strong> on a device to migrate it to a paired Host daemon.
+    <strong class="text-foreground">Upgrade to Host…</strong> on a device to migrate it to a paired Host daemon.
   </p>
 </section>
-
-<style>
-  .hosts-panel { display: flex; flex-direction: column; gap: 0.75rem; padding: 0.5rem 0; }
-  .hosts-head { display: flex; flex-direction: column; gap: 0.125rem; }
-  .hosts-sub, .meta { font-size: 0.8125rem; opacity: 0.75; }
-  .hosts-error { color: var(--destructive, #e5484d); font-size: 0.8125rem; }
-  .fp { font-family: ui-monospace, monospace; font-size: 0.8125rem; margin-left: 0.5rem; }
-  .local-host, .host-card, .pair-box { border: 1px solid var(--border, #333); border-radius: 0.5rem; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
-  .local-host { flex-direction: row; justify-content: space-between; align-items: center; }
-  .local-host-actions { display: flex; gap: 0.5rem; }
-  .host-card header { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
-  .session-row, .open-row, .pair-row { display: flex; gap: 0.5rem; align-items: center; }
-  .presence { margin-left: 0.25rem; padding: 0.0625rem 0.375rem; border: 1px solid var(--border, #333); border-radius: 999px; font-size: 0.75rem; }
-  .checkout-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; background: none; border: none; padding: 0; font: inherit; }
-  .checkout-link:hover { opacity: 1; }
-</style>

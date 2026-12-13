@@ -29,6 +29,26 @@ export interface CopiedRepoEntry {
   kind: "file" | "dir" | "symlink";
 }
 
+export type MachineKind = "local" | "device" | "host";
+
+/**
+ * Machine addressing for a copied source (see
+ * [`FileTransferStore.copyFromRepo`]): which machine the source lives
+ * on plus its ids — inter-host paste routing no longer depends on the
+ * source tab still being open: a paste resolves the machine session
+ * on demand (local fs / device SFTP / Host daemon) and stages through
+ * the Client when machines differ. `checkoutPath` is the absolute
+ * repo path on that machine; `cut` = move (sources are deleted after
+ * a successful paste).
+ */
+export interface CopiedMachineInfo {
+  kind: MachineKind;
+  deviceId?: string | null;
+  hostId?: string | null;
+  checkoutPath?: string;
+  operation?: "copy" | "cut";
+}
+
 export interface FileClipboardState {
   sourceRepoId: string;
   sourceRoot: string;
@@ -36,14 +56,44 @@ export interface FileClipboardState {
   entries: CopiedRepoEntry[];
   /** Signature of OS clipboard paths at copy time to detect newer OS copies. */
   osSignature: string;
+  /** Machine the source lives on (absent on legacy clips; the paste
+   * path re-derives it from `sourceRoot`). */
+  sourceMachine?: CopiedMachineInfo;
 }
 
 export type ResolvedPasteSource =
   | { kind: "os"; paths: string[] }
   | { kind: "repo"; clipboard: FileClipboardState };
 
+/**
+ * Frontend progress shaping for two-leg staged pastes (see FilesPanel):
+ * a cross-machine paste runs source → Client staging → destination
+ * under ONE transfer id, but the daemon lanes report progress under
+ * the leg's own repo id at a per-leg 0–100%. Shaping re-addresses
+ * events to the destination transfer (so the pending destination row
+ * and the Transfers chip track one entry) and scales each leg into
+ * its half of the percentage; `suppressTerminal` keeps the first
+ * leg's done event from retiring the row mid-paste. Host-relay legs
+ * are shaped Rust-side instead (`transform_relay_event`) and never
+ * register shaping here.
+ */
+export interface TransferProgressShaping {
+  /** Repo id events are re-addressed to (the destination transfer). */
+  repoId?: string;
+  destDir?: string;
+  createdPaths?: string[];
+  direction?: FileTransferDirection;
+  pctOffset?: number;
+  pctScale?: number;
+  suppressTerminal?: boolean;
+}
+
 export interface ActiveFileTransfer extends FileTransferProgress {
   cancelling?: boolean;
+  /** Human source machine label (global transfers panel). */
+  sourceLabel?: string;
+  /** Human destination machine label (global transfers panel). */
+  destLabel?: string;
 }
 
 /** Extracts the base filename/folder name from a POSIX or Windows path. */
@@ -73,9 +123,11 @@ function signatureOf(paths: string[]): string {
   return paths.join("\0");
 }
 
-function joinLocalPath(root: string, rel: string): string {
+/** Joins a repo-relative path onto an absolute root (OS separators of the root). */
+export function joinLocalPath(root: string, rel: string): string {
   const cleanRoot = root.replace(/[\\/]+$/, "");
   const cleanRel = rel.replace(/^\/+/, "");
+  if (cleanRel === "") return cleanRoot;
   if (cleanRoot.includes("\\") && !cleanRoot.includes("/")) {
     return `${cleanRoot}\\${cleanRel.replace(/\//g, "\\")}`;
   }
@@ -92,8 +144,15 @@ export function nextTransferId(): string {
 export class FileTransferStore {
   clipboard = $state<FileClipboardState | null>(null);
   transfers = $state<Record<string, ActiveFileTransfer[]>>({});
+  /** Recently finished transfers (newest first, capped) for the global
+   * transfers panel history ("Reveal in Files" where a repo exists). */
+  history = $state<ActiveFileTransfer[]>([]);
   #started = false;
   #unlisten: (() => void) | null = null;
+  /** Per-transfer progress shaping (two-leg staged pastes), keyed by
+   * transfer id; replaced wholesale between legs, dropped on the
+   * real terminal event. */
+  #progressShaping = new Map<string, TransferProgressShaping>();
 
   /** Idempotently subscribes to backend `file-transfer-progress` events. */
   start(): void {
@@ -113,11 +172,23 @@ export class FileTransferStore {
     this.#started = false;
     this.clipboard = null;
     this.transfers = {};
+    this.history = [];
+    this.#progressShaping.clear();
   }
 
   /** Returns active transfers for one repository. */
   transfersFor(repoId: string): ActiveFileTransfer[] {
     return this.transfers[repoId] ?? [];
+  }
+
+  /** Every active transfer across repositories (global panel/status). */
+  allTransfers(): ActiveFileTransfer[] {
+    return Object.values(this.transfers).flat();
+  }
+
+  /** Aggregate active-transfer count (status-bar badge). */
+  activeCount(): number {
+    return this.allTransfers().length;
   }
 
   /** Copies repo files/directories into the in-app clipboard (and OS clipboard for local repos). */
@@ -126,6 +197,7 @@ export class FileTransferStore {
     sourceRoot: string,
     isRemote: boolean,
     entries: CopiedRepoEntry[],
+    machine?: CopiedMachineInfo,
   ): Promise<boolean> {
     if (entries.length === 0) return false;
     let osSignature = "";
@@ -145,6 +217,7 @@ export class FileTransferStore {
       isRemote,
       entries: entries.map((e) => ({ ...e })),
       osSignature,
+      sourceMachine: machine ? { ...machine } : undefined,
     };
     return wroteOs;
   }
@@ -175,6 +248,7 @@ export class FileTransferStore {
     repoId: string,
     direction: FileTransferDirection,
     label: string,
+    opts?: { destDir?: string; sourceLabel?: string; destLabel?: string },
   ): void {
     this.start();
     const existing = this.transfers[repoId] ?? [];
@@ -192,6 +266,10 @@ export class FileTransferStore {
       pct: null,
       done: false,
       error: null,
+      dest_dir: opts?.destDir ?? "",
+      created_paths: [],
+      sourceLabel: opts?.sourceLabel,
+      destLabel: opts?.destLabel,
     };
     this.transfers = {
       ...this.transfers,
@@ -199,10 +277,71 @@ export class FileTransferStore {
     };
   }
 
+  /**
+   * Registers (replacing any previous) progress shaping for a
+   * two-leg staged paste leg. Must be set before the leg starts so
+   * its first event is already shaped.
+   */
+  setTransferShaping(transferId: string, shaping: TransferProgressShaping): void {
+    this.#progressShaping.set(transferId, shaping);
+  }
+
+  /** Drops any shaping registered for a transfer (idempotent). */
+  clearTransferShaping(transferId: string): void {
+    this.#progressShaping.delete(transferId);
+  }
+
   /** Applies one `file-transfer-progress` event from the backend. */
-  applyProgress(event: FileTransferProgress): void {
+  applyProgress(rawEvent: FileTransferProgress): void {
+    // Two-leg shaping (see TransferProgressShaping): re-address and
+    // rescale this leg's events onto the destination transfer.
+    let event = rawEvent;
+    const shaping = this.#progressShaping.get(rawEvent.transfer_id);
+    if (shaping) {
+      event = { ...rawEvent };
+      if (shaping.repoId) event.repo_id = shaping.repoId;
+      if (shaping.direction) event.direction = shaping.direction;
+      if (shaping.destDir !== undefined) event.dest_dir = shaping.destDir;
+      if (shaping.createdPaths && shaping.createdPaths.length > 0) {
+        event.created_paths = shaping.createdPaths;
+      }
+      if (event.pct !== null) {
+        event.pct = Math.max(
+          0,
+          Math.min(
+            100,
+            (shaping.pctOffset ?? 0) + event.pct * (shaping.pctScale ?? 1),
+          ),
+        );
+      }
+      if (event.done && shaping.suppressTerminal) {
+        event.done = false;
+        if (event.phase === "done") event.phase = "transferring";
+      }
+      if (event.done) this.#progressShaping.delete(event.transfer_id);
+    }
     const list = this.transfers[event.repo_id] ?? [];
+    const previous = list.find((t) => t.transfer_id === event.transfer_id);
+    // Normalize events from older daemons (no dest_dir/created_paths):
+    // keep the optimistic/existing values instead of blanking them.
+    const normalized: FileTransferProgress = {
+      ...event,
+      dest_dir: event.dest_dir ?? previous?.dest_dir ?? "",
+      created_paths:
+        event.created_paths && event.created_paths.length > 0
+          ? event.created_paths
+          : (previous?.created_paths ?? []),
+    };
     if (event.done) {
+      // Retain a history entry (global panel) before dropping the row.
+      this.history = [
+        {
+          ...normalized,
+          sourceLabel: previous?.sourceLabel,
+          destLabel: previous?.destLabel,
+        },
+        ...this.history.filter((t) => t.transfer_id !== event.transfer_id),
+      ].slice(0, 10);
       const next = list.filter((t) => t.transfer_id !== event.transfer_id);
       if (next.length === 0) {
         const copy = { ...this.transfers };
@@ -215,8 +354,10 @@ export class FileTransferStore {
     }
     const idx = list.findIndex((t) => t.transfer_id === event.transfer_id);
     const updated: ActiveFileTransfer = {
-      ...event,
+      ...normalized,
       cancelling: idx !== -1 ? list[idx]!.cancelling : false,
+      sourceLabel: previous?.sourceLabel,
+      destLabel: previous?.destLabel,
     };
     const next =
       idx === -1
@@ -227,6 +368,7 @@ export class FileTransferStore {
 
   /** Guarantees cleanup of a transfer row when the RPC settles (even if no done event fired). */
   finishTransfer(repoId: string, transferId: string): void {
+    this.#progressShaping.delete(transferId);
     const list = this.transfers[repoId];
     if (!list) return;
     const next = list.filter((t) => t.transfer_id !== transferId);
@@ -252,7 +394,7 @@ export class FileTransferStore {
       };
     }
     try {
-      return await cancelFileTransfer(transferId);
+      return await cancelFileTransfer(transferId, repoId);
     } catch {
       return false;
     }

@@ -66,6 +66,7 @@
     remoteDeviceTitle,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
+  import { hostsList, type PairedHost } from "$lib/ipc/hosts";
 
   let {
     repoId,
@@ -203,9 +204,68 @@
       parseSshUri(root)?.deviceId ??
       null,
   );
-  /** The filesystem path passed to the editor (device-side path for remote repos). */
+  /**
+   * Paired-Host lane ("Open with VS Code" on a `host://` tab): the editor
+   * must dial the Host over SSH, so it needs the Host-side checkout path
+   * plus an SSH authority derived from the Host record's endpoint
+   * (`ssh_alias`, else `[user@]host[:port]`). Without an SSH-reachable
+   * endpoint there is no authority to hand VS Code — detected apps are
+   * disabled with that explanation instead of spawning a local launch
+   * against a `host://…` string. The paired-host list is fetched lazily
+   * the first time a Host tab is shown.
+   */
+  const openWithTab = $derived(
+    tabStore.tabs.find((tab) => tab.id === repoId) ?? null,
+  );
+  const openWithHostId = $derived(openWithTab?.hostId ?? null);
+  const openWithHostPath = $derived(openWithTab?.checkoutPath ?? root);
+  let pairedHosts = $state<PairedHost[]>([]);
+  // Non-reactive latch: the host id we last attempted a load for.
+  // (A $state flag reset in .catch re-triggered this effect as an
+  // unbounded retry loop on persistent failure; and a load-once flag
+  // never refreshed, so a newly paired/SSH-enabled Host stayed
+  // "no SSH endpoint" until remount — focus refreshes below.)
+  let pairedHostsAttemptedFor: string | null = null;
+  async function loadPairedHosts(): Promise<void> {
+    try {
+      pairedHosts = (await hostsList()).hosts;
+    } catch {
+      // Keep the previous list; retried on window focus / tab switch.
+    }
+  }
+  $effect(() => {
+    const hostId = openWithHostId;
+    if (hostId === null) return;
+    if (pairedHostsAttemptedFor !== hostId) {
+      pairedHostsAttemptedFor = hostId;
+      void loadPairedHosts();
+    }
+    const onFocus = () => {
+      void loadPairedHosts();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
+  const openWithRemoteAuthority = $derived.by(() => {
+    if (openWithHostId === null || openWithDeviceId !== null) return null;
+    const host = pairedHosts.find((h) => h.host_id === openWithHostId);
+    const endpoint = host?.endpoints.find((e) => e.ssh_alias || e.ssh_host);
+    if (!endpoint) return null;
+    if (endpoint.ssh_alias) return endpoint.ssh_alias;
+    const hostPart = endpoint.ssh_host ?? "";
+    if (!hostPart) return null;
+    const base = endpoint.ssh_user ? `${endpoint.ssh_user}@${hostPart}` : hostPart;
+    return endpoint.port && endpoint.port !== 22 ? `${base}:${endpoint.port}` : base;
+  });
+  /** True when this repo lives on another machine (device or paired Host). */
+  const openWithIsRemote = $derived(
+    openWithDeviceId !== null || openWithHostId !== null,
+  );
+  /** The filesystem path passed to the editor (device/Host-side for remote repos). */
   const openWithPath = $derived(
-    openWithDeviceId !== null ? (parseSshUri(root)?.path ?? root) : root,
+    openWithDeviceId !== null
+      ? (parseSshUri(root)?.path ?? root)
+      : openWithHostPath,
   );
   /**
    * Detected apps that cannot open a device-side folder (no SSH-remote
@@ -235,8 +295,18 @@
   });
 
   const SSH_REMOTE_APPS = ["vscode", "vscode-insiders", "vscodium", "cursor", "windsurf"];
-  const appNeedsLocal = (id: string): boolean =>
-    openWithDeviceId !== null && !SSH_REMOTE_APPS.includes(id);
+  const appNeedsLocal = (id: string): boolean => {
+    if (!openWithIsRemote) return false;
+    if (openWithDeviceId !== null) return !SSH_REMOTE_APPS.includes(id);
+    // Paired-Host tab: detected editors need an SSH authority to dial;
+    // without one nothing detected can open the folder.
+    if (openWithRemoteAuthority === null) return true;
+    return !SSH_REMOTE_APPS.includes(id);
+  };
+  const appNeedsLocalWhy = (name: string): string =>
+    openWithDeviceId === null && openWithRemoteAuthority === null
+      ? `${name} cannot open this repository: its Host has no SSH endpoint for VS Code Remote-SSH — pair the Host over SSH, or use a custom Open-with command`
+      : `${name} cannot open repositories on the device — it has no SSH remote support (VS Code, VSCodium, Cursor, and Windsurf do)`;
 
   /**
    * The pinned split button's primary segment: the last-used app (the
@@ -251,12 +321,14 @@
   const openWithMainDisabled = $derived(
     openWithCurrent === undefined ||
       launching ||
-      (openWithCurrent !== undefined && appNeedsLocal(openWithCurrent.id)),
+      (openWithCurrent !== undefined &&
+        !openWithCurrent.custom &&
+        appNeedsLocal(openWithCurrent.id)),
   );
   const openWithMainTitle = $derived.by(() => {
     if (openWithCurrent === undefined) return "Detecting apps…";
-    if (appNeedsLocal(openWithCurrent.id)) {
-      return `${openWithCurrent.name} cannot open repositories on the device — it has no SSH remote support (VS Code, VSCodium, Cursor, and Windsurf do)`;
+    if (!openWithCurrent.custom && appNeedsLocal(openWithCurrent.id)) {
+      return appNeedsLocalWhy(openWithCurrent.name);
     }
     return `Open with ${openWithCurrent.name} (last used)`;
   });
@@ -272,7 +344,12 @@
     // finally: a synchronous ipc failure must not wedge `launching` true —
     // every later open-with click would silently no-op.
     try {
-      await openWithEntry(openWithPath, entry, openWithDeviceId);
+      await openWithEntry(
+        openWithPath,
+        entry,
+        openWithDeviceId,
+        openWithDeviceId === null ? openWithRemoteAuthority : null,
+      );
     } finally {
       launching = false;
     }
@@ -344,9 +421,7 @@
     <DropdownMenu.Item
       class="cursor-pointer gap-ui-3"
       disabled={launching || appNeedsLocal(app.id)}
-      title={appNeedsLocal(app.id)
-        ? `${app.name} cannot open repositories on the device — it has no SSH remote support (VS Code, VSCodium, Cursor, and Windsurf do)`
-        : undefined}
+      title={appNeedsLocal(app.id) ? appNeedsLocalWhy(app.name) : undefined}
       onclick={() => void launch({ id: app.id, name: app.name })}
     >
       <span class="pointer-events-none inline-flex flex-none items-center justify-center">

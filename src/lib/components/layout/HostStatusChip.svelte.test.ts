@@ -61,6 +61,7 @@ const HOST: HostTarget = {
   key: "host:a:/repo",
   kind: "host",
   hostId: "a",
+  deviceId: null,
   path: "/repo",
   label: "minipc",
 };
@@ -146,9 +147,31 @@ describe("HostStatusChip", () => {
     expect(within(popover).getByText(/connection refused/)).toBeTruthy();
   });
 
-  it("device target: degraded device chip, perf labelled unavailable", async () => {
+  it("device target: live SSH-probed sample renders the host chip", async () => {
+    hostResources.deviceFetcher = vi.fn(async () => sample());
     hostResources.sync(
-      { key: "device:d1", kind: "device", hostId: null, path: null, label: "nas" },
+      { key: "device:d1", kind: "device", hostId: null, deviceId: "d1", path: "/repo", label: "nas" },
+      true,
+    );
+    const { container } = render(HostStatusChip, {
+      props: {
+        deviceLabel: "nas · 192.168.1.9",
+        deviceStatusWord: "connected",
+        deviceConnected: true,
+        deviceHint: "Remote: nas — connected",
+      },
+    });
+    const chip = await screen.findByRole("button", { name: /CPU 23%/ });
+    expect(chip.textContent).toContain("nas");
+    expect(container.querySelector(".sb-device")).toBeNull();
+  });
+
+  it("device target: failed probe renders degraded chip with honest label", async () => {
+    hostResources.deviceFetcher = vi.fn(async () => {
+      throw new Error("device perf probe failed (exit 1): boom");
+    });
+    hostResources.sync(
+      { key: "device:d1", kind: "device", hostId: null, deviceId: "d1", path: "/repo", label: "nas" },
       true,
     );
     const { container } = render(HostStatusChip, {
@@ -161,7 +184,9 @@ describe("HostStatusChip", () => {
     });
     expect(container.querySelector(".sb-device")).not.toBeNull();
     expect(container.textContent).toContain("nas · 192.168.1.9");
-    expect(container.textContent).toContain("perf unavailable");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("perf unavailable");
+    });
     expect(screen.queryByRole("button", { name: /nas/ })).toBeNull();
   });
 });

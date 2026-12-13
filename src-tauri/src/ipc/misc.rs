@@ -57,6 +57,44 @@ fn windows_accent_color() -> Option<String> {
     Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
+/// Remove one paste-staging directory created by the inter-host relay
+/// (FilesPanel): strictly a `mygitui-paste-*` directory directly under
+/// the OS temp dir — anything else is refused, so a stray frontend value
+/// can never turn this into an arbitrary delete.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn staging_cleanup_dir(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = std::path::PathBuf::from(&path);
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !name.starts_with("mygitui-paste-") {
+            return Err(format!("refusing to clean non-staging path `{path}`"));
+        }
+        let temp = std::env::temp_dir();
+        let parent = target.parent().unwrap_or_else(|| std::path::Path::new(""));
+        // Compare canonical parents when both exist (symlink-safe enough
+        // for a temp staging dir); fall back to lexical equality.
+        let temp_canon = temp.canonicalize().unwrap_or_else(|_| temp.clone());
+        let parent_canon = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        if parent_canon != temp_canon {
+            return Err(format!(
+                "refusing to clean path outside the temp dir: `{path}`"
+            ));
+        }
+        if target.exists() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("cleaning staging dir `{path}`: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("staging cleanup failed: {e}"))?
+}
+
 // ---------------------------------------------------------------------------
 // `action_run` / `action_cancel` delegate to the `actions` runner; the
 // registry is process-global managed state (see actions.rs).

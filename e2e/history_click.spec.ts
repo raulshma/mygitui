@@ -52,7 +52,7 @@ test("clicking commit in history shows commit detail and maintains scroll", asyn
   // Check that diff finished loading and changed files are visible (not stuck on "Loading diff…")
   await expect(page.locator(".dstate")).toHaveCount(0);
   await expect(page.locator(".filelist")).toBeVisible();
-  await expect(page.locator(".filelist").getByText("src/file1.ts")).toBeVisible();
+  await expect(page.locator(".filelist").getByText("file1.ts")).toBeVisible();
 
   expect(tracked.errors).toEqual([]);
 });

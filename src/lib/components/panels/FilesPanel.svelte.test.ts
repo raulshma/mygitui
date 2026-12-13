@@ -90,6 +90,25 @@ const copyEntriesMock = vi.fn(async () => ({
   cancelled: false,
 }));
 const cancelFileTransferMock = vi.fn(async () => true);
+const hostRelayExportMock = vi.fn(async (..._args: unknown[]) => ({
+  transfer_id: "tx-relay-export",
+  created_paths: ["/tmp/mygitui-paste-ft-staged/a.txt"],
+  files_transferred: 1,
+  bytes_transferred: 5,
+  cancelled: false,
+}));
+const hostRelayImportMock = vi.fn(async (..._args: unknown[]) => ({
+  transfer_id: "tx-relay-import",
+  created_paths: ["a.txt"],
+  files_transferred: 1,
+  bytes_transferred: 5,
+  cancelled: false,
+}));
+const hostRemovePathMock = vi.fn(async () => true);
+const openRepoDirectMock = vi.fn(async () => ({ repo_id: "direct-1" }));
+const closeRepoDirectMock = vi.fn(async () => undefined);
+const remoteRepoOpenDirectMock = vi.fn(async () => ({ repo_id: "direct-1" }));
+const stagingCleanupDirMock = vi.fn(async () => undefined);
 const clipboardReadFilesMock = vi.fn(async () => [] as string[]);
 const clipboardWriteFilesMock = vi.fn(async () => true);
 const pickFolderMock = vi.fn(async (_title?: string) => "/tmp/downloads" as string | null);
@@ -114,6 +133,12 @@ vi.mock("$lib/ipc/client", () => ({
     clipboardWriteFilesMock(...(args as [])),
   pickFolder: (...args: unknown[]) => pickFolderMock(...(args as [])),
   pickFiles: (...args: unknown[]) => pickFilesMock(...(args as [])),
+  hostRelayExport: (...args: unknown[]) => hostRelayExportMock(...(args as [])),
+  hostRelayImport: (...args: unknown[]) => hostRelayImportMock(...(args as [])),
+  openRepoDirect: (...args: unknown[]) => openRepoDirectMock(...(args as [])),
+  closeRepoDirect: (...args: unknown[]) => closeRepoDirectMock(...(args as [])),
+  remoteRepoOpenDirect: (...args: unknown[]) => remoteRepoOpenDirectMock(...(args as [])),
+  stagingCleanupDir: (...args: unknown[]) => stagingCleanupDirMock(...(args as [])),
 }));
 
 vi.mock("$lib/stores/hostClone", () => ({
@@ -122,7 +147,13 @@ vi.mock("$lib/stores/hostClone", () => ({
   // suite keeps exercising the transfer call with the picked folder.
   pickExistingFolderDestination: (args: { repoId: string; title: string }) =>
     pickFolderMock(args.title),
+  hostRemovePath: (...args: unknown[]) => hostRemovePathMock(...(args as [])),
 }));
+
+vi.mock("@tauri-apps/api/path", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/path")>();
+  return { ...actual, tempDir: async () => "/tmp" };
+});
 
 vi.mock("$lib/events/repoEvents", () => ({
   onRepoChange: () => () => {},
@@ -151,6 +182,13 @@ afterEach(() => {
   exportEntriesMock.mockClear();
   copyEntriesMock.mockClear();
   cancelFileTransferMock.mockClear();
+  hostRelayExportMock.mockClear();
+  hostRelayImportMock.mockClear();
+  hostRemovePathMock.mockClear();
+  openRepoDirectMock.mockClear();
+  closeRepoDirectMock.mockClear();
+  remoteRepoOpenDirectMock.mockClear();
+  stagingCleanupDirMock.mockClear();
   clipboardReadFilesMock.mockReset();
   clipboardReadFilesMock.mockResolvedValue([]);
   clipboardWriteFilesMock.mockReset();
@@ -303,12 +341,16 @@ describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () =>
   });
 
   it("renders inline transfer progress indicator with percentage, byte stats, and cancel button", async () => {
-    render(FilesPanel, {
+    const { container } = render(FilesPanel, {
       props: {
         repoId: "repo-1",
         root: "/repo",
       },
     });
+    await flush();
+
+    // Expand app/ so the placeholder destination (inside it) is visible.
+    await fireEvent.click(screen.getByRole("button", { name: "Expand app tree" }));
     await flush();
 
     expect(transferProgressCb).not.toBeNull();
@@ -325,18 +367,26 @@ describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () =>
       pct: 42,
       done: false,
       error: null,
+      dest_dir: "app",
+      created_paths: ["app/dataset.tar.gz"],
     });
     await tick();
 
-    expect(screen.getByText("42%")).toBeTruthy();
+    expect(screen.getAllByText("42%").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Copying to repo · dataset\.tar\.gz/)).toBeTruthy();
+    // The destination placeholder row fills with the same percentage.
+    const fill = container.querySelector<HTMLElement>(".pending-fill");
+    expect(fill).not.toBeNull();
+    expect(fill!.getAttribute("style")).toContain("42%");
+    expect(screen.getByText("dataset.tar.gz")).toBeTruthy();
+    expect(container.querySelector(".pending-pct")?.textContent).toContain("42%");
     expect(screen.getByText(/42\.0 MB \/ 100\.0 MB/)).toBeTruthy();
     expect(screen.getByText("1 / 3 files")).toBeTruthy();
 
     const cancelBtn = screen.getByRole("button", { name: "Cancel transfer" });
     await fireEvent.click(cancelBtn);
     await flush();
-    expect(cancelFileTransferMock).toHaveBeenCalledWith("tx-large");
+    expect(cancelFileTransferMock).toHaveBeenCalledWith("tx-large", "repo-1");
 
     // Completing the transfer dismisses the strip cleanly.
     transferProgressCb!({
@@ -352,8 +402,198 @@ describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () =>
       pct: 100,
       done: true,
       error: null,
+      dest_dir: "app",
+      created_paths: ["app/dataset.tar.gz"],
     });
     await tick();
     expect(screen.queryByText("42%")).toBeNull();
+    // Placeholder row is gone once the transfer completes.
+    expect(container.querySelector(".pending-fill")).toBeNull();
+  });
+});
+
+describe("FilesPanel inter-host paste (host.fileRelay.v1)", () => {
+  const treeElOf = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('[role="tree"]')!;
+
+  it("stages a closed-tab Host source through the Client and imports it locally", async () => {
+    const { container } = render(FilesPanel, {
+      props: { repoId: "repo-1", root: "/repo" },
+    });
+    await flush();
+
+    fileTransferStore.clipboard = {
+      sourceRepoId: "host-tab-9",
+      sourceRoot: "host://host-1/srv/repo",
+      isRemote: true,
+      entries: [{ path: "a.txt", name: "a.txt", kind: "file" }],
+      osSignature: "",
+      sourceMachine: {
+        kind: "host",
+        deviceId: null,
+        hostId: "host-1",
+        checkoutPath: "/srv/repo",
+        operation: "copy",
+      },
+    };
+
+    await fireEvent.keyDown(treeElOf(container), { key: "v", ctrlKey: true });
+    await vi.waitFor(() => expect(hostRelayExportMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(importEntriesMock).toHaveBeenCalledTimes(1));
+    await flush();
+
+    // No direct copy: machines differ, so no single daemon holds both repos.
+    expect(copyEntriesMock).not.toHaveBeenCalled();
+    const exportArgs = hostRelayExportMock.mock.calls[0]!;
+    expect(exportArgs[0]).toBe("host-1");
+    expect(exportArgs[1]).toEqual(["/srv/repo/a.txt"]);
+    expect(String(exportArgs[2])).toMatch(/mygitui-paste-ft-/);
+    expect(exportArgs[4]).toBe("rename");
+    expect(exportArgs[5]).toBe(true);
+    expect(exportArgs[6]).toEqual(
+      expect.objectContaining({
+        eventRepoId: "repo-1",
+        eventDestDir: "",
+        eventCreatedPaths: ["a.txt"],
+        eventDirection: "within_repo",
+        pctScale: 0.5,
+        emitTerminal: false,
+      }),
+    );
+    // Destination leg imports the staged Client path.
+    expect(importEntriesMock).toHaveBeenCalledWith(
+      "repo-1",
+      ["/tmp/mygitui-paste-ft-staged/a.txt"],
+      "",
+      expect.any(String),
+      "rename",
+    );
+    expect(stagingCleanupDirMock).toHaveBeenCalled();
+  });
+
+  it("cut from a closed Host tab deletes sources via host.removePath after paste", async () => {
+    const { container } = render(FilesPanel, {
+      props: { repoId: "repo-1", root: "/repo" },
+    });
+    await flush();
+
+    fileTransferStore.clipboard = {
+      sourceRepoId: "host-tab-9",
+      sourceRoot: "host://host-1/srv/repo",
+      isRemote: true,
+      entries: [{ path: "a.txt", name: "a.txt", kind: "file" }],
+      osSignature: "",
+      sourceMachine: {
+        kind: "host",
+        deviceId: null,
+        hostId: "host-1",
+        checkoutPath: "/srv/repo",
+        operation: "cut",
+      },
+    };
+
+    await fireEvent.keyDown(treeElOf(container), { key: "v", ctrlKey: true });
+    await vi.waitFor(() => expect(hostRemovePathMock).toHaveBeenCalledTimes(1));
+    await flush();
+
+    expect(hostRemovePathMock).toHaveBeenCalledWith("host-1", "/srv/repo/a.txt", false);
+    expect(fileTransferStore.clipboard).toBeNull();
+  });
+
+  it("pastes a local source into a Host repo via relay import without staging", async () => {
+    const { container } = render(FilesPanel, {
+      props: { repoId: "host-tab-1", root: "host://host-1/srv/dest" },
+    });
+    await flush();
+
+    fileTransferStore.clipboard = {
+      sourceRepoId: "local-9",
+      sourceRoot: "/home/me/proj",
+      isRemote: false,
+      entries: [{ path: "notes.txt", name: "notes.txt", kind: "file" }],
+      osSignature: "",
+      sourceMachine: {
+        kind: "local",
+        deviceId: null,
+        hostId: null,
+        checkoutPath: "/home/me/proj",
+        operation: "copy",
+      },
+    };
+
+    await fireEvent.keyDown(treeElOf(container), { key: "v", ctrlKey: true });
+    await vi.waitFor(() => expect(hostRelayImportMock).toHaveBeenCalledTimes(1));
+    await flush();
+
+    expect(copyEntriesMock).not.toHaveBeenCalled();
+    expect(exportEntriesMock).not.toHaveBeenCalled();
+    expect(hostRelayExportMock).not.toHaveBeenCalled();
+    expect(openRepoDirectMock).not.toHaveBeenCalled();
+    const importArgs = hostRelayImportMock.mock.calls[0]!;
+    expect(importArgs[0]).toBe("host-1");
+    // Local sources are already Client paths — imported in place.
+    expect(importArgs[1]).toEqual(["/home/me/proj/notes.txt"]);
+    expect(importArgs[2]).toBe("/srv/dest");
+    expect(importArgs[3]).toBe("");
+    expect(importArgs[5]).toBe("rename");
+    expect(importArgs[6]).toEqual(
+      expect.objectContaining({ eventRepoId: "host-tab-1", eventDirection: "within_repo" }),
+    );
+  });
+
+  it("streams OS-clipboard files into a Host repo via relay import", async () => {
+    const { container } = render(FilesPanel, {
+      props: { repoId: "host-tab-1", root: "host://host-1/srv/dest" },
+    });
+    await flush();
+
+    clipboardReadFilesMock.mockResolvedValueOnce(["/home/me/big.iso"]);
+    await fireEvent.keyDown(treeElOf(container), { key: "v", ctrlKey: true });
+    await vi.waitFor(() => expect(hostRelayImportMock).toHaveBeenCalledTimes(1));
+    await flush();
+
+    expect(importEntriesMock).not.toHaveBeenCalled();
+    const importArgs = hostRelayImportMock.mock.calls[0]!;
+    expect(importArgs[0]).toBe("host-1");
+    expect(importArgs[1]).toEqual(["/home/me/big.iso"]);
+    expect(importArgs[2]).toBe("/srv/dest");
+  });
+
+  it("copies from a Host tab to this machine via native picker + relay export", async () => {
+    render(FilesPanel, {
+      props: { repoId: "host-tab-1", root: "host://host-1/srv/dest" },
+    });
+    await flush();
+
+    const appRow = screen.getByText("app").closest('[role="treeitem"]')!;
+    await fireEvent.contextMenu(appRow);
+    await tick();
+    const exportItem = contextMenu.entries.find(
+      (entry) => !("separator" in entry) && entry.id === "copy-to-machine",
+    );
+    expect(exportItem).toBeTruthy();
+    if (exportItem && !("separator" in exportItem)) {
+      await exportItem.run();
+    }
+    await vi.waitFor(() => expect(hostRelayExportMock).toHaveBeenCalledTimes(1));
+    await flush();
+
+    expect(pickFolderMock).toHaveBeenCalled();
+    expect(exportEntriesMock).not.toHaveBeenCalled();
+    expect(hostRelayExportMock).toHaveBeenCalledWith(
+      "host-1",
+      ["/srv/dest/app"],
+      "/tmp/downloads",
+      expect.any(String),
+      "rename",
+      false,
+    );
+    // Conflict check stats the Client folder (unrouted, absolute mode).
+    expect(checkTransferConflictsMock).toHaveBeenCalledWith(
+      null,
+      "/tmp/downloads",
+      ["app"],
+      { absoluteDestDir: true, routingRepoId: null },
+    );
   });
 });

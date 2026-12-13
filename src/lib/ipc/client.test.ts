@@ -27,6 +27,8 @@ import {
   githubConfigure,
   GITHUB_DISABLED_CODE,
   hooksList,
+  hostRelayExport,
+  hostRelayImport,
   IpcError,
   ipcErrorText,
   isGithubDisabledError,
@@ -1801,5 +1803,19 @@ describe("ipc client phase-5 wrappers", () => {
       expect(calls.length).toBe(1);
       expect(calls[0].command).toBe("pr_list");
     });
+  });
+});
+
+describe("inter-host relay transport guard", () => {
+  it("rejects relay legs under a non-Tauri (browser) transport with a desktop-only error", async () => {
+    // A set transport simulates the browser Client: no Tauri invoke, no
+    // local filesystem to stage through — never a raw invoke failure.
+    setTransport(() => Promise.resolve(null));
+    await expect(
+      hostRelayExport("host-1", ["/srv/a.txt"], "/tmp/stage", "tx-1"),
+    ).rejects.toThrow(/desktop app/);
+    await expect(
+      hostRelayImport("host-1", ["/tmp/a.txt"], "/srv/dest", "", "tx-2"),
+    ).rejects.toThrow(/desktop app/);
   });
 });

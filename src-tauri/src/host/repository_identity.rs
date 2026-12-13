@@ -7,7 +7,6 @@
 //! a pure Client derivation — nothing here syncs between Hosts.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -147,7 +146,7 @@ fn resolve_ssh_alias(host: &str) -> String {
     if is_ip || bare == "localhost" || bare.is_empty() {
         return host.to_string();
     }
-    let out = match Command::new("ssh").arg("-G").arg(bare).output() {
+    let out = match crate::process::command("ssh").arg("-G").arg(bare).output() {
         Ok(out) if out.status.success() => out.stdout,
         _ => return host.to_string(),
     };

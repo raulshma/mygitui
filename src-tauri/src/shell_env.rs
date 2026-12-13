@@ -25,6 +25,26 @@ pub(crate) struct ShellEnv {
     vars: Vec<(String, String)>,
 }
 
+impl ShellEnv {
+    /// One captured variable's value, if the login shell set it.
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The login shell's `PATH` (the one a terminal would have), when the
+/// probe resolved. Binary detection (opencode) searches this in addition
+/// to the process PATH: a GUI/daemon process inherits a frozen, minimal
+/// PATH that misses nvm/bun/npm-global installs the shell knows about.
+pub(crate) fn shell_path() -> Option<String> {
+    resolved()
+        .and_then(|env| env.get("PATH"))
+        .map(str::to_owned)
+}
+
 static RESOLVED: OnceLock<Option<ShellEnv>> = OnceLock::new();
 
 /// The user's login-shell environment, resolved once on first use. `None`

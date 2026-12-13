@@ -75,7 +75,7 @@ test("clicking a commit shows its diff in the detail pane", async ({ page }) => 
   await expect(detail).toBeVisible();
   await expect(page.locator(".dsummary").first()).toHaveText("touch file aaaa111");
   await expect(page.locator(".filelist")).toBeVisible();
-  await expect(page.locator(".filelist").getByText("src/app.ts")).toBeVisible();
+  await expect(page.locator(".filelist").getByText("app.ts")).toBeVisible();
 
   // No compare tab in single-commit mode.
   await expect(page.locator(".dtab")).toHaveCount(0);

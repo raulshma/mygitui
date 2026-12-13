@@ -588,8 +588,35 @@ const REMOTE_SSH_EDITORS: [&str; 5] = [
 /// `ssh-remote+<label>`; the Remote-SSH extension parses `[user@]host[:port]`
 /// and dials `ssh [user@]host -p port`).
 fn ssh_host_label(username: &str, host: &str, port: u16) -> String {
+    // A bare-IP authority (`ssh-remote+192.168.1.201`) makes VS Code guess
+    // the SSH user and is a documented failure mode (the remote resolver
+    // dies with "path argument must be of type string. Received
+    // undefined" when it cannot form the workspace URI). Fall back to the
+    // current OS user when the profile carries none.
+    let fallback_user = std::env::var("USER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERNAME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_default();
+    ssh_host_label_with_fallback(username, host, port, &fallback_user)
+}
+
+fn ssh_host_label_with_fallback(
+    username: &str,
+    host: &str,
+    port: u16,
+    fallback_user: &str,
+) -> String {
     let host = host.trim().trim_start_matches("ssh://");
-    let user = username.trim();
+    let user = if username.trim().is_empty() && !host.contains('@') {
+        fallback_user.trim()
+    } else {
+        username.trim()
+    };
     let base = match user {
         "" => host.to_string(),
         u => {
@@ -637,14 +664,40 @@ fn parse_ssh_root(root: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Percent-encode one remote path for a `vscode-remote://` URI: RFC 3986
+/// unreserved bytes (`A-Z a-z 0-9 . _ - ~` and the `/` separators) pass
+/// through; everything else (spaces, `#`, `?`, non-ASCII) is `%XX` of its
+/// UTF-8 bytes, so a repo folder named e.g. `my repo #2` still resolves.
+fn percent_encode_remote_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// argv that opens a device-side folder in one Remote-SSH editor (pure).
 /// The path is the DEVICE-side workdir; the editor dials the device itself.
+///
+/// Form: `--folder-uri vscode-remote://ssh-remote+<authority><path>` — a
+/// single URI carrying BOTH the authority and the folder. The older
+/// two-arg form (`--remote ssh-remote+<host> <path>`) is broken in current
+/// VS Code builds: `--remote` consumes only the authority and the trailing
+/// path is treated as a LOCAL folder, so the remote window is created
+/// with an authority but no folder path and the Remote-SSH resolver dies
+/// with `The "path" argument must be of type string. Received undefined`.
 fn remote_launch_args(root: &str, host_label: &str) -> Vec<String> {
-    vec![
-        "--remote".to_string(),
-        format!("ssh-remote+{host_label}"),
-        clean_remote_path(root).to_string(),
-    ]
+    let folder_uri = format!(
+        "vscode-remote://ssh-remote+{}{}",
+        host_label,
+        percent_encode_remote_path(clean_remote_path(root))
+    );
+    vec!["--folder-uri".to_string(), folder_uri]
 }
 
 /// Whether this editor id can open folders on an SSH device (pure).
@@ -668,7 +721,26 @@ fn open_remote_with(
             app.name, device_name
         ));
     }
-    let mut cmd = crate::process::command(&app.path);
+    // Guard: the folder URI needs a real absolute device-side path. An
+    // empty/relative path would again build an authority-only URI (the
+    // "path argument must be of type string. Received undefined" failure).
+    let cleaned = clean_remote_path(root);
+    if cleaned.is_empty() || !cleaned.starts_with('/') {
+        return Err(format!(
+            "cannot open {} on \"{}\": the repository's folder path on that machine is missing (got \"{root}\")",
+            app.name, device_name
+        ));
+    }
+    // macOS detection yields .app bundle paths, which cannot be exec'd
+    // directly — route through `open -a <bundle> --args` like the local
+    // lane does.
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = crate::process::command("open");
+        c.arg("-a").arg(&app.path).arg("--args");
+        c
+    } else {
+        crate::process::command(&app.path)
+    };
     for arg in remote_launch_args(root, host_label) {
         cmd.arg(arg);
     }
@@ -737,6 +809,7 @@ pub async fn open_with(
     repo_root: String,
     app_id: String,
     device_id: Option<String>,
+    remote_authority: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -745,6 +818,17 @@ pub async fn open_with(
         // only when the first lookup came from cache so only machine-verified
         // paths ever spawn without double-scanning on a cold cache.
         let app_entry = resolve_app_entry_with(&app_id, detect_apps_cached, detect_apps_fresh)?;
+        // Paired-Host lane: the frontend derived an SSH authority
+        // (`[user@]host[:port]`) from the Host's endpoint and passes the
+        // Host-side checkout path — no device profile to consult.
+        if let Some(authority) = remote_authority
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let label = ssh_host_label("", authority, 0);
+            return open_remote_with(&app_entry, authority, &repo_root, &label);
+        }
         let (resolved_device_id, resolved_path) = match &device_id {
             Some(did) => (Some(did.as_str()), clean_remote_path(&repo_root)),
             None => match parse_ssh_root(&repo_root) {
@@ -1062,12 +1146,17 @@ mod tests {
             "u@dev.example.com:2222"
         );
         assert_eq!(
-            super::ssh_host_label("", "dev.example.com", 22),
+            super::ssh_host_label_with_fallback("", "dev.example.com", 22, ""),
             "dev.example.com"
         );
         assert_eq!(
-            super::ssh_host_label("", "192.168.1.201", 22),
+            super::ssh_host_label_with_fallback("", "192.168.1.201", 22, ""),
             "192.168.1.201"
+        );
+        // No profile user → the OS-user fallback forms the authority.
+        assert_eq!(
+            super::ssh_host_label_with_fallback("", "192.168.1.201", 22, "raul"),
+            "raul@192.168.1.201"
         );
         assert_eq!(
             super::ssh_host_label("root", "192.168.1.201", 22),
@@ -1081,7 +1170,11 @@ mod tests {
             super::ssh_host_label("root", "root@192.168.1.201", 22),
             "root@192.168.1.201"
         );
-        assert_eq!(super::ssh_host_label("  ", "h", 0), "h", "port 0 = unset");
+        assert_eq!(
+            super::ssh_host_label_with_fallback("  ", "h", 0, ""),
+            "h",
+            "port 0 = unset"
+        );
     }
 
     #[test]
@@ -1115,22 +1208,37 @@ mod tests {
         assert_eq!(super::parse_ssh_root("ssh://dev-only"), None);
     }
 
-    /// Remote launch argv: the VS Code family gets `--remote ssh-remote+<label>`
-    /// plus the DEVICE-side path; other apps are refused with a named error
-    /// (never a broken local launch).
+    /// Remote launch argv: the VS Code family gets a single
+    /// `--folder-uri vscode-remote://ssh-remote+<label><path>` (authority
+    /// AND folder in one URI — the two-arg `--remote` form loses the
+    /// folder in current VS Code); other apps are refused with a named
+    /// error (never a broken local launch).
     #[test]
     fn remote_open_targets_only_vscode_family() {
         let args = super::remote_launch_args("/home/u/repo", "u@dev:2222");
         assert_eq!(
             args,
-            vec!["--remote", "ssh-remote+u@dev:2222", "/home/u/repo"]
+            vec![
+                "--folder-uri",
+                "vscode-remote://ssh-remote+u@dev:2222/home/u/repo"
+            ]
         );
 
         // SSH URI passed directly is cleaned to remote filesystem path
         let args_from_uri = super::remote_launch_args("ssh://dev-1/home/u/repo", "u@dev:2222");
         assert_eq!(
             args_from_uri,
-            vec!["--remote", "ssh-remote+u@dev:2222", "/home/u/repo"]
+            vec![
+                "--folder-uri",
+                "vscode-remote://ssh-remote+u@dev:2222/home/u/repo"
+            ]
+        );
+
+        // Paths with spaces / URI-significant chars are percent-encoded.
+        let args_encoded = super::remote_launch_args("/home/u/my repo #2", "u@dev");
+        assert_eq!(
+            args_encoded[1],
+            "vscode-remote://ssh-remote+u@dev/home/u/my%20repo%20%232"
         );
 
         assert!(super::supports_remote_ssh("vscode"));
@@ -1151,6 +1259,15 @@ mod tests {
         let err = super::open_remote_with(&entry("zed", "Zed"), "dev", "/r", "u@dev").unwrap_err();
         assert!(err.contains("Zed"), "the error names the editor: {err}");
         assert!(err.contains("SSH remote support"), "unexpected: {err}");
+        // A missing/relative folder path is refused before spawn (it would
+        // otherwise build the authority-only URI behind the VS Code
+        // "path argument ... Received undefined" failure).
+        let err =
+            super::open_remote_with(&entry("vscode", "VS Code"), "dev", "", "u@dev").unwrap_err();
+        assert!(err.contains("folder path"), "unexpected: {err}");
+        let err = super::open_remote_with(&entry("vscode", "VS Code"), "dev", "relative", "u@dev")
+            .unwrap_err();
+        assert!(err.contains("folder path"), "unexpected: {err}");
     }
 
     /// The repo root must exist and be a directory; this fires before any

@@ -74,6 +74,12 @@
   import { emitUiEvent } from "$lib/palette/events";
   import { diffPrefs } from "$lib/diff/diffPrefs.svelte";
   import AuthorAvatar from "$lib/components/panels/AuthorAvatar.svelte";
+  import {
+    fileIconColorForPath,
+    fileIconForPath,
+  } from "$lib/components/icons/fileIcons";
+  import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.svelte";
+  import { splitPath } from "$lib/components/panels/statusModel";
 
   const iconClose = $derived(appIcon("close")!);
   const iconStar = $derived(appIcon("star")!);
@@ -83,6 +89,18 @@
   const iconFileHistory = $derived(appIcon("history")!);
   const iconRebase = $derived(appIcon("call-split")!);
   const iconCheckout = $derived(appIcon("fork-right")!);
+
+  /** Basename tint per change kind (mirrors the StatusPanel rows). */
+  const COMMIT_KIND_TEXT: Record<string, string> = {
+    added: "text-[color:var(--app-added)]",
+    deleted: "text-[color:var(--app-deleted)]",
+    renamed: "text-[color:var(--app-renamed)]",
+    modified: "text-[color:var(--app-modified)]",
+  };
+  /** `splitPath` keeps the trailing separator; rows show the bare folder. */
+  function commitDirText(dir: string): string {
+    return dir.replace(/[\\/]+$/, "");
+  }
 
   let {
     repoId,
@@ -1151,11 +1169,13 @@
       {:else if panel.narrow}
         <!-- Narrow container (plan §7.5): the file list collapses into a
              horizontal chip strip above the diff instead of a side column.
-             The class stays `.filelist` (DOM contract) and the chip keeps
-             the full path text (recoverable via its tooltip). -->
+             The class stays `.filelist` (DOM contract); chips show
+             basename + muted dir like the wide Status-style rows (full
+             path in the tooltip). -->
         <ul class="filelist flex flex-none items-center gap-1 overflow-x-auto border-b border-border bg-muted/40 py-1 pr-2 pl-2 text-ui-meta" aria-label="Changed files">
           {#each listedFiles as file (file.path)}
             {@const kind = fileChangeKind(file)}
+            {@const parts = splitPath(file.path)}
             <li class="fchip flex-none">
               <button
                 type="button"
@@ -1171,7 +1191,24 @@
                     : kind === "renamed"
                       ? "text-[var(--app-renamed)]"
                       : "text-[var(--app-modified)]"}">{fileKindLetter(kind)}</span>
-                <span class="min-w-0 truncate font-mono text-foreground">{#if file.old_path}{file.old_path} → {/if}{file.path}</span>
+                <span
+                  class="file-icon inline-flex shrink-0 items-center justify-center leading-none"
+                  style:color={fileIconColorForPath(file.path, fileIconPreferences.theme)}
+                  aria-hidden="true"
+                >
+                  <Icon
+                    icon={fileIconForPath(file.path, fileIconPreferences.theme)}
+                    size={12}
+                  />
+                </span>
+                <span class="flex min-w-0 items-baseline gap-1 font-mono">
+                  <span class="truncate text-foreground">{parts.base}</span>
+                  {#if parts.dir}
+                    <span class="truncate text-ui-micro text-muted-foreground"
+                      >{commitDirText(parts.dir)}</span
+                    >
+                  {/if}
+                </span>
               </button>
             </li>
           {/each}
@@ -1217,38 +1254,73 @@
               ariaLabel="Changed files"
             >
               {#snippet row(file)}
+                {@const parts = splitPath(file.path)}
+                {@const kind = fileChangeKind(file)}
+                {@const fullLabel =
+                  file.old_path && file.old_path !== file.path
+                    ? `${file.old_path} → ${file.path}`
+                    : file.path}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <!-- The row itself is keyboard-actuable: roving focus for
                      plan §7.3's `b`/`h` shortcuts (click reveals the file
                      in the diff below). -->
                 <li
-                  class="frow group flex h-full w-full cursor-pointer list-none items-center gap-2 px-3 py-0.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
+                  class="frow group relative flex h-full w-full cursor-pointer list-none items-center gap-2 px-3 py-0.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
                   role="listitem"
                   tabindex="0"
                   onclick={() => revealFile(file.path)}
                   oncontextmenu={(e) => fileMenu(e, file.path)}
                   onkeydown={(e) => fileRowKey(e, file.path)}
                 >
-                  {@render fileMeta(file)}
-                  <Hint label={file.path}>
-                    {#snippet child({ props })}
-                      <span class="fpath min-w-0 flex-1 truncate font-mono text-foreground" {...props}>
-                        {#if file.old_path}{file.old_path} → {/if}{file.path}
-                      </span>
-                    {/snippet}
-                  </Hint>
-                  <span class="stats flex-none font-mono">
+                  <!-- Status-style row (parity with StatusPanel): file-type
+                       icon, basename primary, muted dir label right-aligned,
+                       reserved counts slot, kind badge last. -->
+                  <span
+                    class="file-icon inline-flex shrink-0 items-center justify-center leading-none"
+                    style:color={fileIconColorForPath(file.path, fileIconPreferences.theme)}
+                    aria-hidden="true"
+                  >
+                    <Icon
+                      icon={fileIconForPath(file.path, fileIconPreferences.theme)}
+                      size={14}
+                    />
+                  </span>
+                  <span class="path flex min-w-0 flex-1 items-baseline gap-ui-35 overflow-hidden text-xs leading-[1.25]">
+                    <Hint label={fullLabel}>
+                      {#snippet child({ props })}
+                        <span
+                          {...props}
+                          class="base min-w-8 truncate font-normal {COMMIT_KIND_TEXT[kind] ?? ''} {kind === 'deleted' ? 'line-through' : ''}"
+                          >{parts.base}</span
+                        >
+                      {/snippet}
+                    </Hint>
+                    {#if parts.dir}
+                      <Hint label={commitDirText(parts.dir)}>
+                        {#snippet child({ props })}
+                          <span
+                            {...props}
+                            class="dir ml-auto min-w-0 max-w-[48%] truncate text-right text-ui-micro text-muted-foreground opacity-70"
+                            >{commitDirText(parts.dir)}</span
+                          >
+                        {/snippet}
+                      </Hint>
+                    {/if}
+                  </span>
+                  <span class="counts min-w-[3.75rem] shrink-0 text-right font-mono text-ui-micro tabular-nums">
                     {#if !file.binary}
                       <span class="add text-[color:var(--app-added)]">+{file.additions}</span>
                       <span class="del text-[color:var(--app-deleted)]">−{file.deletions}</span>
                     {:else}
-                      <span class="muted text-muted-foreground">binary</span>
+                      <span class="muted text-muted-foreground">bin</span>
                     {/if}
                   </span>
-                  <!-- Hover/focus-revealed row actions (plan §7.3): no
-                       always-visible per-row button pair. -->
-                  <span class="factions flex flex-none items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-focus-within:visible group-focus-visible:opacity-100 group-hover:visible group-focus-visible:visible">
+                  {@render fileMeta(file)}
+                  <!-- Hover/focus-revealed row actions (plan §7.3): absolute
+                       overlay (StatusPanel idiom) so they never consume
+                       layout width from the path/counts. -->
+                  <span class="factions absolute top-1/2 right-5 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-popover/95 px-0.5 opacity-0 shadow-sm group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 group-focus-visible:visible group-focus-visible:opacity-100 group-hover:visible">
                     <Hint label={`Blame ${file.path}`}>
                       {#snippet child({ props })}
                         <Button

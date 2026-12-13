@@ -11,8 +11,10 @@
  */
 
 import { ROW_HEIGHTS, rowHeight, type DiffRow } from "./rowModel";
-import { GUTTER_PX } from "./metrics";
+import { GUTTER_PX, gutterFor } from "./metrics";
 import { charWidth, visualColumns } from "./textWidth";
+
+export type GutterGeometry = ReturnType<typeof gutterFor>;
 
 // Back-compat re-export: the gutter constants live in diff/metrics.ts (alongside
 // ROW_HEIGHTS and the cell widths DiffRow renders); GUTTER_PX is derived there
@@ -30,16 +32,21 @@ export interface WrapMetrics {
   charWidth: number;
 }
 
-/** Metrics for the current viewport width (client, scrollbar-excluded). */
+/**
+ * Metrics for the current viewport width (client, scrollbar-excluded).
+ * `gutter` is the viewer's compact gutter geometry for the diff's
+ * largest line number; defaults to the widest (legacy) geometry.
+ */
 export function wrapMetrics(
   viewportWidth: number,
   mode: "split" | "unified",
+  gutter: GutterGeometry = GUTTER_PX,
 ): WrapMetrics {
   const halfWidth = mode === "split" ? Math.max(0, (viewportWidth - 1) / 2) : 0;
   return {
-    splitTextWidth: halfWidth - GUTTER_PX.splitSide,
-    unifiedTextWidth: viewportWidth - GUTTER_PX.unified,
-    singleTextWidth: viewportWidth - GUTTER_PX.splitSide,
+    splitTextWidth: halfWidth - gutter.splitSide,
+    unifiedTextWidth: viewportWidth - gutter.unified,
+    singleTextWidth: viewportWidth - gutter.splitSide,
     charWidth: charWidth(),
   };
 }

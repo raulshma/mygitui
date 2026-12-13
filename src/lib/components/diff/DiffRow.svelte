@@ -56,12 +56,12 @@
   import { Hint } from "$lib/components/ui/tooltip/index.js";
 
   /**
-   * Gutter cell geometry, inline from diff/metrics.ts (border-box): the same
-   * constants wrapHeights' wrap arithmetic sums into GUTTER_PX, so the DOM
-   * and the estimates can never drift. (Was rem utilities: `min-w-[3.25rem]`
-   * + `pr-2`, `w-5`, `pr-4` — same 52/20/16 px at a 16px root.)
+   * Gutter cell geometry, inline from diff/metrics.ts (border-box): the
+   * line-number cell width comes from the viewer's `lineNumberW` prop
+   * (sized to the diff's largest line number — see `gutterFor`), falling
+   * back to the widest legacy width. wrapHeights' wrap arithmetic sums
+   * the same geometry, so the DOM and the estimates cannot drift.
    */
-  const noStyle = `min-width: ${LINE_NUMBER_W}px; padding-right: ${LINE_NUMBER_PAD_R}px;`;
   const signStyle = `width: ${SIGN_W}px;`;
   const txtStyle = `padding-right: ${TEXT_PAD_R}px;`;
 
@@ -129,6 +129,8 @@
     onStageAllHunks = undefined,
     /** File-header stage-all button label ("Unstage all hunks" mirrors hunkStaging). */
     stageAllLabel = "Stage all hunks",
+    /** Compact line-number cell width (px) for this diff; widest default. */
+    lineNumberW = LINE_NUMBER_W,
   }: {
     row: DiffRow;
     wrap?: boolean;
@@ -169,7 +171,13 @@
     activeLine?: boolean;
     onStageAllHunks?: ((fileIndex: number) => void) | undefined;
     stageAllLabel?: string;
+    /** Compact line-number cell width (px); defaults to the widest cell. */
+    lineNumberW?: number;
   } = $props();
+
+  const noStyle = $derived(
+    `min-width: ${lineNumberW}px; padding-right: ${LINE_NUMBER_PAD_R}px;`,
+  );
 
   /**
    * Syntax tokens when Shiki has them cached (M11): replaces word-level

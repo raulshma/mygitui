@@ -10,7 +10,9 @@
  * the target daemon as base64; they are never displayed or logged.
  */
 import { pickFolder, pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
-import { protocolRequest, type CloneRelayFile } from "$lib/ipc/hosts";
+import { hostRemovePath, protocolRequest, type CloneRelayFile } from "$lib/ipc/hosts";
+
+export { hostRemovePath };
 import type { StatusEntry } from "$lib/ipc/types";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";

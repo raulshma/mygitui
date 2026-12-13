@@ -518,6 +518,71 @@ mod remotes_tests {
     }
 
     #[test]
+    fn parse_device_perf_linux_shape() {
+        // stat delta: total 1000→3000 (2000), idle 800→2300 (+1500 idle,
+        // +300 iowait) → busy delta 200 → 10%.
+        let out = "\
+os=Linux\ncpus=8\nload1=1.25\nmem_total_kb=16384000\nmem_avail_kb=8192000\n\
+stat_a=cpu 100 0 100 800 0 0 0 0 0 0\nstat_b=cpu 200 0 200 2300 300 0 0 0 0 0\n\
+disk_total_kb=102400000\ndisk_avail_kb=51200000\ndisk_mount=/home\n";
+        let value = super::parse_device_perf_output(out).unwrap();
+        assert_eq!(value.os, "linux");
+        assert_eq!(value.cpu_count, 8);
+        assert_eq!(value.load_average_one, Some(1.25));
+        assert_eq!(value.memory_total_bytes, 16384000u64 * 1024);
+        assert_eq!(value.memory_used_bytes, (16384000u64 - 8192000) * 1024);
+        let cpu = value.cpu_percent.unwrap();
+        assert!((cpu - 10.0).abs() < 0.001, "cpu {cpu}");
+        assert_eq!(value.storage.as_ref().unwrap().mount, "/home");
+        assert_eq!(value.storage.unwrap().free_bytes, 51200000u64 * 1024);
+        assert_eq!(
+            value.pressure.cpu,
+            crate::host::resources::PressureLevel::None
+        );
+    }
+
+    #[test]
+    fn parse_device_perf_pressure_and_macos_top() {
+        let out = "\
+os=Darwin\ncpus=10\nmem_total_bytes=17179869184\nmem_free_bytes=858993459\n\
+top_cpu=CPU usage: 40.0% user, 30.0% sys, 30.0% idle\n\
+disk_total_kb=1000\ndisk_avail_kb=10\ndisk_mount=/\n";
+        let value = super::parse_device_perf_output(out).unwrap();
+        use crate::host::resources::PressureLevel;
+        assert_eq!(value.os, "macos");
+        assert!((value.cpu_percent.unwrap() - 70.0).abs() < 0.001);
+        // memory used = total − free ≈ 95% → severe; disk ≈ 99% used → severe.
+        assert_eq!(value.pressure.memory, PressureLevel::Severe);
+        assert_eq!(value.pressure.disk, PressureLevel::Severe);
+        assert!(super::parse_device_perf_output("junk only").is_err());
+    }
+
+    #[test]
+    fn device_perf_command_quotes_target_path() {
+        let cmd = super::device_perf_command(Some("/home/u/my repo; rm -rf ~"));
+        assert!(cmd.contains("'/home/u/my repo; rm -rf ~'"), "quoted: {cmd}");
+        assert!(super::device_perf_command(None).contains("df -P '/'"));
+    }
+
+    /// Manual verification of the probe script against the local shell:
+    /// `cargo test device_perf_probe_runs_in_local_shell -- --ignored --nocapture`
+    #[test]
+    #[ignore = "runs the probe script in the local shell"]
+    fn device_perf_probe_runs_in_local_shell() {
+        let cmd = super::device_perf_command(None);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!("probe output:\n{text}");
+        let value = super::parse_device_perf_output(&text).unwrap();
+        assert!(value.memory_total_bytes > 0);
+        assert!(value.cpu_percent.is_some());
+    }
+
+    #[test]
     fn device_remotes_command_quotes_the_root() {
         let cmd = device_remotes_command("/home/u/my 'repo'");
         assert!(cmd.contains("config --list -z"), "{cmd}");
@@ -607,6 +672,207 @@ pub async fn device_repo_remotes(
         return Ok(Vec::new());
     }
     Ok(parse_device_remotes(&out.stdout_str()))
+}
+
+// ---------- device perf probe (legacy SSH Devices) ----------
+
+/// One-shot live-resource sample of a legacy SSH Device, in the exact
+/// `host.resources` reply shape the footer chip renders for paired Hosts
+/// (ADR 0010) — so a Device tab shows real CPU/RAM/disk instead of a
+/// permanent "perf unavailable". Legacy Devices have no daemon to sample
+/// from, so this runs one bounded POSIX probe over the device's existing
+/// SSH session (`/proc` on Linux, `sysctl`/`vm_stat`/`top` on macOS,
+/// `df` for the checkout volume). Pressure is graded crudely from the
+/// raw numbers (no PSI on this lane): the chip's gauges stay honest
+/// because the numbers themselves are live.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn device_perf_sample(
+    device_id: String,
+    path: Option<String>,
+    app: tauri::AppHandle,
+    registry: State<'_, DeviceRegistry>,
+) -> Result<crate::host::resources::HostResources, String> {
+    let profile = device_store(&app)
+        .get(&device_id)
+        .ok_or_else(|| format!("unknown device: {device_id}"))?;
+    let session = registry
+        .session_for(&profile, &host_key_store(&app))
+        .await?;
+    let out = session
+        .exec(
+            &device_perf_command(path.as_deref()),
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
+    if out.exit_code != 0 {
+        let detail = out.stderr_str().trim().to_string();
+        return Err(format!(
+            "device perf probe failed (exit {}): {}",
+            out.exit_code,
+            if detail.is_empty() {
+                "no output".to_string()
+            } else {
+                detail
+            }
+        ));
+    }
+    parse_device_perf_output(&out.stdout_str())
+}
+
+/// The probe script (fixed literals + one quoted path). Prints
+/// `key=value` lines parsed by [`parse_device_perf_output`].
+fn device_perf_command(path: Option<&str>) -> String {
+    let target = super::quoting::shell_quote(path.filter(|p| !p.is_empty()).unwrap_or("/"));
+    format!(
+        "os=$(uname -s 2>/dev/null); echo \"os=$os\"; \
+         echo \"cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)\"; \
+         if [ -r /proc/loadavg ]; then echo \"load1=$(awk '{{print $1}}' /proc/loadavg 2>/dev/null)\"; \
+         elif [ \"$os\" = \"Darwin\" ]; then echo \"load1=$(sysctl -n vm.loadavg 2>/dev/null | awk '{{print $2}}')\"; fi; \
+         if [ -r /proc/meminfo ]; then awk '/^MemTotal:/{{t=$2}}/^MemAvailable:/{{a=$2}}END{{print \"mem_total_kb=\"t; print \"mem_avail_kb=\"a}}' /proc/meminfo; fi; \
+         if [ \"$os\" = \"Darwin\" ]; then echo \"mem_total_bytes=$(sysctl -n hw.memsize 2>/dev/null)\"; \
+         vm_stat | awk '/^Mach Virtual Memory Statistics/{{p=4096}}/page size of statistics/{{p=$8}}/Pages free/{{f=$3}}/Pages inactive/{{i=$3}}END{{gsub(/\\./,\"\",f);gsub(/\\./,\"\",i);print \"mem_free_bytes=\"(f+i)*p}}'; \
+         echo \"top_cpu=$(top -l 2 -s 1 -n 0 2>/dev/null | grep 'CPU usage:' | tail -1)\"; fi; \
+         if [ -r /proc/stat ]; then echo \"stat_a=$(head -1 /proc/stat)\"; sleep 1; echo \"stat_b=$(head -1 /proc/stat)\"; fi; \
+         df -P {target} 2>/dev/null | tail -1 | awk '{{print \"disk_total_kb=\"$2; print \"disk_avail_kb=\"$4; print \"disk_mount=\"$6}}'"
+    )
+}
+
+/// Parse `/proc/stat` aggregate `cpu` fields into (busy, total) jiffies:
+/// busy = total − idle − iowait.
+fn proc_stat_busy_total(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let values: Option<Vec<u64>> = fields.take(8).map(|f| f.parse::<u64>().ok()).collect();
+    let values = values?;
+    let total: u64 = values.iter().sum();
+    let idle = values.get(3).copied().unwrap_or(0);
+    let iowait = values.get(4).copied().unwrap_or(0);
+    Some((total.saturating_sub(idle + iowait), total))
+}
+
+/// Pure: probe `key=value` output → the same typed `HostResources`
+/// the daemon's `host.resources` op returns (single shape for both
+/// lanes; pressure graded with the daemon's own pure graders, prev
+/// level `None` — a one-shot probe has no hysteresis history, and no
+/// PSI exists on this lane, so CPU/memory grade from raw ratios).
+fn parse_device_perf_output(output: &str) -> Result<crate::host::resources::HostResources, String> {
+    use crate::host::resources::{
+        grade_available_share, grade_disk, grade_higher_worse, DiskResource, HostPressure,
+        HostResources, PressureLevel, StorageResource,
+    };
+    let mut kv: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for line in output.lines() {
+        if let Some((key, value)) = line.trim().split_once('=') {
+            kv.insert(key.trim(), value.trim());
+        }
+    }
+    let Some(os_raw) = kv.get("os").copied().filter(|v| !v.is_empty()) else {
+        return Err("device perf probe returned no output".to_owned());
+    };
+    let os = match os_raw {
+        "Linux" => "linux".to_string(),
+        "Darwin" => "macos".to_string(),
+        other => other.to_ascii_lowercase(),
+    };
+    let num = |key: &str| kv.get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let cpus = num("cpus") as u32;
+    let load1 = kv
+        .get("load1")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    // Memory: Linux reports total/available in KiB; macOS total bytes +
+    // free+inactive bytes. Normalize both to byte totals.
+    let (mem_total, mem_used) = if kv.contains_key("mem_total_kb") {
+        let total = num("mem_total_kb") * 1024;
+        let avail = num("mem_avail_kb") * 1024;
+        (total, total.saturating_sub(avail))
+    } else {
+        let total = num("mem_total_bytes");
+        let free = num("mem_free_bytes");
+        (total, total.saturating_sub(free))
+    };
+    // CPU %: /proc/stat delta over the probe's 1s sleep, else macOS `top`.
+    let mut cpu_percent: Option<f64> = None;
+    if let (Some(a), Some(b)) = (kv.get("stat_a"), kv.get("stat_b")) {
+        if let (Some((busy_a, total_a)), Some((busy_b, total_b))) =
+            (proc_stat_busy_total(a), proc_stat_busy_total(b))
+        {
+            let d_total = total_b.saturating_sub(total_a);
+            let d_busy = busy_b.saturating_sub(busy_a);
+            if d_total > 0 {
+                cpu_percent = Some((d_busy as f64 / d_total as f64) * 100.0);
+            }
+        }
+    }
+    if cpu_percent.is_none() {
+        if let Some(top) = kv.get("top_cpu") {
+            // "CPU usage: 12.3% user, 8.1% sys, 79.5% idle"
+            for token in top.split(',') {
+                let token = token.trim();
+                if let Some(rest) = token.strip_suffix("idle") {
+                    if let Ok(idle) = rest.trim().trim_end_matches('%').parse::<f64>() {
+                        cpu_percent = Some((100.0 - idle).clamp(0.0, 100.0));
+                    }
+                }
+            }
+        }
+    }
+    let disk_total = num("disk_total_kb") * 1024;
+    let disk_free = num("disk_avail_kb") * 1024;
+    let disk_mount = kv.get("disk_mount").copied().unwrap_or("").to_string();
+    let storage = if disk_total > 0 {
+        Some(StorageResource {
+            mount: disk_mount.clone(),
+            free_bytes: disk_free,
+            total_bytes: disk_total,
+        })
+    } else {
+        None
+    };
+    let disks = if disk_total > 0 {
+        vec![DiskResource {
+            mount: disk_mount,
+            label: None,
+            free_bytes: disk_free,
+            total_bytes: disk_total,
+        }]
+    } else {
+        Vec::new()
+    };
+    let mem_avail = mem_total.saturating_sub(mem_used);
+    let mem_share = if mem_total > 0 {
+        mem_avail as f64 / mem_total as f64
+    } else {
+        1.0
+    };
+    let cpu_ratio = cpu_percent.map(|p| p / 100.0).unwrap_or(0.0);
+    let sampled_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(HostResources {
+        sampled_at_ms,
+        cpu_percent,
+        cpu_count: cpus,
+        memory_used_bytes: mem_used,
+        memory_total_bytes: mem_total,
+        load_average_one: load1,
+        storage,
+        disks,
+        pressure: HostPressure {
+            cpu: grade_higher_worse(cpu_ratio, 0.90, 0.97, PressureLevel::None),
+            memory: grade_available_share(mem_share, PressureLevel::None),
+            io: PressureLevel::None,
+            disk: grade_disk(disk_free, disk_total, PressureLevel::None),
+            cpu_severe_since_ms: None,
+            memory_severe_since_ms: None,
+            io_severe_since_ms: None,
+            disk_severe_since_ms: None,
+        },
+        os,
+    })
 }
 
 // ---------- device clone-on-target (ADR 0009 follow-up) ----------

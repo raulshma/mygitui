@@ -12,9 +12,10 @@
    * when the Host is unreachable — an explicit unavailable state with
    * no numbers (a stale sample is never shown as current).
    *
-   * Legacy Device target: renders the pre-existing device chip
-   * unchanged (perf is unavailable without a daemon; labelled, never
-   * fabricated).
+   * Legacy Device target: perf is probed over SSH (same gauges/popover
+   * once a sample lands); before that — or when the probe fails — the
+   * pre-existing device chip renders degraded, labelled with the error,
+   * never fabricated numbers.
    *
    * Popover exclusivity is owned by the StatusBar (one popover at a
    * time across the right cluster); this component owns only its
@@ -111,7 +112,7 @@
         : `${base} — click for details`;
     }
     return hostResources.error !== null
-      ? `${target.label} — host resources unavailable`
+      ? `${target.label} — host resources unavailable: ${hostResources.error}`
       : `${target.label} — host resources loading`;
   });
 
@@ -195,10 +196,11 @@
 </script>
 
 {#if target !== null}
-  {#if isDevice}
-    <!-- Legacy Device: the pre-existing chip, unchanged — perf needs a
-         daemon this Checkout does not have (degraded, labelled). -->
-    <Hint label={deviceHint}>
+  {#if isDevice && resources === null}
+    <!-- Legacy Device without a live sample yet: probed over SSH, so
+         this state is transient (loading) or an honest failure with the
+         probe error in the hint — never a permanent "unavailable". -->
+    <Hint label={hostResources.error ?? deviceHint}>
       {#snippet child({ props })}
         <span
           {...props}
@@ -219,7 +221,7 @@
           {/if}
           <span class="flex-none">{deviceStatusWord}</span>
           <span class="sb-host-perf-na flex-none text-muted-foreground wm-narrow:hidden">
-            · perf unavailable
+            {hostResources.error !== null ? "· perf unavailable" : "· perf via SSH…"}
           </span>
         </span>
       {/snippet}

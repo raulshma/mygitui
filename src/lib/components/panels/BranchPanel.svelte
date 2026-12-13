@@ -71,7 +71,11 @@
   import { copyText } from "$lib/clipboard";
   import { toast } from "$lib/toast";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
-  import { showMenuAt, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
+  import {
+    showMenuAt,
+    showMenuAtElement,
+    type MenuEntry,
+  } from "$lib/components/menu/contextMenuStore.svelte";
   import { contextMenu } from "$lib/components/menu/contextMenuStore.svelte";
   import ResetDialog from "$lib/components/safety/ResetDialog.svelte";
   import MergeDialog from "$lib/components/merge/MergeDialog.svelte";
@@ -489,7 +493,7 @@
     emitUiEvent("history-select-commit", { sha, repoId, toastOnMiss: true });
   }
 
-  function branchMenu(event: MouseEvent, branch: BranchInfo): void {
+  function branchEntries(branch: BranchInfo): MenuEntry[] {
     const entries: MenuEntry[] = [];
     if (!branch.is_head) {
       entries.push(
@@ -534,11 +538,22 @@
         run: () => void ops.requestDelete(branch),
       });
     }
-    showMenuAt(event, entries);
+    return entries;
+  }
+
+  /** Right-click menu (anchored at the pointer). */
+  function branchMenu(event: MouseEvent, branch: BranchInfo): void {
+    showMenuAt(event, branchEntries(branch));
+  }
+
+  /** Kebab menu (anchored end-aligned to the button, never clipped
+   * rightward off-screen). */
+  function branchMenuAnchored(anchor: Element, branch: BranchInfo): void {
+    showMenuAtElement(anchor, branchEntries(branch), { align: "end" });
   }
 
   /** Right-click / ⋮ menu for a remote row (checkout first, delete last). */
-  function remoteBranchMenu(event: MouseEvent, rb: RemoteBranchInfo): void {
+  function remoteBranchEntries(rb: RemoteBranchInfo): MenuEntry[] {
     const tracker = trackingLocalBranch(localIndex, rb);
     const entries: MenuEntry[] = [
       // Tracked remotes switch to their local branch (a fresh checkout
@@ -573,7 +588,15 @@
         run: () => (remoteDelete = rb),
       },
     ];
-    showMenuAt(event, entries);
+    return entries;
+  }
+
+  function remoteBranchMenu(event: MouseEvent, rb: RemoteBranchInfo): void {
+    showMenuAt(event, remoteBranchEntries(rb));
+  }
+
+  function remoteBranchMenuAnchored(anchor: Element, rb: RemoteBranchInfo): void {
+    showMenuAtElement(anchor, remoteBranchEntries(rb), { align: "end" });
   }
 
   /** ConfirmDialog result: `push --delete`, then refresh both lists. */
@@ -725,7 +748,7 @@
           <ul class="list m-0 list-none p-0" role="list" aria-label="Local branches">
             {#each localPage.visible as branch (branch.name)}
               <li
-                class="row flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 pl-1 pr-2 {branch.is_head ? "bg-secondary text-secondary-foreground" : "text-foreground hover:bg-muted/60"}"
+                class="row flex min-w-0 flex-col gap-0.5 py-0.5 pl-1 pr-2 {branch.is_head ? "bg-secondary text-secondary-foreground" : "text-foreground hover:bg-muted/60"}"
                 class:head={branch.is_head}
                 oncontextmenu={(e) => branchMenu(e, branch)}
               >
@@ -777,6 +800,7 @@
                     </Hint>
                   </form>
                 {:else}
+                  <div class="row-main flex min-w-0 items-center gap-1.5">
                   <Hint label="Current branch">
                     {#snippet child({ props })}
                       <span class="marker w-3.5 shrink-0 text-center {branch.is_head ? 'text-current' : 'text-primary-ink'}" {...props} aria-label="Current branch">
@@ -786,23 +810,10 @@
                   </Hint>
                   <Hint label={branch.name}>
                     {#snippet child({ props })}
-                      <span class="bname min-w-12 max-w-44 shrink truncate font-mono text-xs font-semibold text-current" {...props}>{branch.name}</span>
+                      <span class="bname min-w-0 flex-1 truncate font-mono text-xs font-semibold text-current" {...props}>{branch.name}</span>
                     {/snippet}
                   </Hint>
                   <span class="sha shrink-0 font-mono text-ui-micro {branch.is_head ? 'text-current opacity-80' : 'text-muted-foreground'}">{shortSha(branch.sha)}</span>
-                  {#if branch.upstream}
-                    <Hint label={branch.upstream}>
-                      {#snippet child({ props })}
-                        <span class="upstream min-w-0 flex-1 truncate font-mono text-ui-micro {branch.is_head ? 'text-current opacity-80' : 'text-muted-foreground'}" {...props}>
-                          {branch.upstream}
-                          {#if branch.ahead > 0 || branch.behind > 0}
-                            <span class="ab pl-1.5 tabular-nums {branch.is_head ? 'text-current opacity-100' : 'text-primary-ink'}">↑{branch.ahead} ↓{branch.behind}</span>
-                          {/if}
-                          {#if branch.gone}<Badge variant="outline" class="gone ml-1.5 h-auto shrink-0 rounded-full border-destructive bg-card px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
-                        </span>
-                      {/snippet}
-                    </Hint>
-                  {/if}
                   <span class="actions ml-auto flex shrink-0 items-center gap-1">
                     {#if !branch.is_head}
                       <Hint label={`Switch to ${branch.name}`}>
@@ -835,13 +846,27 @@
                           {...props}
                           aria-label={`More actions for ${branch.name}`}
                           aria-haspopup="menu"
-                          onclick={(event) => branchMenu(event, branch)}
+                          onclick={(event) => branchMenuAnchored(event.currentTarget as Element, branch)}
                         >
                           <Icon icon={iconMore} size={16} />
                         </Button>
                       {/snippet}
                     </Hint>
                   </span>
+                  </div>
+                  {#if branch.upstream}
+                    <div class="row-sub flex min-w-0 items-center gap-1.5 pl-5">
+                      <Hint label={branch.upstream}>
+                        {#snippet child({ props })}
+                          <span class="upstream min-w-0 flex-1 truncate font-mono text-ui-micro {branch.is_head ? 'text-current opacity-80' : 'text-muted-foreground'}" {...props}>{branch.upstream}</span>
+                        {/snippet}
+                      </Hint>
+                      {#if branch.ahead > 0 || branch.behind > 0}
+                        <span class="ab shrink-0 tabular-nums text-ui-micro {branch.is_head ? 'text-current' : 'text-primary-ink'}">↑{branch.ahead} ↓{branch.behind}</span>
+                      {/if}
+                      {#if branch.gone}<Badge variant="outline" class="gone h-auto shrink-0 rounded-full border-destructive bg-card px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
+                    </div>
+                  {/if}
                 {/if}
               </li>
             {/each}
@@ -916,31 +941,17 @@
                   {#each groupPage.visible as rb (rb.remote + "/" + rb.name)}
                     {@const tracker = trackingLocalBranch(localIndex, rb)}
                     <li
-                      class="row flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 pl-1 pr-2 hover:bg-muted/60"
+                      class="row flex min-w-0 flex-col gap-0.5 py-0.5 pl-1 pr-2 hover:bg-muted/60"
                       oncontextmenu={(e) => remoteBranchMenu(e, rb)}
                     >
+                      <div class="row-main flex min-w-0 items-center gap-1.5">
                       <span class="marker w-3.5 shrink-0 text-center" aria-hidden="true"></span>
                       <Hint label={`${rb.remote}/${rb.name}`}>
                         {#snippet child({ props })}
-                          <span class="bname min-w-12 max-w-44 shrink truncate font-mono text-xs font-semibold text-foreground" {...props}>{rb.name}</span>
+                          <span class="bname min-w-0 flex-1 truncate font-mono text-xs font-semibold text-foreground" {...props}>{rb.name}</span>
                         {/snippet}
                       </Hint>
                       <span class="sha shrink-0 font-mono text-ui-micro text-muted-foreground">{shortSha(rb.sha)}</span>
-                      {#if tracker}
-                        <Hint label={tracker.is_head ? `${rb.remote}/${rb.name} is checked out` : `Tracked by ${tracker.name}`}>
-                          {#snippet child({ props })}
-                            <span class="tracked min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground" {...props}>
-                              → {tracker.name}
-                              {#if tracker.ahead > 0 || tracker.behind > 0}
-                                <span class="ab pl-1.5 text-primary-ink">↑{tracker.ahead} ↓{tracker.behind}</span>
-                              {/if}
-                              {#if tracker.gone}<Badge variant="outline" class="gone ml-1.5 h-auto shrink-0 rounded-full border-destructive px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
-                            </span>
-                          {/snippet}
-                        </Hint>
-                      {:else}
-                        <span class="untracked min-w-0 flex-1 truncate text-ui-micro text-muted-foreground">not checked out</span>
-                      {/if}
                       <span class="actions ml-auto flex shrink-0 items-center gap-1">
                         {#if tracker?.is_head}
                           <Badge variant="secondary" class="head-chip h-auto shrink-0 rounded-full bg-foreground px-1.5 py-0 text-ui-micro font-semibold tracking-[0.04em] text-background">HEAD</Badge>
@@ -987,13 +998,31 @@
                               {...props}
                               aria-label={`More actions for ${rb.remote}/${rb.name}`}
                               aria-haspopup="menu"
-                              onclick={(event) => remoteBranchMenu(event, rb)}
+                              onclick={(event) => remoteBranchMenuAnchored(event.currentTarget as Element, rb)}
                             >
                               <Icon icon={iconMore} size={16} />
                             </Button>
                           {/snippet}
                         </Hint>
                       </span>
+                      </div>
+                      {#if tracker}
+                        <div class="row-sub flex min-w-0 items-center gap-1.5 pl-5">
+                          <Hint label={tracker.is_head ? `${rb.remote}/${rb.name} is checked out` : `Tracked by ${tracker.name}`}>
+                            {#snippet child({ props })}
+                              <span class="tracked min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground" {...props}>→ {tracker.name}</span>
+                            {/snippet}
+                          </Hint>
+                          {#if tracker.ahead > 0 || tracker.behind > 0}
+                            <span class="ab shrink-0 font-mono text-ui-micro text-primary-ink">↑{tracker.ahead} ↓{tracker.behind}</span>
+                          {/if}
+                          {#if tracker.gone}<Badge variant="outline" class="gone h-auto shrink-0 rounded-full border-destructive px-1.5 py-0 text-ui-micro text-destructive">gone</Badge>{/if}
+                        </div>
+                      {:else}
+                        <div class="row-sub flex min-w-0 items-center gap-1.5 pl-5">
+                          <span class="untracked min-w-0 flex-1 truncate text-ui-micro text-muted-foreground">not checked out</span>
+                        </div>
+                      {/if}
                     </li>
                   {/each}
                   {#if groupPage.hidden > 0}

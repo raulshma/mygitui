@@ -139,6 +139,7 @@ export async function openWithEntry(
   root: string,
   entry: OpenEntry,
   deviceId?: string | null,
+  remoteAuthority?: string | null,
 ): Promise<void> {
   persistLast(entry.id);
   const parsed = parseSshUri(root);
@@ -147,7 +148,7 @@ export async function openWithEntry(
   const effectivePath = parsed ? parsed.path : root;
   const pending = entry.custom
     ? openWithCustom(effectivePath, entry.custom)
-    : openWith(effectivePath, entry.id, effectiveDeviceId);
+    : openWith(effectivePath, entry.id, effectiveDeviceId, remoteAuthority);
   try {
     await pending;
   } catch (err: unknown) {

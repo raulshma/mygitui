@@ -6,4 +6,17 @@ export type FileTransferProgress = { transfer_id: string, repo_id: string, direc
 /**
  * Completion percentage (`0.0..=100.0`), or `null` during initial scan.
  */
-pct: number | null, done: boolean, error: string | null, };
+pct: number | null, done: boolean, error: string | null, 
+/**
+ * Destination directory the transfer writes into: repo-relative when
+ * the destination is a repository (`""` = repo root), absolute for
+ * machine-folder exports. Lets the Files view show placeholder rows
+ * for in-flight destinations instead of appearing only at the end.
+ */
+dest_dir: string, 
+/**
+ * Planned top-level destination entries (post-conflict-resolution,
+ * same semantics as `FileTransferResult.created_paths`); populated
+ * from the transferring phase onward.
+ */
+created_paths: Array<string>, };

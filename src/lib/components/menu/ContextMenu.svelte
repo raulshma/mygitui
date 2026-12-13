@@ -105,7 +105,7 @@
               <Icon icon={entry.icon} />
             </span>
           {/if}
-          <span class="label min-w-0 flex-1 overflow-hidden text-ellipsis">{entry.label}</span>
+          <span class="label min-w-0 flex-1 overflow-hidden text-ellipsis" title={entry.label}>{entry.label}</span>
           {#if entry.action}
             {@const action = entry.action}
             <Hint label={action.label} side="left">

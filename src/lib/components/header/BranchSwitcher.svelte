@@ -60,6 +60,7 @@
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import {
     showMenuAt,
+    showMenuAtElement,
     type MenuEntry,
   } from "$lib/components/menu/contextMenuStore.svelte";
   import { floating } from "$lib/components/overlay/floating";
@@ -348,7 +349,7 @@
   }
 
   /** Right-click / ⋮ menu for a local row (BranchPanel's mutation set). */
-  function localMenu(event: MouseEvent, branch: BranchInfo): void {
+  function localEntries(branch: BranchInfo): MenuEntry[] {
     const entries: MenuEntry[] = [
       {
         id: "switch",
@@ -393,11 +394,19 @@
         run: () => void controller.requestDelete(branch),
       },
     ];
-    showMenuAt(event, entries);
+    return entries;
+  }
+
+  function localMenu(event: MouseEvent, branch: BranchInfo): void {
+    showMenuAt(event, localEntries(branch));
+  }
+
+  function localMenuAnchored(anchor: Element, branch: BranchInfo): void {
+    showMenuAtElement(anchor, localEntries(branch), { align: "end" });
   }
 
   /** Right-click / ⋮ menu for a remote row (checkout first, delete last). */
-  function remoteMenu(event: MouseEvent, rb: RemoteBranchInfo): void {
+  function remoteEntries(rb: RemoteBranchInfo): MenuEntry[] {
     const tracked = rb.tracked_by;
     const entries: MenuEntry[] = [
       // Tracked remotes switch to their local branch (a fresh checkout
@@ -423,7 +432,15 @@
         run: () => (remoteDelete = rb),
       },
     ];
-    showMenuAt(event, entries);
+    return entries;
+  }
+
+  function remoteMenu(event: MouseEvent, rb: RemoteBranchInfo): void {
+    showMenuAt(event, remoteEntries(rb));
+  }
+
+  function remoteMenuAnchored(anchor: Element, rb: RemoteBranchInfo): void {
+    showMenuAtElement(anchor, remoteEntries(rb), { align: "end" });
   }
 
   /** Footer Fetch: same shared verb + toast texts as RepoQuickActions. */
@@ -650,7 +667,7 @@
             {@const onAccentOrSecondary = isActive || isHead}
             <li
               id={`branch-opt-${i}`}
-              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 {isActive
+              class="row mx-1 flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-sm px-ui-4 py-1 {isActive
                 ? 'bg-accent text-accent-foreground'
                 : isHead
                   ? 'bg-secondary text-secondary-foreground'
@@ -669,6 +686,7 @@
               onmouseenter={() => (activeIndex = i)}
               oncontextmenu={(event) => localMenu(event, row.branch)}
             >
+              <div class="row-main flex min-w-0 items-center gap-ui-375">
               <Hint label={isHead ? "Current branch" : ""}>
                 {#snippet child({ props })}
                   <span
@@ -682,7 +700,7 @@
               <Hint label={row.branch.name}>
                 {#snippet child({ props })}
                   <span
-                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
+                    class="bname min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
                     {...props}
                   >
                     {row.branch.name}
@@ -696,31 +714,6 @@
               >
                 {row.branch.sha.slice(0, 7)}
               </span>
-              {#if row.branch.upstream}
-                <Hint label={row.branch.upstream}>
-                  {#snippet child({ props })}
-                    <span
-                      class="upstream min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro {onAccentOrSecondary
-                        ? 'text-current opacity-80'
-                        : 'text-muted-foreground'}"
-                      {...props}
-                    >
-                      {row.branch.upstream}
-                      {#if row.branch.ahead > 0 || row.branch.behind > 0}
-                        <span class="ab pl-1.5 {onAccentOrSecondary ? 'text-current opacity-100' : 'text-primary-ink'}"
-                          >↑{row.branch.ahead} ↓{row.branch.behind}</span
-                        >
-                      {/if}
-                      {#if row.branch.gone}
-                        <span
-                          class="gone ml-1.5 rounded-full border border-destructive bg-popover px-ui-35 text-ui-micro text-destructive"
-                          >gone</span
-                        >
-                      {/if}
-                    </span>
-                  {/snippet}
-                </Hint>
-              {/if}
               <span class="row-actions ml-auto flex flex-none items-center">
                 <Hint label="Switch, push, rename, or delete this branch">
                   {#snippet child({ props })}
@@ -734,7 +727,7 @@
                       aria-haspopup="menu"
                       onclick={(event) => {
                         event.stopPropagation();
-                        localMenu(event, row.branch);
+                        localMenuAnchored(event.currentTarget as Element, row.branch);
                       }}
                     >
                       <Icon icon={iconMore} size={16} />
@@ -742,12 +735,35 @@
                   {/snippet}
                 </Hint>
               </span>
+              </div>
+              {#if row.branch.upstream}
+                <div class="row-sub flex min-w-0 items-center gap-ui-375 pl-5">
+                  <Hint label={row.branch.upstream}>
+                    {#snippet child({ props })}
+                      <span
+                        class="upstream min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro {onAccentOrSecondary
+                          ? 'text-current opacity-80'
+                          : 'text-muted-foreground'}"
+                        {...props}
+                      >
+                        {row.branch.upstream}
+                      </span>
+                    {/snippet}
+                  </Hint>
+                  {#if row.branch.ahead > 0 || row.branch.behind > 0}
+                    <span class="ab flex-none font-mono text-ui-micro tabular-nums {onAccentOrSecondary ? 'text-current' : 'text-primary-ink'}">↑{row.branch.ahead} ↓{row.branch.behind}</span>
+                  {/if}
+                  {#if row.branch.gone}
+                    <span class="gone flex-none rounded-full border border-destructive bg-popover px-ui-35 text-ui-micro text-destructive">gone</span>
+                  {/if}
+                </div>
+              {/if}
             </li>
           {:else}
             {@const isActive = i === activeIndex}
             <li
               id={`branch-opt-${i}`}
-              class="row mx-1 flex min-w-0 cursor-pointer flex-wrap items-center gap-ui-375 rounded-sm px-ui-4 py-1 {isActive
+              class="row mx-1 flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-sm px-ui-4 py-1 {isActive
                 ? 'bg-accent text-accent-foreground'
                 : 'text-popover-foreground hover:bg-accent hover:text-accent-foreground'}"
               class:active={isActive}
@@ -763,11 +779,12 @@
               onmouseenter={() => (activeIndex = i)}
               oncontextmenu={(event) => remoteMenu(event, row.rb)}
             >
+              <div class="row-main flex min-w-0 items-center gap-ui-375">
               <span class="marker w-3.5 flex-none text-center text-current" aria-hidden="true"></span>
               <Hint label={`${row.rb.remote}/${row.rb.name}`}>
                 {#snippet child({ props })}
                   <span
-                    class="bname max-w-44 min-w-12 flex-initial overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
+                    class="bname min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-semibold text-current"
                     {...props}
                   >
                     {row.rb.remote}/{row.rb.name}
@@ -781,15 +798,6 @@
               >
                 {row.rb.sha.slice(0, 7)}
               </span>
-              {#if row.rb.tracked_by}
-                <span
-                  class="tracked min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-ui-micro {isActive
-                    ? 'text-current opacity-80'
-                    : 'text-muted-foreground'}"
-                >
-                  tracked by {row.rb.tracked_by}
-                </span>
-              {/if}
               <span class="row-actions ml-auto flex flex-none items-center">
                 <Hint label="Checkout or switch, copy, or delete this remote branch">
                   {#snippet child({ props })}
@@ -803,7 +811,7 @@
                       aria-haspopup="menu"
                       onclick={(event) => {
                         event.stopPropagation();
-                        remoteMenu(event, row.rb);
+                        remoteMenuAnchored(event.currentTarget as Element, row.rb);
                       }}
                     >
                       <Icon icon={iconMore} size={16} />
@@ -811,6 +819,18 @@
                   {/snippet}
                 </Hint>
               </span>
+              </div>
+              {#if row.rb.tracked_by}
+                <div class="row-sub flex min-w-0 items-center pl-5">
+                  <span
+                    class="tracked min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-ui-micro {isActive
+                      ? 'text-current opacity-80'
+                      : 'text-muted-foreground'}"
+                  >
+                    tracked by {row.rb.tracked_by}
+                  </span>
+                </div>
+              {/if}
             </li>
           {/if}
         {/each}

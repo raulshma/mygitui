@@ -67,6 +67,7 @@ import type {
   FileDiff,
   FileIndex,
   FileMeta,
+  FileTransferDirection,
   FileTransferProgress,
   FileTransferResult,
   ForgeContext,
@@ -471,6 +472,18 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "export_text",
   "remote_repo_open",
   "remote_poll_set_paused",
+  // Editor launches are Client-machine actions (the editor binary and its
+  // Remote-SSH dial-out live here; proxied to the daemon they would launch
+  // against a device-side path on the wrong machine).
+  "detect_editors",
+  "open_with",
+  "open_with_custom",
+  // Inter-host file relay orchestration (`host.fileRelay.v1`): the
+  // Client process dials the Host daemon's chunk ops itself and owns
+  // progress/cancel; proxied to a daemon it would stream against the
+  // wrong machine's filesystem.
+  "host_relay_export",
+  "host_relay_import",
 ]);
 
 function isLocalOnlyCommand(command: string): boolean {
@@ -2185,8 +2198,177 @@ export function copyEntries(
   });
 }
 
-/** Cooperatively cancels an in-flight file transfer. */
-export function cancelFileTransfer(transferId: string): Promise<boolean> {
+/**
+ * Inter-host paste staging (FilesPanel): unproxied variants that always
+ * run in THIS Client process — the staging relay opens/closes source
+ * repos on the Client machine even when the Local Host proxy is on.
+ */
+export function openRepoDirect(path: string): Promise<RepoInfo> {
+  return callTauriCommand<RepoInfo>("repo_open", { path });
+}
+
+export function closeRepoDirect(repoId: string): Promise<void> {
+  return callTauriCommand<void>("repo_close", { repo_id: repoId });
+}
+
+export function remoteRepoOpenDirect(
+  deviceId: string,
+  path: string,
+): Promise<RepoInfo> {
+  return callTauriCommand<RepoInfo>("remote_repo_open", {
+    device_id: deviceId,
+    path,
+  });
+}
+
+/** Removes one `mygitui-paste-*` staging dir under the OS temp dir. */
+export function stagingCleanupDir(path: string): Promise<void> {
+  return callTauriCommand<void>("staging_cleanup_dir", { path });
+}
+
+// ---------------------------------------------------------------------------
+// Inter-host file relay (host.fileRelay.v1): cross-machine paste legs
+// involving a paired Host. The Client process orchestrates chunked
+// streaming against the Host daemon's sessionless relay ops; these
+// commands are Client-local by classification (see
+// `LOCAL_ONLY_COMMANDS`) and always run in THIS process.
+// ---------------------------------------------------------------------------
+
+/**
+ * Progress shaping for a relay leg (see `transform_relay_event` in
+ * `host_commands.rs`): staged pastes run two legs under one transfer
+ * id, so the first leg scales into the first half of the percentage
+ * without emitting a terminal event, and events are re-addressed to
+ * the destination repo/dir with the planned destination paths.
+ */
+export interface HostRelayProgressOptions {
+  eventRepoId?: string;
+  eventDestDir?: string;
+  eventCreatedPaths?: string[];
+  eventDirection?: FileTransferDirection;
+  pctOffset?: number;
+  pctScale?: number;
+  emitTerminal?: boolean;
+}
+
+function relayProgressArgs(progress?: HostRelayProgressOptions): Record<string, unknown> {
+  return {
+    event_repo_id: progress?.eventRepoId ?? null,
+    event_dest_dir: progress?.eventDestDir ?? null,
+    event_created_paths: progress?.eventCreatedPaths ?? null,
+    event_direction: progress?.eventDirection ?? null,
+    pct_offset: progress?.pctOffset ?? null,
+    pct_scale: progress?.pctScale ?? null,
+    emit_terminal: progress?.emitTerminal ?? null,
+  };
+}
+
+/**
+ * The relay legs stream through THIS process's filesystem (staging
+ * temp dir), which only a desktop Client has. A browser Client gets
+ * an honest capability error instead of a raw Tauri-invoke failure.
+ */
+function desktopRelayError(): Error | null {
+  if (transportOverride !== null || !isTauri()) {
+    return new Error(
+      "Inter-host file transfers need the desktop app — a browser Client has no local filesystem to stage through. Open mygitui on this machine and retry.",
+    );
+  }
+  return null;
+}
+
+/**
+ * Streams absolute paths from a paired Host's filesystem into a
+ * Client-local directory (staging temp dir or a user-picked folder).
+ * `created_paths` in the result are absolute Client paths.
+ */
+export function hostRelayExport(
+  hostId: string,
+  sourcePaths: string[],
+  destDir: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy = "rename",
+  skipGit = true,
+  progress?: HostRelayProgressOptions,
+): Promise<FileTransferResult> {
+  const relayError = desktopRelayError();
+  if (relayError) return Promise.reject(relayError);
+  return callTauriCommand<FileTransferResult>("host_relay_export", {
+    host_id: hostId,
+    source_paths: sourcePaths,
+    dest_dir: destDir,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    skip_git: skipGit,
+    ...relayProgressArgs(progress),
+  });
+}
+
+/**
+ * Streams Client-local files/directories into a paired Host's
+ * absolute destination directory (a repo workdir on the Host).
+ * `created_paths` in the result are repo-relative (under
+ * `destDirRel`, `""` = the destination root itself).
+ */
+export function hostRelayImport(
+  hostId: string,
+  sources: string[],
+  destAbsDir: string,
+  destDirRel: string,
+  transferId: string,
+  conflictPolicy: ConflictPolicy = "rename",
+  progress?: HostRelayProgressOptions,
+): Promise<FileTransferResult> {
+  const relayError = desktopRelayError();
+  if (relayError) return Promise.reject(relayError);
+  return callTauriCommand<FileTransferResult>("host_relay_import", {
+    host_id: hostId,
+    sources,
+    dest_abs_dir: destAbsDir,
+    dest_dir_rel: destDirRel,
+    transfer_id: transferId,
+    conflict_policy: conflictPolicy,
+    ...relayProgressArgs(progress),
+  });
+}
+
+/**
+ * Cooperatively cancels an in-flight file transfer. Transfers can
+ * live in three registries — a paired Host daemon (same-Host /
+ * daemon-routed transfers), this Client process (inter-host relay
+ * legs), or the Local Host daemon (proxied local transfers) — so
+ * cancel tries, in order: the owning Host when `repoId` resolves to
+ * one, then this process, then the normal `call` path (Local Host
+ * proxy / in-process fallback). First `true` wins.
+ */
+export async function cancelFileTransfer(
+  transferId: string,
+  repoId?: string,
+): Promise<boolean> {
+  if (repoId && transportOverride === null && isTauri()) {
+    const remote = remoteRouteFor("file_transfer_cancel", { repo_id: repoId });
+    if (remote) {
+      try {
+        const value = await invoke("protocol_request", {
+          host_id: remote.hostId,
+          op: "file_transfer_cancel",
+          session_id: remote.sessionId,
+          params: { transfer_id: transferId },
+        });
+        if (value === true) return true;
+      } catch {
+        // Fall through to the Client-process registry below.
+      }
+    }
+    try {
+      const value = await callTauriCommand<boolean>("file_transfer_cancel", {
+        transfer_id: transferId,
+      });
+      if (value) return true;
+    } catch {
+      // Fall through to the standard path.
+    }
+  }
   return call<boolean>("file_transfer_cancel", { transfer_id: transferId });
 }
 
@@ -3433,11 +3615,15 @@ export function openWith(
   repoRoot: string,
   appId: string,
   deviceId?: string | null,
+  remoteAuthority?: string | null,
 ): Promise<void> {
   return call<void>("open_with", {
     repo_root: repoRoot,
     app_id: appId,
     device_id: deviceId ?? null,
+    // Paired-Host lane: `[user@]host[:port]` derived from the Host's SSH
+    // endpoint + the Host-side checkout path as `repoRoot`.
+    remote_authority: remoteAuthority ?? null,
   });
 }
 

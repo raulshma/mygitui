@@ -17,6 +17,11 @@ import type {
   SessionSummary,
   CheckoutRecord,
   Role,
+  HostResources,
+  HostPressure,
+  PressureLevel,
+  DiskResource,
+  StorageResource,
 } from "./types";
 
 // Wire shapes are single-sourced from Rust via ts-rs (see ./types.ts);
@@ -215,58 +220,41 @@ export async function hostCreateDir(
   return { path: result?.path ?? path };
 }
 
-/** One derived Host-pressure level for a resource kind (ADR 0010):
- * `severe` is the only level the footer warns on. */
-export type PressureLevel = "none" | "elevated" | "severe";
-
-/** Resource kinds pressure is graded per (daemon `host.resources`). */
-export type PressureKind = "cpu" | "memory" | "io" | "disk";
-
-/** Derived per-kind stall levels + severe-episode stamps (epoch ms). */
-export interface HostPressure {
-  cpu: PressureLevel;
-  memory: PressureLevel;
-  io: PressureLevel;
-  disk: PressureLevel;
-  cpuSevereSinceMs: number | null;
-  memorySevereSinceMs: number | null;
-  ioSevereSinceMs: number | null;
-  diskSevereSinceMs: number | null;
-}
-
-/** One volume's capacity in a `host.resources` snapshot. */
-export interface HostDiskResource {
-  mount: string;
-  label: string | null;
-  freeBytes: number;
-  totalBytes: number;
-}
-
-/** The snapshot's headline storage figure (Checkout volume). */
-export interface HostStorageResource {
-  mount: string;
-  freeBytes: number;
-  totalBytes: number;
+/**
+ * Removes an absolute path on a paired Host (sessionless
+ * `host.removePath`, `host.fileRelay.v1` capability): a file or
+ * symlink, or a whole directory tree when `recursive`. Used by
+ * inter-host cut/paste to delete relay-exported sources whose tab
+ * is already closed. The daemon refuses filesystem roots and `.git`.
+ * Resolves `false` when nothing was there.
+ */
+export async function hostRemovePath(
+  hostId: string,
+  path: string,
+  recursive = false,
+): Promise<boolean> {
+  const result = (await protocolRequest(hostId, "host.removePath", {
+    path,
+    recursive,
+  })) as { removed: boolean } | null;
+  return result?.removed === true;
 }
 
 /**
- * One `host.resources` reply (ADR 0010): raw Host resources plus the
- * derived Host pressure. `cpuPercent` is whole-machine % of total
+ * `host.resources` shapes, single-sourced from Rust
+ * (`host/resources.rs`, ts-rs; see `./types.ts`): raw Host resources
+ * plus derived pressure (`PressureLevel`: `severe` is the only level
+ * the footer warns on). `cpuPercent` is whole-machine % of total
  * capacity; `os` lets the Client label platform signal gaps (e.g.
- * Windows CPU/IO pressure parity) instead of hiding them.
+ * Windows CPU/IO pressure parity) instead of hiding them. The
+ * `device_perf_sample` command returns the same typed shape.
  */
-export interface HostResources {
-  sampledAtMs: number;
-  cpuPercent: number | null;
-  cpuCount: number;
-  memoryUsedBytes: number;
-  memoryTotalBytes: number;
-  loadAverageOne: number | null;
-  storage: HostStorageResource | null;
-  disks: HostDiskResource[];
-  pressure: HostPressure;
-  os: string;
-}
+export type { HostResources, HostPressure, PressureLevel };
+export type HostDiskResource = DiskResource;
+export type HostStorageResource = StorageResource;
+
+/** Resource kinds pressure is graded per (daemon `host.resources`). */
+export type PressureKind = "cpu" | "memory" | "io" | "disk";
 
 /** Minimal shape of the browser MGP client stashed by `main.ts`. */
 interface BrowserMgpClient {
@@ -281,6 +269,22 @@ interface BrowserMgpClient {
  * the browser path ignores it. `path` is the active Checkout's path
  * **on that Host** and selects the headline storage volume.
  */
+/**
+ * Legacy-Device perf probe: the same `host.resources` reply shape,
+ * sampled over the device's SSH session (one bounded exec; see
+ * `device_perf_sample` in remote/commands.rs). `path` is the checkout
+ * path on the device and selects the headline volume.
+ */
+export async function devicePerfSample(
+  deviceId: string,
+  path?: string | null,
+): Promise<HostResources> {
+  return call<HostResources>("device_perf_sample", {
+    device_id: deviceId,
+    path: path ?? null,
+  });
+}
+
 export async function hostResources(
   hostId: string,
   path?: string | null,

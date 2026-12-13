@@ -410,6 +410,15 @@ const SESSIONLESS_HOST_OPS: &[&str] = &[
     "host.cloneCancel",
     "host.createDir",
     "host.resources",
+    // Inter-host file relay (`host.fileRelay.v1` capability): the
+    // Client streams bytes chunk-by-chunk for cross-machine paste
+    // legs (Host↔Client staging). Path-based like clone/createDir —
+    // reachable post-auth by a paired Client, which is already
+    // trusted to open Sessions and run ops on every Checkout.
+    "host.scanPaths",
+    "host.readFileChunk",
+    "host.writeFileChunk",
+    "host.removePath",
 ];
 
 pub async fn handle_connection(
@@ -1762,6 +1771,67 @@ async fn dispatch(
                 Err(e) => Response::err("invalid", e),
             }
         }
+        // ---- Inter-host file relay (host.fileRelay.v1) ----
+        // Chunked byte lane for cross-machine paste: the Client
+        // orchestrates (scan → per-file read/write chunks) so one
+        // transfer can span Host↔Client staging legs with unified
+        // progress/cancel in the Client process. All four ops are
+        // sessionless (SESSIONLESS_HOST_OPS), absolute-path based.
+        "host.scanPaths" => {
+            let paths = vstr(p, "paths");
+            let skip_git = bparam(p, "skipGit", true);
+            match run_blocking(move || relay_scan_paths(&paths, skip_git)) {
+                Ok(entries) => Response::ok(json!({
+                    "entries": entries.iter().map(|e| json!({
+                        "path": e.path,
+                        "isDir": e.is_dir,
+                        "size": e.size,
+                        "mode": e.mode,
+                    })).collect::<Vec<_>>(),
+                })),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.readFileChunk" => {
+            let path = sp(p, "path");
+            let offset = uparam(p, "offset", 0);
+            let length = uparam(p, "length", 256 * 1024) as usize;
+            match run_blocking(move || relay_read_chunk(&path, offset, length)) {
+                Ok((bytes, size)) => Response::ok(json!({
+                    "contentB64": super::identity::b64(&bytes),
+                    "size": size,
+                })),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.writeFileChunk" => {
+            let path = sp(p, "path");
+            let offset = uparam(p, "offset", 0);
+            let create_parents = bparam(p, "createParents", false);
+            let truncate = bparam(p, "truncate", false);
+            let mode = p["mode"].as_u64().map(|m| m as u32);
+            let bytes = match super::identity::unb64(&sp(p, "contentB64")) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Response::err("invalid", format!("contentB64 is not valid base64: {e}"))
+                }
+            };
+            let written = bytes.len() as u64;
+            match run_blocking(move || {
+                relay_write_chunk(&path, offset, &bytes, create_parents, truncate, mode)
+            }) {
+                Ok(size) => Response::ok(json!({"written": written, "size": size})),
+                Err(e) => Response::err("io", e),
+            }
+        }
+        "host.removePath" => {
+            let path = sp(p, "path");
+            let recursive = bparam(p, "recursive", false);
+            match run_blocking(move || relay_remove_path(&path, recursive)) {
+                Ok(removed) => Response::ok(json!({"removed": removed})),
+                Err(e) => Response::err("io", e),
+            }
+        }
         "host.resources" => {
             // Live Host resources + pressure (ADR 0010): sessionless
             // read (SESSIONLESS_HOST_OPS) — the footer chip polls it for
@@ -2322,6 +2392,18 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "rshell_resize",
     "rshell_kill",
     "open_popout",
+    // Editor launches always happen on the Client machine (the editor
+    // binary + Remote-SSH dial-out live there); the daemon handler would
+    // ignore `device_id` and launch locally against a device-side path.
+    "detect_editors",
+    "open_with",
+    "open_with_custom",
+    // Inter-host file relay orchestration (host.fileRelay.v1): the
+    // Client process dials this Host's chunk ops itself and owns
+    // progress/cancel; proxied to a daemon it would stream against
+    // the wrong machine's filesystem.
+    "host_relay_export",
+    "host_relay_import",
     "perf_config_get",
     "perf_config_set",
     "perf_trim_memory",
@@ -4752,7 +4834,8 @@ fn clone_op(
             );
         }
     }
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = crate::process::command("git");
+    crate::cli::apply_sanitized_env(&mut cmd);
     cmd.arg("clone").arg("--quiet");
     if blobless {
         cmd.arg("--filter=blob:none");
@@ -5441,6 +5524,360 @@ fn host_create_dir(path: &str) -> Result<(), String> {
         return Err(format!("path must be absolute: `{}`", path.display()));
     }
     std::fs::create_dir_all(path).map_err(|e| format!("creating {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Inter-host file relay backing logic (host.fileRelay.v1): chunked range
+// read/write, recursive scan, and guarded remove — the byte lane the
+// Client process streams over for cross-machine paste legs.
+// ---------------------------------------------------------------------------
+
+/// Per-request cap on one `host.readFileChunk` (1 MiB → ~1.4 MiB of
+/// base64 JSON, far inside the 16 MiB MGP frame limit).
+const RELAY_READ_MAX: usize = 1024 * 1024;
+/// Cap on one `host.scanPaths` manifest (50k entries ≈ 4 MiB of JSON).
+const RELAY_SCAN_MAX_ENTRIES: usize = 50_000;
+/// Directory nesting cap for scans (mirrors the transfer engine's).
+const RELAY_SCAN_MAX_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq)]
+struct RelayScanEntry {
+    path: String,
+    is_dir: bool,
+    size: u64,
+    mode: Option<u32>,
+}
+
+fn relay_mode_of(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn relay_apply_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(m))
+            .map_err(|e| format!("setting permissions on `{}`: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
+fn relay_require_absolute(path: &str) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(format!("path must be absolute: `{path}`"));
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Recursive manifest for `host.scanPaths`: for each top-level path its
+/// own entry first, then (for directories) every descendant in sorted
+/// order. Symlinks to files are followed (as file entries); symlinked
+/// directories are skipped to avoid cycles — mirroring the local copy
+/// planner. `skip_git` drops any entry named `.git`.
+fn relay_scan_paths(paths: &[String], skip_git: bool) -> Result<Vec<RelayScanEntry>, String> {
+    let mut out = Vec::new();
+    for top in paths {
+        let top_path = relay_require_absolute(top)?;
+        relay_scan_one(&top_path, skip_git, 0, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn relay_scan_one(
+    path: &Path,
+    skip_git: bool,
+    depth: usize,
+    out: &mut Vec<RelayScanEntry>,
+) -> Result<(), String> {
+    if out.len() >= RELAY_SCAN_MAX_ENTRIES {
+        return Err(format!(
+            "tree exceeds {RELAY_SCAN_MAX_ENTRIES} entries — copy a subfolder instead"
+        ));
+    }
+    if depth > RELAY_SCAN_MAX_DEPTH {
+        return Err(format!(
+            "directory nesting exceeds {RELAY_SCAN_MAX_DEPTH} levels at `{}`",
+            path.display()
+        ));
+    }
+    // `metadata` follows symlinks: a symlink-to-file source copies as a
+    // file; symlink children are filtered by the caller below.
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat `{}`: {e}", path.display()))?;
+    let entry_path = path.to_string_lossy().into_owned();
+    if meta.is_dir() {
+        out.push(RelayScanEntry {
+            path: entry_path,
+            is_dir: true,
+            size: 0,
+            mode: relay_mode_of(&meta),
+        });
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .map_err(|e| format!("reading `{}`: {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("reading `{}`: {e}", path.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= RELAY_SCAN_MAX_ENTRIES {
+                return Err(format!(
+                    "tree exceeds {RELAY_SCAN_MAX_ENTRIES} entries — copy a subfolder instead"
+                ));
+            }
+            if skip_git && entry.file_name() == ".git" {
+                continue;
+            }
+            let child = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&child)
+                .map_err(|e| format!("stat `{}`: {e}", child.display()))?;
+            if sym_meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::metadata(&child) {
+                    if target.is_file() {
+                        out.push(RelayScanEntry {
+                            path: child.to_string_lossy().into_owned(),
+                            is_dir: false,
+                            size: target.len(),
+                            mode: relay_mode_of(&target),
+                        });
+                    }
+                }
+                continue;
+            }
+            relay_scan_one(&child, skip_git, depth + 1, out)?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        out.push(RelayScanEntry {
+            path: entry_path,
+            is_dir: false,
+            size: meta.len(),
+            mode: relay_mode_of(&meta),
+        });
+        Ok(())
+    } else {
+        Err(format!("unsupported entry type at `{}`", path.display()))
+    }
+}
+
+/// `host.readFileChunk`: up to `RELAY_READ_MAX` bytes at `offset`
+/// (clamped to the file), plus the total file size. Reading at/past
+/// EOF yields an empty chunk — the Client's EOF signal.
+fn relay_read_chunk(path: &str, offset: u64, length: usize) -> Result<(Vec<u8>, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let p = relay_require_absolute(path)?;
+    let mut file = std::fs::File::open(&p).map_err(|e| format!("opening `{path}`: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("stat `{path}`: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: `{path}`"));
+    }
+    let size = meta.len();
+    if offset >= size || length == 0 {
+        return Ok((Vec::new(), size));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seeking `{path}`: {e}"))?;
+    let want = (length.min(RELAY_READ_MAX) as u64).min(size - offset) as usize;
+    let mut buf = vec![0u8; want];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("reading `{path}`: {e}"))?;
+    Ok((buf, size))
+}
+
+/// `host.writeFileChunk`: write `bytes` at `offset`, creating the file
+/// (and optionally its parents) as needed. `truncate` with offset 0
+/// resets the file first — the Client sends it on a file's first
+/// chunk. Returns the new file size.
+fn relay_write_chunk(
+    path: &str,
+    offset: u64,
+    bytes: &[u8],
+    create_parents: bool,
+    truncate: bool,
+    mode: Option<u32>,
+) -> Result<u64, String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let p = relay_require_absolute(path)?;
+    if create_parents {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating `{}`: {e}", parent.display()))?;
+            }
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&p)
+        .map_err(|e| format!("opening `{path}` for writing: {e}"))?;
+    if truncate && offset == 0 {
+        file.set_len(0)
+            .map_err(|e| format!("truncating `{path}`: {e}"))?;
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seeking `{path}`: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("writing `{path}`: {e}"))?;
+    relay_apply_mode(&p, mode)?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("stat `{path}`: {e}"))?
+        .len();
+    Ok(size)
+}
+
+/// `host.removePath`: delete a file or symlink, or a directory tree
+/// when `recursive`. Guards: absolute only, filesystem roots and
+/// `.git` entries are refused, missing paths report `false`.
+fn relay_remove_path(path: &str, recursive: bool) -> Result<bool, String> {
+    let p = relay_require_absolute(path)?;
+    if p.parent().is_none() {
+        return Err(format!("refusing to remove filesystem root `{path}`"));
+    }
+    if p.file_name().map(|n| n == ".git").unwrap_or(false) {
+        return Err("refusing to remove `.git`".to_string());
+    }
+    let meta = match std::fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat `{path}`: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        std::fs::remove_file(&p).map_err(|e| format!("removing `{path}`: {e}"))?;
+        return Ok(true);
+    }
+    if !recursive {
+        return Err(format!(
+            "`{path}` is a directory — recursive removal required"
+        ));
+    }
+    std::fs::remove_dir_all(&p).map_err(|e| format!("removing `{path}`: {e}"))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod relay_op_tests {
+    use super::*;
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-relay-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dir.join("sub/b.bin"), [7u8; 5]).unwrap();
+        std::fs::write(dir.join("sub/deep/c.txt"), b"c").unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), b"x").unwrap();
+        dir
+    }
+
+    #[test]
+    fn scan_lists_tree_sorted_and_skips_git_on_request() {
+        let base = temp_tree("scan");
+        let top = base.to_string_lossy().into_owned();
+        let skipped = relay_scan_paths(std::slice::from_ref(&top), true).unwrap();
+        let paths: Vec<&str> = skipped.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.iter().all(|p| !p.contains(".git")), "{paths:?}");
+        // Top entry first, then descendants.
+        assert_eq!(paths[0], top.as_str());
+        assert!(skipped[0].is_dir);
+        let a = skipped.iter().find(|e| e.path.ends_with("a.txt")).unwrap();
+        assert!(!a.is_dir);
+        assert_eq!(a.size, 5);
+
+        let full = relay_scan_paths(std::slice::from_ref(&top), false).unwrap();
+        assert!(full.iter().any(|e| e.path.contains(".git/config")));
+
+        assert!(relay_scan_paths(&["relative/nope".to_string()], true).is_err());
+        assert!(
+            relay_scan_paths(&[base.join("missing").to_string_lossy().into_owned()], true).is_err()
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn chunk_write_then_read_roundtrips_at_offsets() {
+        let base = temp_tree("chunks");
+        let dest = base.join("out/nested/file.bin");
+        let dest_s = dest.to_string_lossy().into_owned();
+        let size = relay_write_chunk(&dest_s, 0, b"hello ", true, true, None).unwrap();
+        assert_eq!(size, 6);
+        let size = relay_write_chunk(&dest_s, 6, b"world", false, false, None).unwrap();
+        assert_eq!(size, 11);
+
+        let (first, total) = relay_read_chunk(&dest_s, 0, 5).unwrap();
+        assert_eq!(first, b"hello");
+        assert_eq!(total, 11);
+        let (rest, _) = relay_read_chunk(&dest_s, 6, 1024).unwrap();
+        assert_eq!(rest, b"world");
+        let (eof, _) = relay_read_chunk(&dest_s, 11, 1024).unwrap();
+        assert!(eof.is_empty());
+
+        // Truncate on offset 0 resets before writing.
+        relay_write_chunk(&dest_s, 0, b"xy", false, true, None).unwrap();
+        let (now, total) = relay_read_chunk(&dest_s, 0, 1024).unwrap();
+        assert_eq!(now, b"xy");
+        assert_eq!(total, 2);
+
+        // Length clamps to the per-op cap.
+        let (big, _) = relay_read_chunk(&dest_s, 0, usize::MAX).unwrap();
+        assert_eq!(big, b"xy");
+
+        assert!(relay_read_chunk("relative", 0, 1).is_err());
+        assert!(relay_write_chunk("relative", 0, b"x", false, false, None).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chunk_write_applies_unix_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_tree("mode");
+        let dest = base.join("script.sh");
+        let dest_s = dest.to_string_lossy().into_owned();
+        relay_write_chunk(&dest_s, 0, b"#!/bin/sh\n", true, true, Some(0o755)).unwrap();
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn remove_path_guards_root_git_and_directories() {
+        let base = temp_tree("remove");
+        let file = base.join("a.txt").to_string_lossy().into_owned();
+        assert!(relay_remove_path(&file, false).unwrap());
+        assert!(!base.join("a.txt").exists());
+        // Missing path reports false, not an error.
+        assert!(!relay_remove_path(&file, false).unwrap());
+
+        let dir = base.join("sub").to_string_lossy().into_owned();
+        assert!(relay_remove_path(&dir, false).is_err());
+        assert!(relay_remove_path(&dir, true).unwrap());
+        assert!(!base.join("sub").exists());
+
+        assert!(relay_remove_path("/", true).is_err());
+        let git = base.join(".git").to_string_lossy().into_owned();
+        assert!(relay_remove_path(&git, true).is_err());
+        assert!(relay_remove_path("relative/path", true).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
 }
 
 fn transfer_conflicts_op(daemon: &Daemon, p: &Value) -> Response {
@@ -6709,6 +7146,66 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Pid of the currently registered local daemon (lockfile), if any.
+pub fn local_daemon_pid() -> Option<u32> {
+    let lock = super::host_run_dir().join("daemon.lock");
+    std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+}
+
+/// Stop the local daemon recorded in the lockfile (TERM, then KILL after
+/// a grace period). Used by the Client when a connect discovers a stale
+/// daemon binary (version mismatch in the Hello ack): the long-lived
+/// daemon otherwise serves "capability_missing" for newer ops forever
+/// because `ensure_daemon_running` only checks liveness. Returns true
+/// when no live daemon remains.
+pub fn stop_local_daemon() -> bool {
+    let Some(pid) = local_daemon_pid() else {
+        return true;
+    };
+    if !pid_alive(pid) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::process::command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = crate::process::command("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    for _ in 0..20 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    {
+        let _ = crate::process::command("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    for _ in 0..20 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !pid_alive(pid)
+}
+
 #[cfg(unix)]
 unsafe fn libc_kill(pid: u32, _sig: i32) -> i32 {
     // Avoid a libc dependency: syscall via /proc presence on Linux; on
@@ -7436,7 +7933,10 @@ pub async fn ensure_daemon_running() {
                 .stderr(std::process::Stdio::from(log));
             use std::os::windows::process::CommandExt;
             // CREATE_NEW_PROCESS_GROUP: survive the SSH session exit.
-            cmd.creation_flags(0x0000_0200);
+            // CREATE_NO_WINDOW too: a console flash must never appear for a
+            // detached daemon spawn (same exe is GUI-subsystem, but the
+            // flag pair is the documented-safe combination).
+            cmd.creation_flags(crate::process::CREATE_NO_WINDOW | 0x0000_0200);
             let _ = cmd.spawn();
         }
         for _ in 0..50 {
@@ -8532,6 +9032,200 @@ mod e2e_tests {
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&source);
+    }
+
+    /// Spawn one in-process daemon connection and complete Hello;
+    /// returns the ready TestClient (shared plumbing for the relay
+    /// round-trip below).
+    async fn connect_client(daemon: &Arc<Daemon>, client_id: &str, auth_mode: &str) -> TestClient {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (srv_rd, srv_wr) = tokio::io::split(server_io);
+        let (tx, mut rx) = mpsc::channel::<Frame>(256);
+        let (ctx, crx) = mpsc::channel::<Frame>(256);
+        let d2 = daemon.clone();
+        tokio::spawn(async move {
+            let mut rd = srv_rd;
+            let mut wr = srv_wr;
+            let writer = tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    let bytes = crate::mgp::encode_frame(&frame).unwrap();
+                    if wr.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let reader = tokio::spawn(async move {
+                let mut dec = FrameDecoder::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            dec.feed(&buf[..n]);
+                            loop {
+                                match dec.next_frame() {
+                                    Ok(Some(f)) => {
+                                        if ctx.send(f).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            handle_connection(d2, crx, tx, "local", None).await;
+            reader.abort();
+            writer.abort();
+        });
+        let mut client = TestClient {
+            io: client_io,
+            dec: FrameDecoder::new(),
+            next_id: 0,
+            events: Vec::new(),
+        };
+        let _ack = client.hello(client_id, auth_mode).await;
+        client
+    }
+
+    #[tokio::test]
+    async fn file_relay_ops_roundtrip_over_mgp() {
+        let base = std::env::temp_dir().join(format!(
+            "mygitui-relay-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = base.join("data");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::write(tree.join("a.bin"), vec![0xABu8; 70_000]).unwrap();
+        std::fs::write(tree.join("sub/b.txt"), b"beta").unwrap();
+        std::fs::write(tree.join(".git/config"), b"x").unwrap();
+
+        let daemon = Daemon::new(&DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        })
+        .unwrap();
+        let mut client = connect_client(&daemon, "relay-1", "local").await;
+
+        // Capability advertised for the Client-side relay gate.
+        let resp = client.request("host.info", json!({})).await;
+        assert!(resp.ok, "host.info failed: {:?}", resp.error);
+        let caps = resp.result.unwrap()["capabilities"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            caps.iter().any(|c| c == "host.fileRelay.v1"),
+            "host.fileRelay.v1 not advertised: {caps:?}"
+        );
+
+        // Sessionless scan: tree entry first, .git skipped.
+        let resp = client
+            .request(
+                "host.scanPaths",
+                json!({"paths": [tree.to_string_lossy()], "skipGit": true}),
+            )
+            .await;
+        assert!(resp.ok, "scanPaths failed: {:?}", resp.error);
+        let entries = resp.result.unwrap()["entries"].as_array().unwrap().clone();
+        let paths: Vec<String> = entries
+            .iter()
+            .map(|e| e["path"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(paths[0], tree.to_string_lossy());
+        assert!(paths.iter().any(|p| p.ends_with("a.bin")), "{paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("sub/b.txt")), "{paths:?}");
+        assert!(paths.iter().all(|p| !p.contains(".git")), "{paths:?}");
+
+        // Chunked write at offsets, then chunked read-back.
+        let dest = base.join("out.bin");
+        let dest_s = dest.to_string_lossy().into_owned();
+        let resp = client
+            .request(
+                "host.writeFileChunk",
+                json!({"path": dest_s, "offset": 0, "contentB64": super::super::identity::b64(b"hello "), "createParents": true, "truncate": true}),
+            )
+            .await;
+        assert!(resp.ok, "writeFileChunk(0) failed: {:?}", resp.error);
+        let resp = client
+            .request(
+                "host.writeFileChunk",
+                json!({"path": dest_s, "offset": 6, "contentB64": super::super::identity::b64(b"world")}),
+            )
+            .await;
+        assert!(resp.ok, "writeFileChunk(6) failed: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["size"], json!(11));
+
+        let resp = client
+            .request(
+                "host.readFileChunk",
+                json!({"path": dest_s, "offset": 0, "length": 5}),
+            )
+            .await;
+        assert!(resp.ok, "readFileChunk failed: {:?}", resp.error);
+        let first = resp.result.unwrap();
+        assert_eq!(first["size"], json!(11));
+        assert_eq!(
+            super::super::identity::unb64(first["contentB64"].as_str().unwrap()).unwrap(),
+            b"hello"
+        );
+
+        let resp = client
+            .request(
+                "host.readFileChunk",
+                json!({"path": dest_s, "offset": 11, "length": 100}),
+            )
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.result.unwrap()["contentB64"], json!(""));
+
+        // Bad base64 is refused as invalid, nothing written.
+        let resp = client
+            .request(
+                "host.writeFileChunk",
+                json!({"path": dest_s, "offset": 0, "contentB64": "!!!not-base64!!!"}),
+            )
+            .await;
+        assert!(!resp.ok, "bad base64 must be refused");
+
+        // Remove: file, missing (false), dir needs recursive, root refused.
+        let resp = client
+            .request("host.removePath", json!({"path": dest_s}))
+            .await;
+        assert!(resp.ok && resp.result.unwrap()["removed"] == json!(true));
+        let resp = client
+            .request("host.removePath", json!({"path": dest_s}))
+            .await;
+        assert!(resp.ok && resp.result.unwrap()["removed"] == json!(false));
+        let resp = client
+            .request(
+                "host.removePath",
+                json!({"path": tree.to_string_lossy(), "recursive": false}),
+            )
+            .await;
+        assert!(!resp.ok, "directory without recursive must be refused");
+        let resp = client
+            .request("host.removePath", json!({"path": "/"}))
+            .await;
+        assert!(!resp.ok, "filesystem root must be refused");
+        let resp = client
+            .request(
+                "host.removePath",
+                json!({"path": tree.to_string_lossy(), "recursive": true}),
+            )
+            .await;
+        assert!(resp.ok && resp.result.unwrap()["removed"] == json!(true));
+        assert!(!tree.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

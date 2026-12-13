@@ -1613,8 +1613,19 @@ void import("$lib/ipc/client")
   .then(({ setRemoteRoutingResolver }) => {
     if (typeof setRemoteRoutingResolver !== "function") return;
     setRemoteRoutingResolver((_command, args) => {
-      if (typeof args?.repo_id !== "string") return null;
-      const tab = tabStore.tabs.find((entry) => entry.id === args.repo_id);
+      // Transfer commands carry `dest_repo_id`/`source_repo_id` instead of
+      // `repo_id` (repo_copy_entries): resolve those too, destination
+      // first — a same-Host paste executes on the destination's daemon.
+      const targetId =
+        typeof args?.repo_id === "string"
+          ? args.repo_id
+          : typeof args?.dest_repo_id === "string"
+            ? args.dest_repo_id
+            : typeof args?.source_repo_id === "string"
+              ? args.source_repo_id
+              : null;
+      if (targetId === null) return null;
+      const tab = tabStore.tabs.find((entry) => entry.id === targetId);
       if (!tab?.hostId || !tab.sessionId) return null;
       return { hostId: tab.hostId, sessionId: tab.sessionId, repoId: tab.id };
     });

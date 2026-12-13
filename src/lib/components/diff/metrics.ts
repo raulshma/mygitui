@@ -47,10 +47,45 @@ export const ROW_HEIGHTS = {
 export const LINE_NUMBER_W = 52;
 /** Right padding inside the `.no` cell (subset of `LINE_NUMBER_W`). */
 export const LINE_NUMBER_PAD_R = 8;
-/** `.sign` origin column width. */
-export const SIGN_W = 20;
+/** `.sign` origin column width. The sign glyph is one mono char (~7px);
+ * 14px centres it with a hair of air on each side. */
+export const SIGN_W = 14;
 /** `.txt` code cell right padding. */
-export const TEXT_PAD_R = 16;
+export const TEXT_PAD_R = 8;
+
+/** Pixel advance budget per line-number digit (11px mono ≈ 6.6px/char,
+ * rounded up so numbers never clip at the cell's right edge). */
+const LINE_DIGIT_W = 7;
+/** Smallest line-number cell (1–2 digit files still get a tappable gutter). */
+export const LINE_NUMBER_MIN_W = 24;
+/** Largest line-number cell (7+ digits; matches the legacy fixed width). */
+export const LINE_NUMBER_MAX_W = 52;
+
+/**
+ * Compact line-number cell width for the largest line number a diff
+ * renders: sized to the digits actually shown (3 digits ≈ 29px instead
+ * of the legacy fixed 52px), so the unified gutter drops from 140px to
+ * ~80px on typical files while huge files keep full-width numbers.
+ */
+export function lineNumberWidth(maxLineNo: number): number {
+  const digits = maxLineNo > 0 ? String(Math.floor(maxLineNo)).length : 1;
+  const width = digits * LINE_DIGIT_W + LINE_NUMBER_PAD_R;
+  return Math.min(LINE_NUMBER_MAX_W, Math.max(LINE_NUMBER_MIN_W, width));
+}
+
+/** Gutter geometry for a given largest line number (see `GUTTER_PX`). */
+export function gutterFor(maxLineNo: number): {
+  lineNumberW: number;
+  splitSide: number;
+  unified: number;
+} {
+  const lineNumberW = lineNumberWidth(maxLineNo);
+  return {
+    lineNumberW,
+    splitSide: lineNumberW + SIGN_W + TEXT_PAD_R,
+    unified: 2 * lineNumberW + SIGN_W + TEXT_PAD_R,
+  };
+}
 
 /**
  * Gutter + padding constants consumed by the wrap math (wrapHeights.ts) and
@@ -65,9 +100,9 @@ export const TEXT_PAD_R = 16;
  * gutter; the DOM measurement feedback loop (wrapFeedback) silently absorbed
  * the difference. The derivation below is the rendered truth.
  */
-export const GUTTER_PX = {
-  /** Per split half: one line-number gutter + sign + text right padding. */
-  splitSide: LINE_NUMBER_W + SIGN_W + TEXT_PAD_R,
-  /** Unified row: two line-number gutters + sign + text right padding. */
-  unified: 2 * LINE_NUMBER_W + SIGN_W + TEXT_PAD_R,
-} as const;
+/**
+ * Widest gutter geometry (7-digit line numbers at the legacy 52px cell).
+ * Callers that know the diff's largest line number should use
+ * `gutterFor(maxLineNo)` for the compact geometry instead.
+ */
+export const GUTTER_PX: ReturnType<typeof gutterFor> = gutterFor(9_999_999);

@@ -90,6 +90,22 @@ _Avoid_: host stats, machine load, telemetry
 A **Host**'s derived stall judgement per resource kind (CPU, memory, I/O, disk), graded none / elevated / severe; a Host is **overloaded** only at severe, and a merely busy Host is not overloaded.
 _Avoid_: overload (unqualified), load
 
+**Device perf probe**:
+One bounded SSH exec sampling a legacy **Device**'s raw resources in the **Host resources** shape, so the footer chip shows live numbers without a daemon. Pressure is graded crudely from raw ratios (no stall signals on this lane); a failed probe renders the error, never fabricated numbers.
+_Avoid_: device daemon, CLI stats
+
+**Host file relay**:
+The chunked byte lane between a **Client** and a paired **Host**'s daemon (capability `host.fileRelay.v1`): sessionless tree-scan plus range read/write/remove ops the Client streams over, so a transfer can cross machines with the Client process orchestrating progress and cancellation. Same-machine transfers never use it — they run on the one daemon that holds both ends.
+_Avoid_: host copy, daemon transfer
+
+**Transfer staging relay**:
+The paste bridge when the source and destination **Checkout**s live on different machines, or the source's handle is gone (its tab closed after copying): stage the bytes in a Client temp directory (local sources in place; **Device** sources exported over SFTP; **Host** sources via the **Host file relay**), import into the destination (relay leg when it is a Host), then clean up — never closing a tab-backed repository. Cut deletes the sources only after the destination leg lands.
+_Avoid_: clipboard export, temp copy
+
+**Pending destination row**:
+A synthetic Files row for an in-flight transfer's planned destination (post-conflict-resolution names from the progress events), filled to the transfer percentage while bytes land. Overlay only — the tree is never mutated for it, and it vanishes when the real node arrives via listing.
+_Avoid_: placeholder file, temp row
+
 **Device**:
 The legacy term for a client-configured SSH endpoint to a remote machine, superseded by **Host** for paired machines. A Device **Checkout** joins **Repository** grouping through a Client-derived identity (its remotes read over the SSH session; ADR 0009 Phase 2).
 _Avoid_: using "device" for a paired Host

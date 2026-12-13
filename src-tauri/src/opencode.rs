@@ -198,6 +198,25 @@ fn build_command(binary: &Path, args: &[&str]) -> Command {
     };
     command.args(args);
     apply_sanitized_env(&mut command);
+    // PATH only: prepend the binary's own directory over the login
+    // shell's PATH (nvm/bun PATHs a GUI/daemon process never
+    // inherited) so launcher shims (npm `.cmd`, bun) find their
+    // runtimes. The rest of the sanitized environment deliberately
+    // stays sanitized — overlaying the full login-shell env would
+    // re-admit every profile-exported secret the allowlist drops.
+    if let Some(parent) = binary.parent() {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let base = crate::shell_env::shell_path()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let path_key = if cfg!(windows) { "Path" } else { "PATH" };
+        let value = if base.is_empty() {
+            parent.display().to_string()
+        } else {
+            format!("{}{separator}{base}", parent.display())
+        };
+        command.env(path_key, value);
+    }
     command
 }
 
@@ -272,11 +291,202 @@ fn probe_version(binary: &Path) -> Option<(String, u32)> {
     parse_version(&text)
 }
 
+/// Well-known install directories the official installers drop `opencode`
+/// into, none of which a GUI/daemon process's inherited PATH reliably
+/// contains (daemon PATH is frozen at daemon-start; autostart units get a
+/// minimal one). Searched after every PATH source.
+fn known_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty());
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".opencode/bin"));
+        dirs.push(home.join(".bun/bin"));
+        dirs.push(home.join(".local/bin"));
+        #[cfg(windows)]
+        dirs.push(home.join("scoop/shims"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+    }
+    dirs
+}
+
+/// Expand `%NAME%` references in a Windows registry PATH value against
+/// the current process environment (unknown names stay literal).
+#[cfg_attr(not(windows), allow(dead_code))] // used by windows_registry_path + tests
+fn expand_windows_vars(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match lookup(name) {
+                    Some(replacement) => out.push_str(&replacement),
+                    None => out.push_str(&rest[start..=start + 1 + end]),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pure: parse one `reg query … /v Path` output block into its value
+/// (`    Path    REG_EXPAND_SZ    C:\…;D:\…`). Values may contain spaces,
+/// so everything after the REG_* type token is the value.
+#[cfg_attr(not(windows), allow(dead_code))] // used by windows_registry_path + tests
+fn parse_registry_path_output(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        // First two whitespace-separated tokens are name + REG_* type;
+        // the remainder (which may itself contain spaces) is the value.
+        let Some(name_end) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let name = &trimmed[..name_end];
+        if !name.eq_ignore_ascii_case("Path") {
+            continue;
+        }
+        let rest = trimmed[name_end..].trim_start();
+        let Some(type_end) = rest.find(char::is_whitespace) else {
+            continue;
+        };
+        let ty = &rest[..type_end];
+        if !ty.to_ascii_uppercase().starts_with("REG_") {
+            continue;
+        }
+        let value = rest[type_end..].trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// The Windows machine+user registry PATH, re-read on every call: a
+/// GUI/daemon process launched before a PATH edit (or from Explorer,
+/// which only picks up user PATH changes on restart/relogon) otherwise
+/// misses installs such as npm-global shims forever.
+#[cfg(windows)]
+fn windows_registry_path() -> Option<String> {
+    let mut values = Vec::new();
+    for hive in [
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        r"HKCU\Environment",
+    ] {
+        let Ok(output) = crate::process::command("reg")
+            .args(["query", hive, "/v", "Path"])
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(raw) = parse_registry_path_output(&text) {
+            values.push(expand_windows_vars(&raw, |name| {
+                std::env::var(name).ok().filter(|v| !v.is_empty())
+            }));
+        }
+    }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(";"))
+    }
+}
+
+/// PATH strings searched for `opencode`, in priority order (pure): the
+/// process PATH, the login shell's PATH, the Windows registry PATH, and
+/// the well-known install dirs as one final PATH-style string.
+fn candidate_path_strings(
+    process_path: &str,
+    shell_path: Option<&str>,
+    registry_path: Option<&str>,
+    known_dirs: &[PathBuf],
+) -> Vec<String> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        if !value.trim().is_empty() && !out.iter().any(|existing| existing == value) {
+            out.push(value.to_string());
+        }
+    };
+    push(process_path);
+    if let Some(shell) = shell_path {
+        push(shell);
+    }
+    if let Some(registry) = registry_path {
+        push(registry);
+    }
+    if !known_dirs.is_empty() {
+        let joined = known_dirs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(&separator.to_string());
+        push(&joined);
+    }
+    out
+}
+
+/// User-facing "not found" copy naming what was actually searched, so a
+/// miss against a daemon machine's PATH is distinguishable from "not
+/// installed at all".
+fn not_found_message() -> String {
+    let examples = known_install_dirs()
+        .iter()
+        .take(2)
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let registry_note = if cfg!(windows) {
+        "the Windows registry PATH, "
+    } else {
+        ""
+    };
+    format!(
+        "opencode not found (searched this machine's PATH, its login-shell PATH, {registry_note}well-known install dirs such as {examples}) — install opencode or pick another backend in AI settings. Note: when a Host daemon serves AI, it probes the daemon machine's PATH, not this Client's."
+    )
+}
+
 /// Probes the machine for opencode: PATH × PATHEXT scan + `--version`.
+///
+/// The search deliberately spans more than the process PATH: since the
+/// Host daemon began serving AI, detection often runs inside a long-lived
+/// daemon whose PATH is a frozen snapshot from daemon-start (minimal
+/// under autostart/SSH), so "not found on PATH" must also consult the
+/// login-shell PATH, the Windows registry PATH, and the installers'
+/// well-known directories before declaring a miss.
 pub(crate) fn detect_binary() -> OpencodeDetection {
-    let path_var = std::env::var("PATH").unwrap_or_default();
     let pathext_var = std::env::var("PATHEXT").unwrap_or_default();
-    let Some(binary) = find_first_candidate(&path_var, &pathext_var, "opencode") else {
+    #[cfg(windows)]
+    let registry_path = windows_registry_path();
+    #[cfg(not(windows))]
+    let registry_path: Option<String> = None;
+    let candidates = candidate_path_strings(
+        &std::env::var("PATH").unwrap_or_default(),
+        crate::shell_env::shell_path().as_deref(),
+        registry_path.as_deref(),
+        &known_install_dirs(),
+    );
+    let binary = candidates
+        .iter()
+        .find_map(|path_var| find_first_candidate(path_var, &pathext_var, "opencode"));
+    let Some(binary) = binary else {
         return OpencodeDetection::not_installed();
     };
     let Some((version, major)) = probe_version(&binary) else {
@@ -514,10 +724,7 @@ impl OpenCodeServerRegistry {
         let detection = detect_binary();
         let Some(binary) = detection.path else {
             return OpencodeServeState {
-                error: Some(
-                    "opencode not found on PATH — install opencode or pick another backend in AI settings"
-                        .into(),
-                ),
+                error: Some(not_found_message()),
                 ..OpencodeServeState::default()
             };
         };
@@ -924,6 +1131,50 @@ mod tests {
         assert_eq!(version_poll_interval(1), Duration::from_millis(15));
         assert_eq!(version_poll_interval(2), Duration::from_millis(50));
         assert_eq!(version_poll_interval(10), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn candidate_path_strings_order_and_dedupe() {
+        let known = vec![PathBuf::from("/home/u/.opencode/bin")];
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let out = candidate_path_strings("/proc", Some("/shell"), Some("/reg"), &known);
+        assert_eq!(out[0], "/proc");
+        assert_eq!(out[1], "/shell");
+        assert_eq!(out[2], "/reg");
+        assert!(
+            out[3].contains(".opencode"),
+            "known dirs searched last: {out:?}"
+        );
+        // Duplicates and empties collapse.
+        let deduped = candidate_path_strings("/same", Some("/same"), None, &[]);
+        assert_eq!(deduped, vec!["/same".to_string()]);
+        let empty = candidate_path_strings("", None, None, &[]);
+        assert!(empty.is_empty());
+        let _ = sep;
+    }
+
+    #[test]
+    fn expand_windows_vars_replaces_known_refs_only() {
+        let lookup = |name: &str| match name {
+            "USERPROFILE" => Some("C:\\Users\\u".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_windows_vars(r"%USERPROFILE%\.bun\bin;%NOPE%\x", lookup),
+            r"C:\Users\u\.bun\bin;%NOPE%\x"
+        );
+        assert_eq!(expand_windows_vars("no refs", lookup), "no refs");
+        assert_eq!(expand_windows_vars("dangling %", lookup), "dangling %");
+    }
+
+    #[test]
+    fn parse_registry_path_output_reads_value_with_spaces() {
+        let output = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Program Files\\x;%USERPROFILE%\\.bun\\bin\r\n";
+        assert_eq!(
+            parse_registry_path_output(output).as_deref(),
+            Some(r"C:\Program Files\x;%USERPROFILE%\.bun\bin")
+        );
+        assert!(parse_registry_path_output("nothing here").is_none());
     }
 
     /// Real-CLI integration: resolves the installed opencode and reads its

@@ -7,6 +7,7 @@ import {
   findNode,
   flattenVisible,
   insertEntry,
+  insertPendingDestinationRows,
   insertListing,
   persistedExpanded,
   removeEntry,
@@ -45,6 +46,60 @@ describe("compareNames", () => {
   it("is case-insensitive", () => {
     expect(compareNames("Apple", "banana")).toBeLessThan(0);
     expect(compareNames("BANANA", "apple")).toBeGreaterThan(0);
+  });
+});
+
+describe("insertPendingDestinationRows", () => {
+  function setup() {
+    const root = createRoot();
+    insertListing(root, listing("", [["src", "dir"], ["README.md", "file"]]));
+    insertListing(root, listing("src", [["main.rs", "file"]]));
+    const src = findNode(root, "src")!;
+    src.expanded = true;
+    return root;
+  }
+
+  it("splices placeholders in sibling order at root and in expanded dirs", () => {
+    const root = setup();
+    const rows = insertPendingDestinationRows(root, flattenVisible(root), [
+      { path: "src/new.rs", kind: "file", transferId: "t1" },
+      { path: "assets", kind: "dir", transferId: "t2" },
+      { path: "aaa.txt", kind: "file", transferId: "t3" },
+    ]);
+    // dirs first: assets before src; files natural: aaa.txt before README.md
+    expect(rows.map((r) => r.node.path)).toEqual([
+      "assets",
+      "src",
+      "src/main.rs",
+      "src/new.rs",
+      "aaa.txt",
+      "README.md",
+    ]);
+    const assets = rows.find((r) => r.node.path === "assets")!;
+    expect(assets.pendingDestinationTransferId).toBe("t2");
+    expect(assets.node.kind).toBe("dir");
+    expect(assets.depth).toBe(0);
+    const nested = rows.find((r) => r.node.path === "src/new.rs")!;
+    expect(nested.depth).toBe(1);
+    expect(nested.pendingDestinationTransferId).toBe("t1");
+    // Real rows carry no pending id.
+    expect(rows.find((r) => r.node.path === "src")!.pendingDestinationTransferId).toBeUndefined();
+  });
+
+  it("skips entries already listed, unlisted parents, and collapsed parents", () => {
+    const root = setup();
+    const rows = insertPendingDestinationRows(root, flattenVisible(root), [
+      { path: "README.md", kind: "file", transferId: "t1" }, // arrived already
+      { path: "ghost/x.txt", kind: "file", transferId: "t2" }, // parent never listed
+      { path: "src/lib/y.txt", kind: "file", transferId: "t3" }, // parent not listed/visible
+    ]);
+    expect(rows.map((r) => r.node.path)).toEqual(["src", "src/main.rs", "README.md"]);
+  });
+
+  it("empty pending list returns the rows unchanged", () => {
+    const root = setup();
+    const base = flattenVisible(root);
+    expect(insertPendingDestinationRows(root, base, [])).toBe(base);
   });
 });
 

@@ -3,7 +3,6 @@
 //! No admin rights, no stored passwords anywhere.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 pub const SERVICE_NAME: &str = "mygitui-host";
 
@@ -73,7 +72,10 @@ fn systemd_unit_text() -> String {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(cmd)
+    // Via `process::command`: `schtasks.exe`/`systemctl`/`launchctl` are
+    // console tools — a raw spawn from this GUI binary flashes a console
+    // window on every launch (autostart enable + status run at boot).
+    let out = crate::process::command(cmd)
         .args(args)
         .output()
         .map_err(|e| format!("run {cmd}: {e}"))?;

@@ -437,7 +437,7 @@ pub async fn connect_ssh_broker(
         Some(u) => format!("{u}@{host}"),
         None => host,
     };
-    let mut cmd = tokio::process::Command::new("ssh");
+    let mut cmd = crate::process::tokio_command("ssh");
     cmd.args([
         "-o",
         "BatchMode=yes",

@@ -51,6 +51,7 @@ pub const ALL_OPS: &[&str] = &[
     "device_host_key",
     "device_hostkey_respond",
     "device_list",
+    "device_perf_sample",
     "device_remove",
     "device_repo_remotes",
     "device_scan_repos",
@@ -83,6 +84,8 @@ pub const ALL_OPS: &[&str] = &[
     "host_open_session",
     "host_pair_begin_tcp",
     "host_pair_confirm_tcp",
+    "host_relay_export",
+    "host_relay_import",
     "host_sessions",
     "hosts_export_public",
     "hosts_import_public",
@@ -207,6 +210,7 @@ pub const ALL_OPS: &[&str] = &[
     "sparse_info",
     "stage",
     "stage_all",
+    "staging_cleanup_dir",
     "stash_apply",
     "stash_branch",
     "stash_drop",
@@ -245,7 +249,8 @@ pub const ALL_OPS: &[&str] = &[
 mod tests {
     /// Drift guard: every op the daemon deliberately refuses as
     /// client-local must exist in the generated registry (which is
-    /// regenerated from the invoke handler by scripts/gen-mgp-ops.sh).
+    /// regenerated from the invoke handler by scripts/gen-mgp-ops.sh;
+    /// re-add this module after regenerating).
     #[test]
     fn client_local_ops_are_registered() {
         for op in crate::host::daemon::CLIENT_LOCAL_OPS {

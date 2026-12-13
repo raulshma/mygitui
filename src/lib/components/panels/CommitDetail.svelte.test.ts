@@ -221,7 +221,9 @@ describe("CommitDetail root + merge diff sides", () => {
 			"nothing to diff against",
 		);
 		const list = document.querySelector(".filelist")!;
-		expect(list.querySelector(".fpath")?.textContent).toBe("src/changed.ts");
+		// Status-style row: basename primary, dir as the muted label.
+		expect(list.querySelector(".base")?.textContent).toBe("changed.ts");
+		expect(list.querySelector(".dir")?.textContent).toBe("src");
 	});
 
 	it("names the empty tree when a root commit's diff is empty", async () => {
@@ -267,7 +269,7 @@ describe("CommitDetail root + merge diff sides", () => {
 		// The new stream's pages render in the file list.
 		streams[1]?.onmessage(files());
 		await tick();
-		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+		expect(document.querySelector(".filelist")?.textContent).toContain("changed.ts");
 	});
 
 	it("single-parent commits render no parent selector", async () => {
@@ -290,8 +292,10 @@ describe("CommitDetail file rows", () => {
 		// occurs inside the diff's own file-header row — query the list.)
 		const list = document.querySelector(".filelist")!;
 		expect(list.querySelector(".fstat")?.textContent).toBe("A");
-		expect(list.querySelector(".fpath")?.textContent).toBe("src/changed.ts");
-		expect(list.querySelector(".stats")?.textContent).toContain("+1");
+		// Status-style row: basename primary, dir as the muted label.
+		expect(list.querySelector(".base")?.textContent).toBe("changed.ts");
+		expect(list.querySelector(".dir")?.textContent).toBe("src");
+		expect(list.querySelector(".counts")?.textContent).toContain("+1");
 		// The row actions exist but are hover/focus-revealed only (the
 		// class-driven reveal: hidden until the row is hovered/focused).
 		const blame = screen.getByRole("button", { name: "Blame src/changed.ts" });
@@ -390,7 +394,7 @@ describe("CommitDetail file rows", () => {
 				// Page 1 paints immediately (no rAF wait).
 				streams[0]?.onmessage([f1]);
 				await tick();
-				expect(document.querySelector(".filelist")?.textContent).toContain("src/p1.ts");
+				expect(document.querySelector(".filelist")?.textContent).toContain("p1.ts");
 
 				// Pages 2 and 3 coalesce into a single rAF flush.
 				const rafCountBefore = pendingRafs.length;
@@ -398,15 +402,15 @@ describe("CommitDetail file rows", () => {
 				streams[0]?.onmessage([f3]);
 				await tick();
 				expect(pendingRafs.length - rafCountBefore).toBe(1);
-				expect(document.querySelector(".filelist")?.textContent).not.toContain("src/p2.ts");
+				expect(document.querySelector(".filelist")?.textContent).not.toContain("p2.ts");
 
 				// Run the queued animation frame -> both p2 and p3 land together.
 				for (const cb of pendingRafs.splice(0)) cb(16);
 				await tick();
 				const listText = document.querySelector(".filelist")?.textContent ?? "";
-				expect(listText).toContain("src/p1.ts");
-				expect(listText).toContain("src/p2.ts");
-				expect(listText).toContain("src/p3.ts");
+				expect(listText).toContain("p1.ts");
+				expect(listText).toContain("p2.ts");
+				expect(listText).toContain("p3.ts");
 
 				// Queuing another page and unmounting cancels the pending rAF.
 				streams[0]?.onmessage([
@@ -468,7 +472,7 @@ describe("CommitDetail partial diff stream (task 2.16)", () => {
 		streams[0]?.onmessage(files());
 		streams[0]?.onmessage([secondFile()]);
 		await tick();
-		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+		expect(document.querySelector(".filelist")?.textContent).toContain("changed.ts");
 
 		// The stream dies late: rendered files must NOT blank.
 		rejectFirst(new Error("late file exploded"));
@@ -476,8 +480,8 @@ describe("CommitDetail partial diff stream (task 2.16)", () => {
 		await tick();
 
 		const listText = document.querySelector(".filelist")?.textContent ?? "";
-		expect(listText).toContain("src/changed.ts");
-		expect(listText).toContain("src/second.ts"); // buffered page flushed, not dropped
+		expect(listText).toContain("changed.ts");
+		expect(listText).toContain("second.ts"); // buffered page flushed, not dropped
 		expect(screen.getByText(/Stream incomplete — showing 2 files loaded so far/)).toBeTruthy();
 		expect(screen.getByText(/late file exploded/)).toBeTruthy();
 		// No full-surface error state while files are on screen.
@@ -492,7 +496,7 @@ describe("CommitDetail partial diff stream (task 2.16)", () => {
 
 		streams[1]?.onmessage(files());
 		await tick();
-		expect(document.querySelector(".filelist")?.textContent).toContain("src/changed.ts");
+		expect(document.querySelector(".filelist")?.textContent).toContain("changed.ts");
 	});
 
 	it("keeps the full error state when the stream fails before any page lands", async () => {

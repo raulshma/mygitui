@@ -29,6 +29,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde::Serialize;
 use sysinfo::{Disks, System};
+use ts_rs::TS;
 
 /// Daemon sampling cadence (pressure freshness); Clients poll at 15 s.
 pub const SAMPLE_INTERVAL_SECS: u64 = 5;
@@ -45,7 +46,8 @@ fn now_ms() -> u64 {
 }
 
 /// One volume's capacity from the disk enumeration.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskResource {
     pub mount: String,
@@ -56,7 +58,8 @@ pub struct DiskResource {
 
 /// The storage figure attached to a snapshot: the volume holding the
 /// requested path (the active Checkout), else the daemon data volume.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageResource {
     pub mount: String,
@@ -65,7 +68,8 @@ pub struct StorageResource {
 }
 
 /// Derived stall level for one resource kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "lowercase")]
 pub enum PressureLevel {
     #[default]
@@ -94,7 +98,8 @@ fn max_level(a: PressureLevel, b: PressureLevel) -> PressureLevel {
 
 /// Derived per-kind pressure + severe-episode stamps (epoch ms, `null`
 /// while the kind is not severe).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPressure {
     pub cpu: PressureLevel,
@@ -108,7 +113,8 @@ pub struct HostPressure {
 }
 
 /// One `host.resources` reply.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct HostResources {
     pub sampled_at_ms: u64,
@@ -309,7 +315,7 @@ fn vm_pressure_level() -> Option<u32> {
     // Spawned sysctl is the only no-new-dependency route from Rust;
     // a failure under extreme pressure just drops this one signal
     // (the available-share grade still applies).
-    let out = std::process::Command::new("/usr/sbin/sysctl")
+    let out = crate::process::command("/usr/sbin/sysctl")
         .args(["-n", "kern.memorystatus_vm_pressure_level"])
         .output()
         .ok()?;

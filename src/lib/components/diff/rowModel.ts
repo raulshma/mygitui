@@ -136,6 +136,12 @@ export interface RowModel {
    * drives the unified-mode horizontal scroll width (see textWidth.ts).
    */
   maxLineText: string;
+  /**
+   * Largest old/new line number rendered (0 when no lines). Sizes the
+   * line-number gutter: a 3-digit file needs a fraction of the widest
+   * gutter (see diff/metrics.ts `gutterFor`).
+   */
+  maxLineNo: number;
   /** Σ additions across all files (toolbar stat). */
   totalAdditions: number;
   /** Σ deletions across all files (toolbar stat). */
@@ -432,6 +438,7 @@ export function buildRowModel(
   let maxTextChars = 0;
   let maxLineCols = 0;
   let maxLineText = "";
+  let maxLineNo = 0;
   let totalAdditions = 0;
   let totalDeletions = 0;
   let fileCount = 0;
@@ -475,6 +482,10 @@ export function buildRowModel(
       for (let i = 0; i < lines.length; i++) {
         if (hidden?.[i]) continue;
         const text = lines[i].text;
+        const oldNo = lines[i].old_no;
+        const newNo = lines[i].new_no;
+        if (oldNo !== null && oldNo > maxLineNo) maxLineNo = oldNo;
+        if (newNo !== null && newNo > maxLineNo) maxLineNo = newNo;
         if (text.length > maxTextChars) maxTextChars = text.length;
         const cols = visualColumns(text);
         if (cols > maxLineCols) {
@@ -564,6 +575,7 @@ export function buildRowModel(
     hasSplitRows,
     maxTextChars,
     maxLineText,
+    maxLineNo,
     totalAdditions,
     totalDeletions,
     fileCount,

@@ -109,7 +109,12 @@ describe("openWithApps openWithEntry (launch + persistence)", () => {
     await openWithEntry("/tmp/repo", { id: "explorer", name: "Explorer" });
 
     await vi.waitFor(() =>
-      expect(mocks.openWith).toHaveBeenCalledWith("/tmp/repo", "explorer", undefined),
+      expect(mocks.openWith).toHaveBeenCalledWith(
+        "/tmp/repo",
+        "explorer",
+        undefined,
+        undefined,
+      ),
     );
     expect(mocks.openWithCustom).not.toHaveBeenCalled();
     expect(localStorage.getItem("mygitui.openwith.last")).toBe("explorer");
@@ -164,6 +169,27 @@ describe("openWithApps openWithEntry (launch + persistence)", () => {
         "/var/www/my-repo",
         "vscode",
         "dev-1",
+        undefined,
+      ),
+    );
+  });
+
+  it("forwards a paired-Host remote authority with the checkout path", async () => {
+    mocks.openWith.mockResolvedValue(undefined);
+
+    await openWithEntry(
+      "/home/raul/repo",
+      { id: "vscode", name: "VS Code" },
+      null,
+      "raul@192.168.1.201",
+    );
+
+    await vi.waitFor(() =>
+      expect(mocks.openWith).toHaveBeenCalledWith(
+        "/home/raul/repo",
+        "vscode",
+        null,
+        "raul@192.168.1.201",
       ),
     );
   });
@@ -182,6 +208,7 @@ describe("openWithApps openWithEntry (launch + persistence)", () => {
         "/var/www/my-repo",
         "vscode",
         "dev-1",
+        undefined,
       ),
     );
   });

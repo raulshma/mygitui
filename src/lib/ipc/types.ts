@@ -355,3 +355,14 @@ export type { PresenceEntry } from "./gen/PresenceEntry";
 export type { Role } from "./gen/Role";
 /** Tool-approval lifecycle state (spec 03.6). */
 export type { ApprovalStatus } from "./gen/ApprovalStatus";
+/** One `host.resources` reply (Rust: `host/resources.rs`) — also the
+ * typed return of the `device_perf_sample` command (same shape). */
+export type { HostResources } from "./gen/HostResources";
+/** Derived per-kind Host pressure (ADR 0010). */
+export type { HostPressure } from "./gen/HostPressure";
+/** One derived pressure level. */
+export type { PressureLevel } from "./gen/PressureLevel";
+/** One volume's capacity in a `host.resources` snapshot. */
+export type { DiskResource } from "./gen/DiskResource";
+/** The headline-host-volume storage figure in a snapshot. */
+export type { StorageResource } from "./gen/StorageResource";

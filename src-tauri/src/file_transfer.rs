@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -99,6 +100,17 @@ pub struct FileTransferProgress {
     pub pct: Option<f64>,
     pub done: bool,
     pub error: Option<String>,
+    /// Destination directory the transfer writes into: repo-relative when
+    /// the destination is a repository (`""` = repo root), absolute for
+    /// machine-folder exports. Lets the Files view show placeholder rows
+    /// for in-flight destinations instead of appearing only at the end.
+    #[serde(default)]
+    pub dest_dir: String,
+    /// Planned top-level destination entries (post-conflict-resolution,
+    /// same semantics as `FileTransferResult.created_paths`); populated
+    /// from the transferring phase onward.
+    #[serde(default)]
+    pub created_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -121,7 +133,7 @@ pub struct FileTransferRegistry {
     active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
-struct TransferGuard {
+pub(crate) struct TransferGuard {
     active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     transfer_id: String,
 }
@@ -133,7 +145,7 @@ impl Drop for TransferGuard {
 }
 
 impl FileTransferRegistry {
-    fn register(&self, transfer_id: &str) -> (Arc<AtomicBool>, TransferGuard) {
+    pub(crate) fn register(&self, transfer_id: &str) -> (Arc<AtomicBool>, TransferGuard) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active
             .lock()
@@ -161,7 +173,7 @@ impl FileTransferRegistry {
 
 pub(crate) type ProgressSink = Arc<dyn Fn(&FileTransferProgress) + Send + Sync>;
 
-fn app_sink(app: tauri::AppHandle) -> ProgressSink {
+pub(crate) fn app_sink(app: tauri::AppHandle) -> ProgressSink {
     Arc::new(move |event: &FileTransferProgress| {
         if let Err(err) = app.emit(FILE_TRANSFER_PROGRESS_EVENT, event) {
             tracing::warn!(
@@ -184,6 +196,8 @@ struct ProgressTracker {
     files_completed: u64,
     total_files: u64,
     current_file: String,
+    dest_dir: String,
+    created_paths: Vec<String>,
 }
 
 impl ProgressTracker {
@@ -192,6 +206,7 @@ impl ProgressTracker {
         repo_id: String,
         direction: FileTransferDirection,
         sink: ProgressSink,
+        dest_dir: String,
     ) -> Self {
         Self {
             transfer_id,
@@ -204,6 +219,39 @@ impl ProgressTracker {
             files_completed: 0,
             total_files: 0,
             current_file: String::new(),
+            dest_dir,
+            created_paths: Vec::new(),
+        }
+    }
+
+    /// Record the planned (post-conflict-resolution) destination entries
+    /// so every subsequent event carries them for placeholder rendering.
+    fn set_created_paths(&mut self, created_paths: Vec<String>) {
+        self.created_paths = created_paths;
+    }
+
+    fn event(
+        &self,
+        phase: FileTransferPhase,
+        pct: Option<f64>,
+        done: bool,
+        error: Option<String>,
+    ) -> FileTransferProgress {
+        FileTransferProgress {
+            transfer_id: self.transfer_id.clone(),
+            repo_id: self.repo_id.clone(),
+            direction: self.direction,
+            phase,
+            current_file: self.current_file.clone(),
+            bytes_transferred: self.bytes_transferred,
+            total_bytes: self.total_bytes,
+            files_completed: self.files_completed,
+            total_files: self.total_files,
+            pct,
+            done,
+            error,
+            dest_dir: self.dest_dir.clone(),
+            created_paths: self.created_paths.clone(),
         }
     }
 
@@ -218,20 +266,12 @@ impl ProgressTracker {
     }
 
     fn emit_scanning(&self, label: &str) {
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Scanning,
-            current_file: label.to_owned(),
-            bytes_transferred: 0,
-            total_bytes: 0,
-            files_completed: 0,
-            total_files: 0,
-            pct: None,
-            done: false,
-            error: None,
-        };
+        let mut ev = self.event(FileTransferPhase::Scanning, None, false, None);
+        ev.current_file = label.to_owned();
+        ev.bytes_transferred = 0;
+        ev.total_bytes = 0;
+        ev.files_completed = 0;
+        ev.total_files = 0;
         (self.sink)(&ev);
     }
 
@@ -240,20 +280,12 @@ impl ProgressTracker {
         self.total_bytes = total_bytes;
         self.current_file = first_file;
         self.last_emit = Some(Instant::now());
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Transferring,
-            current_file: self.current_file.clone(),
-            bytes_transferred: self.bytes_transferred,
-            total_bytes: self.total_bytes,
-            files_completed: self.files_completed,
-            total_files: self.total_files,
-            pct: Some(self.compute_pct()),
-            done: false,
-            error: None,
-        };
+        let ev = self.event(
+            FileTransferPhase::Transferring,
+            Some(self.compute_pct()),
+            false,
+            None,
+        );
         (self.sink)(&ev);
     }
 
@@ -289,74 +321,37 @@ impl ProgressTracker {
         if !should_emit {
             return;
         }
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Transferring,
-            current_file: self.current_file.clone(),
-            bytes_transferred: self.bytes_transferred,
-            total_bytes: self.total_bytes,
-            files_completed: self.files_completed,
-            total_files: self.total_files,
-            pct: Some(self.compute_pct()),
-            done: false,
-            error: None,
-        };
+        let ev = self.event(
+            FileTransferPhase::Transferring,
+            Some(self.compute_pct()),
+            false,
+            None,
+        );
         (self.sink)(&ev);
     }
 
     fn emit_done(&self) {
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Done,
-            current_file: self.current_file.clone(),
-            bytes_transferred: self.bytes_transferred,
-            total_bytes: self.total_bytes,
-            files_completed: self.files_completed,
-            total_files: self.total_files,
-            pct: Some(100.0),
-            done: true,
-            error: None,
-        };
+        let ev = self.event(FileTransferPhase::Done, Some(100.0), true, None);
         (self.sink)(&ev);
     }
 
     fn emit_cancelled(&self) {
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Cancelled,
-            current_file: self.current_file.clone(),
-            bytes_transferred: self.bytes_transferred,
-            total_bytes: self.total_bytes,
-            files_completed: self.files_completed,
-            total_files: self.total_files,
-            pct: Some(self.compute_pct()),
-            done: true,
-            error: Some("Transfer cancelled".to_owned()),
-        };
+        let ev = self.event(
+            FileTransferPhase::Cancelled,
+            Some(self.compute_pct()),
+            true,
+            Some("Transfer cancelled".to_owned()),
+        );
         (self.sink)(&ev);
     }
 
     fn emit_failed(&self, err: &str) {
-        let ev = FileTransferProgress {
-            transfer_id: self.transfer_id.clone(),
-            repo_id: self.repo_id.clone(),
-            direction: self.direction,
-            phase: FileTransferPhase::Failed,
-            current_file: self.current_file.clone(),
-            bytes_transferred: self.bytes_transferred,
-            total_bytes: self.total_bytes,
-            files_completed: self.files_completed,
-            total_files: self.total_files,
-            pct: Some(self.compute_pct()),
-            done: true,
-            error: Some(err.to_owned()),
-        };
+        let ev = self.event(
+            FileTransferPhase::Failed,
+            Some(self.compute_pct()),
+            true,
+            Some(err.to_owned()),
+        );
         (self.sink)(&ev);
     }
 }
@@ -364,6 +359,19 @@ impl ProgressTracker {
 // ---------------------------------------------------------------------------
 // Path, naming & safety helpers
 // ---------------------------------------------------------------------------
+
+/// Destination directory as carried by progress events: repo-relative
+/// (posixified) when copying into a repository, absolute for machine
+/// folder exports.
+fn repo_relative_dir(dest_dir: &Path, dest_repo_root: Option<&Path>) -> String {
+    match dest_repo_root {
+        Some(root) => dest_dir
+            .strip_prefix(root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| dest_dir.display().to_string()),
+        None => dest_dir.display().to_string(),
+    }
+}
 
 fn contains_git_component(path: &str) -> bool {
     path.split(['/', '\\']).any(|c| c == ".git")
@@ -654,7 +662,13 @@ pub(crate) fn copy_local_to_local_sync(
     cancel: Arc<AtomicBool>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
-    let mut tracker = ProgressTracker::new(transfer_id.clone(), repo_id, direction, sink);
+    let mut tracker = ProgressTracker::new(
+        transfer_id.clone(),
+        repo_id,
+        direction,
+        sink,
+        repo_relative_dir(dest_dir, dest_repo_root),
+    );
     if sources.is_empty() {
         return Err("no files or folders selected".to_owned());
     }
@@ -700,6 +714,7 @@ pub(crate) fn copy_local_to_local_sync(
         .first()
         .map(|f| f.display_name.clone())
         .unwrap_or(first_label);
+    tracker.set_created_paths(plan.created_paths.clone());
     tracker.begin_transfer(plan.files.len() as u64, plan.total_bytes, first_file);
 
     let mut ensured_parents: HashSet<PathBuf> = HashSet::with_capacity(plan.dirs.len());
@@ -949,6 +964,35 @@ struct RemoteUploadFile {
     local_src: PathBuf,
     remote_abs: String,
     display_name: String,
+    mode: Option<u32>,
+}
+
+/// Unix permission bits (`0o7777`) for a file's metadata, `None` on
+/// platforms without mode bits. Carried across the Host relay so the
+/// destination can restore the executable bit.
+fn local_mode_of(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn apply_local_mode(path: &Path, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(m));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1000,6 +1044,7 @@ fn collect_local_for_upload(
                         local_src: child_src,
                         remote_abs: posix_join(remote_root, &child_rel),
                         display_name: child_display,
+                        mode: local_mode_of(&target_meta),
                     });
                 }
             }
@@ -1023,6 +1068,7 @@ fn collect_local_for_upload(
                 local_src: child_src,
                 remote_abs: posix_join(remote_root, &child_rel),
                 display_name: child_display,
+                mode: local_mode_of(&sym_meta),
             });
         }
     }
@@ -1044,7 +1090,13 @@ async fn upload_local_to_remote(
     cancel: Arc<AtomicBool>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
-    let mut tracker = ProgressTracker::new(transfer_id.clone(), repo_id, direction, sink);
+    let mut tracker = ProgressTracker::new(
+        transfer_id.clone(),
+        repo_id,
+        direction,
+        sink,
+        dest_dir_rel.clone(),
+    );
     if sources.is_empty() {
         return Err("no files or folders selected".to_owned());
     }
@@ -1178,6 +1230,7 @@ async fn upload_local_to_remote(
                 local_src: src.clone(),
                 remote_abs: posix_join(&remote_root, &target_rel),
                 display_name: target_name,
+                mode: local_mode_of(&meta),
             });
         }
     }
@@ -1186,6 +1239,7 @@ async fn upload_local_to_remote(
         .first()
         .map(|f| f.display_name.clone())
         .unwrap_or(first_label);
+    tracker.set_created_paths(created_paths.clone());
     tracker.begin_transfer(files.len() as u64, total_bytes, first_file);
 
     for dir_rel in &dirs {
@@ -1401,7 +1455,13 @@ async fn download_remote_to_local(
     cancel: Arc<AtomicBool>,
     sink: ProgressSink,
 ) -> Result<FileTransferResult, String> {
-    let mut tracker = ProgressTracker::new(transfer_id.clone(), repo_id, direction, sink);
+    let mut tracker = ProgressTracker::new(
+        transfer_id.clone(),
+        repo_id,
+        direction,
+        sink,
+        repo_relative_dir(&dest_dir, dest_repo_root.as_deref()),
+    );
     if source_rel_paths.is_empty() {
         return Err("no files or folders selected".to_owned());
     }
@@ -1553,6 +1613,7 @@ async fn download_remote_to_local(
         .first()
         .map(|f| f.display_name.clone())
         .unwrap_or(first_label);
+    tracker.set_created_paths(created_paths.clone());
     tracker.begin_transfer(files.len() as u64, total_bytes, first_file);
 
     for dir in &dirs {
@@ -1778,6 +1839,7 @@ async fn copy_remote_to_remote(
         repo_id,
         FileTransferDirection::WithinRepo,
         sink,
+        dest_dir_rel.clone(),
     );
     if source_rel_paths.is_empty() {
         return Err("no files or folders selected".to_owned());
@@ -1955,6 +2017,7 @@ async fn copy_remote_to_remote(
         .first()
         .map(|f| f.display_name.clone())
         .unwrap_or(first_label);
+    tracker.set_created_paths(created_paths.clone());
     tracker.begin_transfer(files.len() as u64, total_bytes, first_file);
 
     for dir_rel in &dirs {
@@ -2048,6 +2111,614 @@ async fn copy_remote_to_remote(
             return Err(msg);
         }
         let _ = writer.shutdown().await;
+        tracker.record_file_done(&file.display_name);
+    }
+
+    tracker.emit_done();
+    Ok(FileTransferResult {
+        transfer_id,
+        created_paths,
+        files_transferred: tracker.files_completed,
+        bytes_transferred: tracker.bytes_transferred,
+        cancelled: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cross-machine Host file relay (host.fileRelay.v1)
+//
+// When a paste crosses machines and a paired Host is on one side, the
+// Client process is the only place that can reach both filesystems:
+// it streams the Host side chunk-by-chunk through the daemon's
+// sessionless relay ops (`host.scanPaths` / `readFileChunk` /
+// `writeFileChunk`, capability `host.fileRelay.v1`) while the other
+// leg runs on the Client's own filesystem (staging temp dir). These
+// two engines are that lane; `host_commands` supplies the concrete
+// `HostByteLane` over its pooled MGP connection.
+// ---------------------------------------------------------------------------
+
+/// Chunk size for Host relay reads/writes (256 KiB raw → ~341 KiB of
+/// base64 JSON per MGP frame, far inside the frame limit).
+pub(crate) const RELAY_CHUNK_BYTES: usize = 256 * 1024;
+
+/// One manifest entry from a Host tree scan (daemon `host.scanPaths`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostPathInfo {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mode: Option<u32>,
+}
+
+/// Boxed-future aliases for the `HostByteLane` trait (keeps the
+/// signatures readable and clippy-quiet).
+pub(crate) type HostScanFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<Vec<HostPathInfo>, String>> + Send + 'a>>;
+pub(crate) type HostReadFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<(Vec<u8>, u64), String>> + Send + 'a>>;
+pub(crate) type HostUnitFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+pub(crate) type HostNamesFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<Option<HashSet<String>>, String>> + Send + 'a>>;
+pub(crate) type HostBoolFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+
+/// Byte lane to a paired Host's filesystem, as the relay engines need
+/// it. The concrete implementation lives in `host_commands` and talks
+/// to the daemon over a pooled MGP connection.
+pub trait HostByteLane: Send + Sync {
+    fn scan_paths<'a>(&'a self, paths: &'a [String], skip_git: bool) -> HostScanFuture<'a>;
+    fn read_chunk<'a>(&'a self, path: &'a str, offset: u64, length: usize) -> HostReadFuture<'a>;
+    fn write_chunk<'a>(
+        &'a self,
+        path: &'a str,
+        offset: u64,
+        data: &'a [u8],
+        create_parents: bool,
+        truncate: bool,
+        mode: Option<u32>,
+    ) -> HostUnitFuture<'a>;
+    fn ensure_dir<'a>(&'a self, path: &'a str) -> HostUnitFuture<'a>;
+    /// Entry names of a Host directory, or `None` when the listing
+    /// failed (callers fall back to per-name `path_exists`).
+    fn list_dir_names<'a>(&'a self, path: &'a str) -> HostNamesFuture<'a>;
+    fn path_exists<'a>(&'a self, path: &'a str) -> HostBoolFuture<'a>;
+    fn remove_file<'a>(&'a self, path: &'a str) -> HostUnitFuture<'a>;
+}
+
+fn relay_base_name(path: &str) -> Option<String> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Path of `entry` relative to `top` (posixified, `""` for the top
+/// itself). Separator-agnostic so a Windows Host's backslash paths
+/// strip against a backslash top.
+fn relay_rel_under(top: &str, entry: &str) -> String {
+    let top = top.trim_end_matches(['/', '\\']);
+    match entry.strip_prefix(top) {
+        Some(rest) => rest.trim_start_matches(['/', '\\']).replace('\\', "/"),
+        None => String::new(),
+    }
+}
+
+fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        out.push(seg);
+    }
+    out
+}
+
+struct RelayDownloadFile {
+    remote_abs: String,
+    dst: PathBuf,
+    display_name: String,
+    mode: Option<u32>,
+}
+
+/// Stream files from a paired Host's absolute paths to a Client-local
+/// destination directory (staging temp dir or a user-picked folder)
+/// with chunked progress and cooperative cancellation. Mirrors
+/// `download_remote_to_local` semantics for the daemon lane:
+/// conflict policy resolves against the Client destination, `.git`
+/// is skipped when `skip_git` (repo-bound legs), symlinked dirs are
+/// skipped by the Host-side scan, and a cancelled/failed file's
+/// partial local copy is removed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
+    lane: &L,
+    source_abs_paths: &[String],
+    dest_dir: &Path,
+    dest_repo_root: Option<&Path>,
+    skip_git: bool,
+    policy: ConflictPolicy,
+    transfer_id: String,
+    repo_id: String,
+    direction: FileTransferDirection,
+    cancel: Arc<AtomicBool>,
+    sink: ProgressSink,
+) -> Result<FileTransferResult, String> {
+    let mut tracker = ProgressTracker::new(
+        transfer_id.clone(),
+        repo_id,
+        direction,
+        sink,
+        repo_relative_dir(dest_dir, dest_repo_root),
+    );
+    if source_abs_paths.is_empty() {
+        return Err("no files or folders selected".to_owned());
+    }
+    if !dest_dir.exists() {
+        std::fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("creating destination `{}`: {e}", dest_dir.display()))?;
+    } else if !dest_dir.is_dir() {
+        return Err(format!(
+            "destination is not a directory: `{}`",
+            dest_dir.display()
+        ));
+    }
+    let first_label = source_abs_paths
+        .first()
+        .and_then(|p| relay_base_name(p))
+        .unwrap_or_else(|| "files".to_owned());
+    tracker.emit_scanning(&first_label);
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<RelayDownloadFile> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut created_paths: Vec<String> = Vec::new();
+    let mut reserved_names = std::collections::HashSet::new();
+
+    for src_abs in source_abs_paths {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths: Vec::new(),
+                files_transferred: 0,
+                bytes_transferred: 0,
+                cancelled: true,
+            });
+        }
+        let scan = match lane
+            .scan_paths(std::slice::from_ref(src_abs), skip_git)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracker.emit_failed(&err);
+                return Err(err);
+            }
+        };
+        let Some(top) = scan.first() else {
+            let msg = format!("source `{src_abs}` not accessible");
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        };
+        let raw_name = match relay_base_name(src_abs) {
+            Some(n) => n,
+            None => {
+                let msg = format!("invalid source path: `{src_abs}`");
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        };
+        if skip_git && raw_name == ".git" {
+            let msg = "refusing to copy `.git` metadata directory into repository".to_owned();
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
+        let is_dir = top.is_dir;
+        let target_name = match resolve_conflict_name(&raw_name, is_dir, policy, |candidate| {
+            Ok(reserved_names.contains(candidate) || dest_dir.join(candidate).exists())
+        }) {
+            Ok(n) => n,
+            Err(err) => {
+                tracker.emit_failed(&err);
+                return Err(err);
+            }
+        };
+        reserved_names.insert(target_name.clone());
+        let target_path = dest_dir.join(&target_name);
+
+        for entry in &scan {
+            let rel = relay_rel_under(src_abs, &entry.path);
+            let display_name = if rel.is_empty() {
+                target_name.clone()
+            } else {
+                posix_join(&target_name, &rel)
+            };
+            if entry.is_dir {
+                dirs.push(join_rel_path(&target_path, &rel));
+            } else {
+                total_bytes = total_bytes.saturating_add(entry.size);
+                files.push(RelayDownloadFile {
+                    remote_abs: entry.path.clone(),
+                    dst: join_rel_path(&target_path, &rel),
+                    display_name,
+                    mode: entry.mode,
+                });
+            }
+        }
+
+        let created = match dest_repo_root {
+            Some(root) => target_path
+                .strip_prefix(root)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| target_name.clone()),
+            None => target_path.to_string_lossy().into_owned(),
+        };
+        created_paths.push(created);
+    }
+
+    let first_file = files
+        .first()
+        .map(|f| f.display_name.clone())
+        .unwrap_or(first_label);
+    tracker.set_created_paths(created_paths.clone());
+    tracker.begin_transfer(files.len() as u64, total_bytes, first_file);
+
+    for dir in &dirs {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths,
+                files_transferred: tracker.files_completed,
+                bytes_transferred: tracker.bytes_transferred,
+                cancelled: true,
+            });
+        }
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            let msg = format!("creating directory `{}`: {err}", dir.display());
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
+    }
+
+    for file in &files {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths,
+                files_transferred: tracker.files_completed,
+                bytes_transferred: tracker.bytes_transferred,
+                cancelled: true,
+            });
+        }
+        if let Some(parent) = file.dst.parent() {
+            if !parent.exists() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    let msg = format!("creating directory `{}`: {err}", parent.display());
+                    tracker.emit_failed(&msg);
+                    return Err(msg);
+                }
+            }
+        }
+        let mut writer = match tokio::fs::File::create(&file.dst).await {
+            Ok(f) => f,
+            Err(err) => {
+                let msg = format!("creating `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        };
+        let mut offset = 0u64;
+        loop {
+            if is_cancelled(&cancel) {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&file.dst).await;
+                tracker.emit_cancelled();
+                return Ok(FileTransferResult {
+                    transfer_id,
+                    created_paths,
+                    files_transferred: tracker.files_completed,
+                    bytes_transferred: tracker.bytes_transferred,
+                    cancelled: true,
+                });
+            }
+            let (data, _size) = match lane
+                .read_chunk(&file.remote_abs, offset, RELAY_CHUNK_BYTES)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&file.dst).await;
+                    let msg = format!("reading `{}`: {err}", file.display_name);
+                    tracker.emit_failed(&msg);
+                    return Err(msg);
+                }
+            };
+            if data.is_empty() {
+                break;
+            }
+            if let Err(err) = writer.write_all(&data).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&file.dst).await;
+                let msg = format!("writing `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            offset += data.len() as u64;
+            tracker.record_bytes(&file.display_name, data.len() as u64);
+        }
+        if let Err(err) = writer.flush().await {
+            let msg = format!("flushing `{}`: {err}", file.display_name);
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
+        drop(writer);
+        apply_local_mode(&file.dst, file.mode);
+        tracker.record_file_done(&file.display_name);
+    }
+
+    tracker.emit_done();
+    Ok(FileTransferResult {
+        transfer_id,
+        created_paths,
+        files_transferred: tracker.files_completed,
+        bytes_transferred: tracker.bytes_transferred,
+        cancelled: false,
+    })
+}
+
+/// Stream Client-local files/directories into a paired Host's absolute
+/// destination directory (a repo workdir on the Host) with chunked
+/// progress and cooperative cancellation. Mirrors
+/// `upload_local_to_remote`: conflicts resolve against the Host
+/// destination listing, `.git` entries are skipped, and a
+/// cancelled/failed file's partial Host copy is removed via the lane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
+    lane: &L,
+    sources: &[PathBuf],
+    dest_abs_dir: &str,
+    dest_dir_rel: &str,
+    policy: ConflictPolicy,
+    transfer_id: String,
+    repo_id: String,
+    direction: FileTransferDirection,
+    cancel: Arc<AtomicBool>,
+    sink: ProgressSink,
+) -> Result<FileTransferResult, String> {
+    let mut tracker = ProgressTracker::new(
+        transfer_id.clone(),
+        repo_id,
+        direction,
+        sink,
+        dest_dir_rel.to_owned(),
+    );
+    if sources.is_empty() {
+        return Err("no files or folders selected".to_owned());
+    }
+    let first_label = sources
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "files".to_owned());
+    tracker.emit_scanning(&first_label);
+
+    if let Err(err) = lane.ensure_dir(dest_abs_dir).await {
+        tracker.emit_failed(&err);
+        return Err(err);
+    }
+    let existing_names = lane.list_dir_names(dest_abs_dir).await.unwrap_or(None);
+
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<RemoteUploadFile> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut created_paths: Vec<String> = Vec::new();
+    let mut reserved_names = std::collections::HashSet::new();
+
+    for src in sources {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths: Vec::new(),
+                files_transferred: 0,
+                bytes_transferred: 0,
+                cancelled: true,
+            });
+        }
+        let meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = format!("source `{}` not accessible: {e}", src.display());
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        };
+        let raw_name = match src
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Some(n) => n,
+            None => {
+                let msg = format!("invalid source path: `{}`", src.display());
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        };
+        if raw_name == ".git" {
+            let msg = "refusing to copy `.git` metadata directory into repository".to_owned();
+            tracker.emit_failed(&msg);
+            return Err(msg);
+        }
+        let is_dir = meta.is_dir();
+        let dest_abs_owned = dest_abs_dir.to_owned();
+        let target_name =
+            match resolve_conflict_name_async(&raw_name, is_dir, policy, |candidate| {
+                let abs = posix_join(&dest_abs_owned, &candidate);
+                let in_reserved = reserved_names.contains(&candidate);
+                let known = existing_names.as_ref().map(|set| set.contains(&candidate));
+                async move {
+                    if in_reserved {
+                        return Ok(true);
+                    }
+                    match known {
+                        Some(exists) => Ok(exists),
+                        None => lane.path_exists(&abs).await,
+                    }
+                }
+            })
+            .await
+            {
+                Ok(name) => name,
+                Err(err) => {
+                    tracker.emit_failed(&err);
+                    return Err(err);
+                }
+            };
+        reserved_names.insert(target_name.clone());
+        let target_rel = posix_join(dest_dir_rel, &target_name);
+        created_paths.push(target_rel.clone());
+
+        if is_dir {
+            match collect_local_for_upload(
+                src,
+                &target_name,
+                dest_abs_dir,
+                &target_name,
+                0,
+                &cancel,
+                &mut dirs,
+                &mut files,
+                &mut total_bytes,
+            ) {
+                Ok(()) => {}
+                Err(err) if err == "cancelled" => {
+                    tracker.emit_cancelled();
+                    return Ok(FileTransferResult {
+                        transfer_id,
+                        created_paths: Vec::new(),
+                        files_transferred: 0,
+                        bytes_transferred: 0,
+                        cancelled: true,
+                    });
+                }
+                Err(err) => {
+                    tracker.emit_failed(&err);
+                    return Err(err);
+                }
+            }
+        } else if meta.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            files.push(RemoteUploadFile {
+                local_src: src.clone(),
+                remote_abs: posix_join(dest_abs_dir, &target_name),
+                display_name: target_name,
+                mode: local_mode_of(&meta),
+            });
+        }
+    }
+
+    let first_file = files
+        .first()
+        .map(|f| f.display_name.clone())
+        .unwrap_or(first_label);
+    tracker.set_created_paths(created_paths.clone());
+    tracker.begin_transfer(files.len() as u64, total_bytes, first_file);
+
+    for dir_rel in &dirs {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths,
+                files_transferred: tracker.files_completed,
+                bytes_transferred: tracker.bytes_transferred,
+                cancelled: true,
+            });
+        }
+        let abs = posix_join(dest_abs_dir, dir_rel);
+        if let Err(err) = lane.ensure_dir(&abs).await {
+            tracker.emit_failed(&err);
+            return Err(err);
+        }
+    }
+
+    let mut buf = vec![0u8; RELAY_CHUNK_BYTES];
+    for file in &files {
+        if is_cancelled(&cancel) {
+            tracker.emit_cancelled();
+            return Ok(FileTransferResult {
+                transfer_id,
+                created_paths,
+                files_transferred: tracker.files_completed,
+                bytes_transferred: tracker.bytes_transferred,
+                cancelled: true,
+            });
+        }
+        let mut reader = match tokio::fs::File::open(&file.local_src).await {
+            Ok(f) => f,
+            Err(err) => {
+                let msg = format!("opening `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        };
+        let mut offset = 0u64;
+        loop {
+            if is_cancelled(&cancel) {
+                let _ = lane.remove_file(&file.remote_abs).await;
+                tracker.emit_cancelled();
+                return Ok(FileTransferResult {
+                    transfer_id,
+                    created_paths,
+                    files_transferred: tracker.files_completed,
+                    bytes_transferred: tracker.bytes_transferred,
+                    cancelled: true,
+                });
+            }
+            let n = match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = lane.remove_file(&file.remote_abs).await;
+                    let msg = format!("reading `{}`: {err}", file.display_name);
+                    tracker.emit_failed(&msg);
+                    return Err(msg);
+                }
+            };
+            if let Err(err) = lane
+                .write_chunk(
+                    &file.remote_abs,
+                    offset,
+                    &buf[..n],
+                    offset == 0,
+                    offset == 0,
+                    file.mode,
+                )
+                .await
+            {
+                let _ = lane.remove_file(&file.remote_abs).await;
+                let msg = format!("uploading `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+            offset += n as u64;
+            tracker.record_bytes(&file.display_name, n as u64);
+        }
+        if offset == 0 {
+            // Empty file: the read loop never wrote a chunk, so create
+            // the empty remote file explicitly.
+            if let Err(err) = lane
+                .write_chunk(&file.remote_abs, 0, &[], true, true, file.mode)
+                .await
+            {
+                let msg = format!("creating remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
+        }
         tracker.record_file_done(&file.display_name);
     }
 
@@ -2606,6 +3277,397 @@ mod tests {
             FileTransferPhase::Cancelled
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -- Host relay engines over a fake in-memory-map lane ----------------
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FakeFlip {
+        Writes,
+        Reads,
+        Never,
+    }
+
+    /// Test lane backed by a real temp tree: lane paths are absolute
+    /// paths into the "host" scratch dir, so the fake can use plain
+    /// std::fs ops while still exercising chunk offsets, scans,
+    /// conflict listings, and partial-file cleanup.
+    struct FakeLane {
+        flip: FakeFlip,
+        flip_at: usize,
+        flip_flag: Option<Arc<AtomicBool>>,
+        counter: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeLane {
+        fn new() -> Self {
+            Self {
+                flip: FakeFlip::Never,
+                flip_at: 0,
+                flip_flag: None,
+                counter: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn flipping(flag: Arc<AtomicBool>, flip: FakeFlip, flip_at: usize) -> Self {
+            Self {
+                flip,
+                flip_at,
+                flip_flag: Some(flag),
+                counter: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn tick(&self, kind: FakeFlip) {
+            let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.flip == kind && n == self.flip_at {
+                if let Some(flag) = &self.flip_flag {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn fake_scan(
+        path: &Path,
+        skip_git: bool,
+        depth: usize,
+        out: &mut Vec<HostPathInfo>,
+    ) -> Result<(), String> {
+        assert!(depth <= MAX_WALK_DEPTH);
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("stat `{}`: {e}", path.display()))?;
+        out.push(HostPathInfo {
+            path: path.to_string_lossy().into_owned(),
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            mode: local_mode_of(&meta),
+        });
+        if meta.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(path)
+                .map_err(|e| format!("reading `{}`: {e}", path.display()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("reading `{}`: {e}", path.display()))?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                if skip_git && entry.file_name() == ".git" {
+                    continue;
+                }
+                let child = entry.path();
+                let sym = std::fs::symlink_metadata(&child)
+                    .map_err(|e| format!("stat `{}`: {e}", child.display()))?;
+                if sym.file_type().is_symlink() {
+                    if let Ok(tm) = std::fs::metadata(&child) {
+                        if tm.is_file() {
+                            out.push(HostPathInfo {
+                                path: child.to_string_lossy().into_owned(),
+                                is_dir: false,
+                                size: tm.len(),
+                                mode: local_mode_of(&tm),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                fake_scan(&child, skip_git, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    impl HostByteLane for FakeLane {
+        fn scan_paths<'a>(&'a self, paths: &'a [String], skip_git: bool) -> HostScanFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for p in paths {
+                    fake_scan(Path::new(p), skip_git, 0, &mut out)?;
+                }
+                Ok(out)
+            })
+        }
+
+        fn read_chunk<'a>(
+            &'a self,
+            path: &'a str,
+            offset: u64,
+            length: usize,
+        ) -> HostReadFuture<'a> {
+            Box::pin(async move {
+                use std::io::{Read, Seek, SeekFrom};
+                self.tick(FakeFlip::Reads);
+                let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let size = f.metadata().map_err(|e| e.to_string())?.len();
+                if offset >= size {
+                    return Ok((Vec::new(), size));
+                }
+                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                let want = (length as u64).min(size - offset) as usize;
+                let mut buf = vec![0u8; want];
+                f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                Ok((buf, size))
+            })
+        }
+
+        fn write_chunk<'a>(
+            &'a self,
+            path: &'a str,
+            offset: u64,
+            data: &'a [u8],
+            create_parents: bool,
+            truncate: bool,
+            mode: Option<u32>,
+        ) -> HostUnitFuture<'a> {
+            Box::pin(async move {
+                use std::io::{Seek, SeekFrom, Write};
+                self.tick(FakeFlip::Writes);
+                let p = Path::new(path);
+                if create_parents {
+                    if let Some(parent) = p.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(p)
+                    .map_err(|e| e.to_string())?;
+                if truncate && offset == 0 {
+                    f.set_len(0).map_err(|e| e.to_string())?;
+                }
+                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                f.write_all(data).map_err(|e| e.to_string())?;
+                apply_local_mode(p, mode);
+                Ok(())
+            })
+        }
+
+        fn ensure_dir<'a>(&'a self, path: &'a str) -> HostUnitFuture<'a> {
+            Box::pin(async move { std::fs::create_dir_all(path).map_err(|e| e.to_string()) })
+        }
+
+        fn list_dir_names<'a>(&'a self, path: &'a str) -> HostNamesFuture<'a> {
+            Box::pin(async move {
+                match std::fs::read_dir(path) {
+                    Ok(rd) => Ok(Some(
+                        rd.filter_map(|e| {
+                            e.ok().map(|e| e.file_name().to_string_lossy().into_owned())
+                        })
+                        .collect(),
+                    )),
+                    Err(_) => Ok(None),
+                }
+            })
+        }
+
+        fn path_exists<'a>(&'a self, path: &'a str) -> HostBoolFuture<'a> {
+            Box::pin(async move { Ok(Path::new(path).exists()) })
+        }
+
+        fn remove_file<'a>(&'a self, path: &'a str) -> HostUnitFuture<'a> {
+            Box::pin(async move {
+                match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_export_streams_tree_and_renames_on_conflict() {
+        let root = scratch("relay-export");
+        let host_tree = root.join("host/tree");
+        std::fs::create_dir_all(host_tree.join("sub")).unwrap();
+        std::fs::create_dir_all(host_tree.join("emptydir")).unwrap();
+        let payload = vec![0x5Au8; 600_000];
+        std::fs::write(host_tree.join("big.bin"), &payload).unwrap();
+        std::fs::write(host_tree.join("sub/note.txt"), b"note").unwrap();
+
+        let dest = root.join("client");
+        std::fs::create_dir_all(&dest).unwrap();
+        // Pre-existing `tree` forces the Rename policy to pick `tree copy`.
+        std::fs::write(dest.join("tree"), b"occupied").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<FileTransferProgress>::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: ProgressSink = Arc::new(move |ev| events_sink.lock().push(ev.clone()));
+
+        let lane = FakeLane::new();
+        let src = host_tree.to_string_lossy().into_owned();
+        let res = export_host_to_local(
+            &lane,
+            std::slice::from_ref(&src),
+            &dest,
+            None,
+            true,
+            ConflictPolicy::Rename,
+            "tx-relay-export".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::FromRepo,
+            Arc::new(AtomicBool::new(false)),
+            sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(!res.cancelled);
+        assert_eq!(res.files_transferred, 2);
+        assert_eq!(res.bytes_transferred, 600_004);
+        assert_eq!(
+            res.created_paths,
+            vec![dest.join("tree copy").to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            std::fs::read(dest.join("tree copy/big.bin")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("tree copy/sub/note.txt")).unwrap(),
+            "note"
+        );
+        assert!(dest.join("tree copy/emptydir").is_dir());
+
+        let recorded = events.lock();
+        let last = recorded.last().unwrap();
+        assert_eq!(last.phase, FileTransferPhase::Done);
+        assert_eq!(last.pct, Some(100.0));
+        assert_eq!(last.bytes_transferred, 600_004);
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn relay_import_streams_tree_creates_empty_files_and_renames() {
+        let root = scratch("relay-import");
+        let client_src = root.join("client/pkg");
+        std::fs::create_dir_all(client_src.join("sub")).unwrap();
+        std::fs::write(client_src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(client_src.join("sub/b.txt"), b"beta").unwrap();
+        std::fs::write(client_src.join("empty.txt"), b"").unwrap();
+
+        let host_dest = root.join("host");
+        std::fs::create_dir_all(&host_dest).unwrap();
+        std::fs::write(host_dest.join("a.txt"), b"occupied").unwrap();
+
+        let lane = FakeLane::new();
+        let dest_abs = host_dest.to_string_lossy().into_owned();
+        let res = import_local_to_host(
+            &lane,
+            &[
+                client_src.join("a.txt"),
+                client_src.join("sub"),
+                client_src.join("empty.txt"),
+            ],
+            &dest_abs,
+            "",
+            ConflictPolicy::Rename,
+            "tx-relay-import".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::WithinRepo,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        assert!(!res.cancelled);
+        assert_eq!(res.files_transferred, 3);
+        assert_eq!(
+            res.created_paths,
+            vec![
+                "a copy.txt".to_owned(),
+                "sub".to_owned(),
+                "empty.txt".to_owned()
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(host_dest.join("a copy.txt")).unwrap(),
+            "alpha"
+        );
+        // The pre-existing file is untouched under Rename.
+        assert_eq!(
+            std::fs::read_to_string(host_dest.join("a.txt")).unwrap(),
+            "occupied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host_dest.join("sub/b.txt")).unwrap(),
+            "beta"
+        );
+        assert_eq!(
+            std::fs::metadata(host_dest.join("empty.txt"))
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn relay_import_cancel_removes_partial_host_file() {
+        let root = scratch("relay-import-cancel");
+        let client_src = root.join("client");
+        std::fs::create_dir_all(&client_src).unwrap();
+        std::fs::write(client_src.join("big.bin"), vec![3u8; 600_000]).unwrap();
+        let host_dest = root.join("host");
+        std::fs::create_dir_all(&host_dest).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let lane = FakeLane::flipping(Arc::clone(&cancel), FakeFlip::Writes, 1);
+        let dest_abs = host_dest.to_string_lossy().into_owned();
+        let res = import_local_to_host(
+            &lane,
+            &[client_src.join("big.bin")],
+            &dest_abs,
+            "",
+            ConflictPolicy::Fail,
+            "tx-relay-import-cancel".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::WithinRepo,
+            cancel,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        assert!(res.cancelled);
+        assert!(!host_dest.join("big.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn relay_export_cancel_removes_partial_local_file() {
+        let root = scratch("relay-export-cancel");
+        let host_src = root.join("host");
+        std::fs::create_dir_all(&host_src).unwrap();
+        std::fs::write(host_src.join("big.bin"), vec![9u8; 600_000]).unwrap();
+        let dest = root.join("client");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let lane = FakeLane::flipping(Arc::clone(&cancel), FakeFlip::Reads, 1);
+        let src = host_src.join("big.bin").to_string_lossy().into_owned();
+        let res = export_host_to_local(
+            &lane,
+            std::slice::from_ref(&src),
+            &dest,
+            None,
+            true,
+            ConflictPolicy::Fail,
+            "tx-relay-export-cancel".to_owned(),
+            "repo-1".to_owned(),
+            FileTransferDirection::FromRepo,
+            cancel,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        assert!(res.cancelled);
+        assert!(!dest.join("big.bin").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

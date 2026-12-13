@@ -9,7 +9,8 @@
  * disconnected Host's last sample is stale, never current — and the
  * previous Host's numbers are dropped the moment the target changes,
  * so one Host's figures can never render under another's name. Legacy
- * Device targets never poll (no daemon; the chip renders degraded).
+ * Device targets poll a bounded SSH probe instead (no daemon exists to
+ * ask `host.resources`; `device_perf_sample` returns the same shape).
  *
  * Dismissals (Q5) persist per Host+kind: episode-scoped ("until it
  * clears", keyed by the daemon's `severeSince` stamp, so a new episode
@@ -17,7 +18,12 @@
  * the severe tone + explanations only — the numbers always stay.
  */
 
-import { hostLocalStatus, hostResources as fetchHostResources } from "$lib/ipc/hosts";
+import {
+  devicePerfSample,
+  hostEnsureLocal,
+  hostLocalStatus,
+  hostResources as fetchHostResources,
+} from "$lib/ipc/hosts";
 import type {
   HostResources,
   PressureKind,
@@ -41,6 +47,8 @@ export interface HostTarget {
   kind: "host" | "device";
   /** Paired/Local Host id; `null` while the Local Host id is unresolved. */
   hostId: string | null;
+  /** Legacy Device id for `device` targets (perf is probed over SSH). */
+  deviceId: string | null;
   /** Checkout path on that Host (headline storage volume selector). */
   path: string | null;
   label: string;
@@ -56,7 +64,7 @@ export interface HostTargetTab {
 
 /**
  * Resolve the footer chip's Host from the active Tab (pure):
- * - legacy Device tab → device target (degraded, never polled);
+ * - legacy Device tab → device target (polled via the SSH perf probe);
  * - paired-Host tab → that Host;
  * - plain local tab / no tab → Local Host (`localHostId` once resolved).
  */
@@ -73,7 +81,8 @@ export function resolveHostTarget(input: {
       key: `device:${tab.deviceId}`,
       kind: "device",
       hostId: null,
-      path: null,
+      deviceId: tab.deviceId,
+      path: tab.checkoutPath ?? tab.root,
       label: deviceLabel ?? tab.deviceId,
     };
   }
@@ -93,6 +102,7 @@ export function resolveHostTarget(input: {
     key: `host:${hostId ?? "unresolved"}:${path ?? ""}`,
     kind: "host",
     hostId,
+    deviceId: null,
     path,
     label,
   };
@@ -247,9 +257,17 @@ export type HostResourcesFetcher = (
   path: string | null,
 ) => Promise<HostResources>;
 
+export type DevicePerfFetcher = (
+  deviceId: string,
+  path: string | null,
+) => Promise<HostResources>;
+
 export interface HostResourcesDeps {
   fetcher?: HostResourcesFetcher;
+  deviceFetcher?: DevicePerfFetcher;
   localStatusFetcher?: () => Promise<{ host_id: string; display_name: string }>;
+  /** Ensures the Local Host daemon actually runs before the first poll. */
+  ensureLocalStarter?: () => Promise<unknown>;
   scheduler?: PollScheduler;
   storage?: DismissalStorage | null;
   now?: () => number;
@@ -270,7 +288,10 @@ export class HostResourcesStore {
 
   /** Fetch seam (tests assign; production is the `host.resources` op). */
   fetcher: HostResourcesFetcher;
+  /** Legacy-Device perf seam (production: SSH probe `device_perf_sample`). */
+  deviceFetcher: DevicePerfFetcher;
   readonly #localStatusFetcher: () => Promise<{ host_id: string; display_name: string }>;
+  readonly #ensureLocalStarter: () => Promise<unknown>;
   readonly #scheduler: PollScheduler;
   readonly #storage: DismissalStorage | null;
   readonly #now: () => number;
@@ -279,7 +300,15 @@ export class HostResourcesStore {
 
   constructor(deps: HostResourcesDeps = {}) {
     this.fetcher = deps.fetcher ?? ((hostId, path) => fetchHostResources(hostId, path));
+    this.deviceFetcher =
+      deps.deviceFetcher ?? ((deviceId, path) => devicePerfSample(deviceId, path));
     this.#localStatusFetcher = deps.localStatusFetcher ?? (() => hostLocalStatus());
+    this.#ensureLocalStarter =
+      deps.ensureLocalStarter ??
+      (async () => {
+        if (!isTauri()) return null;
+        return hostEnsureLocal(true);
+      });
     this.#scheduler = deps.scheduler ?? pollScheduler;
     this.#storage = deps.storage === undefined ? defaultStorage() : deps.storage;
     this.#now = deps.now ?? (() => Date.now());
@@ -300,6 +329,12 @@ export class HostResourcesStore {
     if (this.localHostId !== null || this.#localPromise !== null) return;
     this.#localPromise = (async () => {
       try {
+        // `host_local_status` only reads the identity file — without this
+        // the first poll hits a daemon that may never have been started
+        // (boot ensure is fire-and-forget and its failure is swallowed),
+        // and the chip reads "unavailable" forever. Ensure-or-spawn the
+        // daemon first; failures still surface via the poll error.
+        await this.#ensureLocalStarter().catch(() => null);
         const status = await this.#localStatusFetcher();
         this.localHostId = status.host_id;
         this.localLabel = status.display_name || "Local Host";
@@ -319,23 +354,22 @@ export class HostResourcesStore {
    * targets and the disabled feature register nothing.
    */
   sync(target: HostTarget | null, enabled: boolean): void {
-    // Device targets are retained for rendering (degraded chip) but
-    // never polled — there is no daemon to ask.
-    if (enabled && target !== null && target.kind === "device") {
-      this.#stopLane();
-      this.target = target;
-      this.resources = null;
-      this.error = null;
-      return;
-    }
-    const want =
-      enabled &&
-      target !== null &&
-      target.kind === "host" &&
-      // Desktop must have a real Host id; a browser Client's single
-      // daemon connection makes the id unnecessary.
-      (target.hostId !== null || !isTauri())
-        ? target
+    // Legacy Device targets poll through the SSH perf probe
+    // (`device_perf_sample`) — live numbers over the device session
+    // instead of a permanent "perf unavailable" (there is no daemon to
+    // ask `host.resources`, but the session can run one bounded probe).
+    // Desktop Host targets must have a real Host id; a browser Client's
+    // single daemon connection makes the id unnecessary. Device targets
+    // need their deviceId (the SSH probe's key).
+    const want: HostTarget | null =
+      enabled && target !== null
+        ? target.kind === "device"
+          ? target.deviceId !== null
+            ? target
+            : null
+          : target.hostId !== null || !isTauri()
+            ? target
+            : null
         : null;
     if (want === null) {
       this.#stopLane();
@@ -369,10 +403,13 @@ export class HostResourcesStore {
 
   async #fetch(): Promise<void> {
     const target = this.target;
-    if (target === null || target.kind !== "host") return;
+    if (target === null) return;
     this.fetching = true;
     try {
-      const resources = await this.fetcher(target.hostId ?? "", target.path);
+      const resources =
+        target.kind === "device"
+          ? await this.deviceFetcher(target.deviceId ?? "", target.path)
+          : await this.fetcher(target.hostId ?? "", target.path);
       if (this.target?.key !== target.key) return; // switched mid-flight
       this.resources = resources;
       this.error = null;

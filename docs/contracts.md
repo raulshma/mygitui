@@ -815,12 +815,12 @@ Additive contracts only; all commands take `repo_id` unless noted.
 | `bisect_log` | → `[BisectLogEntry]` | `{mark, sha, at}` oldest first; also mirrored into `BisectState.log`. |
 | `op_cancel` | `op_id` → `bool` | Best-effort cancel of a queued/running mutation. Queued → dropped; running → stops at the next cooperative checkpoint (long libgit2 ops check between steps). Returns false when already finished. |
 | `cli_args_initial` | → `[string]` | argv captured at first launch (`mygitui <path>`), consumed once; second-launch args keep arriving via the `cli-args` event. |
-| `opencode_detect` | → `OpencodeDetection` | `{installed, path, version, major}` — PATH × PATHEXT scan (never cached) + `opencode --version` (4s timeout, sanitized env). |
+| `opencode_detect` | → `OpencodeDetection` | `{installed, path, version, major}` — PATH × PATHEXT scan (never cached) + `opencode --version` (4s timeout, sanitized env). Binary discovery augments the process PATH with, in order: the login shell's PATH (`shell_env::shell_path`), the Windows registry PATH (user + machine, re-read fresh — a running daemon's environment is frozen at spawn), and well-known install dirs (npm/bun/cargo/homebrew/`~/.opencode/bin`/…). A GUI/daemon process's minimal frozen PATH alone misses exactly these installs. |
 | `opencode_serve_status` | → `OpencodeServeState` | `{running, url, port, error, password?}` of the app-managed `opencode serve` child; reaps a child that exited. Starts nothing. `password` is the generated `OPENCODE_PASSWORD` of a running 2.x server (`null`/absent on 1.x). |
-| `opencode_serve_start` | `cwd?: string` → `OpencodeServeState` | Idempotent: returns the live server or spawns on a free 127.0.0.1 port (ready = TCP connect; ≤30s wait). `cwd` (the active repo root) becomes the server's working directory for project resolution. Non-1.x CLIs get a generated `OPENCODE_PASSWORD` (1.x carries none); a 2.x `server password <secret>` stdout line (secret at end-of-line) overwrites it as fallback — the announced secret is authoritative when the server ignored the env var. Error copy names the fix ("not found on PATH — install opencode…"). |
+| `opencode_serve_start` | `cwd?: string` → `OpencodeServeState` | Idempotent: returns the live server or spawns on a free 127.0.0.1 port (ready = TCP connect; ≤30s wait). `cwd` (the active repo root) becomes the server's working directory for project resolution. Non-1.x CLIs get a generated `OPENCODE_PASSWORD` (1.x carries none); a 2.x `server password <secret>` stdout line (secret at end-of-line) overwrites it as fallback — the announced secret is authoritative when the server ignored the env var. Spawn environment: the sanitized allowlist plus a PATH-only augmentation (binary's directory prepended over the login-shell PATH) — deliberately NOT the full login-shell overlay (`open_with`/`action_run` keep that): opencode children stay sanitized so profile-exported secrets are not re-admitted. Error copy names the fix ("not found on PATH — install opencode…"). |
 | `opencode_serve_stop` | → `OpencodeServeState` | Kills (tree-kill on Windows) and reaps the managed server; no-op when none runs. |
 | `detect_editors` | → `EditorApp[]` | Probes PATH + well-known install locations for common editors (VS Code family, Cursor, Windsurf, Zed, Sublime, Notepad++, JetBrains via Toolbox/standalone scans). `EditorApp = {id, name, path}`; the platform file manager (`id: "explorer"`) is always first. No subprocesses; not cached. |
-| `open_with` | `repo_root`, `app_id`, `device_id?` → `void` | Spawns the app id resolved through a fresh `detect_editors` probe (frontend-supplied paths are never spawned) with the repository root as the working folder; Notepad++ passes `-openFoldersAsWorkspace`, macOS goes through `open [-a <app>]`. With `device_id` the path is device-side: only the VS Code family spawns (VS Code, Insiders, VSCodium, Cursor, Windsurf share `--remote ssh-remote+<user@host[:port]> <device path>`), other detected apps reject with a named error; the `[user@]host[:port]` label comes from the device profile. Environment: the sanitized allowlist (same as git spawns — GUI apps keep SYSTEMROOT/USERPROFILE/APPDATA/LOCALAPPDATA/PATH/HOME/TMP) overlaid with the resolved login-shell environment (see **Spawn environment** above — profile entries like nvm's PATH that a GUI launch misses; the overlay runs after the sanitize and degrades to the sanitized set when resolution fails). |
+| `open_with` | `repo_root`, `app_id`, `device_id?`, `remote_authority?` → `void` | Spawns the app id resolved through a fresh `detect_editors` probe (frontend-supplied paths are never spawned) with the repository root as the working folder; Notepad++ passes `-openFoldersAsWorkspace`, macOS goes through `open [-a <app>]`. With `device_id` (legacy Device) or additive `remote_authority` (paired Host: `[user@]host[:port]` or SSH alias derived from the Host record's endpoint) the path is remote-side: only the VS Code family spawns, with a single `--folder-uri vscode-remote://ssh-remote+<authority>/<percent-encoded path>` argument (NOT `--remote <authority> <path>` — current VS Code treats that path as local and the remote window fails with ``The "path" argument must be of type string. Received undefined``); other detected apps reject with a named error. Editor launches are Client-local (`LOCAL_ONLY_COMMANDS`, daemon `CLIENT_LOCAL_OPS`) — a browser Client reaching a Host daemon never spawns editors on the wrong machine. The FE disables detected apps with no SSH authority instead of launching locally against a `host://` URI. Environment: the sanitized allowlist (same as git spawns — GUI apps keep SYSTEMROOT/USERPROFILE/APPDATA/LOCALAPPDATA/PATH/HOME/TMP) overlaid with the resolved login-shell environment (see **Spawn environment** above — profile entries like nvm's PATH that a GUI launch misses; the overlay runs after the sanitize and degrades to the sanitized set when resolution fails). |
 | `open_with_custom` | `repo_root`, `app_id`, `name`, `command` → `void` | Opens the repository root with a user-defined command. The frontend sends the full spec per launch (`app_id`/`name` are log context only); nothing is persisted backend-side. Same spawn environment as `open_with`; failures log a warning and reject. |
 | `open_popout` | `label`, `query`, `title` → `void` | Creates (or focuses, when `label` exists) a popout webview window: `query` is the window's own `?panel=…&repo=…` URL query joined onto the app origin. Built Rust-side instead of via core `create-webview-window` so the main window's `additionalBrowserArgs` are copied — WebView2 rejects a second webview environment on the same user data folder (0x8007139F). 960×680 (min 420×300), splash background; created hidden and shown by the app's page-load hook at final size (the window-state plugin restores the saved geometry right after creation, and showing before that would visibly re-layout); the capability set covers `popout-*` labels. |
 | `updater_relaunch` | → `void` | Exits and relaunches the process (`AppHandle::restart`) after an update install — on macOS/Linux the app keeps running until this is invoked; the invoke never resolves because the webview goes away first. |
@@ -984,6 +984,51 @@ wrappers live in `src/lib/ipc/client.ts`; types regenerate via
 
 ---
 
+## Commands (file transfers — repo copy/import/export + inter-host relay)
+
+Streaming file/directory copies backing Files panel copy/paste (logic:
+`src-tauri/src/file_transfer.rs`). All lanes stream throttled
+`file-transfer-progress` events (`FileTransferProgress`, ts-rs generated)
+and register cancel tokens by `transfer_id` (`file_transfer_cancel` →
+`bool`; the FE cancel routes Host-daemon → Client-process → Local-daemon
+in that order). `FileTransferProgress` carries the additive
+`dest_dir` (repo-relative for repo destinations, `""` = root; absolute
+for machine-folder exports) and `created_paths` (planned
+post-conflict-resolution destination entries, populated from the
+transferring phase on) — the Files view renders pending destination
+rows from them while bytes land. `FileTransferResult` =
+`{ created_paths: string[], cancelled: bool }`; `ConflictPolicy` =
+`"rename" | "overwrite" | "skip"` (rename rule: `a.txt` → `a copy.txt`,
+directories never split: `v1.0` → `v1.0 copy`).
+
+| Command | Args | Returns | Notes |
+|---|---|---|---|
+| `repo_copy_entries` | `source_repo_id, source_paths, dest_repo_id, dest_dir, transfer_id, conflict_policy` | `FileTransferResult` | within/between repos on one daemon (local↔local, SFTP lanes for remote ends); `dest_dir` repo-relative |
+| `repo_import_entries` | `repo_id, sources, dest_dir, transfer_id, conflict_policy` | `FileTransferResult` | `sources` are absolute paths on the machine running the command; `dest_dir` repo-relative |
+| `repo_export_entries` | `repo_id, paths, dest_dir, transfer_id, conflict_policy` | `FileTransferResult` | `paths` repo-relative; `dest_dir` absolute on the command's machine |
+| `repo_check_transfer_conflicts` | `repo_id?, dest_dir, names, absolute_dest_dir?` | `string[]` | conflicting destination names only; `absolute_dest_dir` checks a machine folder without opening a repo (conflict policy must run on the machine that will write) |
+| `file_transfer_cancel` | `transfer_id` | `bool` | cooperative: the running lane stops at the next chunk/file boundary and cleans up partial outputs |
+| `staging_cleanup_dir` | `path` | `void` | Client-local: removes one `mygitui-paste-*` staging dir under the OS temp dir; refuses any other path |
+| `host_relay_export` | `host_id, source_paths, dest_dir, transfer_id, conflict_policy, skip_git?, event_repo_id?, event_dest_dir?, event_created_paths?, event_direction?, pct_offset?, pct_scale?, emit_terminal?` | `FileTransferResult` (absolute Client `created_paths`) | **Client-local** (`LOCAL_ONLY_COMMANDS` + daemon `CLIENT_LOCAL_OPS` — never proxied): the Client process streams absolute Host paths to a Client-local dir over the Host file relay (below). The `event_*`/`pct_*`/`emit_terminal` shaping opts re-address/scale progress for two-leg staged pastes (see `transform_relay_event`, `host_commands.rs`) |
+| `host_relay_import` | `host_id, sources, dest_abs_dir, dest_dir_rel, transfer_id, conflict_policy, event_*…` (same shaping opts) | `FileTransferResult` (`created_paths` repo-relative under `dest_dir_rel`) | Client-local relay import into a paired Host's absolute directory. Both relay commands reject honestly when the Host daemon lacks the `host.fileRelay.v1` capability ("update the app on that Host") and when invoked from a browser Client (no Client filesystem to stage through) |
+
+**Host file relay** (capability `host.fileRelay.v1`, sessionless daemon
+ops — paired-Client trusted, same class as `host.listDir`): `host.scanPaths`
+`{paths, skipGit}` → recursive manifest `{path, isDir, size, mode?}[]`
+(.git skipped on request, symlink-to-file followed, 50k-entry cap);
+`host.readFileChunk` `{path, offset, length}` → `{dataB64, totalBytes}`
+(1 MiB/op cap); `host.writeFileChunk` `{path, offset, dataB64,
+createParents, truncate, mode?}` → `{}` (offset write; partial files
+cleaned up by the engine on cancel/error); `host.removePath` `{path,
+recursive}` → `{removed}` (refuses roots and `.git` paths). Cross-machine
+pastes stage through a Client temp dir: leg A (device SFTP export / Host
+relay export) scales 0–50% of the one destination transfer, leg B
+50–100%; local in-place sources skip staging (single full-range leg).
+Same-machine transfers never use the relay — they run on the one daemon
+that holds both ends.
+
+---
+
 ## Commands (remote devices — SSH projects)
 
 Remote (SSH) device registry, connection lifecycle, prompt answering,
@@ -1008,6 +1053,7 @@ interpolated path/ref passes the unit-tested POSIX quoting helper
 | `device_connect` | `device_id` | `DeviceStatus` | dials + auths; surfacing host-key/auth prompts as events |
 | `device_disconnect` | `device_id` | `void` | idle; ops reconnect on demand |
 | `device_status` | `device_id` | `DeviceStatus` | one-shot status probe (`"disconnected" \| "connecting" \| "connected"`) |
+| `device_perf_sample` | `device_id, path?` | `HostResources` | footer perf for legacy Devices: one bounded SSH exec (`/proc/stat` 1 s CPU delta or macOS `top`, `/proc/meminfo`/`vm_stat`, `df` for the checkout volume) parsed into the same typed `HostResources` shape as the daemon `host.resources` op (ts-rs: `gen/HostResources.ts`); pressure graded by the daemon's pure graders with prev level `None` (no PSI/hysteresis on this lane); a failed probe errors — never fabricated numbers |
 | `device_test` | `input: DeviceInput` | `string` (probe output) | Test-connection button; nothing persisted (unsaved ids clean their keyring entries up) |
 | `device_hostkey_respond` | `request_id, accept: bool` | `void` | answers a `hostkey-request` |
 | `device_auth_respond` | `request_id, password?, store: bool` | `void` | answers a `device-auth-request` |
@@ -1204,6 +1250,7 @@ proxied:
 | `host.listDir` | `{path}` → in-app Host path-picker entries (spec 04.1.1) |
 | `host.createDir` | `{path}` → creates the absolute directory on the Host, parents included (spec 04.1.1) |
 | `host.resources` | `{path?}` → live Host resources + per-kind pressure levels, per-disk capacities and `severeSince` stamps (sessionless, daemon-sampled every 5 s; ADR 0010, spec 02.5) |
+| `host.scanPaths` / `host.readFileChunk` / `host.writeFileChunk` / `host.removePath` | Host file relay (`host.fileRelay.v1`, sessionless; see "file transfers" above): recursive scan (50k cap) + 256 KiB-chunked range read/write (base64 on the wire) + guarded recursive remove. Client-process orchestrated; benign failure modes answer `null`/errors the relay engines classify |
 | `pair.begin` / `pair.confirm` / `pair.status` / `pair.revoke` | spec 07.3 ceremony |
 | `host.assisted` (Tauri-only) | `host_assisted_probe` / `host_assisted_install` commands (spec 05.4.1) |
 | `session.open` / `session.attach` / `session.detach` / `session.close` / `session.resume` | spec 03 lifecycle + event replay |

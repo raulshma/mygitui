@@ -31,23 +31,31 @@
   import { onRepoChange } from "$lib/events/repoEvents";
   import {
     checkTransferConflicts,
+    closeRepoDirect,
     copyEntries,
     createEntry,
     deleteEntry,
     exportEntries,
+    hostRelayExport,
+    hostRelayImport,
     importEntries,
     listDir,
+    openRepoDirect,
     pickFiles,
     pickFolder,
+    remoteRepoOpenDirect,
     renameEntry,
+    stagingCleanupDir,
   } from "$lib/ipc/client";
   import {
     basenameOf,
     fileTransferStore,
     formatTransferBytes,
     formatTransferPercent,
+    joinLocalPath,
     nextTransferId,
     type FileClipboardState,
+    type MachineKind,
   } from "$lib/stores/fileTransfer.svelte";
   import { Progress } from "$lib/components/ui/progress/index.js";
   import {
@@ -58,15 +66,17 @@
     flattenVisible,
     insertEntry,
     insertListing,
+    insertPendingDestinationRows,
     removeEntry,
     renameEntry as renameNode,
     restoreExpanded,
     type BadgeKind,
     type FileNode,
     type FlatRow,
+    type PendingDestinationEntry,
   } from "./fileTreeModel";
   import { fileTreePrefs } from "./fileTreePrefs.svelte";
-  import { pickExistingFolderDestination } from "$lib/stores/hostClone";
+  import { hostRemovePath, pickExistingFolderDestination } from "$lib/stores/hostClone";
   import VirtualList from "$lib/components/layout/VirtualList.svelte";
   import PanelHeader from "$lib/components/layout/PanelHeader.svelte";
   import OverflowMenu from "$lib/components/layout/OverflowMenu.svelte";
@@ -85,8 +95,9 @@
   import PromptDialog from "$lib/components/safety/PromptDialog.svelte";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import { openPath } from "@tauri-apps/plugin-opener";
+  import { tempDir } from "@tauri-apps/api/path";
   import { isTauri, pathsFromDataTransfer } from "$lib/entry/dragdrop";
-  import { openTab } from "$lib/stores/tabs.svelte";
+  import { openTab, parseHostUri, parseSshUri, tabStore } from "$lib/stores/tabs.svelte";
   import { toast } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -112,7 +123,51 @@
     initialRevealPath?: string | null;
   } = $props();
 
-  const isRemote = $derived(remote || root.startsWith("ssh://"));
+  const isRemote = $derived(
+    remote || root.startsWith("ssh://") || root.startsWith("host://"),
+  );
+
+  /**
+   * A machine address resolved from a tab root URI — the one resolver
+   * behind every `"local" | "device" | "host"` cascade in this panel
+   * (this repo's machine, a clipboard source's machine). `checkoutPath`
+   * is the repo's absolute path ON that machine; ids are null on the
+   * lanes that don't use them.
+   */
+  interface MachineAddress {
+    kind: MachineKind;
+    deviceId: string | null;
+    hostId: string | null;
+    checkoutPath: string;
+  }
+  function machineAddressOf(rootUri: string): MachineAddress {
+    if (rootUri.startsWith("ssh://")) {
+      const parsed = parseSshUri(rootUri);
+      return {
+        kind: "device",
+        deviceId: parsed?.deviceId ?? null,
+        hostId: null,
+        checkoutPath: parsed?.path ?? rootUri,
+      };
+    }
+    if (rootUri.startsWith("host://")) {
+      const parsed = parseHostUri(rootUri);
+      return {
+        kind: "host",
+        deviceId: null,
+        hostId: parsed?.hostId ?? null,
+        checkoutPath: parsed?.path ?? rootUri,
+      };
+    }
+    return { kind: "local", deviceId: null, hostId: null, checkoutPath: rootUri };
+  }
+
+  /** Machine this panel's repo lives on (inter-host paste routing). */
+  const machine = $derived(machineAddressOf(root));
+  const machineKind = $derived(machine.kind);
+  const machineDeviceId = $derived(machine.deviceId);
+  const machineHostId = $derived(machine.hostId);
+  const checkoutPath = $derived(machine.checkoutPath);
 
   const iconAddFile = $derived(appIcon("post-add")!);
   const iconAddFolder = $derived(appIcon("create-new-folder")!);
@@ -166,10 +221,51 @@
   /** Status badges per path/dir — one build per status snapshot. */
   const badges = $derived(buildStatusBadges(status?.entries ?? []));
 
-  /** Rows on display: filter view or the flattened expanded tree. */
+  /**
+   * Pending destination rows for THIS repo's transfers: files /
+   * folders being copied in appear in the tree immediately (row fills
+   * with the transfer percentage) instead of only materializing when
+   * the post-transfer refresh lands. Sources are the backend's planned
+   * `created_paths` (post-conflict-resolution); during the scan phase
+   * the requested label stands in until the plan arrives. Exports to a
+   * machine folder (`from_repo`) never placeholder here.
+   */
+  const pendingDestinationEntries = $derived.by((): PendingDestinationEntry[] => {
+    const out: PendingDestinationEntry[] = [];
+    const seen = new Set<string>();
+    for (const tx of fileTransferStore.transfersFor(repoId)) {
+      if (tx.direction === "from_repo") continue;
+      const destDir = tx.dest_dir ?? "";
+      const planned =
+        tx.created_paths && tx.created_paths.length > 0
+          ? tx.created_paths
+          : tx.phase === "scanning" && tx.current_file
+            ? [
+                destDir
+                  ? `${destDir}/${basenameOf(tx.current_file)}`
+                  : basenameOf(tx.current_file),
+              ]
+            : [];
+      for (const p of planned) {
+        if (!p || p.startsWith("/") || p.includes("://") || seen.has(p)) continue;
+        seen.add(p);
+        const base = basenameOf(p);
+        const isDir = tx.current_file.startsWith(`${base}/`);
+        out.push({
+          path: p,
+          kind: isDir ? "dir" : "file",
+          transferId: tx.transfer_id,
+        });
+      }
+    }
+    return out;
+  });
+  const pendingPaths = $derived(new Set(pendingDestinationEntries.map((entry) => entry.path)));
+
+  /** Rows on display: filter view or the flattened expanded tree (+ pending). */
   const rows = $derived.by(() => {
     if (filter.trim() !== "") return filterRows(tree, filter);
-    return flattenVisible(tree);
+    return insertPendingDestinationRows(tree, flattenVisible(tree), pendingDestinationEntries);
   });
 
   /** Flat index of the selected row — hoisted so scrollerProps and keydown don't re-scan `rows`. */
@@ -416,6 +512,7 @@
   }
 
   function toggleDir(node: FileNode): void {
+    if (pendingPaths.has(node.path)) return; // pending destination row
     if (node.kind !== "dir" && node.kind !== "submodule") return;
     if (node.kind === "submodule") {
       // Submodules are separate repos: open them as a tab (SubmodulePanel
@@ -432,10 +529,12 @@
   }
 
   function openFile(node: FileNode): void {
+    if (pendingPaths.has(node.path)) return; // still copying in
     emitUiEvent("files-open-path", { repoId, path: node.path });
   }
 
   function activate(node: FileNode): void {
+    if (pendingPaths.has(node.path)) return; // pending destination row
     selectedPath = node.path;
     if (node.kind === "dir" || node.kind === "submodule") {
       toggleDir(node);
@@ -740,12 +839,38 @@
     });
   }
 
+  /** Machine addressing recorded with every copy/cut (inter-host paste). */
+  function machineInfo(operation: "copy" | "cut"): {
+    kind: "local" | "device" | "host";
+    deviceId?: string | null;
+    hostId?: string | null;
+    checkoutPath?: string;
+    operation: "copy" | "cut";
+  } {
+    return {
+      kind: machineKind,
+      deviceId: machineDeviceId,
+      hostId: machineHostId,
+      checkoutPath,
+      operation,
+    };
+  }
+
   async function copyNode(node: FileNode): Promise<void> {
     if (node.kind === "submodule") return;
     await fileTransferStore.copyFromRepo(repoId, root, isRemote, [
       { path: node.path, name: node.name, kind: node.kind },
-    ]);
+    ], machineInfo("copy"));
     toast(`Copied ${node.name}`, { kind: "info" });
+  }
+
+  /** Cut = move: paste deletes the sources after a successful copy. */
+  async function cutNode(node: FileNode): Promise<void> {
+    if (node.kind === "submodule") return;
+    await fileTransferStore.copyFromRepo(repoId, root, isRemote, [
+      { path: node.path, name: node.name, kind: node.kind },
+    ], machineInfo("cut"));
+    toast(`Cut ${node.name} — paste to move it`, { kind: "info" });
   }
 
   async function runImportFromMachine(
@@ -753,19 +878,35 @@
     destDir: string,
   ): Promise<void> {
     if (sources.length === 0) return;
+    if (machineKind === "host" && !machineHostId) {
+      toast("This Host repository has no paired Host to transfer with", {
+        kind: "error",
+      });
+      return;
+    }
     const names = sources.map(basenameOf).filter(Boolean);
     await confirmOverwriteIfNeeded(repoId, destDir, names, async (policy) => {
       const transferId = nextTransferId();
       const firstLabel = names[0] ?? "files";
-      fileTransferStore.beginTransfer(transferId, repoId, "to_repo", firstLabel);
+      fileTransferStore.beginTransfer(transferId, repoId, "to_repo", firstLabel, {
+        destDir,
+      });
       try {
-        const res = await importEntries(
-          repoId,
-          sources,
-          destDir,
-          transferId,
-          policy,
-        );
+        // Paired-Host destination: picked/dragged paths live on THIS
+        // machine; relay-import streams them chunk-by-chunk to the
+        // Host (host.fileRelay.v1) instead of resolving them on the
+        // Host's filesystem.
+        const res =
+          machineKind === "host" && machineHostId
+            ? await hostRelayImport(
+                machineHostId,
+                sources,
+                joinLocalPath(checkoutPath, destDir),
+                destDir,
+                transferId,
+                policy,
+              )
+            : await importEntries(repoId, sources, destDir, transferId, policy);
         if (res.cancelled) {
           toast("Transfer cancelled", { kind: "info" });
           await refreshTree();
@@ -784,6 +925,190 @@
     });
   }
 
+  /** Raised when a staging leg is cancelled (the paste aborts cleanly). */
+  class StagingCancelledError extends Error {
+    constructor() {
+      super("Transfer cancelled");
+    }
+  }
+
+  interface StagedSource {
+    /** Absolute Client paths ready to import into the destination. */
+    stagedPaths: string[];
+    /**
+     * True when staging actually copied bytes (Device SFTP export or
+     * Host relay export): leg A already filled 0–50% of the shared
+     * transfer, so leg B must scale 50→100 instead of restarting at
+     * 0%. Local in-place sources are false (single full-range leg).
+     */
+    legAShaped: boolean;
+    /** Deletes the copied sources (cut/move semantics); best-effort per entry. */
+    deleteSources: () => Promise<void>;
+    /** Removes the staging dir and closes any headless source repo. Run after `deleteSources`. */
+    cleanup: () => Promise<void>;
+  }
+
+  /**
+   * Stages a paste source onto THIS machine so the destination leg
+   * can import it — the byte bridge for cross-machine paste
+   * (including a source whose tab was closed after copying):
+   * - local: sources are already Client paths — no copy at all;
+   * - device: headless-open (when needed) + export to a Client temp
+   *   staging dir over SFTP;
+   * - host: relay-export chunk-by-chunk to the staging dir, with
+   *   progress shaped into the first half of the destination
+   *   transfer (`host.fileRelay.v1`).
+   * Cut deletes run through `deleteSources` (repo delete when a tab
+   * backs the source; a headless repo for local/device; the daemon
+   * `host.removePath` lane for a closed Host tab).
+   */
+  async function stageSourceToClientTemp(args: {
+    clip: FileClipboardState;
+    srcMachine: MachineAddress;
+    sourcePaths: string[];
+    destDir: string;
+    transferId: string;
+  }): Promise<StagedSource> {
+    const { clip, sourcePaths, transferId } = args;
+    const srcKind = args.srcMachine.kind;
+    const srcCheckout = args.srcMachine.checkoutPath;
+    const sourceTabOpen = tabStore.tabs.some((tab) => tab.id === clip.sourceRepoId);
+
+    const deleteViaRepo = async (repoIdToDeleteFrom: string): Promise<void> => {
+      for (const p of sourcePaths) {
+        try {
+          await deleteEntry(repoIdToDeleteFrom, p);
+        } catch {
+          // Best-effort: the copy landed; a lingering source is
+          // visible and manually deletable.
+        }
+      }
+    };
+
+    if (srcKind === "local") {
+      let openedRepoId: string | null = null;
+      return {
+        stagedPaths: sourcePaths.map((p) => joinLocalPath(srcCheckout, p)),
+        legAShaped: false,
+        deleteSources: async () => {
+          if (sourceTabOpen) {
+            await deleteViaRepo(clip.sourceRepoId);
+            return;
+          }
+          // Cut from a closed local tab: reopen headlessly to delete.
+          const info = await openRepoDirect(srcCheckout);
+          openedRepoId = info.repo_id;
+          await deleteViaRepo(info.repo_id);
+        },
+        cleanup: async () => {
+          if (openedRepoId) await closeRepoDirect(openedRepoId).catch(() => {});
+        },
+      };
+    }
+
+    const base = (await tempDir()).replace(/[\\/]+$/, "");
+    const staging = `${base}/mygitui-paste-${transferId}`;
+
+    if (srcKind === "device") {
+      // Shape leg A onto the destination transfer (0–50%, re-addressed
+      // to this repo with the planned destination paths) — without
+      // this the export reports under the headless source repo at
+      // 0–100% and leg B restarts the percentage from zero.
+      fileTransferStore.setTransferShaping(transferId, {
+        repoId,
+        destDir: args.destDir,
+        createdPaths: clip.entries.map((e) =>
+          args.destDir ? `${args.destDir}/${e.name}` : e.name,
+        ),
+        direction: "within_repo",
+        pctOffset: 0,
+        pctScale: 0.5,
+        suppressTerminal: true,
+      });
+      const info = await remoteRepoOpenDirect(args.srcMachine.deviceId ?? "", srcCheckout);
+      const sourceRepoId = info.repo_id;
+      const tabBacked = tabStore.tabs.some((tab) => tab.id === sourceRepoId);
+      const closeAfter = !tabBacked;
+      const exported = await exportEntries(
+        sourceRepoId,
+        sourcePaths,
+        staging,
+        transferId,
+        "rename",
+      );
+      if (exported.cancelled) {
+        await stagingCleanupDir(staging).catch(() => {});
+        if (closeAfter) await closeRepoDirect(sourceRepoId).catch(() => {});
+        throw new StagingCancelledError();
+      }
+      return {
+        stagedPaths: exported.created_paths,
+        legAShaped: true,
+        deleteSources: () => deleteViaRepo(sourceRepoId),
+        cleanup: async () => {
+          await stagingCleanupDir(staging).catch(() => {});
+          if (closeAfter) await closeRepoDirect(sourceRepoId).catch(() => {});
+        },
+      };
+    }
+
+    // Host source: relay-export the checkout paths to staging here.
+    const hostId = args.srcMachine.hostId;
+    if (!hostId) {
+      throw new Error(
+        "Source Host is unknown — copy the item again from its Host tab",
+      );
+    }
+    const plannedDestPaths = clip.entries.map((e) =>
+      args.destDir ? `${args.destDir}/${e.name}` : e.name,
+    );
+    const exported = await hostRelayExport(
+      hostId,
+      sourcePaths.map((p) => joinLocalPath(srcCheckout, p)),
+      staging,
+      transferId,
+      "rename",
+      true,
+      {
+        eventRepoId: repoId,
+        eventDestDir: args.destDir,
+        eventCreatedPaths: plannedDestPaths,
+        eventDirection: "within_repo",
+        pctOffset: 0,
+        pctScale: 0.5,
+        emitTerminal: false,
+      },
+    );
+    if (exported.cancelled) {
+      await stagingCleanupDir(staging).catch(() => {});
+      throw new StagingCancelledError();
+    }
+    return {
+      stagedPaths: exported.created_paths,
+      legAShaped: true,
+      deleteSources: async () => {
+        if (sourceTabOpen) {
+          await deleteViaRepo(clip.sourceRepoId);
+          return;
+        }
+        for (const entry of clip.entries) {
+          try {
+            await hostRemovePath(
+              hostId,
+              joinLocalPath(srcCheckout, entry.path),
+              entry.kind === "dir",
+            );
+          } catch {
+            // Best-effort, as with repo deletes above.
+          }
+        }
+      },
+      cleanup: async () => {
+        await stagingCleanupDir(staging).catch(() => {});
+      },
+    };
+  }
+
   async function runCopyFromRepo(
     clip: FileClipboardState,
     destDir: string,
@@ -794,6 +1119,22 @@
       clip.sourceRepoId === repoId &&
       clip.entries.every((e) => parentDirOf(e.path) === destDir);
 
+    // Machine addressing (legacy clips without it re-derive from the
+    // source root URI through the same resolver as this panel's repo).
+    const srcMachine: MachineAddress = clip.sourceMachine
+      ? {
+          kind: clip.sourceMachine.kind,
+          deviceId: clip.sourceMachine.deviceId ?? null,
+          hostId: clip.sourceMachine.hostId ?? null,
+          checkoutPath: clip.sourceMachine.checkoutPath ?? clip.sourceRoot,
+        }
+      : machineAddressOf(clip.sourceRoot);
+    const sameMachine =
+      srcMachine.kind === machineKind &&
+      (machineKind === "local" ||
+        (machineKind === "device" && srcMachine.deviceId === machineDeviceId) ||
+        (machineKind === "host" && srcMachine.hostId === machineHostId));
+
     const execute = async (policy: ConflictPolicy): Promise<void> => {
       const transferId = nextTransferId();
       fileTransferStore.beginTransfer(
@@ -801,29 +1142,134 @@
         repoId,
         "within_repo",
         names[0] ?? "files",
+        { destDir },
       );
+      let staged: StagedSource | null = null;
+      let deleteSources: (() => Promise<void>) | null = null;
       try {
-        const res = await copyEntries(
-          clip.sourceRepoId,
-          sourcePaths,
-          repoId,
-          destDir,
-          transferId,
-          policy,
-        );
+        let res: Awaited<ReturnType<typeof copyEntries>>;
+
+        // Destination leg for a staged source: bytes already live on
+        // this machine, so a Host destination takes the relay import.
+        const importStaged = async (
+          stagedSource: StagedSource,
+          policyInner: ConflictPolicy,
+        ): Promise<Awaited<ReturnType<typeof copyEntries>>> => {
+          if (machineKind === "host") {
+            if (!machineHostId) {
+              throw new Error(
+                "This Host repository has no paired Host to transfer with",
+              );
+            }
+            return hostRelayImport(
+              machineHostId,
+              stagedSource.stagedPaths,
+              joinLocalPath(checkoutPath, destDir),
+              destDir,
+              transferId,
+              policyInner,
+              stagedSource.legAShaped
+                ? {
+                    eventRepoId: repoId,
+                    eventDirection: "within_repo",
+                    pctOffset: 50,
+                    pctScale: 0.5,
+                    emitTerminal: true,
+                  }
+                : { eventRepoId: repoId, eventDirection: "within_repo" },
+            );
+          }
+          if (stagedSource.legAShaped) {
+            // Leg A filled 0–50% (Device export shaping above, or the
+            // Host relay's Rust-side shaping): continue 50→100 on this
+            // leg instead of restarting the percentage at zero.
+            fileTransferStore.setTransferShaping(transferId, {
+              pctOffset: 50,
+              pctScale: 0.5,
+            });
+          }
+          return importEntries(
+            repoId,
+            stagedSource.stagedPaths,
+            destDir,
+            transferId,
+            policyInner,
+          );
+        };
+
+        const stage = (): Promise<StagedSource> =>
+          stageSourceToClientTemp({
+            clip,
+            srcMachine,
+            sourcePaths,
+            destDir,
+            transferId,
+          });
+
+        if (sameMachine) {
+          try {
+            res = await copyEntries(
+              clip.sourceRepoId,
+              sourcePaths,
+              repoId,
+              destDir,
+              transferId,
+              policy,
+            );
+            deleteSources = async () => {
+              for (const p of sourcePaths) {
+                try {
+                  await deleteEntry(clip.sourceRepoId, p);
+                } catch {
+                  // Best-effort, as in the staged delete paths.
+                }
+              }
+            };
+          } catch {
+            // Source tab closed after copying? Stage through this
+            // machine (all kinds: local paths are already here,
+            // Device exports over SFTP, Host relay-exports).
+            staged = await stage();
+            deleteSources = staged.deleteSources;
+            res = await importStaged(staged, policy);
+          }
+        } else {
+          // Cross-machine paste: stage the source onto this machine,
+          // then import into the destination (relay leg when the
+          // destination is a paired Host).
+          staged = await stage();
+          deleteSources = staged.deleteSources;
+          res = await importStaged(staged, policy);
+        }
         if (res.cancelled) {
           toast("Transfer cancelled", { kind: "info" });
           await refreshTree();
         } else {
+          if (clip.sourceMachine?.operation === "cut" && deleteSources) {
+            // Move semantics: sources go away only after a clean
+            // copy, and before the refresh so no stale rows linger.
+            await deleteSources();
+            if (fileTransferStore.clipboard === clip) {
+              fileTransferStore.clipboard = null;
+            }
+          }
           await refreshAfterRepoTransfer(destDir, res.created_paths);
           toast(
-            `Pasted ${countLabel(res.created_paths.length || sourcePaths.length)}`,
+            clip.sourceMachine?.operation === "cut"
+              ? `Moved ${countLabel(res.created_paths.length || sourcePaths.length)}`
+              : `Pasted ${countLabel(res.created_paths.length || sourcePaths.length)}`,
             { kind: "success" },
           );
         }
       } catch (err) {
-        toast(`Paste failed: ${String(err)}`, { kind: "error" });
+        if (err instanceof StagingCancelledError) {
+          toast("Transfer cancelled", { kind: "info" });
+          await refreshTree();
+        } else {
+          toast(`Paste failed: ${String(err)}`, { kind: "error" });
+        }
       } finally {
+        await staged?.cleanup().catch(() => {});
         fileTransferStore.finishTransfer(repoId, transferId);
       }
     };
@@ -862,8 +1308,48 @@
 
   async function exportNodeToMachine(node: FileNode): Promise<void> {
     if (node.kind === "submodule") return;
-    // Paired-Host tabs pick the folder on the Host (the daemon export
-    // lane writes there); local/Device tabs keep the native picker.
+    if (machineKind === "host") {
+      // Copy to THIS machine: native picker + chunked relay export
+      // off the Host (host.fileRelay.v1). The conflict check stays
+      // unrouted so it stats the Client folder locally. (Host-local
+      // copies remain available via in-app copy+paste within the
+      // Host.)
+      const hostId = machineHostId;
+      if (!hostId) {
+        toast("This Host repository has no paired Host to transfer with", {
+          kind: "error",
+        });
+        return;
+      }
+      const destDir = await pickFolder("Choose destination folder on this machine");
+      if (!destDir) return;
+      await confirmOverwriteIfNeeded(null, destDir, [node.name], async (policy) => {
+        const transferId = nextTransferId();
+        fileTransferStore.beginTransfer(transferId, repoId, "from_repo", node.name);
+        try {
+          const res = await hostRelayExport(
+            hostId,
+            [joinLocalPath(checkoutPath, node.path)],
+            destDir,
+            transferId,
+            policy,
+            false,
+          );
+          if (res.cancelled) {
+            toast("Transfer cancelled", { kind: "info" });
+          } else {
+            toast(`Copied ${node.name} to ${destDir}`, { kind: "success" });
+          }
+        } catch (err) {
+          toast(`Copy to machine failed: ${String(err)}`, { kind: "error" });
+        } finally {
+          fileTransferStore.finishTransfer(repoId, transferId);
+        }
+      });
+      return;
+    }
+    // Local/Device tabs: the export lane streams bytes to the
+    // picked folder on this machine.
     const destDir = await pickExistingFolderDestination({
       repoId,
       title: "Choose destination folder",
@@ -1020,6 +1506,7 @@
   function rowMenu(event: MouseEvent, node: FileNode): void {
     event.preventDefault();
     event.stopPropagation();
+    if (pendingPaths.has(node.path)) return; // pending destination row: no actions yet
     selectedPath = node.path;
     const entries: MenuEntry[] = [];
     const changed = badges.has(node.path);
@@ -1097,6 +1584,12 @@
         label: "Copy",
         disabled: node.kind === "submodule",
         run: () => void copyNode(node),
+      },
+      {
+        id: "cut-entry",
+        label: "Cut",
+        disabled: node.kind === "submodule",
+        run: () => void cutNode(node),
       },
       {
         id: "paste-entry",
@@ -1234,6 +1727,15 @@
       if (lower === "v") {
         event.preventDefault();
         void pasteInto(targetDirForSelection());
+        return;
+      }
+      if (lower === "x") {
+        const textSelection =
+          typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
+        if (textSelection === "" && selectedNode && selectedNode.kind !== "submodule") {
+          event.preventDefault();
+          void cutNode(selectedNode);
+        }
         return;
       }
     }
@@ -1495,6 +1997,24 @@
           </DropdownMenu.Item>
           <DropdownMenu.Item
             class="cursor-pointer gap-ui-3"
+            disabled={!canCopySelected}
+            onclick={() => {
+              if (selectedNode) void copyNode(selectedNode);
+            }}
+          >
+            Copy selected
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
+            disabled={!canCopySelected}
+            onclick={() => {
+              if (selectedNode) void cutNode(selectedNode);
+            }}
+          >
+            Cut selected (move on paste)
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer gap-ui-3"
             onclick={() => void pasteInto(targetDirForSelection())}
           >
             <span class="pointer-events-none inline-flex flex-none items-center justify-center">
@@ -1626,12 +2146,16 @@
     {@const node = entry.node}
     {@const badge = badges.get(node.path)}
     {@const isDir = node.kind === "dir" || node.kind === "submodule"}
+    {@const pendingTx =
+      entry.pendingDestinationTransferId !== undefined
+        ? activeTransfers.find((t) => t.transfer_id === entry.pendingDestinationTransferId)
+        : undefined}
     <!-- svelte-ignore a11y_interactive_supports_focus -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- aria-activedescendant tree: the container carries focus + keys -->
     <div
       id={`files-row-${index}`}
-      class="row group/row flex h-full cursor-pointer items-center gap-1 whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''} {node.kind === 'dir' && dropTargetDir === node.path ? 'bg-primary/15 ring-1 ring-inset ring-primary/60' : ''}"
+      class="row group/row relative flex h-full cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap pr-2 text-foreground hover:bg-[color:var(--app-hover)] aria-selected:bg-[color:var(--app-active)] [&.disabled]:text-muted-foreground {node.path === revealHighlight ? 'animate-[files-flash_1.5s_ease-out]' : ''} {node.kind === 'dir' && dropTargetDir === node.path ? 'bg-primary/15 ring-1 ring-inset ring-primary/60' : ''} {entry.pendingDestinationTransferId !== undefined ? 'cursor-progress' : ''}"
       class:sel={node.path === selectedPath}
       class:disabled={node.kind === "submodule"}
       role="treeitem"
@@ -1649,6 +2173,15 @@
         if (node.kind === "dir") onPanelDrop(event, node.path);
       }}
     >
+      {#if pendingTx}
+        <!-- In-flight destination: the row itself fills up with the
+             transfer percentage while bytes land. -->
+        <span
+          class="pending-fill pointer-events-none absolute inset-y-0 left-0 bg-primary/15"
+          style="width: {Math.max(0, Math.min(100, pendingTx.pct ?? 0))}%"
+          aria-hidden="true"
+        ></span>
+      {/if}
       <span class="chev inline-flex w-3.5 flex-none justify-center">
         {#if node.kind === "dir"}
           <Hint label={node.expanded ? "Collapse" : "Expand"}>
@@ -1690,7 +2223,12 @@
           <span class="name min-w-0 flex-1 overflow-hidden text-ellipsis" {...props} tabindex={-1}>{node.name}</span>
         {/snippet}
       </Hint>
-      {#if node.kind === "dir"}
+      {#if pendingTx}
+        <span class="pending-pct flex-none text-ui-meta font-semibold tabular-nums text-primary-ink">
+          {pendingTx.phase === "scanning" ? "…" : formatTransferPercent(pendingTx.pct)}
+        </span>
+      {/if}
+      {#if node.kind === "dir" && pendingTx === undefined}
         <Hint label={node.expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}>
           {#snippet child({ props })}
             <Button

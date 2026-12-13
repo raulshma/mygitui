@@ -5,15 +5,15 @@ const clipboardReadFilesMock = vi.fn<() => Promise<string[]>>(async () => []);
 const clipboardWriteFilesMock = vi.fn<(paths: string[]) => Promise<boolean>>(
   async () => true,
 );
-const cancelFileTransferMock = vi.fn<(transferId: string) => Promise<boolean>>(
-  async () => true,
-);
+const cancelFileTransferMock = vi.fn<
+  (transferId: string, repoId?: string) => Promise<boolean>
+>(async () => true);
 let progressHandler: ((event: FileTransferProgress) => void) | null = null;
 
 vi.mock("$lib/ipc/client", () => ({
   clipboardReadFiles: () => clipboardReadFilesMock(),
   clipboardWriteFiles: (paths: string[]) => clipboardWriteFilesMock(paths),
-  cancelFileTransfer: (id: string) => cancelFileTransferMock(id),
+  cancelFileTransfer: (id: string, repoId?: string) => cancelFileTransferMock(id, repoId),
 }));
 
 vi.mock("$lib/events/repoEvents", () => ({
@@ -119,11 +119,13 @@ describe("FileTransferStore", () => {
       pct: 50,
       done: false,
       error: null,
+      dest_dir: "",
+      created_paths: ["archive.tar.gz"],
     });
     expect(store.transfersFor("repo-1")[0]?.pct).toBe(50);
 
     await store.cancel("repo-1", "tx-1");
-    expect(cancelFileTransferMock).toHaveBeenCalledWith("tx-1");
+    expect(cancelFileTransferMock).toHaveBeenCalledWith("tx-1", "repo-1");
     expect(store.transfersFor("repo-1")[0]?.cancelling).toBe(true);
 
     progressHandler!({
@@ -139,8 +141,135 @@ describe("FileTransferStore", () => {
       pct: 100,
       done: true,
       error: null,
+      dest_dir: "",
+      created_paths: ["archive.tar.gz"],
     });
     expect(store.transfersFor("repo-1")).toHaveLength(0);
+    // The finished transfer is retained in history (global panel).
+    expect(store.history).toHaveLength(1);
+    expect(store.history[0]?.transfer_id).toBe("tx-1");
+    expect(store.allTransfers()).toHaveLength(0);
+    store.reset();
+  });
+
+  it("shapes a two-leg staged paste onto the destination transfer (0-50 leg A, 50-100 leg B, no double entry)", () => {
+    const store = new FileTransferStore();
+    store.start();
+    // Optimistic destination row, as FilesPanel registers before staging.
+    store.beginTransfer("tx-9", "dest-repo", "within_repo", "a.txt", {
+      destDir: "sub",
+    });
+    // Leg A (e.g. Device SFTP export) reports under the HEADLESS SOURCE
+    // repo at 0-100% with a terminal done event. Shaping re-addresses
+    // it to the destination transfer, scales it into 0-50, and
+    // suppresses the terminal event so the row survives into leg B.
+    store.setTransferShaping("tx-9", {
+      repoId: "dest-repo",
+      destDir: "sub",
+      createdPaths: ["sub/a.txt"],
+      direction: "within_repo",
+      pctOffset: 0,
+      pctScale: 0.5,
+      suppressTerminal: true,
+    });
+    progressHandler!({
+      transfer_id: "tx-9",
+      repo_id: "headless-src",
+      direction: "from_repo",
+      phase: "transferring",
+      current_file: "a.txt",
+      bytes_transferred: 50,
+      total_bytes: 100,
+      files_completed: 0,
+      total_files: 1,
+      pct: 50,
+      done: false,
+      error: null,
+      dest_dir: "/tmp/stage",
+      created_paths: ["/tmp/stage/a.txt"],
+    });
+    // One entry, under the destination repo (not two), at 25%.
+    expect(store.allTransfers()).toHaveLength(1);
+    expect(store.transfersFor("headless-src")).toHaveLength(0);
+    expect(store.transfersFor("dest-repo")[0]?.pct).toBe(25);
+    expect(store.transfersFor("dest-repo")[0]?.created_paths).toEqual(["sub/a.txt"]);
+
+    // Leg A's terminal event must not retire the row mid-paste.
+    progressHandler!({
+      transfer_id: "tx-9",
+      repo_id: "headless-src",
+      direction: "from_repo",
+      phase: "done",
+      current_file: "a.txt",
+      bytes_transferred: 100,
+      total_bytes: 100,
+      files_completed: 1,
+      total_files: 1,
+      pct: 100,
+      done: true,
+      error: null,
+      dest_dir: "/tmp/stage",
+      created_paths: ["/tmp/stage/a.txt"],
+    });
+    expect(store.transfersFor("dest-repo")).toHaveLength(1);
+    expect(store.transfersFor("dest-repo")[0]?.pct).toBe(50);
+
+    // Leg B replaces the shaping wholesale: 50-100 into the same row,
+    // and its real terminal event finishes the transfer.
+    store.setTransferShaping("tx-9", { pctOffset: 50, pctScale: 0.5 });
+    progressHandler!({
+      transfer_id: "tx-9",
+      repo_id: "dest-repo",
+      direction: "to_repo",
+      phase: "transferring",
+      current_file: "a.txt",
+      bytes_transferred: 50,
+      total_bytes: 100,
+      files_completed: 0,
+      total_files: 1,
+      pct: 50,
+      done: false,
+      error: null,
+      dest_dir: "sub",
+      created_paths: ["sub/a.txt"],
+    });
+    expect(store.transfersFor("dest-repo")[0]?.pct).toBe(75);
+    progressHandler!({
+      transfer_id: "tx-9",
+      repo_id: "dest-repo",
+      direction: "to_repo",
+      phase: "done",
+      current_file: "a.txt",
+      bytes_transferred: 100,
+      total_bytes: 100,
+      files_completed: 1,
+      total_files: 1,
+      pct: 100,
+      done: true,
+      error: null,
+      dest_dir: "sub",
+      created_paths: ["sub/a.txt"],
+    });
+    expect(store.transfersFor("dest-repo")).toHaveLength(0);
+    // Shaping was dropped on the terminal event: a stray late event
+    // is no longer rescaled/re-addressed.
+    store.applyProgress({
+      transfer_id: "tx-9",
+      repo_id: "dest-repo",
+      direction: "to_repo",
+      phase: "transferring",
+      current_file: "a.txt",
+      bytes_transferred: 1,
+      total_bytes: 2,
+      files_completed: 0,
+      total_files: 1,
+      pct: 10,
+      done: false,
+      error: null,
+      dest_dir: "sub",
+      created_paths: [],
+    });
+    expect(store.transfersFor("dest-repo")[0]?.pct).toBe(10);
     store.reset();
   });
 });

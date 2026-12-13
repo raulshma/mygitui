@@ -74,6 +74,7 @@ const HOST_A: HostTarget = {
   key: "host:a:/repo",
   kind: "host",
   hostId: "a",
+  deviceId: null,
   path: "/repo",
   label: "minipc",
 };
@@ -81,6 +82,7 @@ const HOST_B: HostTarget = {
   key: "host:b:/repo",
   kind: "host",
   hostId: "b",
+  deviceId: null,
   path: "/repo",
   label: "laptop",
 };
@@ -88,7 +90,8 @@ const DEVICE: HostTarget = {
   key: "device:d1",
   kind: "device",
   hostId: null,
-  path: null,
+  deviceId: "d1",
+  path: "/repo",
   label: "nas",
 };
 
@@ -156,14 +159,19 @@ describe("HostResourcesStore", () => {
   let fetcher: ReturnType<
     typeof vi.fn<(hostId: string, path: string | null) => Promise<HostResources>>
   >;
+  let deviceFetcher: ReturnType<
+    typeof vi.fn<(deviceId: string, path: string | null) => Promise<HostResources>>
+  >;
   let store: HostResourcesStore;
 
   beforeEach(() => {
     now = 1_700_000_000_000;
     storage = fakeStorage();
     fetcher = vi.fn(async () => sample());
+    deviceFetcher = vi.fn(async () => sample());
     store = new HostResourcesStore({
       fetcher,
+      deviceFetcher,
       storage,
       now: () => now,
       localStatusFetcher: async () => ({ host_id: "local-1", display_name: "this machine" }),
@@ -204,11 +212,22 @@ describe("HostResourcesStore", () => {
     expect(store.error).toContain("connection refused");
   });
 
-  it("device targets never fetch but stay renderable", () => {
+  it("device targets fetch via the SSH perf probe, not the daemon op", async () => {
     store.sync(DEVICE, true);
+    await vi.waitFor(() => expect(store.resources).not.toBeNull());
+    expect(deviceFetcher).toHaveBeenCalledWith("d1", "/repo");
     expect(fetcher).not.toHaveBeenCalled();
     expect(store.target?.kind).toBe("device");
+    expect(store.resources?.cpuPercent).toBeCloseTo(23.4);
+  });
+
+  it("a failed device probe clears numbers and records the error", async () => {
+    deviceFetcher.mockRejectedValue(new Error("device perf probe failed (exit 1)"));
+    store.sync(DEVICE, true);
+    await vi.waitFor(() => expect(store.error).not.toBeNull());
     expect(store.resources).toBeNull();
+    expect(store.error).toContain("device perf probe failed");
+    expect(store.target?.kind).toBe("device");
   });
 
   it("disabled sync stops the lane and clears state", async () => {

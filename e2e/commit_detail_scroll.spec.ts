@@ -156,8 +156,9 @@ test("streamed diff pages do not yank the reader back to the top", async ({
 
   const viewport = page.locator(".diff-viewer .viewport");
   // Wait for the second page's last file to land in the file list.
+  // Status-style rows render basename + dir as separate spans.
   await expect(
-    page.locator(".detail .filelist").getByText("src/file7.ts"),
+    page.locator(".detail .filelist").getByText("file7.ts"),
   ).toBeVisible({ timeout: 5000 });
 
   // After both pages landed, scroll — and keep scrolling across any

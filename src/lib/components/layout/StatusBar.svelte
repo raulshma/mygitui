@@ -100,6 +100,7 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import ForgeChips from "$lib/components/forge/ForgeChips.svelte";
   import HostStatusChip from "$lib/components/layout/HostStatusChip.svelte";
+  import TransfersStatusChip from "$lib/components/layout/TransfersStatusChip.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
   import type { ChipId } from "$lib/forge/indication.svelte";
   import {
@@ -204,6 +205,9 @@
   /** The Host readout popover (ADR 0010): same one-at-a-time rule. */
   let hostPopOpen = $state(false);
 
+  /** The global file-transfers popover: same one-at-a-time rule. */
+  let transfersPopOpen = $state(false);
+
   /** Minutes options (0 = off); the radio rows of the git-fetch section. */
   const CADENCE_OPTIONS = [0, 1, 5, 15, 30, 60] as const;
 
@@ -214,6 +218,7 @@
     const trigger = event.currentTarget as HTMLElement;
     openChip = null; // one popover at a time across the right cluster
     hostPopOpen = false;
+    transfersPopOpen = false;
     if (cadenceOpen) {
       cadenceOpen = false;
       cadenceAnchor?.focus();
@@ -228,6 +233,7 @@
     if (openChip !== null) {
       cadenceOpen = false;
       hostPopOpen = false;
+      transfersPopOpen = false;
     }
   });
 
@@ -236,6 +242,16 @@
     if (hostPopOpen) {
       cadenceOpen = false;
       openChip = null;
+      transfersPopOpen = false;
+    }
+  });
+
+  // Opening the transfers popover closes the others (same rule).
+  $effect(() => {
+    if (transfersPopOpen) {
+      cadenceOpen = false;
+      openChip = null;
+      hostPopOpen = false;
     }
   });
 
@@ -1364,6 +1380,7 @@
            degraded inside it). The store sync effect above owns its
            lane; exclusivity with the cadence/forge popovers is the
            hostPopOpen effect. -->
+      <TransfersStatusChip bind:open={transfersPopOpen} />
       <HostStatusChip
         bind:open={hostPopOpen}
         deviceLabel={deviceChip}
