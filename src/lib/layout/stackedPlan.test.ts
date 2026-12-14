@@ -46,7 +46,6 @@ describe("isStackedPrimaryView", () => {
     expect(isStackedPrimaryView("branches")).toBe(false);
     expect(isStackedPrimaryView("remotes")).toBe(false);
     expect(isStackedPrimaryView("terminal")).toBe(false);
-    expect(isStackedPrimaryView("assistant")).toBe(false);
   });
 });
 
@@ -69,7 +68,6 @@ describe("stackedMorePanels", () => {
       "terminal",
       "actions",
       "stats",
-      "assistant",
     ]);
   });
 

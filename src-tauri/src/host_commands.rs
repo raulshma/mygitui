@@ -107,16 +107,28 @@ async fn connection_for_with_emitter(
     let identity = identity(state)?;
     let hosts = load_hosts();
     let local = local_host_stub().ok();
-    let host = hosts
-        .iter()
-        .find(|h| h.host_id == host_id)
-        .cloned()
-        .or_else(|| local.filter(|l| l.host_id == host_id))
-        .ok_or_else(|| format!("unknown host: {host_id}"))?;
-    let is_local = host
-        .endpoints
-        .iter()
-        .any(|e| e.transport == TransportKind::Local);
+    // The Local Host's own identity always resolves to the local stub
+    // (Unix socket / named pipe), even when a persisted host record
+    // for the same id carries only a TCP endpoint — a profile can
+    // accumulate such a record (e.g. from an earlier registration),
+    // and preferring it would dial TCP and silently skip the
+    // stale-daemon self-heal below, which is gated on locality.
+    let is_local_host = local.as_ref().is_some_and(|l| l.host_id == host_id);
+    let host = if is_local_host {
+        local.clone().expect("stub present when is_local_host")
+    } else {
+        hosts
+            .iter()
+            .find(|h| h.host_id == host_id)
+            .cloned()
+            .or_else(|| local.filter(|l| l.host_id == host_id))
+            .ok_or_else(|| format!("unknown host: {host_id}"))?
+    };
+    let is_local = is_local_host
+        || host
+            .endpoints
+            .iter()
+            .any(|e| e.transport == TransportKind::Local);
     let mut conn = if is_local {
         crate::host::client::connect_local(&identity, host.clone()).await?
     } else {
@@ -125,12 +137,21 @@ async fn connection_for_with_emitter(
     // Stale-daemon self-heal (Local Host only): a daemon left running by
     // an older build answers `capability_missing` for newer ops (e.g.
     // `host.resources`) forever, because connect-or-spawn only checks
-    // liveness. On a version mismatch in the Hello ack, stop it via its
-    // lockfile pid and respawn from this binary, then reconnect once.
-    if is_local && conn.hello_ack.daemon_version != crate::host::daemon::DAEMON_VERSION {
+    // liveness. On a version OR per-build mismatch in the Hello ack
+    // (the build id catches same-version rebuilds, where the package
+    // version alone is identical — including acks from daemons built
+    // before `daemon_build` existed, which deserialize as `""`), stop
+    // it via its lockfile pid and respawn from this binary, then
+    // reconnect once.
+    if is_local_host
+        && (conn.hello_ack.daemon_version != crate::host::daemon::DAEMON_VERSION
+            || conn.hello_ack.daemon_build != crate::host::daemon::DAEMON_BUILD_ID)
+    {
         tracing::warn!(
             daemon_version = %conn.hello_ack.daemon_version,
             client_version = crate::host::daemon::DAEMON_VERSION,
+            daemon_build = %conn.hello_ack.daemon_build,
+            client_build = crate::host::daemon::DAEMON_BUILD_ID,
             "local daemon is stale; restarting it from the current binary"
         );
         if crate::host::daemon::stop_local_daemon() {
@@ -181,7 +202,29 @@ fn evict_connection(state: &HostConnections, host_id: &str) {
 }
 
 fn is_transport_failure(error: &str) -> bool {
-    error.starts_with("connection closed") || error.starts_with("connection dropped")
+    // Pre-op negotiation failures (connect/Noise handshake) are
+    // transport failures too: no op was sent, so evicting the cached
+    // connection and letting the caller fall back can never
+    // double-execute. Answered op errors stay op errors — the daemon
+    // already decided them.
+    error.starts_with("connection closed")
+        || error.starts_with("connection dropped")
+        || error.starts_with("handshake timeout")
+        || error.contains("handshake did not finish")
+        || error.starts_with("relay envelope missing on handshake")
+}
+
+/// A stale-daemon op refusal: the daemon answered `capability_missing`
+/// ("op … is not served by this daemon build yet; the desktop Client
+/// falls back to its local engine" — its own words). The op was NOT
+/// executed anywhere, so for the Local Host proxy this is safe to
+/// classify like a transport failure (evict + `mgp-transport:` prefix):
+/// the Client falls back to the in-process engine exactly once, and
+/// the next call redials — re-running the Hello-ack build check that
+/// respawns a current daemon. Never use this for remote Hosts, where
+/// a local fallback would run against the wrong machine's files.
+fn is_stale_daemon_op_error(error: &str) -> bool {
+    error.contains("capability_missing")
 }
 
 /// Single mint site for the transport-failure sentinel the frontend
@@ -211,14 +254,26 @@ pub struct HostStatusInfo {
     pub autostart: String,
 }
 
+/// The persisted Host list as presented to the frontend: the Local
+/// Host always leads as the local stub (socket endpoint). A persisted
+/// record carrying the Local Host's own identity but only a TCP
+/// endpoint (e.g. left by an earlier self-pairing) must not shadow
+/// the stub — consumers key locality off the endpoint transport
+/// (`localHostId` in the Overview, connection routing), and a
+/// TCP-only shadow made this machine present as a remote Host.
+/// Pure so the merge rule is unit-testable without the command stack.
+fn hosts_with_local_stub(mut hosts: Vec<PairedHost>, local: PairedHost) -> Vec<PairedHost> {
+    hosts.retain(|h| h.host_id != local.host_id);
+    hosts.insert(0, local);
+    hosts
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn hosts_list(state: State<'_, HostConnections>) -> Result<Value, String> {
     let _ = identity(&state)?;
     let mut hosts = load_hosts();
     if let Ok(local) = local_host_stub() {
-        if !hosts.iter().any(|h| h.host_id == local.host_id) {
-            hosts.insert(0, local);
-        }
+        hosts = hosts_with_local_stub(hosts, local);
     }
     Ok(json!({"hosts": hosts}))
 }
@@ -436,7 +491,7 @@ pub async fn protocol_request(
             // (stale daemon build) also evicts so the redial re-runs the
             // version check in `connection_for` instead of pinning the
             // dead-end connection forever.
-            if is_transport_failure(&e) || e.contains("capability_missing") {
+            if is_transport_failure(&e) || is_stale_daemon_op_error(&e) {
                 evict_connection(&state, &host_id);
             }
             Err(e)
@@ -1224,7 +1279,7 @@ pub async fn local_proxy_core(
         .map_err(transport_error)?;
     if op == "repo_open" {
         let info = conn.request(&op, None, params.clone()).await.map_err(|e| {
-            if is_transport_failure(&e) {
+            if is_transport_failure(&e) || is_stale_daemon_op_error(&e) {
                 evict_connection(state, &local.host_id);
                 transport_error(e)
             } else {
@@ -1268,7 +1323,7 @@ pub async fn local_proxy_core(
     conn.request(&op, sid.as_deref(), params)
         .await
         .map_err(|e| {
-            if is_transport_failure(&e) {
+            if is_transport_failure(&e) || is_stale_daemon_op_error(&e) {
                 evict_connection(state, &local.host_id);
                 transport_error(e)
             } else {
@@ -1308,6 +1363,112 @@ mod bridge_tests {
             session_id: Some("session_1".into()),
             data,
         }
+    }
+
+    #[test]
+    fn transport_classification_covers_pre_op_failures_only() {
+        // Socket/request failures.
+        assert!(is_transport_failure("connection closed"));
+        assert!(is_transport_failure("connection dropped mid-request"));
+        // Pre-op negotiation failures: no op was ever sent, so these
+        // are safe to fall back on (see `is_transport_failure`).
+        assert!(is_transport_failure("handshake timeout"));
+        assert!(is_transport_failure("noise handshake did not finish"));
+        assert!(is_transport_failure("relay noise handshake did not finish"));
+        assert!(is_transport_failure(
+            "relay envelope missing on handshake message"
+        ));
+        assert!(is_transport_failure("connection closed during handshake"));
+        // Answered op errors are NOT transport failures: the daemon
+        // already decided them, and falling back could re-execute.
+        assert!(!is_transport_failure("not a git repository: /nope"));
+        assert!(!is_transport_failure("validation failed: path is required"));
+        assert!(!is_transport_failure(
+            "capability_missing: op repo_open is not served by this daemon build yet"
+        ));
+    }
+
+    #[test]
+    fn stale_daemon_op_error_is_capability_missing_only() {
+        // The op was not executed anywhere, so the Local Host proxy
+        // may classify it like a transport failure (evict + fall back).
+        assert!(is_stale_daemon_op_error(
+            "capability_missing: op host.resources is not served by this daemon build yet; the desktop Client falls back to its local engine for Local-Host repos"
+        ));
+        assert!(!is_stale_daemon_op_error("connection closed"));
+        assert!(!is_stale_daemon_op_error("not a git repository: /nope"));
+    }
+
+    #[test]
+    fn hello_ack_daemon_build_defaults_for_older_daemons() {
+        // Acks from daemons built before `daemon_build` existed must
+        // deserialize with an empty build id — which then mismatches
+        // the Client's own build id and triggers the stale-daemon
+        // restart in `connection_for_with_emitter`.
+        let ack: crate::mgp::HelloAck = serde_json::from_value(json!({
+            "protocol": {"major": 1, "minor": 0},
+            "host_id": "h1",
+            "fingerprint": "fp",
+            "daemon_version": "0.7.0",
+            "display_name": "host",
+            "capabilities": []
+        }))
+        .unwrap();
+        assert_eq!(ack.daemon_build, "");
+        assert_ne!(ack.daemon_build, crate::host::daemon::DAEMON_BUILD_ID);
+
+        let ack: crate::mgp::HelloAck = serde_json::from_value(json!({
+            "protocol": {"major": 1, "minor": 0},
+            "host_id": "h1",
+            "fingerprint": "fp",
+            "daemon_version": "0.7.0",
+            "daemon_build": "abc123-42",
+            "display_name": "host",
+            "capabilities": []
+        }))
+        .unwrap();
+        assert_eq!(ack.daemon_build, "abc123-42");
+    }
+
+    #[test]
+    fn hosts_list_local_stub_replaces_tcp_shadow() {
+        // A persisted TCP-only record for the Local Host's own
+        // identity must not shadow the local stub: the presented
+        // list leads with the stub (local endpoint), the shadow is
+        // dropped, and unrelated Hosts keep their order.
+        fn host(id: &str, transport: TransportKind, port: Option<u16>) -> PairedHost {
+            PairedHost {
+                host_id: id.into(),
+                display_name: "h".into(),
+                fingerprint: "fp".into(),
+                endpoints: vec![Endpoint {
+                    transport,
+                    address: Some("127.0.0.1".into()),
+                    port,
+                    socket_path: None,
+                    ssh_host: None,
+                    ssh_user: None,
+                    broker_path: None,
+                    ssh_alias: None,
+                }],
+                host_pubkey_b64: String::new(),
+                tls_spki_pin: None,
+                paired_at: String::new(),
+                relay_url: None,
+            }
+        }
+        let stub = host("host_local", TransportKind::Local, None);
+        let merged = hosts_with_local_stub(
+            vec![
+                host("host_phantom", TransportKind::Tcp, Some(9411)),
+                host("host_local", TransportKind::Tcp, Some(9410)),
+            ],
+            stub,
+        );
+        assert_eq!(merged.len(), 2, "shadow dropped, phantom kept: {merged:?}");
+        assert_eq!(merged[0].host_id, "host_local");
+        assert_eq!(merged[0].endpoints[0].transport, TransportKind::Local);
+        assert_eq!(merged[1].host_id, "host_phantom");
     }
 
     #[test]
@@ -1694,6 +1855,49 @@ mod invoke_e2e_tests {
         )
         .expect("status invoke");
         assert!(status["entries"].is_array(), "status: {status}");
+
+        // Overview scan tier (sessionless): the daemon must serve the
+        // exact `RepoSummary` payload the in-process `repo_summary`
+        // command returns (spec 02.5: payloads identical). An
+        // `{info, status}` envelope here made the frontend's
+        // `applySummary` throw on the missing `entries`, which the
+        // scan loop reported as a failed fetch — every library row
+        // read "missing" with Local-Host routing on.
+        let summary = invoke(
+            &window,
+            "mgp_local_request",
+            json!({"op": "repo_summary", "params": {"path": repo_dir.to_string_lossy()}, "session_id": null}),
+        )
+        .expect("repo_summary invoke");
+        for key in [
+            "root",
+            "name",
+            "branch",
+            "detached",
+            "ahead",
+            "behind",
+            "conflicts",
+            "staged",
+            "unstaged",
+            "untracked",
+            "entries",
+            "last_commit",
+            "remote_url",
+            "has_remote",
+        ] {
+            assert!(
+                summary.get(key).is_some(),
+                "repo_summary missing {key}: {summary}"
+            );
+        }
+        assert!(summary["entries"].is_array(), "summary entries: {summary}");
+        assert!(
+            summary["last_commit"]["sha"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "summary last_commit: {summary}"
+        );
+        assert_eq!(summary["has_remote"], json!(false), "summary: {summary}");
 
         std::fs::write(repo_dir.join("a.txt"), b"changed\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);

@@ -13,15 +13,18 @@
    * what the next turn gathers. While a turn streams, the bubble mirrors
    * the same `AiJob` the status bar renders — one source of truth.
    *
-   * Activity: every AI run (features + chat) from `ai.jobs` — usage
-   * aggregates (today / 7 days, per feature) above a capped, expandable
-   * history. The status bar's AI rows deep-link here via the
-   * `ai-open-activity` bus event (RepoView flips the bound `tab`).
+   * Activity: live pending approvals for ANY agentic job (chat and the
+   * diagnose features — their cards answer through the bound controller,
+   * so a diagnose approval is actionable here rather than silently
+   * auto-rejecting), then usage aggregates (today / 7 days, per feature)
+   * above a capped, expandable history. The status bar's AI rows
+   * deep-link here via the `ai-open-activity` bus event (the floating
+   * host flips the bound `tab` and passes `highlightJobId`).
    *
    * Gates, in order: master switch off → "AI is turned off" empty state
    * with the settings path back in; repo not opted in → enable prompt.
-   * The palette command (`panel.focus-assistant`) focuses the panel like
-   * any other.
+   * Hosted by the floating assistant (ADR 0012) — not a layout panel;
+   * `assistant.toggle` (`Ctrl+Alt+A`) opens/closes it.
    */
   import { Button } from "$lib/components/ui/button/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
@@ -40,7 +43,8 @@
   import type { AiFeatureTag } from "$lib/ai/registry";
   import { aiResultSeconds, aiUsageLabel, budgetStopNote } from "$lib/ai/usage";
   import { isAiError } from "$lib/ai/types";
-  import type { AiJobRecord } from "$lib/ai/jobs.svelte";
+  import { AGENTIC_ASK_TIMEOUT_MS } from "$lib/ai/agenticRun.svelte";
+  import type { AiJob, AiJobRecord } from "$lib/ai/jobs.svelte";
   import type { ChatMessage } from "$lib/ai/chat.svelte";
   import { emitUiEvent } from "$lib/palette/events";
   import AiMarkdown from "./AiMarkdown.svelte";
@@ -53,12 +57,18 @@
     tab = $bindable("chat"),
     /** Center pane's current diff path (context chip; `null` hides it). */
     diffPath = null,
+    /**
+     * Activity record to highlight + expand + scroll to (the floating
+     * host's status-bar deep link, ADR 0012). `null` = no highlight.
+     */
+    highlightJobId = null,
   }: {
     repoId: string;
     root: string;
     repoName: string;
     tab?: "chat" | "activity";
     diffPath?: string | null;
+    highlightJobId?: string | null;
   } = $props();
 
   const iconSend = $derived(appIcon("arrow-upward")!);
@@ -79,6 +89,31 @@
   const busy = $derived(ai.chat.busy[root] === true);
   /** The streaming turn's job (same one the status bar shows). */
   const job = $derived(ai.jobs.activeJob(repoId, "chat"));
+
+  /**
+   * Live jobs (any agentic feature) with pending approvals, earliest
+   * expiry first — the Activity tab's actionable approval surface.
+   * App-wide like the history below: a diagnose approval in another
+   * repo is exactly the one the status pill/strip routes here.
+   */
+  const liveApprovalJobs = $derived.by<AiJob[]>(() =>
+    Object.values(ai.jobs.active)
+      .filter((j) => (j.agentic?.controller.pending.length ?? 0) > 0)
+      .sort(
+        (a, b) =>
+          // A deep-linked job (status bar / pill) leads, so its card is
+          // the one focus lands on; otherwise earliest expiry first.
+          (a.id === highlightJobId ? 0 : 1) - (b.id === highlightJobId ? 0 : 1) ||
+          approvalExpiry(a) - approvalExpiry(b) ||
+          a.startedAt - b.startedAt,
+      ),
+  );
+  function approvalExpiry(j: AiJob): number {
+    const pending = j.agentic?.controller.pending ?? [];
+    return pending.length === 0
+      ? Number.POSITIVE_INFINITY
+      : Math.min(...pending.map((p) => p.askedAt)) + AGENTIC_ASK_TIMEOUT_MS;
+  }
 
   /** Composer draft. */
   let draft = $state("");
@@ -116,10 +151,10 @@
     syncedMode = mode;
   });
 
-  /** 1s ticker while a turn streams (elapsed label), idle-cost zero. */
+  /** 1s ticker while a turn streams or approvals pend (countdowns), idle-cost zero. */
   let now = $state(Date.now());
   $effect(() => {
-    if (!busy) return;
+    if (!busy && liveApprovalJobs.length === 0) return;
     now = Date.now();
     const timer = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(timer);
@@ -285,6 +320,27 @@
     expanded[id] = !expanded[id];
   }
 
+  let rootEl = $state<HTMLElement | null>(null);
+  let handledHighlight: string | null = null;
+  // Status-bar deep link (floating host): expand + scroll the highlighted
+  // record into view once per highlight change, on the Activity tab.
+  $effect(() => {
+    if (tab !== "activity" || highlightJobId === null) return;
+    if (handledHighlight === highlightJobId) return;
+    handledHighlight = highlightJobId;
+    const jobId = highlightJobId;
+    expanded = { ...expanded, [jobId]: true };
+    requestAnimationFrame(() => {
+      const el = rootEl?.querySelectorAll<HTMLElement>("[data-job-id]");
+      for (const candidate of el ?? []) {
+        if (candidate.dataset.jobId === jobId) {
+          candidate.scrollIntoView({ block: "nearest" });
+          break;
+        }
+      }
+    });
+  });
+
   function clearActivity(): void {
     ai.jobs.clearHistory();
     toast("AI activity history cleared", { kind: "success" });
@@ -311,6 +367,7 @@
 </script>
 
 <section
+  bind:this={rootEl}
   class="assistant relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background text-xs text-foreground"
   aria-label="AI assistant"
 >
@@ -412,7 +469,11 @@
 
     {#if tab === "chat"}
       {#if !optedIn}
-        <!-- Per-repo opt-in: the panel's first-use consent, one click. -->
+        <!-- Per-repo opt-in: the panel's first-use consent, one click.
+             The wrapper marker lets the floating host detect the
+             no-composer state and fall back to focusing the Chat tab
+             on open (so panel-scoped Escape works there too). -->
+        <div data-assistant-unavailable="true" class="flex min-h-0 flex-1 flex-col">
         <EmptyState
           title="AI is not enabled for {repoName}."
           hint="The assistant reads repo data you explicitly select (diffs, history, pasted notes) to answer questions. With Tools on it may also use repo tools under your runtime mode and approvals."
@@ -425,6 +486,7 @@
             Enable AI for this repository
           </Button>
         </EmptyState>
+        </div>
       {:else}
         <!-- Capability contract, always visible above the transcript. -->
         <p
@@ -691,13 +753,50 @@
         </div>
       {/if}
     {:else}
-      <!-- Activity: app-wide job history + usage aggregates. -->
+      <!-- Activity: live pending approvals (any agentic feature) above
+           the app-wide job history + usage aggregates. -->
       <div class="activity min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
+        {#if liveApprovalJobs.length > 0}
+          <section class="live-approvals mb-2 flex flex-col gap-1.5" aria-label="Pending AI approvals">
+            <h4 class="m-0 text-ui-meta font-medium text-foreground">Needs approval</h4>
+            {#each liveApprovalJobs as liveJob (liveJob.id)}
+              <div
+                data-job-id={liveJob.id}
+                class="live-job rounded-md border border-amber-500/50 bg-card px-2.5 py-2 {highlightJobId ===
+                liveJob.id
+                  ? 'ring-2 ring-primary/60'
+                  : ''}"
+              >
+                <div class="mb-1 flex items-baseline gap-2 text-ui-meta">
+                  <span class="font-medium text-foreground">{aiFeatureLabel(liveJob.feature)}</span>
+                  <span class="text-muted-foreground">{liveJob.repoName ?? liveJob.repoId}</span>
+                  <span class="min-w-0 flex-1 truncate text-muted-foreground">
+                    {liveJob.message ?? aiPhaseLabel(liveJob.phase) ?? "working"} ·
+                    {(liveJob.agentic?.controller.pending.length ?? 0)} approval{(liveJob.agentic?.controller.pending
+                      .length ?? 0) === 1
+                      ? ""
+                      : "s"} needed
+                  </span>
+                  <span class="flex-none tabular-nums text-muted-foreground">
+                    {aiElapsedLabel(now - liveJob.startedAt)}
+                  </span>
+                </div>
+                <AgenticRunTranscript
+                  job={liveJob}
+                  {now}
+                  onCancel={() => ai.jobs.cancel(liveJob.id)}
+                />
+              </div>
+            {/each}
+          </section>
+        {/if}
         {#if history.length === 0}
-          <EmptyState
-            title="No AI activity yet."
-            hint="Feature runs and assistant questions appear here with their model, duration and token usage."
-          />
+          {#if liveApprovalJobs.length === 0}
+            <EmptyState
+              title="No AI activity yet."
+              hint="Feature runs and assistant questions appear here with their model, duration and token usage."
+            />
+          {/if}
         {:else}
           <div class="cards mb-2 flex flex-none flex-wrap gap-1.5">
             <div class="card flex min-w-[6rem] flex-col gap-[1px] rounded-md border border-border bg-card px-2.5 py-[5px]">
@@ -731,7 +830,12 @@
 
           <ul class="history m-0 flex list-none flex-col gap-1 p-0" aria-label="AI run history">
             {#each history as record (record.id)}
-              <li class="rec rounded-md border border-border bg-card">
+              <li
+                data-job-id={record.id}
+                class="rec rounded-md border border-border bg-card {highlightJobId === record.id
+                  ? 'ring-2 ring-primary/60'
+                  : ''}"
+              >
                 <button
                   class="row flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
                   type="button"

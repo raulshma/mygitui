@@ -72,6 +72,12 @@ export interface AiJobAgentic {
 export interface AiJob {
   id: string;
   repoId: string;
+  /**
+   * Repo root at start time (`null` when the caller could not resolve
+   * one). The floating assistant's status pill keys runs by root —
+   * the stable per-repo identity — so chat runs always carry it.
+   */
+  root: string | null;
   /** Tab name at start time (`null` when the tab is already gone). */
   repoName: string | null;
   /** Which feature (or `"chat"`) this run serves. */
@@ -95,6 +101,8 @@ export interface AiJob {
 export interface AiJobRecord {
   id: string;
   repoId: string;
+  /** Repo root at start time (`null` on records persisted before root tracking). */
+  root: string | null;
   repoName: string | null;
   feature: AiFeatureTag;
   status: AiJobStatus;
@@ -228,6 +236,7 @@ export function parseJobHistory(data: unknown): AiJobRecord[] | null {
     records.push({
       id: r.id,
       repoId: r.repoId,
+      root: typeof r.root === "string" && r.root.length > 0 ? r.root : null,
       repoName: typeof r.repoName === "string" ? r.repoName : null,
       feature: r.feature as AiJobRecord["feature"],
       status: r.status as AiJobStatus,
@@ -343,6 +352,7 @@ export class AiJobStore {
    */
   begin(init: {
     repoId: string;
+    root?: string | null;
     repoName?: string | null;
     feature: AiFeatureTag;
   }): AiJobTicket {
@@ -350,6 +360,7 @@ export class AiJobStore {
     const job: AiJob = {
       id,
       repoId: init.repoId,
+      root: init.root ?? null,
       repoName: init.repoName ?? null,
       feature: init.feature,
       phase: "queued",
@@ -606,6 +617,7 @@ export class AiJobStore {
     const record: AiJobRecord = {
       id,
       repoId: job.repoId,
+      root: job.root,
       repoName: job.repoName,
       feature: job.feature,
       status,

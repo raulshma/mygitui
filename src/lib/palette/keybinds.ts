@@ -76,11 +76,11 @@ export const DEFAULT_BINDINGS: Record<string, string> = {
   "panel.focus-undo": "ctrl+7",
   "panel.focus-files": "ctrl+8",
   // Terminal/History sit outside the 1–8 sidebar numbering (their slots
-  // mirror PANEL_SHORTCUTS in $lib/palette/commands). The Assistant
-  // arrived after every digit slot was taken; it takes Ctrl+Alt+A.
+  // mirror PANEL_SHORTCUTS in $lib/palette/commands). The floating
+  // assistant (not a layout panel — ADR 0012) takes Ctrl+Alt+A.
   "panel.focus-terminal": "ctrl+9",
   "panel.focus-history": "ctrl+0",
-  "panel.focus-assistant": "ctrl+alt+a",
+  "assistant.toggle": "ctrl+alt+a",
   // The GitHub panel (E1): "G" for GitHub; every digit slot was taken.
   "panel.focus-forge": "ctrl+shift+g",
   "files.quick-open": "ctrl+p",

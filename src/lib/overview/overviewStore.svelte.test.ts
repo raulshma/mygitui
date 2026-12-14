@@ -40,6 +40,22 @@ describe("parseOverviewState", () => {
         filter: "dirty",
         sort: "ahead",
         sortDir: "desc",
+      }),
+    ).toEqual({
+      enabled: true,
+      filter: "dirty",
+      sort: "ahead",
+      sortDir: "desc",
+    });
+  });
+
+  it("migrates legacy payloads: the deleted chatRailOpen field is dropped (ADR 0012)", () => {
+    expect(
+      parseOverviewState({
+        enabled: true,
+        filter: "dirty",
+        sort: "ahead",
+        sortDir: "desc",
         chatRailOpen: false,
       }),
     ).toEqual({
@@ -47,8 +63,17 @@ describe("parseOverviewState", () => {
       filter: "dirty",
       sort: "ahead",
       sortDir: "desc",
-      chatRailOpen: false,
     });
+    // A malformed legacy field still drops the payload.
+    expect(
+      parseOverviewState({
+        enabled: true,
+        filter: null,
+        sort: "name",
+        sortDir: "asc",
+        chatRailOpen: "yes",
+      }),
+    ).toBeNull();
   });
 
   it("drops payloads with unknown filter/sort/directions", () => {
@@ -95,7 +120,6 @@ describe("OverviewStore persistence", () => {
     store.setFilter("needs-push");
     store.setSort("ahead");
     store.setSortDir("desc");
-    store.setChatRailOpen(false);
 
     const raw = storage.getItem(OVERVIEW_STORAGE_KEY);
     expect(raw).not.toBeNull();
@@ -106,7 +130,6 @@ describe("OverviewStore persistence", () => {
       filter: "needs-push",
       sort: "ahead",
       sortDir: "desc",
-      chatRailOpen: false,
     });
 
     // A fresh instance reloads the persisted state.
@@ -115,7 +138,6 @@ describe("OverviewStore persistence", () => {
     expect(reloaded.filter).toBe("needs-push");
     expect(reloaded.sort).toBe("ahead");
     expect(reloaded.sortDir).toBe("desc");
-    expect(reloaded.chatRailOpen).toBe(false);
   });
 
   it("parse-and-drop: a malformed payload re-defaults, never throws", () => {
@@ -200,8 +222,6 @@ describe("OverviewStore persistence", () => {
     expect(writes).toBe(2);
 
     store.setFilter(null);
-    expect(writes).toBe(2);
-    store.setChatRailOpen(true);
     expect(writes).toBe(2);
   });
 });

@@ -3,7 +3,8 @@
    * Executive command dashboard & summary strip for Overview:
    * 1. KPI summary cards (Total Repos, Attention Needed, Out of Sync, Open PRs, In Sync & Clean)
    * 2. Filter preset chips (Needs push, Needs pull, Dirty, Has PRs, Failing checks, Missing, Local only)
-   * 3. Actions: Add folder, Refresh, and Chat rail toggle.
+   * 3. Actions: Add folder and Refresh. (The AI assistant is the
+   * floating host — ADR 0012 — so no chat toggle lives here.)
    */
   import { Button } from "$lib/components/ui/button/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
@@ -22,12 +23,9 @@
     banner,
     refreshing = false,
     refreshedLabel = null,
-    showChatToggle = false,
-    chatRailOpen = true,
     onFilter,
     onRefresh,
     onAddFolder,
-    onToggleChatRail,
   }: {
     totals: OverviewTotals;
     filter: OverviewFilterId | null;
@@ -36,17 +34,13 @@
     refreshing?: boolean;
     /** "Refreshed Xs ago" for the whole list (null = never refreshed). */
     refreshedLabel?: string | null;
-    showChatToggle?: boolean;
-    chatRailOpen?: boolean;
     onFilter: (filter: OverviewFilterId | null) => void;
     onRefresh: () => void;
     onAddFolder: () => void;
-    onToggleChatRail?: () => void;
   } = $props();
 
   const iconAdd = $derived(appIcon("add")!);
   const iconRefresh = $derived(appIcon("refresh")!);
-  const iconRail = $derived(appIcon("right-panel-close")!);
   const iconRepos = $derived(appIcon("folder-code")!);
   const iconAttention = $derived(appIcon("triangle-alert")!);
   const iconSync = $derived(appIcon("sync")!);
@@ -79,24 +73,6 @@
 
     <!-- Actions toolbar -->
     <div class="flex flex-none items-center gap-1.5">
-      {#if showChatToggle}
-        <Hint label={chatRailOpen ? "Hide the chat rail" : "Show the chat rail"}>
-          {#snippet child({ props })}
-            <Button
-              {...props}
-              variant="ghost"
-              size="icon-sm"
-              type="button"
-              class="h-7 w-7 text-muted-foreground hover:text-foreground"
-              aria-label={chatRailOpen ? "Hide the chat rail" : "Show the chat rail"}
-              aria-pressed={chatRailOpen}
-              onclick={onToggleChatRail}
-            >
-              <Icon icon={iconRail} size={15} />
-            </Button>
-          {/snippet}
-        </Hint>
-      {/if}
       <Hint label="Add a repository to the library without opening a tab">
         {#snippet child({ props })}
           <Button

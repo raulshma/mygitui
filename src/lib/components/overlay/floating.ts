@@ -94,6 +94,10 @@ export function floating(node: HTMLElement, options: FloatingOptions) {
   window.addEventListener("scroll", schedule, SCROLL_LISTENER_OPTIONS);
 
   node.style.visibility = "hidden";
+  // Layer marker: the floating assistant's outside-click handler treats
+  // presses inside any portaled layer as belonging to that layer, not as
+  // "outside" the panel (ADR 0012).
+  node.dataset.floatingLayer = "true";
   document.body.appendChild(node);
   place();
 

@@ -80,6 +80,7 @@ function record(overrides: Partial<AiJobRecord> | Record<string, unknown> = {}):
   return {
     id: `rec-${counter}`,
     repoId: "r1",
+    root: null,
     repoName: "repo",
     feature: "commit-message",
     status: "done",

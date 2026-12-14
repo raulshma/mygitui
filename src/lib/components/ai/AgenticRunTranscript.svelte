@@ -14,8 +14,8 @@
    * or cancel. Renders nothing for a job without an agentic runtime
    * and without a snapshot (plain feature/chat runs).
    *
-   * Embedded inside the live-turn bubbles of AssistantPanel and
-   * AgentChat, and under settled agentic bubbles in AssistantPanel.
+   * Embedded inside the live-turn bubble of the AssistantPanel (now
+   * floating-hosted, ADR 0012), and under settled agentic bubbles.
    */
   import AgenticApprovalCard from "./AgenticApprovalCard.svelte";
   import { agenticStepViews } from "$lib/ai/agenticRun.svelte";
@@ -199,8 +199,8 @@
       </p>
     {/if}
     {#if controller !== null}
-      {#each pending as approval (approval.requestID)}
-        <AgenticApprovalCard {approval} {controller} {now} />
+      {#each pending as approval, i (approval.requestID)}
+        <AgenticApprovalCard {approval} {controller} {now} firstPending={i === 0} />
       {/each}
     {/if}
     {#if onCancel}

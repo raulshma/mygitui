@@ -13,12 +13,14 @@
    */
   import { onMount } from "svelte";
   import { ai } from "$lib/ai/ai.svelte";
-  import { AI_BACKENDS, AI_RUNTIME_MODES } from "$lib/ai/types";
+  import { AI_BACKENDS, AI_RUNTIME_MODES, ASSISTANT_PILL_PRESETS } from "$lib/ai/types";
   import type {
     AiAgenticBudget,
     AiBackend,
     AiFeatureMode,
     AiRuntimeMode,
+    AssistantPillConfig,
+    AssistantPillPreset,
     ModelInfo,
     OpencodeMode,
   } from "$lib/ai/types";
@@ -115,6 +117,32 @@
       ? String(ai.config.agenticBudget.maxToolCalls)
       : "",
   );
+
+  // --- Floating assistant status pill (ADR 0012) ---
+  const PILL_SEGMENTS: { key: keyof AssistantPillConfig; label: string; hint: string }[] = [
+    { key: "elapsed", label: "Elapsed time", hint: "How long the current run has been going." },
+    { key: "toolUsage", label: "Tool usage", hint: "Latest tool name and calls against the run budget (e.g. grep · 3/40)." },
+    { key: "streamPreview", label: "Streamed reply preview", hint: "The tail of the reply being generated." },
+    { key: "reasoningPreview", label: "Thinking preview", hint: "The tail of the agent's latest reasoning." },
+    { key: "tokens", label: "Token usage", hint: "Tokens consumed by the current run so far." },
+  ];
+  const pillPresets: { id: AssistantPillPreset; label: string }[] = [
+    { id: "minimal", label: "Minimal" },
+    { id: "standard", label: "Standard" },
+    { id: "verbose", label: "Verbose" },
+  ];
+  const activePillPreset = $derived.by<AssistantPillPreset | null>(() => {
+    const current = ai.assistantPillConfig();
+    for (const [id, preset] of Object.entries(ASSISTANT_PILL_PRESETS) as [AssistantPillPreset, Required<AssistantPillConfig>][]) {
+      if ((Object.keys(preset) as (keyof AssistantPillConfig)[]).every((k) => current[k] === preset[k])) {
+        return id;
+      }
+    }
+    return null;
+  });
+  function setPillSegment(key: keyof AssistantPillConfig, value: boolean): void {
+    ai.setAssistantPillConfig({ ...ai.assistantPillConfig(), [key]: value });
+  }
 
   // --- Monthly Usage Budget Inputs ---
   let aiTokenBudget = $state(String(appSettings.aiMonthlyTokenBudget));
@@ -516,6 +544,45 @@
           onclick={(e) => e.stopPropagation()}
           onCheckedChange={(checked) => ai.setStatusBarEnabled(checked)}
         />
+      </div>
+
+      <!-- Floating assistant status pill (ADR 0012) -->
+      <div class="flex flex-col gap-2 rounded-lg border border-border bg-background/50 px-3.5 py-2.5">
+        <span class="flex flex-col gap-0.5">
+          <span class="text-sm font-medium text-foreground">Floating assistant status pill</span>
+          <span class="text-ui-meta text-muted-foreground">
+            What the collapsed assistant button shows while a chat run is in flight. Approvals and errors always show, regardless of these settings.
+          </span>
+        </span>
+        <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Status pill preset">
+          {#each pillPresets as preset (preset.id)}
+            <Button
+              type="button"
+              role="radio"
+              aria-checked={activePillPreset === preset.id}
+              variant={activePillPreset === preset.id ? "default" : "outline"}
+              class="h-auto px-2 py-1 text-ui-meta font-normal"
+              onclick={() => ai.setAssistantPillPreset(preset.id)}
+            >
+              {preset.label}
+            </Button>
+          {/each}
+        </div>
+        {#each PILL_SEGMENTS as segment (segment.key)}
+          <div class="flex items-center justify-between gap-4">
+            <span class="flex min-w-0 flex-col gap-0.5">
+              <span id={`ai-pill-${segment.key}-label`} class="text-ui-meta font-medium text-foreground">{segment.label}</span>
+              <span class="text-ui-micro text-muted-foreground">{segment.hint}</span>
+            </span>
+            <Switch
+              class="flex-none"
+              aria-labelledby={`ai-pill-${segment.key}-label`}
+              checked={ai.assistantPillConfig()[segment.key]}
+              disabled={!ai.isEnabled()}
+              onCheckedChange={(checked) => setPillSegment(segment.key, checked)}
+            />
+          </div>
+        {/each}
       </div>
     </div>
   </section>

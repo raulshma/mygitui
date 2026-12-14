@@ -128,9 +128,11 @@ generated output — do not commit it.
   suggestion; connection health chip
 - **AI platform (M13)**: every run is a visible job — status-bar row with
   live phase, elapsed time and cancel; token streaming with per-result
-  `model · backend · duration · tokens` footers; an assistant panel with a
-  repo-aware Q&A chat (context chips, advisory — never mutates) and an
-  app-wide activity log (job history + usage aggregates); six new
+  `model · backend · duration · tokens` footers; a floating AI assistant
+  (bottom-right button → panel; collapses to a status pill showing chat
+  progress, approvals and tool usage) with a repo-aware Q&A chat (context
+  chips, advisory — never mutates) and an app-wide activity log (job
+  history + usage aggregates); six new
   features (explain commit, explain blame line, CI/workflow failure
   diagnosis, custom-action failure diagnosis, merge-conflict resolution
   suggestions, release notes from a compare range); agentic runs that let

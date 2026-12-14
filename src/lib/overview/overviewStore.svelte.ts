@@ -7,8 +7,10 @@
  * `enabled` mirrors the old recents-home overlay (`tabStore.recentsOpen`):
  * the zero-tabs landing is always the Overview, and the header toggle or
  * the old recents button/command enable it over open tabs. Esc or the
- * toggle (or any tab activation) disables it again. Filter/sort/chat-rail
+ * toggle (or any tab activation) disables it again. Filter/sort
  * preferences persist across launches; row expansion is session-only.
+ * (The chat rail is gone — ADR 0012 moved the assistant to the floating
+ * host; the persisted `chatRailOpen` field is migrated away on parse.)
  */
 
 import { loadVersioned, writeEnvelope, type StorageLike } from "$lib/state/persist";
@@ -33,8 +35,6 @@ export interface OverviewState {
   /** Sort column + direction (persisted choice). */
   sort: OverviewSortId;
   sortDir: SortDirection;
-  /** Chat rail expanded (hidden below the 1280px breakpoint regardless). */
-  chatRailOpen: boolean;
 }
 
 export const OVERVIEW_DEFAULTS: OverviewState = {
@@ -42,7 +42,6 @@ export const OVERVIEW_DEFAULTS: OverviewState = {
   filter: null,
   sort: "attention",
   sortDir: "asc",
-  chatRailOpen: true,
 };
 
 const FILTER_IDS: OverviewFilterId[] = [
@@ -68,7 +67,12 @@ const SORT_IDS: OverviewSortId[] = [
 export function parseOverviewState(data: unknown): OverviewState | null {
   if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
   const raw = data as Record<string, unknown>;
-  if (Object.keys(raw).length !== 5) return null;
+  // Legacy payloads (ADR 0012) carry a fifth `chatRailOpen` field for
+  // the deleted Overview chat rail — accept and drop it so the rest of
+  // the persisted preferences survive.
+  const keyCount = Object.keys(raw).length;
+  if (keyCount !== 4 && !(keyCount === 5 && "chatRailOpen" in raw)) return null;
+  if ("chatRailOpen" in raw && typeof raw.chatRailOpen !== "boolean") return null;
   if (typeof raw.enabled !== "boolean") return null;
   if (
     raw.filter !== null &&
@@ -78,13 +82,11 @@ export function parseOverviewState(data: unknown): OverviewState | null {
   }
   if (!SORT_IDS.includes(raw.sort as OverviewSortId)) return null;
   if (raw.sortDir !== "asc" && raw.sortDir !== "desc") return null;
-  if (typeof raw.chatRailOpen !== "boolean") return null;
   return {
     enabled: raw.enabled,
     filter: raw.filter as OverviewFilterId | null,
     sort: raw.sort as OverviewSortId,
     sortDir: raw.sortDir,
-    chatRailOpen: raw.chatRailOpen,
   };
 }
 
@@ -161,10 +163,6 @@ export class OverviewStore {
     return this.#state.sortDir;
   }
 
-  get chatRailOpen(): boolean {
-    return this.#state.chatRailOpen;
-  }
-
   /** The whole state snapshot (tests / reset). */
   get snapshot(): OverviewState {
     return { ...this.#state };
@@ -217,11 +215,6 @@ export class OverviewStore {
   /** Sets the sort direction outright. */
   setSortDir(sortDir: SortDirection): void {
     this.#set({ sortDir });
-  }
-
-  /** Shows/hides the chat rail. */
-  setChatRailOpen(open: boolean): void {
-    this.#set({ chatRailOpen: open });
   }
 
   /** Drops all state to the defaults (tests; storage untouched). */

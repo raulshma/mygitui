@@ -50,10 +50,18 @@ _Avoid_: context block
 One of the two AI services features run against: opencode or OpenRouter.
 _Avoid_: provider (overloaded — means the LLM provider inside a backend)
 
+**Floating assistant**:
+The app-level, non-modal assistant surface anchored bottom-right above the footer: a button that expands into the assistant panel (Chat + Activity) over the current view, available wherever a repository context exists. It replaces the former sidebar assistant panel and Overview chat rail — there is exactly one assistant surface.
+_Avoid_: assistant panel (as a layout panel), chat rail, sidebar chat
+
+**Status pill**:
+The floating assistant button's expanded form while collapsed: it surfaces a chat run's progress (configured segments — phase/tool, elapsed, stream or reasoning preview, tokens) and always overrides to pending tool approvals (from any agentic run, chat or diagnose) and unread errors. A finished-but-unseen run holds the pill briefly, then leaves only a dot on the button.
+_Avoid_: progress bar, notification badge (the dot alone)
+
 ### UI
 
 **Agent mode**:
-A workspace layout (changes / diff / PR columns) that hosts the assistant chat. It is a layout, not an AI capability — nothing about it is agentic.
+A deleted workspace layout (changes / diff / PR columns) that formerly hosted the assistant chat. It is a layout, not an AI capability — nothing about it is agentic. The term survives only in legacy persisted data; the assistant now lives in the **Floating assistant** (ADR 0012).
 _Avoid_: calling any AI capability "agent mode"
 
 **Tab**:

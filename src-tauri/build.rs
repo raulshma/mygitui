@@ -4,8 +4,44 @@ fn main() {
     // incremental builds re-embed `PackageInfo`, Windows resources, and macOS
     // Info.plist whenever `package.json` is bumped.
     println!("cargo:rerun-if-changed=../package.json");
+    // Any Rust source change must re-mint MYGITUI_BUILD_ID (below): the
+    // Local Host daemon reports it in the Hello ack so a Client built
+    // from newer sources can tell a same-version stale daemon (left
+    // running across a rebuild) apart from a current one and restart
+    // it — `CARGO_PKG_VERSION` alone is unchanged across rebuilds.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rustc-env=MYGITUI_BUILD_ID={}", build_id());
     tauri_build::build();
     embed_web_bundle();
+}
+
+/// Per-build fingerprint embedded via `MYGITUI_BUILD_ID`: git short hash
+/// (when building inside a checkout) plus the build time, so every
+/// produced binary is distinguishable from any daemon left running by
+/// an earlier build of the same package version.
+fn build_id() -> String {
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let hash = std::process::Command::new("git")
+        .args([
+            "-C",
+            &manifest_dir.join("..").display().to_string(),
+            "rev-parse",
+            "--short",
+            "HEAD",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match hash {
+        Some(h) => format!("{h}-{secs}"),
+        None => format!("build-{secs}"),
+    }
 }
 
 /// Copy the frontend build (`../dist`, produced by `npm run build` via the

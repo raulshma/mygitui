@@ -166,10 +166,17 @@ export interface UiEventMap {
    */
   "ai-show-result": { title: string; text: string; meta?: string };
   /**
-   * Open the assistant panel's Activity tab (M13; RepoView owns the
-   * panel). Emitted by the status bar's AI job rows.
+   * Open the floating assistant on its Activity tab, bound to the clicked
+   * job's repo with that record highlighted (M13; the floating host owns
+   * the panel). Emitted by the status bar's AI job rows; both fields are
+   * optional for legacy emitters (falls back to the current context repo).
    */
-  "ai-open-activity": undefined;
+  "ai-open-activity": { repoId?: string; jobId?: string };
+  /**
+   * Toggle the floating assistant (palette command + `Ctrl+Alt+A`).
+   * The floating host resolves the target repo; no-op without one.
+   */
+  "assistant-toggle": undefined;
   /**
    * Open the recent-operations popover for a repo (the status bar owns the
    * popover + its anchor; emitted by the quick-targets dialog's

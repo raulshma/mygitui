@@ -156,6 +156,15 @@ pub struct HelloAck {
     pub host_id: String,
     pub fingerprint: String,
     pub daemon_version: String,
+    /// Per-build fingerprint of the daemon binary (`MYGITUI_BUILD_ID`).
+    /// `daemon_version` is only the package version, which is unchanged
+    /// across same-version rebuilds; a Client compares this against its
+    /// own build id to detect (and restart) a stale Local Host daemon
+    /// left running by an older build. Absent (`""`) in acks from
+    /// daemons built before this field existed — which is itself a
+    /// mismatch and triggers the same restart.
+    #[serde(default)]
+    pub daemon_build: String,
     pub display_name: String,
     pub capabilities: Vec<String>,
     /// Present when `auth.challenge` is required before the connection is

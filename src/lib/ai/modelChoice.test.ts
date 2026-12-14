@@ -32,6 +32,7 @@ function record(overrides: Partial<AiJobRecord>): AiJobRecord {
   return {
     id: "r",
     repoId: "repo-1",
+    root: null,
     repoName: null,
     feature: "commit-message",
     status: "done",

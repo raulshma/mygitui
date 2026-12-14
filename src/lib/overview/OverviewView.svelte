@@ -7,8 +7,9 @@
    * workspace.
    *
    * Layout: summary strip (totals + filter presets + actions) on top, one
-   * slim card-row per library repo, and the chat rail on the right (auto-
-   * hidden below 1280px inner width, collapsible). Rows for open tabs read
+   * slim card-row per library repo. The AI assistant floats app-level
+   * (ADR 0012) and targets the expanded row via the floating store.
+   * Rows for open tabs read
    * live tab data; everything else scans via `repo_summary` ONLY while the
    * Overview is visible (become-visible / window focus / manual Refresh).
    * Expanding a non-open row warms a real session for the Overview's
@@ -26,7 +27,8 @@
   import EmptyState from "$lib/components/layout/EmptyState.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { primaryModifierLabel } from "$lib/palette/keybinds";
-  import { pickFolder } from "$lib/ipc/client";
+  import { pickFolder, localHostProxyEnabled, isMgpTransportError } from "$lib/ipc/client";
+  import { describeError } from "$lib/errors";
   import { overlayStack } from "$lib/state/overlays.svelte";
   import { hideRecentRepos, openTab, tabStore } from "$lib/stores/tabs.svelte";
   import { forgeStore } from "$lib/stores/forge.svelte";
@@ -43,7 +45,7 @@
   import OverviewBatchBar, { type ActiveBatchState } from "./OverviewBatchBar.svelte";
   import OverviewSortHeader from "./OverviewSortHeader.svelte";
   import OverviewRow from "./OverviewRow.svelte";
-  import OverviewChatRail from "./OverviewChatRail.svelte";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
   import OverviewToggle from "./OverviewToggle.svelte";
   import MachineFilesToggle from "$lib/components/machines/MachineFilesToggle.svelte";
   import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";
@@ -72,12 +74,6 @@
   const iconSettings = $derived(appIcon("tune")!);
   const iconClone = $derived(appIcon("download")!);
   const iconBack = $derived(appIcon("arrow-back-rounded")!);
-
-  // The 1280px chat-rail breakpoint (Tailwind's xl, same as the old Agent
-  // view's right column).
-  let innerWidth = $state(1280);
-  const railWidthOk = $derived(innerWidth >= 1280);
-  const showRail = $derived(railWidthOk && overviewStore.chatRailOpen);
 
   let now = $state(Date.now());
   // Lightweight stamp ticker — only runs while this view is mounted, and
@@ -203,9 +199,18 @@
     activeRun = null;
   }
 
-  /** The chat target: the (first) expanded row in display order — sorted
-   *  + filtered, so the rail never targets a row the user can't see. */
+  /** The floating-assistant target: the (first) expanded row in display
+   *  order — sorted + filtered, so it never targets a row the user can't
+   *  see. Published to the floating store (rows without a repoId — not
+   *  open/warmed — publish no target, and the host falls back to the
+   *  last workspace repo). */
   const chatTarget = $derived(visible.find((row) => isExpanded(row)) ?? null);
+  $effect(() => {
+    const row = chatTarget;
+    floatingAssistant.setOverviewTarget(
+      row?.repoId ? { repoId: row.repoId, root: row.root, name: row.name } : null,
+    );
+  });
 
   function onToggleRow(root: string): void {
     const row = overviewData.rowFor(root);
@@ -251,7 +256,16 @@
       await openTab(root);
       exitOverview();
     } catch (err) {
-      toast(`Failed to open ${repoName(root)}`, { kind: "error" });
+      // Surface the cause: a bare "Failed to open" hides daemon-routing
+      // failures (stopped/stale Local Host daemon) behind a dead end.
+      const reason = describeError(err);
+      const daemonHint =
+        localHostProxyEnabled() &&
+        (isMgpTransportError(err) ||
+          /handshake|capability_missing|connection closed|connection dropped/i.test(reason))
+          ? " — the Local Host daemon may be stopped or stale; restart it from the Hosts section below"
+          : "";
+      toast(`Failed to open ${repoName(root)}: ${reason}${daemonHint}`, { kind: "error" });
       console.warn("[overview] open failed:", err);
     }
   }
@@ -284,6 +298,7 @@
       activeHandle?.cancel();
       activeHandle = null;
       void overviewData.deactivate();
+      floatingAssistant.setOverviewTarget(null);
     });
 
     // One coalesced entry for both signals: an alt-tab back fires
@@ -324,7 +339,7 @@
   });
 </script>
 
-<svelte:window bind:innerWidth onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} />
 
 <div class="overview flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
   {#if !tabsOpen}
@@ -370,12 +385,9 @@
     {banner}
     refreshing={overviewData.scanning}
     {refreshedLabel}
-    showChatToggle={railWidthOk}
-    chatRailOpen={overviewStore.chatRailOpen}
     onFilter={(filter) => overviewStore.setFilter(filter)}
     onRefresh={() => void overviewData.refresh()}
     onAddFolder={() => void addFolder()}
-    onToggleChatRail={() => overviewStore.setChatRailOpen(!overviewStore.chatRailOpen)}
   />
 
   <div class="flex min-h-0 min-w-0 flex-1">
@@ -463,13 +475,6 @@
         </div>
       {/if}
     </div>
-
-    {#if showRail}
-      <OverviewChatRail
-        repo={chatTarget}
-        onCollapse={() => overviewStore.setChatRailOpen(false)}
-      />
-    {/if}
   </div>
 
   {#if !tabsOpen}

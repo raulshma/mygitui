@@ -1161,13 +1161,15 @@
             <path d="M19 15l1.18 3.32L23.5 19.5l-3.32 1.18L19 24l-1.18-3.32L14.5 19.5l3.32-1.18L19 15z" />
           </svg>
         </span>
-        <!-- Click-through: the row's main segment opens the assistant
-             panel's Activity tab (job history + usage). -->
+        <!-- Click-through: the row's main segment opens the floating
+             assistant's Activity tab for THIS job's repo, record
+             highlighted (ADR 0012 — payload carries repo + job). -->
         <button
           class="flex h-full min-w-0 flex-1 items-center gap-ui-2 text-left transition-colors duration-[120ms] hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
           type="button"
           aria-label="Open AI activity"
-          onclick={() => emitUiEvent("ai-open-activity")}
+          onclick={() =>
+            emitUiEvent("ai-open-activity", { repoId: row.job.repoId, jobId: row.job.id })}
         >
           {#if row.repoName !== null}
             <span class="flex-none font-medium text-foreground"

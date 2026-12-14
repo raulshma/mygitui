@@ -30,7 +30,6 @@ const terminalPanelImport = lazyImport(() => import("$lib/components/terminal/Te
 const forgePanelImport = lazyImport(() => import("$lib/components/forge/ForgePanel.svelte"));
 const actionsPanelImport = lazyImport(() => import("$lib/components/actions/ActionsPanel.svelte"));
 const statsPanelImport = lazyImport(() => import("$lib/components/panels/StatsPanel.svelte"));
-const assistantPanelImport = lazyImport(() => import("$lib/components/ai/AssistantPanel.svelte"));
 const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen.svelte"));
 </script>
 
@@ -136,6 +135,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   // when first activated, which keeps the launch-critical module graph
   // small. Imports are cached, so later activations are synchronous-fast.
   import { ai } from "$lib/ai/ai.svelte";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
   import SplitContainer from "$lib/components/layout/SplitContainer.svelte";
   import ActivityBar from "$lib/components/layout/ActivityBar.svelte";
   import { conflictsStore } from "$lib/components/panels/conflictsStore.svelte";
@@ -1693,8 +1693,6 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         return actionsPanel;
       case "stats":
         return statsPanel;
-      case "assistant":
-        return assistantPanel;
       default:
         return missingPanel;
     }
@@ -1799,10 +1797,16 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     void forgeChips.refresh(repoId);
   }
 
-  // The assistant panel's active tab, bound two-way into the panel snippet
-  // (`ai-open-activity` flips it before focusing so the panel — whether
-  // fresh-mounted or already open — lands on the Activity tab).
-  let assistantTab = $state<"chat" | "activity">("chat");
+  // The floating assistant (ADR 0012) lives at app level; the workspace
+  // only publishes its center-pane diff path so the panel's current-file
+  // context chip keeps tracking the diff being viewed.
+  $effect(() => {
+    const path = diffEntry?.path ?? null;
+    // Untracked: setDiffPath reads diffPaths to dedupe — subscribing to
+    // it here would loop (cleanup writes null, body writes the path).
+    untrack(() => floatingAssistant.setDiffPath(root, path));
+    return () => untrack(() => floatingAssistant.setDiffPath(root, null));
+  });
 
   // H2's CreatePrDialog asks for AI generation via the typed UI bus; H1's
   // runFeature answers it. One bridge, registered once per workspace mount.
@@ -1976,15 +1980,15 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     const unlisteners = [
       onUiEvent("focus-panel", ({ panel, repoId: target, tab }) => {
         if (target !== null && target !== repoId) return;
+        // Legacy `panel.focus-assistant` emissions toggle the floating
+        // host instead of focusing a (deleted) layout panel (ADR 0012).
+        if (panel === "assistant") {
+          emitUiEvent("assistant-toggle");
+          return;
+        }
         focusPanel(panel as PanelId, tab);
       }),
-      // Status-bar AI rows: reveal the assistant panel with its Activity
-      // tab (job history + usage). The panel's tab is bound state, so this
-      // works whether the panel is already mounted or added by focusPanel.
-      onUiEvent("ai-open-activity", () => {
-        assistantTab = "activity";
-        focusPanel("assistant");
-      }),
+      // (`ai-open-activity` is owned by the floating host — ADR 0012.)
       onUiEvent("workflow-run-open", ({ repoId: target, runId }) => {
         if (target !== repoId) return;
         openWorkflowRun(runId);
@@ -3254,17 +3258,6 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
 {#snippet statsPanel()}
   {#await statsPanelImport() then StatsPanelModule}
     <StatsPanelModule.default {repoId} {root} />
-  {/await}
-{/snippet}
-{#snippet assistantPanel()}
-  {#await assistantPanelImport() then AssistantPanelModule}
-    <AssistantPanelModule.default
-      {repoId}
-      {root}
-      repoName={name}
-      bind:tab={assistantTab}
-      diffPath={diffEntry?.path ?? null}
-    />
   {/await}
 {/snippet}
 {#snippet missingPanel()}

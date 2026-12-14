@@ -1166,7 +1166,10 @@ status tree collapse prefs (`mygitui.status.collapsed.<root>`).)
 chat — becomes an `AiJob` with the lifecycle
 `queued → gathering → prompting → generating(streaming) → parsing → done | cancelled | error`
 (see state-machines.md). `AiStore.run()` mints the job; feature buttons,
-the status bar and the assistant panel all read the same store.
+the status bar and the floating assistant all read the same store. Jobs
+and history records also carry the repo `root` (minted by the caller;
+`null` on records persisted before root tracking) — the status pill keys
+runs by root.
 
 **Status bar contract (anti-twitch preserved)**: one row per active job in
 the fixed-height bar's middle section, alongside op rows: pulsing sparkle,
@@ -1174,8 +1177,8 @@ feature label, repo name for background tabs, phase message, elapsed
 (1s-ticker), and a per-row Cancel (abort → the provider rejects → the
 runner reports `cancelled`). Rows render only when AI is enabled AND
 `config.statusBar !== false`. Clicking a row's main segment emits the
-typed bus event `ai-open-activity` (RepoView focuses the assistant panel
-with its Activity tab).
+typed bus event `ai-open-activity` with `{repoId, jobId}` (the floating
+host opens that repo's panel on its Activity tab, record highlighted).
 
 **Streaming capability** (optional, feature-detected like `connection?`):
 `AiProvider.generateStream?(req, onDelta): Promise<AiResult>`. OpenRouter
@@ -1202,12 +1205,19 @@ pre-gathered context via `FeatureCtx` (their call sites own the data).
 
 **Master switch + toggles** (`AiConfig` in `mygitui.ai`, parse-and-drop):
 `enabled?: boolean` (opt-out, default on) hides every AI affordance
-(feature buttons, health chip, palette `ai.*` commands, status-bar rows),
-refuses runs (`AiError` kind `opt-in`), and cancels all in-flight jobs.
+(feature buttons, health chip, palette `ai.*` commands, status-bar rows,
+the floating assistant button), refuses runs (`AiError` kind `opt-in`),
+and cancels all in-flight jobs.
 `features?: Record<string, AiFeatureMode>` gates per feature (keys are
 `FeatureKind`s; parse-and-drop normalizes each entry through
 `parseFeatureMode` — legacy booleans upgrade in place, absent = `"auto"`).
 `statusBar?: boolean` hides the rows without disabling AI.
+`assistantPill?: AssistantPillConfig` selects the floating assistant's
+status-pill segments (`elapsed`, `toolUsage`, `streamPreview`,
+`reasoningPreview`, `tokens`; absent fields resolve to the Standard
+preset — elapsed + tool usage — via `resolveAssistantPillConfig`;
+Minimal/Standard/Verbose presets bulk-set them in Settings → AI →
+"Floating assistant"). Approval/error pill states always override.
 `chatRuntimeMode?: "approval-required" | "auto-accept-edits" | "full-access"`
 (absent = approval-required) shapes agentic chat session rules
 (`sessionRules` in `toolPolicy.ts`: named build/plan agent, base asks,
@@ -1229,17 +1239,52 @@ palette command stays visible when AI is off (the way back in).
   dialog (AiResultDialog). Headless runs (palette commands, history-menu
   explain, blame-line explain) route their output here so the result
   surfaces no matter which panel is open.
-- `ai-open-activity` — status-bar AI rows deep-link into the assistant
-  panel's Activity tab (job history + usage aggregates today/7d/per
-  feature).
+- `ai-open-activity { repoId?, jobId? }` — status-bar AI rows deep-link
+  into the floating assistant's Activity tab (job history + usage
+  aggregates today/7d/per feature), bound to the clicked job's repo with
+  the record highlighted; fields optional for legacy emitters.
+- `assistant-toggle` — toggles the floating assistant (the
+  `assistant.toggle` palette command, Ctrl+Alt+A). Legacy
+  `focus-panel { panel: "assistant" }` emissions are rerouted here by
+  RepoView.
 - `op-history-open { repoId }` — opens the status bar's recent-operations
   popover for a repo (emitted by the quick-targets dialog's
   last-operation footer; the status bar owns the popover and anchor).
 
-**Assistant panel** (`panel id "assistant"` in `layoutModel.ts` +
-RepoView snippet + `panel.focus-assistant` palette command, Ctrl+Alt+A):
-registered last in `PANEL_IDS` so pre-M13 saved layouts load unchanged
-(the panel is simply absent until focused). Two tabs — Chat (per-root
+**Floating assistant** (ADR 0012; formerly the `assistant` layout panel +
+the Overview chat rail, both deleted): an app-level host
+(`FloatingAssistant.svelte`, main window only, hidden on Machine files
+and with no repo context) anchors a button bottom-right above the
+footer. Open, it renders the same two-tab panel in a non-modal floating
+surface (per-repo instances stay mounted-but-inert keyed by root, so
+drafts/scroll/streams survive collapse; binding resolves workspace →
+active tab, Overview → first expanded row else last workspace repo, with
+a temporary override for pill/status-bar opens of background repos).
+Outside pointerdown collapses it — except presses inside a higher layer
+(dialogs/menus/portaled popovers/toasts consume them first) — as do
+Escape (refocuses the button), the header ✕, and `assistant.toggle`
+(Ctrl+Alt+A); outside clicks never move focus. Escape is two-tier: a
+panel-scoped handler (a child-claimed, `defaultPrevented` Escape — e.g.
+the model picker's cancel — does not collapse) plus a guarded document
+backstop for focus that never entered the panel (the panel registers in
+the overlay stack at panel tier while open; a higher overlay, a layer
+target, or an outside editable — inputs, the diff editor — claims its
+own Escape first). On open with no composer (per-repo AI disabled),
+focus falls back to the Chat tab instead of being left wherever it was. Collapsed with a chat run
+in flight or unseen, the button becomes the **status pill** (priority:
+approval with the 120s auto-reject countdown > unread error > running
+current repo > running background repo > unread done/cancelled; terminal
+pills hold 30s then collapse to a dot; segments per `assistantPill`
+above, rotating at 3s, paused on hover/focus, static under reduced
+motion; running/error/done states are chat-only, but pending approvals
+from ANY agentic job — chat and the diagnose features — pill too,
+because the Activity tab now renders live approval cards for any job
+(the actionable surface diagnose approvals previously lacked). The
+`assistant` PanelId is deleted: saved layouts are migrated at parse by
+stripping the panel (`stripAssistantPanels`), rail pins drop it as an
+unknown id, and the persisted Overview `chatRailOpen` is dropped on
+parse. Toasts lift above the pill and relocate top-right while open.
+Two tabs — Chat (per-root
 thread, per-mode capability banner, context chips: staged diff (budgeted via
 `budgetedDiffText`), recent commits, the center pane's current file,
 pasted notes; branch + status incl. untracked always gathered for

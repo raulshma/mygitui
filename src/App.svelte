@@ -82,6 +82,7 @@
   import { isShortcutsOpen } from "$lib/components/help/shortcuts.svelte";
   import { onUiEvent } from "$lib/palette/events";
   import AiHealthChip from "$lib/components/ai/AiHealthChip.svelte";
+  import FloatingAssistant from "$lib/components/ai/FloatingAssistant.svelte";
   import UpdateChip from "$lib/components/UpdateChip.svelte";
   import { updater } from "$lib/stores/updater.svelte";
   import DeviceBrowser from "$lib/components/DeviceBrowser.svelte";
@@ -1510,6 +1511,9 @@
         {/if}
       </main>
       {/if}
+      <!-- Floating AI assistant (ADR 0012): app-level host, main window
+           only (never in popouts). Hidden on the Machine files screen. -->
+      <FloatingAssistant {showOverview} {showMachineFiles} />
     {/if}
   {/if}
 </div>

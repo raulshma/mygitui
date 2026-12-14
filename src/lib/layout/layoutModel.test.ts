@@ -95,6 +95,27 @@ describe("tree schema + parsing", () => {
     expect(parseTree(split("s", 0.99, STATUS, HISTORY))).toBeNull();
   });
 
+  it("parseTree migrates saved layouts carrying the deleted assistant panel (ADR 0012)", () => {
+    // Tab entry stripped, active clamped back onto a survivor.
+    expect(
+      parseTree({
+        kind: "tabs",
+        id: "t",
+        tabs: ["status", "assistant"],
+        active: 1,
+      }),
+    ).toEqual({ kind: "tabs", id: "t", tabs: ["status"], active: 0 });
+    // An assistant-only leaf collapses its split to the other child.
+    expect(
+      parseTree(
+        split("s", 0.5, { kind: "leaf", id: "a", panel: "assistant" } as unknown as LayoutNode, leaf("d", "diff")),
+      ),
+    ).toEqual(leaf("d", "diff"));
+    // Nothing left → null (the caller falls back to the default layout).
+    expect(parseTree({ kind: "tabs", id: "t", tabs: ["assistant"], active: 0 })).toBeNull();
+    expect(parseTree({ kind: "leaf", id: "a", panel: "assistant" })).toBeNull();
+  });
+
   it("mints unique ids", () => {
     expect(freshId(SIMPLE, "n")).toBe("n3");
     expect(freshId(SIMPLE, "s")).toBe("s2");

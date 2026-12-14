@@ -567,6 +567,7 @@ export class ChatStore {
 
     const ticket = this.#jobs.begin({
       repoId: opts.repoId,
+      root: opts.root,
       repoName: opts.repoName ?? null,
       feature: "chat",
     });

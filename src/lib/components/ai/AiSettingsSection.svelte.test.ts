@@ -42,6 +42,7 @@ describe("AiSettingsSection", () => {
     ai.setAllowFallback(true);
     ai.setOpencodeEnabled(true);
     ai.setOpencodeMode("managed");
+    ai.setAssistantPillPreset("standard");
   });
 
   afterEach(() => {
@@ -81,6 +82,34 @@ describe("AiSettingsSection", () => {
     await fireEvent.click(openrouterButton);
 
     expect(ai.config.backend).toBe("openrouter");
+  });
+
+  it("floating assistant pill: presets bulk-set segments, toggles override (ADR 0012)", async () => {
+    render(AiSettingsSection);
+
+    expect(screen.getByText("Floating assistant status pill")).toBeTruthy();
+    expect(ai.assistantPillConfig()).toEqual({
+      elapsed: true,
+      streamPreview: false,
+      reasoningPreview: false,
+      toolUsage: true,
+      tokens: false,
+    });
+
+    await fireEvent.click(screen.getByRole("radio", { name: "Verbose" }));
+    expect(ai.assistantPillConfig()).toEqual({
+      elapsed: true,
+      streamPreview: true,
+      reasoningPreview: true,
+      toolUsage: true,
+      tokens: true,
+    });
+
+    const streamToggle = screen.getByLabelText("Streamed reply preview");
+    expect(streamToggle.getAttribute("aria-checked")).toBe("true");
+    await fireEvent.click(streamToggle);
+    expect(ai.assistantPillConfig().streamPreview).toBe(false);
+    expect(ai.assistantPillConfig().reasoningPreview).toBe(true);
   });
 
   it("renders AiSettings modal wrapper backwards-compatibly", () => {

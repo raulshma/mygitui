@@ -274,7 +274,10 @@ pub async fn repo_refs(
 /// Shared body of `repo_summary` (sync, git2 — callers run it off the main
 /// thread). Reuses the engine's `status` (the same code path `repo_status`
 /// serves open repos with), then folds the entry kinds into the row counts.
-fn summarize(path: &Path) -> Result<RepoSummary, String> {
+/// `pub(crate)` so the Host daemon's `repo_summary` op serves this exact
+/// payload (spec 02.5: op payloads identical to the Tauri command) instead
+/// of a divergent envelope.
+pub(crate) fn summarize(path: &Path) -> Result<RepoSummary, String> {
     let repo = git2::Repository::discover(path).map_err(|e| e.to_string())?;
     if repo.is_bare() {
         return Err(format!(

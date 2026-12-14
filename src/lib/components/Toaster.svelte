@@ -11,6 +11,7 @@
    */
   import { fly } from "svelte/transition";
   import { dismissToast, getToasts, pauseToast, resumeToast, type ToastKind } from "$lib/toast";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
   import { t } from "$lib/i18n";
   import { Button } from "$lib/components/ui/button/index.js";
   import Icon from "$lib/components/icons/Icon.svelte";
@@ -33,9 +34,24 @@
   // handled here (0 = instant).
   const inDuration = reduceMotion ? 0 : 150;
   const outDuration = reduceMotion ? 0 : 100;
+
+  // Floating-assistant stacking (ADR 0012): lift above the status pill;
+  // relocate top-right (below the titlebar) while the panel is open.
+  // Popout windows never mount the host, so the mode stays "hidden" and
+  // toasts keep their classic bottom-right home there.
+  const placement = $derived(
+    floatingAssistant.toastMode === "open"
+      ? "right-4 top-14"
+      : floatingAssistant.toastMode === "pill"
+        ? "right-4 bottom-24"
+        : "right-4 bottom-4",
+  );
 </script>
 
-<div class="toaster fixed right-4 bottom-4 z-1000 flex max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2">
+<div
+  data-floating-layer="true"
+  class="toaster fixed z-1000 flex max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2 {placement}"
+>
   {#each getToasts() as item (item.id)}
     <div
       class="toast group pointer-events-auto flex items-center gap-2 rounded-lg border border-border border-l-[3px] border-l-primary bg-popover px-3 py-2.5 text-popover-foreground shadow-lg outline-none data-[kind=success]:border-l-[var(--app-added)] data-[kind=error]:border-l-destructive"

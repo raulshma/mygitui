@@ -77,6 +77,13 @@ export interface AiConfig {
   /** Show live AI job rows in the status bar; default `true`. */
   statusBar?: boolean;
   /**
+   * Floating-assistant status-pill segments (glossary "Status pill"):
+   * which progress details the collapsed pill may show. Absent fields
+   * resolve via {@link resolveAssistantPillConfig} (the Standard preset).
+   * Approval/error states are never configurable — they always override.
+   */
+  assistantPill?: AssistantPillConfig;
+  /**
    * Agentic-run budget caps (M13 agentic runs); absent fields fall back
    * to {@link AGENTIC_WALL_CLOCK_MS} / {@link AGENTIC_TOOL_CALLS_MAX}.
    */
@@ -98,6 +105,68 @@ export interface AiConfig {
    * it; absent = ask once per path.
    */
   untrustedScratchWorkspaces?: string[];
+}
+
+/**
+ * Which progress segments the floating assistant's status pill may show
+ * while a chat run is in flight and the panel is collapsed. Every
+ * segment is optional at rest; {@link resolveAssistantPillConfig} fills
+ * the Standard preset underneath.
+ */
+export interface AssistantPillConfig {
+  /** Elapsed-time suffix (e.g. "1m 05s"). */
+  elapsed?: boolean;
+  /** Tail of the streamed reply text. */
+  streamPreview?: boolean;
+  /** Tail of the latest reasoning ("thinking") part. */
+  reasoningPreview?: boolean;
+  /** Latest tool name + call count ("grep · 3/40"). */
+  toolUsage?: boolean;
+  /** Live token-usage total. */
+  tokens?: boolean;
+}
+
+/** Named pill-segment bundles (Settings → AI → Floating assistant). */
+export type AssistantPillPreset = "minimal" | "standard" | "verbose";
+
+/** The preset bundles: Minimal = phase + elapsed; Standard adds tool usage; Verbose adds previews + tokens. */
+export const ASSISTANT_PILL_PRESETS: Record<AssistantPillPreset, Required<AssistantPillConfig>> = {
+  minimal: {
+    elapsed: true,
+    streamPreview: false,
+    reasoningPreview: false,
+    toolUsage: false,
+    tokens: false,
+  },
+  standard: {
+    elapsed: true,
+    streamPreview: false,
+    reasoningPreview: false,
+    toolUsage: true,
+    tokens: false,
+  },
+  verbose: {
+    elapsed: true,
+    streamPreview: true,
+    reasoningPreview: true,
+    toolUsage: true,
+    tokens: true,
+  },
+};
+
+/** Resolves the effective pill segments: the Standard preset under any persisted overrides. */
+export function resolveAssistantPillConfig(
+  config: Pick<AiConfig, "assistantPill">,
+): Required<AssistantPillConfig> {
+  const base = ASSISTANT_PILL_PRESETS.standard;
+  const p = config.assistantPill ?? {};
+  return {
+    elapsed: p.elapsed ?? base.elapsed,
+    streamPreview: p.streamPreview ?? base.streamPreview,
+    reasoningPreview: p.reasoningPreview ?? base.reasoningPreview,
+    toolUsage: p.toolUsage ?? base.toolUsage,
+    tokens: p.tokens ?? base.tokens,
+  };
 }
 
 /**

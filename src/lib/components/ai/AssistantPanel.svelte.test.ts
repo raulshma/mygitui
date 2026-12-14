@@ -27,6 +27,7 @@ vi.mock("$lib/ai/ai.svelte", async () => {
 
 import { ai } from "../../ai/ai.svelte";
 import type { AiStore } from "../../ai/ai.svelte";
+import { AgenticRunController } from "$lib/ai/agenticRun.svelte";
 import AssistantPanel from "./AssistantPanel.svelte";
 
 const store = ai as AiStore;
@@ -246,6 +247,44 @@ describe("AssistantPanel auto-scroll rAF coalescing", () => {
     } finally {
       rafSpy.mockRestore();
       cafSpy.mockRestore();
+    }
+  });
+});
+
+describe("AssistantPanel Activity live approvals (diagnose follow-up)", () => {
+  it("renders an actionable approval card for a pending diagnose job and answers it", async () => {
+    const handle = store.jobs.begin({
+      repoId: "r1",
+      root: "/repo",
+      repoName: "repo",
+      feature: "diagnose-workflow",
+    });
+    const replies: Array<{ requestID: string; decision: string }> = [];
+    const controller = new AgenticRunController({
+      sessionID: "sess-diag",
+      reply: async (requestID, decision) => {
+        replies.push({ requestID, decision });
+      },
+      interrupt: async () => undefined,
+    });
+    store.jobs.bindAgentic(handle.id, controller);
+    controller.handlePermissionAsk({ id: "diag-1", action: "shell", resources: ["npm test"] });
+    try {
+      render(AssistantPanel, { props: { ...PROPS, tab: "activity" } });
+      await tick();
+
+      expect(screen.getByText("Needs approval")).toBeTruthy();
+      expect(screen.getByText("Diagnose failed workflow")).toBeTruthy();
+      const card = screen.getByRole("group", { name: "Approval needed: Run command" });
+      expect(card.textContent).toContain("npm test");
+
+      await fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      await tick();
+      expect(replies).toEqual([{ requestID: "diag-1", decision: "once" }]);
+      expect(screen.queryByRole("group", { name: "Approval needed: Run command" })).toBeNull();
+    } finally {
+      controller.dispose();
+      handle.cancelled();
     }
   });
 });

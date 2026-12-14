@@ -46,8 +46,7 @@ export type PanelId =
   | "terminal"
   | "forge"
   | "actions"
-  | "stats"
-  | "assistant";
+  | "stats";
 
 /** Registry order = default tab order (mirrors the pre-M4 RepoView stack,
  * with the file explorer first, VS Code-style). */
@@ -68,9 +67,9 @@ export const PANEL_IDS: readonly PanelId[] = [
   "forge",
   "actions",
   "stats",
-  // M13: appended last — old saved layouts validate against PANEL_IDS and
-  // simply lack the panel until the user focuses it (no migration).
-  "assistant",
+  // The AI assistant is NOT a layout panel: it lives in the app-level
+  // floating host (ADR 0012). Saved layouts that still carry the deleted
+  // `"assistant"` panel are migrated by `stripAssistantPanels` at parse.
 ];
 
 /**
@@ -152,10 +151,6 @@ export const PANEL_META: Record<PanelId, PanelMeta> = {
   stats: {
     label: "Stats",
     icon: "M18 20V10M12 20V4M6 20v-6",
-  },
-  assistant: {
-    label: "Assistant",
-    icon: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
   },
 };
 
@@ -280,10 +275,48 @@ export function isLayoutNode(value: unknown): value is LayoutNode {
   }
 }
 
+/**
+ * Migration (ADR 0012): saved layouts may still carry the deleted
+ * `"assistant"` panel (it moved to the floating host). Strip it —
+ * tab entries, an assistant-only leaf, and splits left with one child —
+ * so the rest of the user's layout survives. Returns `null` only when
+ * nothing remains.
+ */
+function stripAssistantPanels(value: unknown): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  const v = value as Record<string, unknown>;
+  switch (v.kind) {
+    case "leaf":
+      return v.panel === "assistant" ? null : value;
+    case "tabs": {
+      if (!Array.isArray(v.tabs)) return value;
+      const tabs = v.tabs.filter((t) => t !== "assistant");
+      if (tabs.length === v.tabs.length) return value;
+      if (tabs.length === 0) return null;
+      const active =
+        typeof v.active === "number" && v.tabs[v.active] !== "assistant"
+          ? Math.max(0, tabs.indexOf(v.tabs[v.active] as string))
+          : Math.min(Math.max(0, Number(v.active) || 0), tabs.length - 1);
+      return { ...v, tabs, active };
+    }
+    case "split": {
+      const a = stripAssistantPanels(v.a);
+      const b = stripAssistantPanels(v.b);
+      if (a === null) return b;
+      if (b === null) return a;
+      if (a === v.a && b === v.b) return value;
+      return { ...v, a, b };
+    }
+    default:
+      return value;
+  }
+}
+
 /** Parses an unknown value into a validated tree; `null` when unusable. */
 export function parseTree(value: unknown): LayoutNode | null {
-  if (!isLayoutNode(value)) return null;
-  const tree = value as LayoutNode;
+  const cleaned = stripAssistantPanels(value);
+  if (cleaned === null || !isLayoutNode(cleaned)) return null;
+  const tree = cleaned as LayoutNode;
   return validateTree(tree).length === 0 ? tree : null;
 }
 

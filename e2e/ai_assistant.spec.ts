@@ -1,13 +1,15 @@
 /**
- * M13 AI transparency e2e (status-bar job rows, master switch, assistant
- * panel chat round-trip + activity tab):
+ * M13 AI transparency e2e (status-bar job rows, master switch, floating
+ * assistant chat round-trip + activity tab — ADR 0012):
  *
  *   1. status bar: an in-flight AI run renders a dedicated row (sparkle +
  *      feature label + phase + elapsed + Cancel) and Cancel kills it,
  *   2. master switch off: every AI affordance disappears (commit-bar
- *      button, health chip) and the assistant panel shows the off state,
- *   3. chat: a question streams an answer into the assistant panel and the
- *      Activity tab records the finished job.
+ *      button, health chip, floating assistant button),
+ *   3. chat: a question streams an answer into the floating panel and the
+ *      Activity tab records the finished job,
+ *   4. collapse: clicking outside mid-run collapses the panel and the FAB
+ *      transforms into the status pill showing live progress.
  *
  * The OpenRouter HTTP surface is intercepted with `page.route` (models
  * probe → JSON; chat completions → SSE), so the whole AI pipeline runs for
@@ -132,7 +134,7 @@ test("status bar: an AI run shows a cancellable row", async ({ page }) => {
   await expect(row).toBeHidden({ timeout: 15_000 });
 });
 
-test("master switch off: AI affordances disappear, panel shows the off state", async ({ page }) => {
+test("master switch off: AI affordances disappear, incl. the floating assistant", async ({ page }) => {
   await installTauriMock(page, {});
   await boot(page, { ...OPTED_IN, enabled: false });
   await openRecentRepo(page);
@@ -143,14 +145,9 @@ test("master switch off: AI affordances disappear, panel shows the off state", a
   ).toHaveCount(0);
   // …and the health chip is hidden (it only renders when AI is on).
   await expect(page.locator(".ai-health-chip")).toHaveCount(0);
-
-  // The assistant panel renders the "off" empty state with the way back in.
-  await openPanel(page, "Assistant");
-  const off = page.getByText("AI is turned off.");
-  await expect(off).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Open AI settings" }),
-  ).toBeVisible();
+  // …and the floating assistant button is gone too (ADR 0012: master-off
+  // hides the FAB itself; the panel's off gate is unreachable by design).
+  await expect(page.getByRole("button", { name: /AI assistant/ })).toHaveCount(0);
 });
 
 test("chat round-trip streams into the assistant panel and lands in Activity", async ({ page }) => {
@@ -181,4 +178,37 @@ test("chat round-trip streams into the assistant panel and lands in Activity", a
   await expect(history.getByText("Assistant")).toBeVisible();
   await expect(history.getByText("done")).toBeVisible();
   await expect(history.getByText("18 tokens")).toBeVisible();
+});
+
+test("floating assistant: outside click collapses mid-run into the status pill", async ({ page }) => {
+  // The chat request is held in flight so the run stays live.
+  await interceptOpenRouter(page, [], { hold: true });
+  await installTauriMock(page, {
+    commands: {
+      repo_diff: STAGED_DIFF,
+      secrets_get: "sk-or-v1-e2e-key",
+      opencode_serve_status: { running: false, url: null, error: "no cli" },
+      opencode_serve_start: { running: false, url: null, error: "no cli" },
+    },
+  });
+  await boot(page, OPTED_IN);
+  await openRecentRepo(page);
+
+  await openPanel(page, "Assistant");
+  const dialog = page.getByRole("dialog", { name: "AI assistant" });
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await dialog.getByRole("button", { name: "Explain working copy" }).click();
+
+  // Click bare workspace (top-left, far from the bottom-right panel):
+  // the panel collapses, the run continues, and the button becomes the
+  // status pill showing live progress.
+  await page.mouse.click(60, 60);
+  await expect(dialog).toBeHidden({ timeout: 15_000 });
+  const pill = page.getByRole("button", { name: /AI assistant running/ });
+  await expect(pill).toBeVisible({ timeout: 15_000 });
+  await expect(pill).toContainText(/generating|gathering|prompting/i);
+
+  // Clicking the pill reopens the panel on the still-running turn.
+  await pill.click();
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
 });

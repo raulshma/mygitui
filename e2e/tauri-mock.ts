@@ -355,6 +355,15 @@ export async function openRecentRepo(page: Page, path = "/tmp/repo"): Promise<vo
  * opened via the menu.
  */
 export async function openPanel(page: Page, name: string): Promise<void> {
+  // The assistant is not a layout panel (ADR 0012): it opens from the
+  // floating button bottom-right (the status pill while a run is live).
+  if (name === "Assistant") {
+    await page
+      .getByRole("button", { name: /AI assistant/ })
+      .first()
+      .click();
+    return;
+  }
   const railBtn = page.locator(".activity-bar").getByRole("button", { name, exact: true });
   if (await railBtn.isVisible()) {
     await railBtn.click();

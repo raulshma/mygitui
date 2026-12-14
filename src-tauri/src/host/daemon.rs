@@ -78,6 +78,16 @@ use crate::services::{ForgeService, LocalWorkspaceService, WorkspaceService};
 pub const DEFAULT_TCP_PORT: u16 = 9410;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Per-build fingerprint of this binary (minted by `build.rs` as
+/// `MYGITUI_BUILD_ID`): reported in the Hello ack so a Client from a
+/// different build can detect a stale same-version daemon and restart
+/// it. `option_env!` keeps bare `cargo check`/docs builds working if
+/// the build script env is ever absent.
+pub const DAEMON_BUILD_ID: &str = match option_env!("MYGITUI_BUILD_ID") {
+    Some(v) => v,
+    None => "unknown",
+};
+
 pub struct Daemon {
     pub identity: Ed25519Identity,
     pub pairing: Arc<PairingStore>,
@@ -221,6 +231,7 @@ impl Daemon {
             host_id: self.identity.host_id(),
             fingerprint: self.identity.fingerprint(),
             daemon_version: DAEMON_VERSION.to_string(),
+            daemon_build: DAEMON_BUILD_ID.to_string(),
             display_name: self.display_name.clone(),
             capabilities: crate::mgp::CAPABILITIES
                 .iter()
@@ -6757,18 +6768,17 @@ async fn dispatch_engine_op(
             }
         }
         "repo_summary" => {
+            // Payload parity with the in-process command (spec 02.5):
+            // serve the shared transient scan (`ipc::status::summarize`)
+            // verbatim. The previous arm open/closed a RepoManager
+            // handle and answered `{info, status}` — the frontend's
+            // `applySummary` reads `RepoSummary` fields directly, so
+            // every proxied Overview scan failed and rows read
+            // "missing"; closing also dropped a live tab's handle when
+            // the scanned repo was already open.
             let path = p["path"].as_str().unwrap_or("").to_string();
-            let repos = daemon.repos.clone();
-            match run_blocking(move || {
-                let info = repos.open_unwatched(Path::new(&path)).map_err(|e| e.to_string())?;
-                let handle = repos.get(&info.repo_id).ok_or_else(|| "vanished".to_string())?;
-                let repo_arc = handle.repo().map_err(|e| e.to_string())?;
-                let repo = repo_arc.lock();
-                let status = handle.status(&repo, None).map_err(|e| e.to_string())?;
-                repos.close(&info.repo_id);
-                Ok(json!({"info": info, "status": status}))
-            }) {
-                Ok(v) => Response::ok(v),
+            match run_blocking(move || crate::ipc::status::summarize(Path::new(&path))) {
+                Ok(summary) => Response::ok(json!(summary)),
                 Err(e) => Response::err("engine", e),
             }
         }

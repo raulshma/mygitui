@@ -308,13 +308,12 @@ function nextContextLines(): number {
  * Shortcuts for the panels outside the Ctrl+1–8 sidebar numbering (the
  * index-based fallback below would hand History "ctrl+10", a combo no key
  * produces). Ctrl+9 reaches the Terminal; History takes the row's last
- * free slot, Ctrl+0. The Assistant (added later, all digits taken) uses
- * Ctrl+Alt+A.
+ * free slot, Ctrl+0. (The floating assistant is not a panel; its
+ * Ctrl+Alt+A lives on the `assistant.toggle` command below.)
  */
 const PANEL_SHORTCUTS: Record<string, string> = {
   terminal: "ctrl+9",
   history: "ctrl+0",
-  assistant: "ctrl+alt+a",
   // The GitHub panel (E1, §9.2): every digit slot was taken; forge takes
   // Ctrl+Shift+G ("G" for GitHub).
   forge: "ctrl+shift+g",
@@ -1042,7 +1041,6 @@ export const COMMANDS: Command[] = [
       ["files", "Files"],
       ["terminal", "Terminal"],
       ["history", "History"],
-      ["assistant", "Assistant"],
       ["forge", "GitHub"],
     ] as const
   ).map(([panel, label], index): Command => ({
@@ -1054,6 +1052,19 @@ export const COMMANDS: Command[] = [
     shortcut: PANEL_SHORTCUTS[panel] ?? `ctrl+${index + 1}`,
     run: (ctx) => focusPanel(panel, ctx),
   })),
+
+  {
+    // The floating assistant (ADR 0012): not a layout panel, so it gets
+    // its own toggle command instead of a `panel.focus-*` slot. The host
+    // resolves the target repo (workspace active tab, or the Overview's
+    // expanded/last-active repo) and no-ops without one.
+    id: "assistant.toggle",
+    title: "Toggle AI assistant",
+    section: "AI",
+    keywords: ["assistant", "chat", "agent", "ask"],
+    shortcut: "ctrl+alt+a",
+    run: () => emitUiEvent("assistant-toggle"),
+  },
 
   {
     id: "issues.open",
@@ -1232,7 +1243,7 @@ export const COMMANDS: Command[] = [
     section: "AI",
     keywords: ["activity", "history", "jobs", "usage", "tokens"],
     when: (ctx) => ctx.repoId !== null && ai.isEnabled(),
-    run: () => emitUiEvent("ai-open-activity"),
+    run: (ctx) => emitUiEvent("ai-open-activity", { repoId: ctx.repoId ?? undefined }),
   },
   {
     id: "ai.settings",

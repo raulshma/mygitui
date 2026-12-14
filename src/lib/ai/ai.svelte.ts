@@ -45,8 +45,10 @@ import {
   isAiError,
   parseFeatureMode,
   resolveAgenticBudget,
+  resolveAssistantPillConfig,
   resolveChatRuntimeMode,
   resolveOpencode,
+  ASSISTANT_PILL_PRESETS,
 } from "./types";
 import type {
   AiAgenticBudget,
@@ -55,6 +57,8 @@ import type {
   AiFeatureMode,
   AiResult,
   AiRuntimeMode,
+  AssistantPillConfig,
+  AssistantPillPreset,
   FeatureKind,
   OpencodeMode,
 } from "./types";
@@ -329,6 +333,20 @@ export function parseAiConfig(raw: string | null): AiConfig {
   }
   if (typeof obj.statusBar === "boolean" && !obj.statusBar) {
     config.statusBar = false;
+  }
+  if (typeof obj.assistantPill === "object" && obj.assistantPill !== null) {
+    const raw = obj.assistantPill as Record<string, unknown>;
+    const pill: AssistantPillConfig = {};
+    for (const key of [
+      "elapsed",
+      "streamPreview",
+      "reasoningPreview",
+      "toolUsage",
+      "tokens",
+    ] as const) {
+      if (typeof raw[key] === "boolean") pill[key] = raw[key];
+    }
+    if (Object.keys(pill).length > 0) config.assistantPill = pill;
   }
   if (typeof obj.agenticBudget === "object" && obj.agenticBudget !== null) {
     const raw = obj.agenticBudget as Record<string, unknown>;
@@ -737,6 +755,27 @@ export class AiStore {
     this.#persist();
   }
 
+  /** Effective floating-assistant pill segments (Standard under overrides). */
+  assistantPillConfig(): Required<AssistantPillConfig> {
+    return resolveAssistantPillConfig(this.config);
+  }
+
+  /** Persists pill segment overrides (written whole; the Standard preset removes the field). */
+  setAssistantPillConfig(pill: AssistantPillConfig): void {
+    const resolved = resolveAssistantPillConfig({ assistantPill: pill });
+    const isStandard = (Object.keys(resolved) as (keyof AssistantPillConfig)[]).every(
+      (key) => resolved[key] === ASSISTANT_PILL_PRESETS.standard[key],
+    );
+    if (isStandard) delete this.config.assistantPill;
+    else this.config.assistantPill = resolved;
+    this.#persist();
+  }
+
+  /** Applies a named pill preset (bulk-sets every segment). */
+  setAssistantPillPreset(preset: AssistantPillPreset): void {
+    this.setAssistantPillConfig({ ...ASSISTANT_PILL_PRESETS[preset] });
+  }
+
   /**
    * Sets the agentic-run budget caps (M13); `undefined` restores the
    * defaults. Read live by the opencode provider per agentic run —
@@ -942,6 +981,7 @@ export class AiStore {
     const repoName = tabStore.tabs.find((tab) => tab.id === input.repoId)?.name ?? null;
     return this.jobs.begin({
       repoId: input.repoId,
+      root: tabStore.rootFor(input.repoId) ?? null,
       repoName,
       feature: input.feature,
     });
@@ -1155,7 +1195,12 @@ export class AiStore {
     // The job makes this run visible: status-bar row, phase, elapsed,
     // cancel, and an activity-history record afterwards.
     const repoName = tabStore.tabs.find((tab) => tab.id === runCtx.repoId)?.name ?? null;
-    const ticket = this.jobs.begin({ repoId: runCtx.repoId, repoName, feature: kind });
+    const ticket = this.jobs.begin({
+      repoId: runCtx.repoId,
+      root: tabStore.rootFor(runCtx.repoId) ?? null,
+      repoName,
+      feature: kind,
+    });
     const hooks: AiRunHooks = {
       onPhase: (phase, message) => ticket.phase(phase, message),
       onPrompt: (system, prompt) => ticket.promptPreview(`${system}\n\n${prompt}`),

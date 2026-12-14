@@ -36,11 +36,18 @@
     approval,
     controller,
     now,
+    firstPending = false,
   }: {
     approval: AgenticApproval;
     controller: AgenticRunController;
     /** Parent ticker (epoch ms) — drives the auto-reject countdown. */
     now: number;
+    /**
+     * True for the oldest pending card: carries the
+     * `data-first-pending-approval` marker the floating host focuses
+     * when the approval pill is clicked (ADR 0012).
+     */
+    firstPending?: boolean;
   } = $props();
 
   /** Friendly label per ask action (the raw action is the fallback). */
@@ -93,7 +100,10 @@
 </script>
 
 <section
-  class="agentic-ask flex flex-col gap-1 rounded-md border border-border bg-muted/40 px-2 py-1.5"
+  data-first-pending-approval={firstPending ? "true" : undefined}
+  class="agentic-ask flex flex-col gap-1 rounded-md border border-border bg-muted/40 px-2 py-1.5 {firstPending
+    ? 'ring-1 ring-amber-500/70'
+    : ''}"
   role="group"
   aria-label="Approval needed: {title}"
 >
@@ -155,6 +165,7 @@
         disabled={answering || expired}
       />
       <Button
+        data-approval-primary="true"
         class="h-auto shrink-0 whitespace-nowrap rounded-sm px-1.5 py-px font-normal"
         variant="secondary"
         type="submit"
@@ -171,6 +182,7 @@
     {/if}
     <div class="flex flex-wrap items-center gap-1.5">
       <Button
+        data-approval-primary="true"
         class="h-auto whitespace-nowrap rounded-sm px-1.5 py-px font-normal"
         variant="secondary"
         type="button"
