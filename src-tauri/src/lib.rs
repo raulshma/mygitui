@@ -21,6 +21,7 @@ mod editors;
 mod file_clipboard;
 mod file_transfer;
 mod forge;
+mod adb;
 #[cfg(test)]
 mod forge_tests;
 mod ipc;
@@ -518,6 +519,18 @@ pub fn run() {
             perf_config::perf_config_set,
             perf_config::perf_trim_memory,
             perf_config::perf_relaunch,
+            adb::adb_snapshot,
+            adb::adb_history,
+            adb::adb_daemon_start,
+            adb::adb_daemon_restart,
+            adb::adb_daemon_kill,
+            adb::adb_connect,
+            adb::adb_pair,
+            adb::adb_tcpip,
+            adb::adb_reboot,
+            adb::adb_prompt_rsa,
+            adb::adb_scrcpy_start,
+            adb::adb_scrcpy_stop,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(focused) = event {

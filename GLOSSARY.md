@@ -64,6 +64,10 @@ _Avoid_: all repositories on disk, discovered repos
 A persisted per-Checkout tombstone recorded by "Remove from library" (for the row's root and every grouped sibling root). While excluded, no discovery path (Host cache, identity cache, open Tab, session restore) recreates the Overview row; only an explicit re-add (new Tab open, favorite, "Add folder…") clears it. The open Tab itself is never closed by an exclusion.
 _Avoid_: hidden repo, removed checkout (the Checkout still exists on its Host)
 
+**Android mini menu**:
+The footer chip + popover implementing adb_helper's mini mode natively over this machine's adb daemon and Android targets: daemon lifecycle (Start / Restart / Kill), the device list with a persisted active target, state-gated quick actions (scrcpy, logcat and install-&-launch streamed through the action runner, TCP/IP, reboot, Prompt RSA), wireless connect + pair, and the last-command history footer. It polls the daemon only while open (2 s wire snapshot, no process spawn) and exists on the desktop Client only; Ctrl/Cmd+Shift+M toggles it.
+_Avoid_: mini-mode window (no OS window resizing — the popover is the mini surface), ADB panel as the dialog title
+
 ### Multi-machine
 
 **Host**:

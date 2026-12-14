@@ -338,6 +338,17 @@ export type { PerformanceConfig } from "./gen/PerformanceConfig";
 export type { PerformanceStatePayload } from "./gen/PerformanceStatePayload";
 
 // ---------------------------------------------------------------------------
+// ADB mini menu (Rust: src-tauri/src/adb.rs) — Client-local only
+// ---------------------------------------------------------------------------
+
+export type { AdbSnapshot } from "./gen/AdbSnapshot";
+export type { AdbTarget } from "./gen/AdbTarget";
+export type { AdbDeviceState } from "./gen/AdbDeviceState";
+export type { AdbTransport } from "./gen/AdbTransport";
+export type { AdbCommandResult } from "./gen/AdbCommandResult";
+export type { AdbHistoryEntry } from "./gen/AdbHistoryEntry";
+
+// ---------------------------------------------------------------------------
 // Multi-machine Hosts (Rust: src-tauri/src/host/client.rs,
 // src-tauri/src/host/sessions.rs, src-tauri/src/host_commands.rs)
 // ---------------------------------------------------------------------------

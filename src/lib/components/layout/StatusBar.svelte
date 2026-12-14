@@ -101,6 +101,13 @@
   import ForgeChips from "$lib/components/forge/ForgeChips.svelte";
   import HostStatusChip from "$lib/components/layout/HostStatusChip.svelte";
   import QuickTargetsChip from "$lib/components/layout/QuickTargetsChip.svelte";
+  import AdbMiniChip from "$lib/components/layout/AdbMiniChip.svelte";
+  import { isTauri } from "$lib/entry/dragdrop";
+  import {
+    comboFromEvent,
+    detectPlatform,
+    isEditableTarget,
+  } from "$lib/palette/keybinds";
   import TransfersStatusChip from "$lib/components/layout/TransfersStatusChip.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
   import type { ChipId } from "$lib/forge/indication.svelte";
@@ -212,6 +219,12 @@
   /** The quick-targets popover (adapted mini-mode dialog): same rule. */
   let quickPopOpen = $state(false);
 
+  /** The Android mini-menu popover (native mini mode): same rule. */
+  let adbPopOpen = $state(false);
+
+  /** Desktop Client check (TitleBar idiom): ADB is a this-machine surface. */
+  const nativeDesktop = isTauri();
+
   /** Minutes options (0 = off); the radio rows of the git-fetch section. */
   const CADENCE_OPTIONS = [0, 1, 5, 15, 30, 60] as const;
 
@@ -224,6 +237,7 @@
     hostPopOpen = false;
     transfersPopOpen = false;
     quickPopOpen = false;
+    adbPopOpen = false;
     if (cadenceOpen) {
       cadenceOpen = false;
       cadenceAnchor?.focus();
@@ -240,6 +254,7 @@
       hostPopOpen = false;
       transfersPopOpen = false;
       quickPopOpen = false;
+      adbPopOpen = false;
     }
   });
 
@@ -250,6 +265,7 @@
       openChip = null;
       transfersPopOpen = false;
       quickPopOpen = false;
+      adbPopOpen = false;
     }
   });
 
@@ -260,6 +276,7 @@
       openChip = null;
       hostPopOpen = false;
       quickPopOpen = false;
+      adbPopOpen = false;
     }
   });
 
@@ -270,7 +287,44 @@
       openChip = null;
       hostPopOpen = false;
       transfersPopOpen = false;
+      adbPopOpen = false;
     }
+  });
+
+  // Opening the Android mini menu closes the others (same rule).
+  $effect(() => {
+    if (adbPopOpen) {
+      cadenceOpen = false;
+      openChip = null;
+      hostPopOpen = false;
+      transfersPopOpen = false;
+      quickPopOpen = false;
+    }
+  });
+
+  // The Android chip is desktop-only + settings-gated: never leave its
+  // popover open across a gate flip (same unmount guard as quick targets).
+  $effect(() => {
+    if (!nativeDesktop || !appSettings.adbMenuFooterEnabled) {
+      adbPopOpen = false;
+    }
+  });
+
+  // Ctrl/Cmd+Shift+M toggles the Android mini menu (mini mode's global
+  // chord, adapted: the popover is the mini surface; Escape closes it
+  // back to the workspace). Editable targets keep their keystrokes.
+  $effect(() => {
+    if (!nativeDesktop) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!appSettings.adbMenuFooterEnabled || isEditableTarget(event.target)) return;
+      const combo = comboFromEvent(event, detectPlatform());
+      if (combo === "ctrl+shift+m" || combo === "cmd+shift+m" || combo === "meta+shift+m") {
+        event.preventDefault();
+        adbPopOpen = !adbPopOpen;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   });
 
   // The quick-targets chip unmounts when hidden for the active repo (or
@@ -785,6 +839,7 @@
       hostPopOpen = false;
       transfersPopOpen = false;
       quickPopOpen = false;
+      adbPopOpen = false;
     });
   });
 
@@ -1431,6 +1486,13 @@
         localHostId={hostResources.localHostId}
         localLabel={hostResources.localLabel}
       />
+    {/if}
+    {#if nativeDesktop && appSettings.adbMenuFooterEnabled}
+      <!-- Android mini menu (native mini mode): daemon/devices/scrcpy/
+           logcat/deploy/connect/pair over this machine's adb. Desktop
+           only (browser Clients have no local adb); polls only while
+           open. Toggle: chip click or Ctrl/Cmd+Shift+M. -->
+      <AdbMiniChip bind:open={adbPopOpen} />
     {/if}
     {#if appSettings.hostResourcesFooterEnabled}
       <!-- ADR 0010: the Host readout chip (live resources + overload

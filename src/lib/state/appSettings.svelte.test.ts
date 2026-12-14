@@ -85,6 +85,7 @@ describe("parseAppSettings", () => {
       hostResourcesFooterEnabled: true,
       quickTargetsFooterEnabled: true,
       quickTargetsHiddenRepos: [],
+      adbMenuFooterEnabled: true,
     });
   });
 
@@ -99,6 +100,8 @@ describe("parseAppSettings", () => {
     ).toEqual(["/a", "/b", "/c"]);
     expect(parseAppSettings({ quickTargetsHiddenRepos: "nope" }).quickTargetsHiddenRepos).toEqual([]);
     expect(parseAppSettings({}).quickTargetsHiddenRepos).toEqual([]);
+    expect(parseAppSettings({ adbMenuFooterEnabled: false }).adbMenuFooterEnabled).toBe(false);
+    expect(parseAppSettings({ adbMenuFooterEnabled: "off" }).adbMenuFooterEnabled).toBe(true);
   });
 
   it("drops non-boolean GitHub switches and defaults them on", () => {

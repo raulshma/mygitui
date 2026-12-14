@@ -155,6 +155,12 @@ import type {
   GpuMode,
   PerformanceConfig,
   PerformanceStatePayload,
+  AdbSnapshot,
+  AdbTarget,
+  AdbCommandResult,
+  AdbHistoryEntry,
+  AdbDeviceState,
+  AdbTransport,
 } from "./types";
 // Diff-query wire shapes: `DiffQuery` is built locally below (not part of
 // the stable re-export surface); `WhitespaceMode` is the task 1.9 enum.
@@ -495,7 +501,9 @@ function isLocalOnlyCommand(command: string): boolean {
   return (
     LOCAL_ONLY_COMMANDS.has(command) ||
     command.startsWith("device_") ||
-    command.startsWith("rshell_")
+    command.startsWith("rshell_") ||
+    // ADB talks to this machine's daemon/USB targets — never a daemon's.
+    command.startsWith("adb_")
   );
 }
 
@@ -4313,4 +4321,79 @@ export function perfTrimMemory(): Promise<boolean> {
 /** Relaunches the app so modified WebView2 startup flags take effect. */
 export function perfRelaunch(): Promise<void> {
   return call<void>("perf_relaunch", {});
+}
+
+// ---------------------------------------------------------------------------
+// ADB mini menu (Rust: src-tauri/src/adb.rs) — Client-local only: the adb
+// daemon and attached Android targets belong to THIS machine, so these
+// commands are in the local-only set below and never proxy to a daemon.
+// ---------------------------------------------------------------------------
+
+export type {
+  AdbSnapshot,
+  AdbTarget,
+  AdbCommandResult,
+  AdbHistoryEntry,
+  AdbDeviceState,
+  AdbTransport,
+};
+
+/** One poll: daemon liveness/latency + devices + live scrcpy serials. */
+export function adbSnapshot(): Promise<AdbSnapshot> {
+  return call<AdbSnapshot>("adb_snapshot", {});
+}
+
+/** Recorded adb operations, oldest first (cap 50 in the backend ring). */
+export function adbHistory(): Promise<AdbHistoryEntry[]> {
+  return call<AdbHistoryEntry[]>("adb_history", {});
+}
+
+/** `adb start-server` via the CLI (recorded in history). */
+export function adbDaemonStart(): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_daemon_start", {});
+}
+
+/** kill-server then start-server, sequentially (two history entries). */
+export function adbDaemonRestart(): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_daemon_restart", {});
+}
+
+/** `host:kill` on the wire (no-op success when already stopped). */
+export function adbDaemonKill(): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_daemon_kill", {});
+}
+
+/** `adb connect <address>` (`host:connect` on the wire). */
+export function adbConnect(address: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_connect", { address });
+}
+
+/** `adb pair <address> <code>` (6-digit pairing code). */
+export function adbPair(address: string, code: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_pair", { address, code });
+}
+
+/** `adb -s <serial> tcpip 5555` — switch a USB target to TCP/IP. */
+export function adbTcpip(serial: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_tcpip", { serial });
+}
+
+/** `adb -s <serial> reboot`. */
+export function adbReboot(serial: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_reboot", { serial });
+}
+
+/** Re-triggers the on-device RSA authorization dialog for a target. */
+export function adbPromptRsa(serial: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_prompt_rsa", { serial });
+}
+
+/** Spawns detached `scrcpy` for a target (backend-tracked by serial). */
+export function adbScrcpyStart(serial: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_scrcpy_start", { serial });
+}
+
+/** Kills the backend-tracked scrcpy child for a target. */
+export function adbScrcpyStop(serial: string): Promise<AdbCommandResult> {
+  return call<AdbCommandResult>("adb_scrcpy_stop", { serial });
 }

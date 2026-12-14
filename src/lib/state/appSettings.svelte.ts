@@ -154,6 +154,13 @@ export interface AppSettingsData {
    * palette command; "Show everywhere" there clears the whole list.
    */
   quickTargetsHiddenRepos: string[];
+  /**
+   * Show the footer Android mini-menu chip (the native adb_helper
+   * mini-mode panel: daemon lifecycle, devices, scrcpy/logcat/deploy,
+   * connect/pair). Desktop Client only; default on. Polling happens
+   * only while its popover is open.
+   */
+  adbMenuFooterEnabled: boolean;
 }
 
 export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
@@ -183,6 +190,7 @@ export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
   hostResourcesFooterEnabled: true,
   quickTargetsFooterEnabled: true,
   quickTargetsHiddenRepos: [],
+  adbMenuFooterEnabled: true,
 };
 
 /** Cap on per-repo quick-targets hides (defensive; the list is user-curated). */
@@ -320,6 +328,9 @@ export function parseAppSettings(data: unknown): AppSettingsData {
   }
   if (typeof raw.quickTargetsFooterEnabled === "boolean") {
     out.quickTargetsFooterEnabled = raw.quickTargetsFooterEnabled;
+  }
+  if (typeof raw.adbMenuFooterEnabled === "boolean") {
+    out.adbMenuFooterEnabled = raw.adbMenuFooterEnabled;
   }
   if (Array.isArray(raw.quickTargetsHiddenRepos)) {
     const seen = new Set<string>();
@@ -477,6 +488,11 @@ export class AppSettingsStore {
   /** Footer quick-targets chip master switch (default on). */
   get quickTargetsFooterEnabled(): boolean {
     return this.#value.quickTargetsFooterEnabled;
+  }
+
+  /** Footer Android mini-menu chip switch (desktop only; default on). */
+  get adbMenuFooterEnabled(): boolean {
+    return this.#value.adbMenuFooterEnabled;
   }
 
   /** Repo roots where the quick-targets chip is hidden per-repository. */
