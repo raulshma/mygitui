@@ -135,7 +135,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   // when first activated, which keeps the launch-critical module graph
   // small. Imports are cached, so later activations are synchronous-fast.
   import { ai } from "$lib/ai/ai.svelte";
-  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistantStore.svelte";
   import SplitContainer from "$lib/components/layout/SplitContainer.svelte";
   import ActivityBar from "$lib/components/layout/ActivityBar.svelte";
   import { conflictsStore } from "$lib/components/panels/conflictsStore.svelte";

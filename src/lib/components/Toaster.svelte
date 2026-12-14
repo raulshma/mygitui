@@ -11,7 +11,7 @@
    */
   import { fly } from "svelte/transition";
   import { dismissToast, getToasts, pauseToast, resumeToast, type ToastKind } from "$lib/toast";
-  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistantStore.svelte";
   import { t } from "$lib/i18n";
   import { Button } from "$lib/components/ui/button/index.js";
   import Icon from "$lib/components/icons/Icon.svelte";

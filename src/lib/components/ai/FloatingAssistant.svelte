@@ -28,7 +28,7 @@
 	import {
 		floatingAssistant as floating,
 		type AssistantRepoContext,
-	} from "./floatingAssistant.svelte";
+	} from "./floatingAssistantStore.svelte";
 	import {
 		approvalCountdown,
 		pillMainSegments,

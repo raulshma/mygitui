@@ -17,7 +17,7 @@ const assistantPanelImport = lazyImport(() => import("./AssistantPanel.svelte"))
 	 * its tab to `requestTab` (deterministic per-entry destinations —
 	 * FAB/shortcut/pill → Chat, status bar → Activity).
 	 */
-	import type { AssistantRepoContext } from "./floatingAssistant.svelte";
+	import type { AssistantRepoContext } from "./floatingAssistantStore.svelte";
 
 	let {
 		ctx,

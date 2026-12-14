@@ -45,7 +45,7 @@
   import OverviewBatchBar, { type ActiveBatchState } from "./OverviewBatchBar.svelte";
   import OverviewSortHeader from "./OverviewSortHeader.svelte";
   import OverviewRow from "./OverviewRow.svelte";
-  import { floatingAssistant } from "$lib/components/ai/floatingAssistant.svelte";
+  import { floatingAssistant } from "$lib/components/ai/floatingAssistantStore.svelte";
   import OverviewToggle from "./OverviewToggle.svelte";
   import MachineFilesToggle from "$lib/components/machines/MachineFilesToggle.svelte";
   import CommandPaletteButton from "$lib/components/layout/CommandPaletteButton.svelte";

@@ -30,7 +30,7 @@ import type { AiStore } from "../../ai/ai.svelte";
 import { AgenticRunController } from "$lib/ai/agenticRun.svelte";
 import { tabStore, type Tab } from "$lib/stores/tabs.svelte";
 import { overlayStack, OverlayLayer } from "$lib/state/overlays.svelte";
-import { floatingAssistant } from "./floatingAssistant.svelte";
+import { floatingAssistant } from "./floatingAssistantStore.svelte";
 import FloatingAssistant from "./FloatingAssistant.svelte";
 
 const store = ai as AiStore;
