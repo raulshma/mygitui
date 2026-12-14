@@ -38,10 +38,21 @@
 
   onMount(() => {
     const timer = setInterval(() => {
+      const active = fileTransferStore.allTransfers();
+      // Idle tray (the common state): skip the state writes entirely so
+      // the subtree does not re-render every second for nothing. The
+      // history list beside the speeds is store-driven and unaffected.
+      if (active.length === 0) {
+        if (Object.keys(speeds).length > 0) speeds = {};
+        samples.clear();
+        firstSeen.clear();
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) return;
       tick += 1;
       const now = Date.now();
       const next: Record<string, number> = {};
-      for (const t of fileTransferStore.allTransfers()) {
+      for (const t of active) {
         if (!firstSeen.has(t.transfer_id)) firstSeen.set(t.transfer_id, now);
         const prev = samples.get(t.transfer_id);
         if (prev && now > prev.at && t.bytes_transferred > prev.bytes) {

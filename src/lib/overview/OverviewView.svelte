@@ -80,9 +80,13 @@
   const showRail = $derived(railWidthOk && overviewStore.chatRailOpen);
 
   let now = $state(Date.now());
-  // Lightweight stamp ticker — only runs while this view is mounted.
+  // Lightweight stamp ticker — only runs while this view is mounted, and
+  // skips its write while the window is hidden (labels catch up within
+  // one tick of becoming visible again).
   $effect(() => {
-    const timer = setInterval(() => (now = Date.now()), 5000);
+    const timer = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) now = Date.now();
+    }, 5000);
     return () => clearInterval(timer);
   });
 

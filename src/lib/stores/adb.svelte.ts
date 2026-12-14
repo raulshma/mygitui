@@ -255,9 +255,15 @@ export class AdbStore {
     this.#timer = null;
   }
 
-  /** One snapshot fetch; overlapping calls collapse to one in flight. */
+  /**
+   * One snapshot fetch; overlapping calls collapse to one in flight.
+   * While the window is hidden the poll tick skips its fetch entirely
+   * (PollScheduler hidden-pause parity; a manual scan click cannot
+   * happen while hidden, so this only ever defers background ticks).
+   */
   async refresh(): Promise<void> {
     if (this.#inFlight) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     this.#inFlight = true;
     try {
       this.snapshot = await this.#client.snapshot();

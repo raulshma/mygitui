@@ -35,6 +35,10 @@ use ts_rs::TS;
 pub const SAMPLE_INTERVAL_SECS: u64 = 5;
 /// A cached sample younger than this is served as-is.
 const FRESH_MS: u64 = 4_000;
+/// Disk enumeration cadence: mount lists + free space change slowly, so
+/// the 5 s sampler reuses the cached list for up to a minute instead of
+/// re-enumerating volumes (statvfs per mount) on every sample.
+const DISKS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 /// Disk list cap (a hung/fused mount list must not bloat the payload).
 const MAX_DISKS: usize = 16;
 
@@ -378,6 +382,8 @@ struct SamplerInner {
     last_cpu_percent: Option<f64>,
     latest: Option<HostResources>,
     pressure: HostPressure,
+    /// `(refreshed_at, disks)` — see [`DISKS_REFRESH`].
+    disks_cache: Option<(Instant, Vec<DiskResource>)>,
 }
 
 impl SamplerInner {
@@ -389,6 +395,7 @@ impl SamplerInner {
             last_cpu_percent: None,
             latest: None,
             pressure: HostPressure::default(),
+            disks_cache: None,
         }
     }
 
@@ -445,22 +452,31 @@ impl SamplerInner {
         let load_average_one: Option<f64> = None;
         self.system = Some(system);
 
-        // Disks (point-in-time; refreshed each sample).
-        let disks: Vec<DiskResource> = Disks::new_with_refreshed_list()
-            .list()
-            .iter()
-            .filter(|d| d.total_space() > 0)
-            .map(|d| {
-                let label = d.name().to_string_lossy().into_owned();
-                DiskResource {
-                    mount: d.mount_point().display().to_string(),
-                    label: if label.is_empty() { None } else { Some(label) },
-                    free_bytes: d.available_space(),
-                    total_bytes: d.total_space(),
-                }
-            })
-            .take(MAX_DISKS)
-            .collect();
+        // Disks: enumeration is the sampler's priciest step (a statvfs
+        // per mount) and its inputs change slowly — reuse the cached
+        // list for up to DISKS_REFRESH instead of re-enumerating at 5 s.
+        let disks: Vec<DiskResource> = match &self.disks_cache {
+            Some((at, list)) if at.elapsed() < DISKS_REFRESH => list.clone(),
+            _ => {
+                let list: Vec<DiskResource> = Disks::new_with_refreshed_list()
+                    .list()
+                    .iter()
+                    .filter(|d| d.total_space() > 0)
+                    .map(|d| {
+                        let label = d.name().to_string_lossy().into_owned();
+                        DiskResource {
+                            mount: d.mount_point().display().to_string(),
+                            label: if label.is_empty() { None } else { Some(label) },
+                            free_bytes: d.available_space(),
+                            total_bytes: d.total_space(),
+                        }
+                    })
+                    .take(MAX_DISKS)
+                    .collect();
+                self.disks_cache = Some((Instant::now(), list.clone()));
+                list
+            }
+        };
 
         // Pressure grading (previous levels carried for hysteresis).
         let prev = self.pressure.clone();

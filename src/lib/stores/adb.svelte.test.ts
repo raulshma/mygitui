@@ -203,6 +203,20 @@ describe("polling lifecycle", () => {
     expect(store.snapshot?.devices[0]?.serial).toBe("ser1");
   });
 
+  it("skips fetches while the document is hidden (poll ticks defer)", async () => {
+    const client = fakeClient();
+    const store = new AdbStore(client);
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    try {
+      await store.refresh();
+      expect(client.snapshot).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    }
+    await store.refresh();
+    expect(client.snapshot).toHaveBeenCalledTimes(1);
+  });
+
   it("records snapshot errors without spinning", async () => {
     const client = fakeClient({
       snapshot: vi.fn(async () => {
