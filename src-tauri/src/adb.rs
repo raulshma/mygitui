@@ -225,7 +225,9 @@ fn which_adb() -> Option<PathBuf> {
     if cfg!(windows) {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(
-                PathBuf::from(local).join("Android/Sdk/platform-tools").join(&exe),
+                PathBuf::from(local)
+                    .join("Android/Sdk/platform-tools")
+                    .join(&exe),
             );
         }
     }
@@ -398,7 +400,11 @@ struct CliOutput {
     code: i32,
 }
 
-fn cli_run(binary: &std::path::Path, args: &[&str], timeout: Duration) -> Result<CliOutput, String> {
+fn cli_run(
+    binary: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CliOutput, String> {
     let mut child = crate::process::command(binary)
         .args(args)
         .stdin(Stdio::null())
@@ -539,7 +545,9 @@ fn parse_devices(text: &str) -> Vec<AdbTarget> {
             continue;
         }
         let mut fields = line.split_whitespace();
-        let Some(serial) = fields.next() else { continue };
+        let Some(serial) = fields.next() else {
+            continue;
+        };
         let Some(state) = fields.next() else { continue };
         if serial == "daemon" || state == "not found" {
             continue;
@@ -596,10 +604,7 @@ fn parse_getprop_dump(text: &str) -> HashMap<String, String> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix('[') {
             if let Some((key, value)) = rest.split_once("]: [") {
-                out.insert(
-                    key.to_string(),
-                    value.trim_end_matches(']').to_string(),
-                );
+                out.insert(key.to_string(), value.trim_end_matches(']').to_string());
             }
         }
     }
@@ -628,7 +633,9 @@ fn describe(binary: Option<&std::path::Path>, devices: &mut [AdbTarget]) {
         let live: std::collections::HashSet<&str> =
             devices.iter().map(|d| d.serial.as_str()).collect();
         let mut state = state().lock().expect("adb state poisoned");
-        state.props_cache.retain(|serial, _| live.contains(serial.as_str()));
+        state
+            .props_cache
+            .retain(|serial, _| live.contains(serial.as_str()));
     }
     // Fill from cache; collect the misses worth one shell wave.
     let mut misses: Vec<usize> = Vec::new();
@@ -705,7 +712,9 @@ fn describe(binary: Option<&std::path::Path>, devices: &mut [AdbTarget]) {
 /// Reaps exited scrcpy children; returns the still-running serials.
 fn scrcpy_running() -> Vec<String> {
     let mut state = state().lock().expect("adb state poisoned");
-    state.scrcpy.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    state
+        .scrcpy
+        .retain(|_, child| matches!(child.try_wait(), Ok(None)));
     let mut serials: Vec<String> = state.scrcpy.keys().cloned().collect();
     serials.sort();
     serials
@@ -830,8 +839,8 @@ fn op_connect(address: &str) -> AdbCommandResult {
     }
     match wire_query(&format!("host:connect:{address}"), WIRE_CONNECT_TIMEOUT) {
         Ok(reply) => {
-            let failed = reply.to_lowercase().contains("failed")
-                || reply.to_lowercase().contains("cannot");
+            let failed =
+                reply.to_lowercase().contains("failed") || reply.to_lowercase().contains("cannot");
             record(label, started, reply, failed)
         }
         Err(e) => record(label, started, e, true),
@@ -845,7 +854,12 @@ fn op_pair(address: &str, code: &str) -> AdbCommandResult {
         return record(label, started, format!("invalid address: {address}"), true);
     }
     if !valid_pair_code(code) {
-        return record(label, started, "pairing code must be exactly 6 digits".into(), true);
+        return record(
+            label,
+            started,
+            "pairing code must be exactly 6 digits".into(),
+            true,
+        );
     }
     let args = ["pair", address, code];
     match require_adb().and_then(|bin| cli_run(&bin, &args, CLI_PAIR_TIMEOUT)) {
@@ -922,7 +936,9 @@ fn op_scrcpy_start(serial: &str) -> AdbCommandResult {
     }
     let already_running = {
         let mut state = state().lock().expect("adb state poisoned");
-        state.scrcpy.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+        state
+            .scrcpy
+            .retain(|_, child| matches!(child.try_wait(), Ok(None)));
         state.scrcpy.contains_key(serial)
     };
     if already_running {
@@ -990,9 +1006,19 @@ fn op_scrcpy_stop(serial: &str) -> AdbCommandResult {
         Some(mut child) => {
             let _ = child.kill();
             let _ = child.wait();
-            record(label, started, format!("scrcpy stopped for {serial}"), false)
+            record(
+                label,
+                started,
+                format!("scrcpy stopped for {serial}"),
+                false,
+            )
         }
-        None => record(label, started, format!("scrcpy is not running for {serial}"), true),
+        None => record(
+            label,
+            started,
+            format!("scrcpy is not running for {serial}"),
+            true,
+        ),
     }
 }
 
@@ -1127,8 +1153,14 @@ ZY22\t offline
     fn parses_getprop_dump() {
         let dump = "[ro.build.version.sdk]: [35]\n[ro.build.version.release]: [15]\n[ro.product.cpu.abi]: [arm64-v8a]\n[ro.product.model]: [Pixel 9]\n";
         let props = parse_getprop_dump(dump);
-        assert_eq!(props.get("ro.build.version.sdk").map(String::as_str), Some("35"));
-        assert_eq!(props.get("ro.product.cpu.abi").map(String::as_str), Some("arm64-v8a"));
+        assert_eq!(
+            props.get("ro.build.version.sdk").map(String::as_str),
+            Some("35")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abi").map(String::as_str),
+            Some("arm64-v8a")
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use tauri_plugin_window_state::StateFlags;
 mod actions;
 #[cfg(test)]
 mod actions_tests;
+mod adb;
 mod auth;
 mod cli;
 mod credential_helper;
@@ -21,7 +22,6 @@ mod editors;
 mod file_clipboard;
 mod file_transfer;
 mod forge;
-mod adb;
 #[cfg(test)]
 mod forge_tests;
 mod ipc;
