@@ -32,6 +32,7 @@
    */
   import { untrack } from "svelte";
   import { pollScheduler } from "$lib/stores/pollScheduler.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import type {
     ForgeNotification,
     PrInfo,
@@ -374,8 +375,9 @@
   // few seconds.
   $effect(() => {
     if (tab !== "actions" || activeRunCount === 0) return;
-    const timer = setInterval(() => (now = Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   // Actions-tab active-runs refresh (E1 migration): one scheduler lane

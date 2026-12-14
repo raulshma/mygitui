@@ -31,8 +31,17 @@ use serde::Serialize;
 use sysinfo::{Disks, System};
 use ts_rs::TS;
 
-/// Daemon sampling cadence (pressure freshness); Clients poll at 15 s.
+/// Busy sampling cadence (pressure freshness) while a Client is
+/// reading; Clients poll at 15 s, so the task drops to
+/// [`SAMPLE_IDLE_SECS`] when nobody has read recently instead of
+/// sampling forever at 5 s (incl. a macOS `sysctl` spawn per sample).
 pub const SAMPLE_INTERVAL_SECS: u64 = 5;
+/// Idle cadence: no `snapshot()` read within the fast window.
+const SAMPLE_IDLE_SECS: u64 = 30;
+/// A read inside this window keeps the 5 s cadence hot; past it the
+/// loop sleeps the idle cadence (reads always sample-on-stale, so the
+/// first read after idle is merely one sample deep, not 15 s stale).
+const SAMPLE_FAST_WINDOW_SECS: u64 = 20;
 /// A cached sample younger than this is served as-is.
 const FRESH_MS: u64 = 4_000;
 /// Disk enumeration cadence: mount lists + free space change slowly, so
@@ -536,13 +545,17 @@ impl SamplerInner {
     }
 }
 
-/// Daemon-owned sampler: one 5 s task keeps the latest sample fresh;
-/// `host.resources` reads it (sampling synchronously only when no
-/// sample exists yet, e.g. a freshly started daemon in tests).
+/// Daemon-owned sampler: one task keeps the latest sample fresh
+/// (5 s while read, 30 s idle — see `start`); `host.resources` reads
+/// it (sampling synchronously only when no sample exists yet, e.g. a
+/// freshly started daemon in tests).
 pub struct ResourceSampler {
     inner: Mutex<SamplerInner>,
     data_dir: PathBuf,
     started: AtomicBool,
+    /// Epoch ms of the last `snapshot()` read (0 = never): drives the
+    /// busy/idle cadence split in `start`'s loop.
+    last_read_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ResourceSampler {
@@ -551,10 +564,17 @@ impl ResourceSampler {
             inner: Mutex::new(SamplerInner::new()),
             data_dir,
             started: AtomicBool::new(false),
+            last_read_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Spawn the 5 s sampling loop (idempotent; needs a tokio runtime).
+    /// Spawn the sampling loop (idempotent; needs a tokio runtime).
+    /// Cadence: 5 s while a Client read landed inside
+    /// [`SAMPLE_FAST_WINDOW_SECS`], else 30 s — a daemon with zero
+    /// Clients no longer pays sysinfo refreshes (and, on macOS, a
+    /// `sysctl` spawn) every 5 s forever. A read after idle samples
+    /// synchronously when stale (see `snapshot`), so freshness is
+    /// unchanged where it is observed.
     pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
@@ -563,7 +583,15 @@ impl ResourceSampler {
         tokio::spawn(async move {
             loop {
                 sampler.sample_now();
-                tokio::time::sleep(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS)).await;
+                let last = sampler.last_read_ms.load(Ordering::Relaxed);
+                let busy =
+                    last > 0 && now_ms().saturating_sub(last) < SAMPLE_FAST_WINDOW_SECS * 1000;
+                let secs = if busy {
+                    SAMPLE_INTERVAL_SECS
+                } else {
+                    SAMPLE_IDLE_SECS
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
             }
         });
     }
@@ -577,6 +605,7 @@ impl ResourceSampler {
     /// `path` (the active Checkout) when given. Samples synchronously
     /// when the cache is empty or stale.
     pub fn snapshot(&self, path: Option<&str>) -> HostResources {
+        self.last_read_ms.store(now_ms(), Ordering::Relaxed);
         let mut inner = self.inner.lock();
         let fresh = inner
             .latest

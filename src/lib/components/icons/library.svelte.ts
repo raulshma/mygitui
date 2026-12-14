@@ -6,9 +6,12 @@
  *
  * Lucide — the default set — is imported statically so first paint never
  * waits on a chunk and never flashes; the other libraries are code-split
- * chunks loaded once on first need (and cached). Material Symbols is also
- * static: it is the final fallback, so every semantic name renders even when
- * a library has no equivalent (and file-type glyphs stay available here).
+ * chunks loaded once on first need (and cached). Material Symbols is the
+ * final fallback and loads on first miss (see {@link appIcon}): every
+ * semantic name it carries is also in Lucide today, so the common path
+ * never touches its chunk, but a name only it has still resolves (one
+ * frame later) instead of rendering null. File-type glyphs bypass this
+ * module entirely (see `./fileIcons.ts`).
  *
  * File-type icons (language/media glyphs in file trees) intentionally bypass
  * this module — they stay Material Symbols always (see `./fileIcons.ts`).
@@ -19,7 +22,6 @@
 import type { IconifyIcon } from "@iconify/types";
 import { appearance, APPEARANCE_EVENT } from "$lib/theme/appearance.svelte";
 import { LUCIDE_ICONS } from "./sets/generated/lucide";
-import { MATERIAL_SYMBOLS_ICONS } from "./sets/generated/material-symbols";
 
 /** The statically imported default set (keys: semantic icon names). */
 const DEFAULT_SET = "lucide";
@@ -46,6 +48,27 @@ let revision = $state(0);
 
 /** Chunk loads in flight (prevents duplicate imports; retried on failure). */
 const pending = new Set<string>();
+
+/**
+ * Material Symbols fallback chunk (loaded on first miss — see appIcon).
+ * Cached in `loadedSets` under its library key once it lands; a failed
+ * load clears the pending mark so a later miss retries.
+ */
+let materialFallback: Record<string, IconifyIcon> | null = null;
+
+function loadMaterialFallback(): void {
+	if (materialFallback !== null || pending.has("material-symbols")) return;
+	pending.add("material-symbols");
+	void import("./sets/generated/material-symbols")
+		.then((module) => {
+			materialFallback = module.MATERIAL_SYMBOLS_ICONS;
+			loadedSets["material-symbols"] = materialFallback;
+			revision += 1;
+		})
+		.catch(() => {
+			pending.delete("material-symbols");
+		});
+}
 
 /**
  * Loads a set chunk ahead of need. Shared by the config sync (the active
@@ -122,12 +145,18 @@ export function startIconSets(): () => void {
  *
  * Reactive ($state-backed): components that call this inside `$derived`
  * re-render when the library switches or a chunk finishes loading. Falls
- * back active set → lucide → material-symbols, and returns null only for
- * unknown names.
+ * back active set → lucide → material-symbols; the material chunk loads
+ * on the first name neither earlier set has (today every material name
+ * is also in lucide, so the common path never fetches it), and that first
+ * resolution lands one frame after the chunk arrives instead of eagerly
+ * bundling the whole set. Returns null only for unknown names.
  */
 export function appIcon(name: string): IconifyIcon | null {
 	if (!name) return null;
 	void revision; // touch: re-run dependents whenever a set chunk lands
 	const set = loadedSets[activeSet];
-	return set?.[name] ?? LUCIDE_ICONS[name] ?? MATERIAL_SYMBOLS_ICONS[name] ?? null;
+	const resolved = set?.[name] ?? LUCIDE_ICONS[name] ?? materialFallback?.[name];
+	if (resolved !== undefined) return resolved;
+	if (materialFallback === null) loadMaterialFallback();
+	return null;
 }

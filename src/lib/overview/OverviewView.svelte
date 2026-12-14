@@ -31,6 +31,7 @@
   import { describeError } from "$lib/errors";
   import { overlayStack } from "$lib/state/overlays.svelte";
   import { hideRecentRepos, openTab, tabStore } from "$lib/stores/tabs.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { forgeStore } from "$lib/stores/forge.svelte";
   import { isGithubAnyFeatureEnabled } from "$lib/state/githubGate";
   import { toast } from "$lib/toast";
@@ -80,10 +81,9 @@
   // skips its write while the window is hidden (labels catch up within
   // one tick of becoming visible again).
   $effect(() => {
-    const timer = setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) now = Date.now();
-    }, 5000);
-    return () => clearInterval(timer);
+    return retainClock(5_000, (t) => {
+      now = t;
+    });
   });
 
   const tabsOpen = $derived(tabStore.tabs.length > 0);

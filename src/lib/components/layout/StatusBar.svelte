@@ -54,6 +54,7 @@
     type ActiveOp,
   } from "$lib/stores/ops.svelte";
   import { refreshStatus, tabStore, closeTab, openTab } from "$lib/stores/tabs.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import {
     remoteDeviceChipLabel,
@@ -862,14 +863,19 @@
       : [],
   );
 
-  /** 1s ticker for the elapsed labels — runs only while rows are visible. */
+  /**
+   * 1s ticker for the elapsed labels — runs only while rows are visible.
+   * Subscribes to the shared clock (hidden windows skip the write; the
+   * watcher's poll-fallback gate makes this ticker persistent exactly in
+   * the pathological backend mode, so the hidden pause matters here).
+   */
   let now = $state(Date.now());
   $effect(() => {
     // The watch-health chip's relative "changed …" label shares the ticker.
     if (aiRows.length === 0 && watchKind === null) return;
-    now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   /** Jobs the user asked to cancel; "Cancelling…" until the row drops. */

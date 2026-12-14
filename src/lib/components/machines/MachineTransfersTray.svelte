@@ -19,6 +19,7 @@
     type ActiveFileTransfer,
   } from "$lib/stores/fileTransfer.svelte";
   import { machineFilesStore } from "$lib/stores/machineFiles.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { machineDirname, parseMachineKey, type MachineRef } from "$lib/machines/types";
   import { toast } from "$lib/toast";
 
@@ -36,8 +37,11 @@
   let speeds = $state<Record<string, number>>({});
   const firstSeen = new Map<string, number>();
 
+  // Sampling rides the shared clock: hidden windows get no callback at
+  // all (the old loop scanned every transfer before its hidden check),
+  // and the 1s cadence is shared with every other elapsed label.
   onMount(() => {
-    const timer = setInterval(() => {
+    return retainClock(1_000, (now) => {
       const active = fileTransferStore.allTransfers();
       // Idle tray (the common state): skip the state writes entirely so
       // the subtree does not re-render every second for nothing. The
@@ -48,9 +52,7 @@
         firstSeen.clear();
         return;
       }
-      if (typeof document !== "undefined" && document.hidden) return;
       tick += 1;
-      const now = Date.now();
       const next: Record<string, number> = {};
       for (const t of active) {
         if (!firstSeen.has(t.transfer_id)) firstSeen.set(t.transfer_id, now);
@@ -61,8 +63,7 @@
         samples.set(t.transfer_id, { bytes: t.bytes_transferred, at: now });
       }
       speeds = next;
-    }, 1000);
-    return () => clearInterval(timer);
+    });
   });
 
   const active = $derived(

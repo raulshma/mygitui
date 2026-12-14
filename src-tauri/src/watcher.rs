@@ -89,8 +89,26 @@ const RETRY_BACKOFF: [Duration; 3] = [
 ];
 
 /// Poll-fallback scan interval: while the recommended backend is unusable
-/// the whole workdir tree is rescanned this often.
+/// the whole workdir tree is rescanned this often. Kept at 2 s while the
+/// tree is actively changing; quiet windows back the cadence off toward
+/// [`POLL_IDLE_INTERVAL`] (see [`poll_interval_for_quiet_windows`]): a
+/// dead backend on a huge tree otherwise paid a full tree walk +
+/// content hashing every 2 s forever.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Quiet-tree poll scan ceiling: the cadence doubles per consecutive
+/// quiet window up to this. 8 s balances edit latency on broken
+/// backends (network mounts are the poll fallback's whole reason to
+/// exist) against the idle scan cost — a 4x cut on quiet trees. Any
+/// flowing event resets the streak to [`POLL_INTERVAL`].
+const POLL_IDLE_INTERVAL: Duration = Duration::from_secs(8);
+
+/// Poll cadence for `quiet_windows` consecutive quiet windows: 2 s, 4 s,
+/// 8 s, 8 s… (pure, so the staircase is unit-tested without a watcher).
+fn poll_interval_for_quiet_windows(quiet_windows: u32) -> Duration {
+    let factor = 2u32.saturating_pow(quiet_windows.min(2));
+    (POLL_INTERVAL * factor).min(POLL_IDLE_INTERVAL)
+}
 
 /// While running on the poll fallback, the thread re-probes the recommended
 /// backend this often (an upgrade back is transparent when it succeeds).
@@ -598,7 +616,7 @@ enum Feed {
 /// Production uses [`real_factory`]; tests inject a factory that can force
 /// backend failures to drive the restart / poll-fallback paths for real.
 type WatcherFactory =
-    dyn Fn(&Path, &Sender<Feed>, WatchMode) -> Option<Box<dyn Watcher + Send>> + Send;
+    dyn Fn(&Path, &Sender<Feed>, WatchMode, Duration) -> Option<Box<dyn Watcher + Send>> + Send;
 
 /// Handle to a running watcher; dropping it shuts the watcher down (the
 /// debounce thread is joined in [`Drop`]).
@@ -762,10 +780,13 @@ impl BatchCtx {
 
 /// Poll-fallback notify config (unit-tested builder): a modest ~2s
 /// directory rescan; `compare_contents` hashes changed files so network
-/// mounts / FUSE whose mtimes lie still report real edits.
-fn poll_watcher_config() -> notify::Config {
+/// mounts / FUSE whose mtimes lie still report real edits. The cadence
+/// is a parameter because notify's `PollWatcher` fixes its delay at
+/// construction — the quiet-tree backoff re-arms by rebuilding the
+/// poll watcher at the backed-off interval (see the event loop).
+fn poll_watcher_config(interval: Duration) -> notify::Config {
     notify::Config::default()
-        .with_poll_interval(POLL_INTERVAL)
+        .with_poll_interval(interval)
         .with_compare_contents(true)
 }
 
@@ -777,6 +798,7 @@ fn real_factory(
     root: &Path,
     tx: &Sender<Feed>,
     mode: WatchMode,
+    poll_interval: Duration,
 ) -> Option<Box<dyn Watcher + Send>> {
     let callback = {
         let tx = tx.clone();
@@ -792,7 +814,9 @@ fn real_factory(
     };
     let mut watcher: Box<dyn Watcher + Send> = match mode {
         WatchMode::Recommended => Box::new(notify::recommended_watcher(callback).ok()?),
-        WatchMode::Poll => Box::new(PollWatcher::new(callback, poll_watcher_config()).ok()?),
+        WatchMode::Poll => {
+            Box::new(PollWatcher::new(callback, poll_watcher_config(poll_interval)).ok()?)
+        }
         WatchMode::Dead => return None,
     };
     match watcher.watch(root, RecursiveMode::Recursive) {
@@ -814,6 +838,7 @@ fn create_watcher(
     tx: &Sender<Feed>,
     mode: WatchMode,
     factory: &WatcherFactory,
+    poll_interval: Duration,
 ) -> Option<Box<dyn Watcher + Send>> {
     if mode == WatchMode::Dead {
         return None;
@@ -822,7 +847,7 @@ fn create_watcher(
         tracing::warn!(root = %root.display(), "watcher: poll fallback refused (root gone)");
         return None;
     }
-    factory(root, tx, mode)
+    factory(root, tx, mode, poll_interval)
 }
 
 /// Try to (re)create the recommended watcher, sleeping through the backoff
@@ -843,8 +868,13 @@ fn restart(
             attempt = *attempts,
             "watcher: restarting with backoff"
         );
-        if let Some(watcher) = create_watcher(&ctx.root, tx, WatchMode::Recommended, &*ctx.factory)
-        {
+        if let Some(watcher) = create_watcher(
+            &ctx.root,
+            tx,
+            WatchMode::Recommended,
+            &*ctx.factory,
+            POLL_INTERVAL,
+        ) {
             *attempts = 0;
             return Some(watcher);
         }
@@ -863,13 +893,17 @@ fn restart(
 /// transition (`alive: true, mode: "poll"`). Returns `None` (emitting
 /// nothing — the caller owns the dead announcement) when even the poller
 /// cannot arm.
-fn enter_poll_mode(ctx: &BatchCtx, tx: &Sender<Feed>) -> Option<Box<dyn Watcher + Send>> {
+fn enter_poll_mode(
+    ctx: &BatchCtx,
+    tx: &Sender<Feed>,
+    poll_interval: Duration,
+) -> Option<Box<dyn Watcher + Send>> {
     tracing::warn!(
         root = %ctx.root.display(),
-        poll_interval_secs = POLL_INTERVAL.as_secs(),
+        poll_interval_secs = poll_interval.as_secs(),
         "watcher: falling back to directory polling"
     );
-    let watcher = create_watcher(&ctx.root, tx, WatchMode::Poll, &*ctx.factory);
+    let watcher = create_watcher(&ctx.root, tx, WatchMode::Poll, &*ctx.factory, poll_interval);
     if watcher.is_some() {
         ctx.emit_state(WatchMode::Poll);
     }
@@ -1050,14 +1084,22 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
     // While on the poll fallback: when to re-probe the recommended backend
     // (upgrade back is transparent; the probe runs once per window).
     let mut upgrade_at = Instant::now();
-    let mut watcher = create_watcher(&ctx.root, &tx, mode, &*ctx.factory);
+    // Quiet-tree poll backoff streak: consecutive windows with no flowing
+    // event while on the poll fallback. notify fixes the PollWatcher
+    // delay at construction, so a cadence change re-arms the poller
+    // (see the loop top); any flowing event resets the streak.
+    let mut poll_quiet_windows: u32 = 0;
+    // Cadence the live poller was built with (POLL_INTERVAL until the
+    // first re-arm; the factory builds pollers at the base cadence).
+    let mut poll_armed_interval = POLL_INTERVAL;
+    let mut watcher = create_watcher(&ctx.root, &tx, mode, &*ctx.factory, POLL_INTERVAL);
     if watcher.is_none() {
         watcher = restart(&ctx, &tx, &mut attempts);
         if watcher.is_none() {
             // Recommended budget spent before the loop even started (e.g.
             // the root never existed): fall back to polling before giving
             // up — same contract as the errored path below.
-            watcher = enter_poll_mode(&ctx, &tx);
+            watcher = enter_poll_mode(&ctx, &tx, POLL_INTERVAL);
             if watcher.is_none() {
                 // Even the poller could not arm: without a watcher there
                 // can be no events, so park-looping on `rx` would wedge the
@@ -1082,7 +1124,13 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
         // recommended backend (a quiet tree only wakes the loop via the
         // idle slice below, so the probe also runs there).
         if mode == WatchMode::Poll && Instant::now() >= upgrade_at {
-            match create_watcher(&ctx.root, &tx, WatchMode::Recommended, &*ctx.factory) {
+            match create_watcher(
+                &ctx.root,
+                &tx,
+                WatchMode::Recommended,
+                &*ctx.factory,
+                POLL_INTERVAL,
+            ) {
                 Some(w) => {
                     tracing::info!(
                         root = %ctx.root.display(),
@@ -1091,11 +1139,34 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
                     watcher = Some(w); // drops the poll watcher
                     mode = WatchMode::Recommended;
                     attempts = 0;
+                    poll_quiet_windows = 0;
+                    poll_armed_interval = POLL_INTERVAL;
                     ctx.emit_state(WatchMode::Recommended);
                 }
                 None => {
                     upgrade_at = Instant::now() + ctx.upgrade_after;
                 }
+            }
+        }
+
+        // Quiet-tree poll backoff: notify fixes the scan delay at PollWatcher
+        // construction, so reaching a slower cadence re-arms the poller
+        // (the rebuild re-baselines the scan — one quiet scan's worth of
+        // latency, only on the transition itself). `poll_armed_interval`
+        // tracks the cadence the live poller was built with; the streak
+        // grows only on fully idle windows (below) and resets on any
+        // flowing event, snapping the cadence back to POLL_INTERVAL.
+        if mode == WatchMode::Poll {
+            let want = poll_interval_for_quiet_windows(poll_quiet_windows);
+            if want != poll_armed_interval {
+                if let Some(w) =
+                    create_watcher(&ctx.root, &tx, WatchMode::Poll, &*ctx.factory, want)
+                {
+                    watcher = Some(w); // drops the previous poller
+                    poll_armed_interval = want;
+                }
+                // A failed re-arm keeps the previous poller (and cadence)
+                // and retries next window — never wedges watching.
             }
         }
 
@@ -1206,8 +1277,17 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
         index_rebuild_missed |= index_rebuild.take_missed();
 
         if window.is_idle() {
+            // Fully quiet window (the recv slice timed out with nothing
+            // flowing): grow the poll-backoff streak so the next loop top
+            // re-arms the poller at the doubled cadence (2s → 4s → 8s).
+            if mode == WatchMode::Poll {
+                poll_quiet_windows = poll_quiet_windows.saturating_add(1);
+            }
             continue; // only ignorable events happened in this window
         }
+        // Flowing traffic: the tree is alive — snap the poll cadence back
+        // to the base interval at the next loop top.
+        poll_quiet_windows = 0;
         let (pending, head_moved, errored, truncated) = window.take();
         emit(&ctx, pending, head_moved, errored, truncated);
 
@@ -1220,7 +1300,9 @@ fn run(rx: Receiver<Feed>, tx: Sender<Feed>, ctx: BatchCtx) {
                 // Recommended budget spent: keep watching via polling
                 // instead of dying. Revival (`RepoManager::open` replacing
                 // a dead watcher) only applies when even this fails.
-                watcher = enter_poll_mode(&ctx, &tx);
+                watcher = enter_poll_mode(&ctx, &tx, POLL_INTERVAL);
+                poll_quiet_windows = 0;
+                poll_armed_interval = POLL_INTERVAL;
                 if watcher.is_none() {
                     // Even the poll fallback could not arm: dead. Clients
                     // already resynced (the `full = true` batch above); the
@@ -1706,10 +1788,23 @@ mod tests {
     /// comparison on (network mounts / FUSE can report bogus mtimes).
     #[test]
     fn poll_watcher_config_scans_every_2s_with_content_compare() {
-        let config = poll_watcher_config();
+        let config = poll_watcher_config(POLL_INTERVAL);
         assert_eq!(config.poll_interval(), Some(POLL_INTERVAL));
         assert_eq!(config.poll_interval(), Some(Duration::from_secs(2)));
         assert!(config.compare_contents(), "network mounts need hashing");
+    }
+
+    /// Quiet-tree backoff ladder: 2s → 4s → 8s ceiling, saturating.
+    #[test]
+    fn poll_interval_ladder_doubles_to_idle_ceiling() {
+        assert_eq!(poll_interval_for_quiet_windows(0), Duration::from_secs(2));
+        assert_eq!(poll_interval_for_quiet_windows(1), Duration::from_secs(4));
+        assert_eq!(poll_interval_for_quiet_windows(2), Duration::from_secs(8));
+        assert_eq!(poll_interval_for_quiet_windows(3), Duration::from_secs(8));
+        assert_eq!(
+            poll_interval_for_quiet_windows(u32::MAX),
+            Duration::from_secs(8)
+        );
     }
 
     /// Item 61 end to end: with the recommended backend forced to fail, the
@@ -1745,38 +1840,42 @@ mod tests {
         // poll backend is a real PollWatcher with a fast scan for test speed.
         let allow = Arc::new(AtomicBool::new(false));
         let factory_allow = allow.clone();
-        let factory = Box::new(move |root: &Path, tx: &Sender<Feed>, mode: WatchMode| {
-            match mode {
-                WatchMode::Recommended => {
-                    if !factory_allow.load(Ordering::SeqCst) {
-                        return None;
+        let factory = Box::new(
+            move |root: &Path, tx: &Sender<Feed>, mode: WatchMode, poll_interval: Duration| {
+                match mode {
+                    WatchMode::Recommended => {
+                        if !factory_allow.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        real_factory(root, tx, mode, poll_interval)
                     }
-                    real_factory(root, tx, mode)
+                    // The fallback: same callback wiring, 150ms scan so the
+                    // test does not wait out the production 2s cadence. The
+                    // requested backoff interval is ignored — the test's
+                    // re-arm would otherwise slow its own scans to minutes.
+                    WatchMode::Poll => {
+                        let tx = tx.clone();
+                        let mut poll = PollWatcher::new(
+                            move |res: Result<Event, notify::Error>| {
+                                let feed = match res {
+                                    Ok(event) => Feed::Event(event),
+                                    Err(err) => Feed::Error(err),
+                                };
+                                let _ = tx.send(feed);
+                            },
+                            notify::Config::default()
+                                .with_poll_interval(Duration::from_millis(150))
+                                .with_compare_contents(true),
+                        )
+                        .expect("poll watcher");
+                        poll.watch(root, RecursiveMode::Recursive)
+                            .expect("poll watch");
+                        Some(Box::new(poll) as Box<dyn Watcher + Send>)
+                    }
+                    WatchMode::Dead => None,
                 }
-                // The fallback: same callback wiring, 150ms scan so the
-                // test does not wait out the production 2s cadence.
-                WatchMode::Poll => {
-                    let tx = tx.clone();
-                    let mut poll = PollWatcher::new(
-                        move |res: Result<Event, notify::Error>| {
-                            let feed = match res {
-                                Ok(event) => Feed::Event(event),
-                                Err(err) => Feed::Error(err),
-                            };
-                            let _ = tx.send(feed);
-                        },
-                        notify::Config::default()
-                            .with_poll_interval(Duration::from_millis(150))
-                            .with_compare_contents(true),
-                    )
-                    .expect("poll watcher");
-                    poll.watch(root, RecursiveMode::Recursive)
-                        .expect("poll watch");
-                    Some(Box::new(poll) as Box<dyn Watcher + Send>)
-                }
-                WatchMode::Dead => None,
-            }
-        });
+            },
+        );
 
         let (batch_tx, batch_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
@@ -2069,7 +2168,7 @@ mod tests {
                 let _ = tx.send(batch);
             }),
             on_state: Box::new(|_| {}),
-            factory: Box::new(|_, _, _| None),
+            factory: Box::new(|_, _, _, _| None),
             upgrade_after: Duration::from_secs(60),
             mode_slot: Arc::new(Mutex::new(WatchMode::Recommended)),
         };
@@ -2231,7 +2330,7 @@ mod tests {
                 let _ = batch_tx.send(batch);
             }),
             on_state: Box::new(|_| {}),
-            factory: Box::new(move |_root, _tx, mode| {
+            factory: Box::new(move |_root, _tx, mode, _poll_interval| {
                 if mode != WatchMode::Recommended {
                     return None;
                 }

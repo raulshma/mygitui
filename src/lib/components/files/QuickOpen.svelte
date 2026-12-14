@@ -2,51 +2,22 @@
   QuickOpen — fuzzy file finder (Ctrl+P / palette `files.quick-open`).
 
   Mounted per open (RepoView owns visibility): fetches the backend file
-  index once per repo (module-level cache with a staleness window, so
-  repeated opens are instant; evicted by the tab store when the repo's
+  index once per repo (the model module's cache with a staleness window,
+  so repeated opens are instant; evicted by the tab store when the repo's
   tab closes) and scores it per keystroke through the pure
   `quickOpenModel`. Combobox/listbox a11a pattern like the command
   palette: arrows move, Enter picks, Escape closes.
 -->
-<script module lang="ts">
-  import type { PathIndex } from "./quickOpenModel";
-
-  /**
-   * Module-level per-repo index cache — genuinely module scope (an instance
-   * script `const` would be rebuilt per dialog mount, defeating the
-   * "repeated opens are instant" window below). The tab store's closeTab
-   * evicts a repo's entry via {@link evictFileIndex} so a closed repo's
-   * paths (up to the 50k-entry backend cap) never outlive its tab.
-   */
-  const MAX_CACHED_REPOS = 3;
-  const cache = new Map<
-    string,
-    { index: PathIndex; fetchedAt: number }
-  >();
-
-  function setCachedIndex(repoId: string, index: PathIndex): void {
-    cache.delete(repoId);
-    cache.set(repoId, { index, fetchedAt: Date.now() });
-    while (cache.size > MAX_CACHED_REPOS) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
-    }
-  }
-
-  /** Drops `repoId`'s cached file index (tab close — see closeTab). */
-  export function evictFileIndex(repoId: string): void {
-    cache.delete(repoId);
-  }
-</script>
-
 <script lang="ts">
   import type { FileIndexEntry } from "$lib/ipc/types";
+  import type { PathIndex } from "./quickOpenModel";
   import { fileIndex } from "$lib/ipc/client";
   import {
     buildIndex,
+    getCachedIndex,
     pathTokens,
     searchPaths,
+    setCachedIndex,
   } from "./quickOpenModel";
   import { fileIconForPath, fileIconColorForPath } from "$lib/components/icons/fileIcons";
   import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.svelte";
@@ -123,9 +94,9 @@
 
   $effect(() => {
     void (async () => {
-      const cached = cache.get(repoId);
-      if (cached && Date.now() - cached.fetchedAt < STALE_MS) {
-        index = cached.index;
+      const cached = getCachedIndex(repoId, STALE_MS);
+      if (cached !== null) {
+        index = cached;
         loading = false;
         return;
       }

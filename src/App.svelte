@@ -25,6 +25,7 @@
     tabStore,
   } from "$lib/stores/tabs.svelte";
   import { opStore } from "$lib/stores/ops.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { syncWindowTitle } from "$lib/stores/windowTitle.svelte";
   import { flushSplits, layouts } from "$lib/layout";
   import { startWidthMode, stopWidthMode } from "$lib/layout/widthMode.svelte";
@@ -85,8 +86,6 @@
   import FloatingAssistant from "$lib/components/ai/FloatingAssistant.svelte";
   import UpdateChip from "$lib/components/UpdateChip.svelte";
   import { updater } from "$lib/stores/updater.svelte";
-  import DeviceBrowser from "$lib/components/DeviceBrowser.svelte";
-  import HostsPanel from "$lib/components/HostsPanel.svelte";
   import { hostAssistedInstall, hostAssistedProbe, type AssistedProbe } from "$lib/ipc/hosts";
   import type { DeviceProfile } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
@@ -245,6 +244,17 @@
   const aiResultOverlay = lazyOverlay(
     () => import("$lib/components/ai/AiResultDialog.svelte"),
     () => aiResultOpen,
+  );
+  // Overview device-section panels: only rendered inside the devices
+  // section (detail browser / paired-hosts list), so they stay out of the
+  // boot graph until that section first paints them.
+  const deviceBrowserOverlay = lazyOverlay(
+    () => import("$lib/components/DeviceBrowser.svelte"),
+    () => deviceDetailId !== null,
+  );
+  const hostsPanelOverlay = lazyOverlay(
+    () => import("$lib/components/HostsPanel.svelte"),
+    () => !deviceDetail && showOverview,
   );
 
   /**
@@ -714,11 +724,11 @@
     // launch until a reload. Opted-in devices then auto-connect.
     startRemoteDeviceEvents();
     void remoteDevices.load().then(() => remoteDevices.autoConnectOnLaunch());
-    const pruneTimer = setInterval(
-      () => remoteDevices.pruneStale(),
-      Math.floor(PROMPT_TIMEOUT_MS / 4),
+    // Rides the shared 30s clock bucket (hidden windows skip the scan;
+    // PROMPT_TIMEOUT_MS / 4 = 30s cadence, unchanged).
+    cleanups.push(
+      retainClock(30_000, () => remoteDevices.pruneStale()),
     );
-    cleanups.push(() => clearInterval(pruneTimer));
 
     // Remote status polling is "paused when tab hidden": mirror the
     // document's visibility to the backend pollers (popouts render one
@@ -1336,7 +1346,9 @@
                   </button>
                 </div>
 
-                <DeviceBrowser deviceId={deviceDetail.profile.id} />
+                {#await deviceBrowserOverlay.chunk() then DeviceBrowserModule}
+                  <DeviceBrowserModule.default deviceId={deviceDetail.profile.id} />
+                {/await}
               </div>
             {:else if remoteDevices.loadError && (remoteDevices.devices?.length ?? 0) === 0}
               <!-- device_list failed: never dress a backend hiccup up as
@@ -1495,7 +1507,9 @@
             <!-- Multi-machine paired Hosts (spec 01.4): daemon-backed
                  Sessions that survive disconnects/machine switches. -->
             {#if !deviceDetail}
-              <HostsPanel />
+              {#await hostsPanelOverlay.chunk() then HostsPanelModule}
+                <HostsPanelModule.default />
+              {/await}
             {/if}
           </section>
           </OverviewView>

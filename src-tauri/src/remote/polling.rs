@@ -38,6 +38,23 @@ pub fn set_paused(paused: bool) {
 /// visible without anything new on the wire.
 const POLL_HEAL_AFTER_FAILURES: u32 = 3;
 
+/// Failure backoff ceiling: an unreachable device's poller sleeps
+/// `interval * 2^failures` (capped here) instead of hammering a dead
+/// SSH exec + re-dial every `interval` forever. Success resets to the
+/// plain cadence, so a healed device is noticed within one interval
+/// of its return. 60 s matches the forge lanes' degraded cadence.
+const POLL_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Sleep for one poll tick: `base` doubled per consecutive failure,
+/// capped at [`POLL_BACKOFF_MAX`] (and never below `base`).
+fn poll_sleep(base: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return base;
+    }
+    let factor = 2u32.saturating_pow(consecutive_failures.min(10));
+    (base * factor).min(POLL_BACKOFF_MAX).max(base)
+}
+
 /// Path-list ceiling, mirroring the local watcher's
 /// [`crate::watcher`] batch cap: beyond this the event still fires, the
 /// remaining paths are just not enumerated.
@@ -228,7 +245,7 @@ impl RepoPoller {
                 let mut last: Option<(String, String)> = None;
                 let mut consecutive_failures: u32 = 0;
                 loop {
-                    if wait_or_stop(&stop_signal, interval) {
+                    if wait_or_stop(&stop_signal, poll_sleep(interval, consecutive_failures)) {
                         return;
                     }
                     if POLL_PAUSED.load(Ordering::SeqCst) {
@@ -273,7 +290,10 @@ impl RepoPoller {
                             // path the ops use so the pooled session heals
                             // (and the FE sees the status transition).
                             if consecutive_failures >= POLL_HEAL_AFTER_FAILURES {
-                                consecutive_failures = 0;
+                                // Counter intentionally NOT reset: `poll_sleep`
+                                // keeps backing off while the device stays
+                                // unreachable; the heal runs again after the
+                                // next failure streak at the backed-off cadence.
                                 let session = engine.session.clone();
                                 if let Err(heal_err) =
                                     tauri::async_runtime::block_on(session.ensure_connected())
@@ -490,5 +510,21 @@ mod tests {
     fn wait_or_stop_returns_false_on_timeout() {
         let stop = (Mutex::new(false), Condvar::new());
         assert!(!wait_or_stop(&stop, Duration::from_millis(15)));
+    }
+
+    #[test]
+    fn poll_sleep_backs_off_to_cap_and_resets() {
+        let base = Duration::from_secs(5);
+        assert_eq!(poll_sleep(base, 0), base);
+        assert_eq!(poll_sleep(base, 1), Duration::from_secs(10));
+        assert_eq!(poll_sleep(base, 2), Duration::from_secs(20));
+        assert_eq!(poll_sleep(base, 3), Duration::from_secs(40));
+        assert_eq!(poll_sleep(base, 4), Duration::from_secs(60)); // capped
+        assert_eq!(poll_sleep(base, 30), Duration::from_secs(60)); // saturates
+                                                                   // A sub-cap custom interval never sleeps below its base.
+        assert_eq!(
+            poll_sleep(Duration::from_secs(90), 1),
+            Duration::from_secs(90)
+        );
     }
 }

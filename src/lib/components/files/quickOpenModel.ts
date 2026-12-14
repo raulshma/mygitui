@@ -1,6 +1,8 @@
 /**
  * Pure quick-open fuzzy model — no runes, no DOM, no IPC (unit-testable,
- * perf-gated like the other model modules).
+ * perf-gated like the other model modules; the index cache at the bottom
+ * is plain module state). The tab store imports the cache eviction from
+ * here so the QuickOpen dialog chunk stays out of the boot graph.
  *
  * The index is a prebuilt lowercase copy of the backend's file index
  * (built once per fetch, never per keystroke); scoring is a single-pass
@@ -290,4 +292,46 @@ export function pathTokens(path: string, query: string): PathToken[] {
     });
   }
   return tokens;
+}
+
+// -- per-repo index cache ------------------------------------------------------
+//
+// Module-level (not per-dialog-instance) so repeated opens hit the staleness
+// window below. Lives HERE, not in QuickOpen.svelte: the tab store evicts
+// on close, and importing the cache from the component dragged the whole
+// dialog chunk into the boot graph (the lazy split was defeated).
+
+const MAX_CACHED_REPOS = 3;
+const indexCache = new Map<
+  string,
+  { index: PathIndex; fetchedAt: number }
+>();
+
+/** Caches `index` for `repoId`, evicting the oldest entries past the cap. */
+export function setCachedIndex(
+  repoId: string,
+  index: PathIndex,
+): void {
+  indexCache.delete(repoId);
+  indexCache.set(repoId, { index, fetchedAt: Date.now() });
+  while (indexCache.size > MAX_CACHED_REPOS) {
+    const oldest = indexCache.keys().next().value;
+    if (oldest === undefined) break;
+    indexCache.delete(oldest);
+  }
+}
+
+/** The cached index for `repoId`, when fresher than `maxAgeMs`. */
+export function getCachedIndex(
+  repoId: string,
+  maxAgeMs: number,
+): PathIndex | null {
+  const cached = indexCache.get(repoId);
+  if (!cached || Date.now() - cached.fetchedAt >= maxAgeMs) return null;
+  return cached.index;
+}
+
+/** Drops `repoId`'s cached file index (tab close — see the tab store). */
+export function evictFileIndex(repoId: string): void {
+  indexCache.delete(repoId);
 }

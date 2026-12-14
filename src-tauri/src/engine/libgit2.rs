@@ -1133,6 +1133,34 @@ fn untracked_file_hunk(repo: &Repository, path: &str) -> Option<(bool, Vec<DiffH
     Some((false, hunks, additions))
 }
 
+/// Count-only twin of [`untracked_file_hunk`] for `status_counts`: same
+/// size guard and NUL-binary check, but no `Vec<DiffLine>` build — the
+/// caller discards the hunks anyway. Line count = `'\n'` count plus a
+/// trailing partial line (empty file = 0), mirroring the split semantics
+/// above (a trailing newline does not invent an extra line).
+fn untracked_file_count(repo: &Repository, path: &str) -> Option<(bool, u32)> {
+    let workdir = repo.workdir()?;
+    let file_path = workdir.join(path);
+    let meta = std::fs::metadata(&file_path).ok()?;
+    if meta.len() > UNTRACKED_SYNTH_LIMIT {
+        return None;
+    }
+    let bytes = std::fs::read(&file_path).ok()?;
+    if bytes.contains(&0) {
+        return Some((true, 0));
+    }
+    if bytes.is_empty() {
+        return Some((false, 0));
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as u32;
+    let lines = if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    Some((false, lines))
+}
+
 impl Libgit2Engine {
     /// Build (but do not materialize) the diff for [`GitEngine::diff`]-shaped
     /// inputs. `Ok(None)` = no deltas possible (workdir as base, identical
@@ -1390,6 +1418,29 @@ enum LogMatch {
     Budget,
 }
 
+/// Allocation-free case-insensitive `contains` for the log text/author
+/// predicates: `needle_lower` is already lowercased (Unicode-aware, at
+/// compile time in [`LogPredicates::new`]). ASCII haystack+needle take a
+/// byte-wise fold with no allocation; anything non-ASCII falls back to
+/// the allocating `to_lowercase` haystack — the common case (ASCII
+/// names/messages) stops paying 2–3 String allocs per examined commit.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        return hay
+            .windows(needle.len())
+            .any(|win| win.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 /// The per-commit `LogFilter` predicates, compiled once per `log()` page and
 /// shared by the paginated and capped walk loops so both filter identically.
 struct LogPredicates {
@@ -1482,15 +1533,17 @@ impl LogPredicates {
         author_scratch: &mut String,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> EngineResult<LogMatch> {
-        let touched = match follow_path {
-            Some(current) => commit_follows_path(repo, commit, current),
-            None if !effective_paths.is_empty() => {
-                commit_touches_paths(repo, commit, effective_paths, self.ignorecase)?
+        // `--follow` rename tracking is STATEFUL and must see every
+        // commit first (a rename on a commit a later filter rejects still
+        // shifts the followed name) — it stays ahead of everything. The
+        // plain pathspec check is side-effect-free, so it runs AFTER the
+        // O(1) metadata filters below (see the doc comment): combined
+        // author/date+path scans then reject on metadata without paying
+        // per-commit tree lookups for commits that never matched anyway.
+        if let Some(current) = follow_path {
+            if !commit_follows_path(repo, commit, current) {
+                return Ok(LogMatch::Skip);
             }
-            _ => true, // no path filter in effect
-        };
-        if !touched {
-            return Ok(LogMatch::Skip);
         }
 
         // Date bounds: committer time by default (git `--since`/`--until`);
@@ -1534,8 +1587,7 @@ impl LogPredicates {
             author_scratch.push_str(" <");
             author_scratch.push_str(sig.email().unwrap_or_default());
             author_scratch.push('>');
-            let haystack = author_scratch.to_lowercase();
-            if !haystack.contains(author_filter.as_str()) {
+            if !contains_case_insensitive(author_scratch, author_filter) {
                 return Ok(LogMatch::Skip);
             }
         }
@@ -1549,8 +1601,7 @@ impl LogPredicates {
             author_scratch.push_str(" <");
             author_scratch.push_str(sig.email().unwrap_or_default());
             author_scratch.push('>');
-            let haystack = author_scratch.to_lowercase();
-            if !haystack.contains(committer_filter.as_str()) {
+            if !contains_case_insensitive(author_scratch, committer_filter) {
                 return Ok(LogMatch::Skip);
             }
         }
@@ -1565,12 +1616,8 @@ impl LogPredicates {
         } else if let Some(text_filter) = &self.text {
             let summary = commit.summary().ok().flatten().unwrap_or_default();
             Some(
-                summary.to_lowercase().contains(text_filter.as_str())
-                    || commit
-                        .message()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(text_filter.as_str()),
+                contains_case_insensitive(summary, text_filter)
+                    || contains_case_insensitive(commit.message().unwrap_or_default(), text_filter),
             )
         } else {
             None
@@ -1581,6 +1628,17 @@ impl LogPredicates {
             if hit == filter.invert_grep.unwrap_or(false) {
                 return Ok(LogMatch::Skip);
             }
+        }
+
+        // Plain pathspec filter (side-effect-free; `--follow` already ran
+        // first above): tree lookups per candidate, so it sits after every
+        // O(1) metadata/text reject and before the tree-diff pickaxe pass.
+        // Skipped entirely under `--follow` (the stateful pass subsumes it).
+        if follow_path.is_none()
+            && !effective_paths.is_empty()
+            && !commit_touches_paths(repo, commit, effective_paths, self.ignorecase)?
+        {
+            return Ok(LogMatch::Skip);
         }
 
         // Unified pickaxe (-S / -G): the commit's patch must add or remove
@@ -1915,20 +1973,9 @@ impl Parents {
 /// so the sort loop indexes plain vecs instead of hashing 20-byte oids per
 /// edge. Parents outside the walk (shallow/grafted boundaries) intern like
 /// any commit, carry no parents, and are emitted once their child releases
-/// them — the oid-keyed form did the same.
-/// Whether interned node `idx` may appear in the topological order: it must
-/// be reachable from a head over the walked edges and not hidden by an
-/// exclusion. `.get` (not indexing) because head-seeding may append a fresh
-/// index beyond `reachable` for a head the walk never yielded (e.g. a
-/// hidden head) — such a node is never a candidate. A free fn (not a
-/// closure) so head-seeding can mutably intern while this is consulted.
-fn topo_candidate(idx: u32, reachable: &[bool], oids: &[Oid], hidden: &HashSet<Oid>) -> bool {
-    reachable.get(idx as usize).copied().unwrap_or(false)
-        && !oids
-            .get(idx as usize)
-            .is_some_and(|oid| hidden.contains(oid))
-}
-
+/// them — the oid-keyed form did the same. (Candidate = reachable &&
+/// !hidden, folded into the `live` vec below so the sort loop never
+/// re-hashes oids per edge.)
 fn topo_order(
     repo: &Repository,
     heads: &[Oid],
@@ -1937,6 +1984,12 @@ fn topo_order(
     cancel: Option<&dyn Fn() -> bool>,
 ) -> EngineResult<Vec<Oid>> {
     let mut walk = repo.revwalk()?;
+    // Discovery order is irrelevant: the reachable set is sort-independent
+    // and emission order is fully determined below (head-time seeding +
+    // parent push order). The default time-sort would parse every commit
+    // to sort by committer time, then this function re-reads each commit
+    // via `find_commit` anyway — Sort::NONE skips that whole pass.
+    walk.set_sorting(git2::Sort::NONE)?;
     for oid in heads {
         walk.push(*oid)?;
     }
@@ -1981,12 +2034,16 @@ fn topo_order(
         // from EACH root) nor released, so the whole side line stays out
         // of the order. This is edge pruning in the DAG build, not a
         // predicate over the full order.
-        let parent_ids: Vec<Oid> = if first_parent {
-            commit.parent_ids().take(1).collect()
+        // Iterate the parent iterator directly into the builder — the
+        // intermediate Vec alloc'd once per commit (100k+ allocations on
+        // the cold build) only to fold into `Parents` immediately.
+        let parent_ids = commit.parent_ids();
+        let parent_iter: Box<dyn Iterator<Item = Oid> + '_> = if first_parent {
+            Box::new(parent_ids.take(1))
         } else {
-            commit.parent_ids().collect()
+            Box::new(parent_ids)
         };
-        for parent in parent_ids {
+        for parent in parent_iter {
             let p = intern(parent, &mut oids, &mut index_of, &mut parent_lists);
             list = match list {
                 Parents::Zero => Parents::One(p),
@@ -2038,14 +2095,26 @@ fn topo_order(
             hidden.insert(oid?);
         }
     }
+    // Fold hidden into a per-index bool ONCE: `topo_candidate` otherwise
+    // hashes the 20-byte oid per edge (~3 lookups/commit on the cold
+    // build), while this pass is one hash per interned node. Nodes
+    // interned later (head-seeding fallbacks) are never hidden heads —
+    // a hidden head was already yielded-or-not by the walk; seed them
+    // `false` in the closure below to keep the vecing panic-free.
+    let mut live: Vec<bool> = oids
+        .iter()
+        .enumerate()
+        .map(|(i, oid)| reachable[i] && !hidden.contains(oid))
+        .collect();
+    let is_live = |idx: u32, live: &[bool]| live.get(idx as usize).copied().unwrap_or(false);
     // In-degree = number of unemitted children (candidate edges only).
     let mut indegree: Vec<u32> = vec![0; oids.len()];
     for (idx, parents) in parent_lists.iter().enumerate() {
-        if !topo_candidate(idx as u32, &reachable, &oids, &hidden) {
+        if !is_live(idx as u32, &live) {
             continue;
         }
         parents.for_each(|parent| {
-            if topo_candidate(parent, &reachable, &oids, &hidden) {
+            if is_live(parent, &live) {
                 indegree[parent as usize] += 1;
             }
         });
@@ -2066,10 +2135,14 @@ fn topo_order(
             // Heads are always part of the walk; the fallback interns rather
             // than panicking if a head oid somehow never appeared.
             let idx = *index_of.entry(*oid).or_insert_with(|| {
+                let fresh = oids.len() as u32;
                 oids.push(*oid);
                 parent_lists.push(Parents::Zero);
                 indegree.push(0);
-                (oids.len() - 1) as u32
+                // Never live: a head the walk never yielded (e.g. hidden)
+                // must stay out of the order (see `live` above).
+                live.push(false);
+                fresh
             });
             (when, idx)
         })
@@ -2078,9 +2151,7 @@ fn topo_order(
     let mut ready: Vec<u32> = ready_heads
         .into_iter()
         .rev()
-        .filter(|&(_, idx)| {
-            topo_candidate(idx, &reachable, &oids, &hidden) && indegree[idx as usize] == 0
-        })
+        .filter(|&(_, idx)| is_live(idx, &live) && indegree[idx as usize] == 0)
         .map(|(_, idx)| idx)
         .collect();
 
@@ -2092,7 +2163,7 @@ fn topo_order(
         // right under the merge before the first parent's line
         // resumes — git's "keep lines together" behavior.
         parent_lists[idx as usize].for_each(|parent| {
-            if !topo_candidate(parent, &reachable, &oids, &hidden) {
+            if !is_live(parent, &live) {
                 return;
             }
             let degree = &mut indegree[parent as usize];
@@ -2149,19 +2220,14 @@ fn collect_side_counts(
         let (mut additions, mut deletions) = (0u32, 0u32);
         if !binary {
             if let Some(patch) = patch {
-                for h in 0..patch.num_hunks() {
-                    let (_hunk, line_count) = patch.hunk(h)?;
-                    for l in 0..line_count {
-                        match patch.line_in_hunk(h, l)?.origin() {
-                            '+' => additions += 1,
-                            '-' => deletions += 1,
-                            _ => {}
-                        }
-                    }
-                }
+                // C-side counting: one call replaces the hunk/line FFI
+                // walk (context lines were ignored anyway).
+                let (_context, adds, dels) = patch.line_stats()?;
+                additions = adds as u32;
+                deletions = dels as u32;
             }
             if delta.status() == Delta::Untracked && additions == 0 && deletions == 0 {
-                if let Some((is_binary, _hunks, adds)) = untracked_file_hunk(repo, &path) {
+                if let Some((is_binary, adds)) = untracked_file_count(repo, &path) {
                     binary = is_binary;
                     additions = adds;
                 }

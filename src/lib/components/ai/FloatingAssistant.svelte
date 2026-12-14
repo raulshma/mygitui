@@ -19,6 +19,7 @@
 	import Icon from "$lib/components/icons/Icon.svelte";
 	import { appIcon } from "$lib/components/icons/library.svelte";
 	import { ai } from "$lib/ai/ai.svelte";
+	import { retainClock } from "$lib/stores/clock.svelte";
 	import { tabStore } from "$lib/stores/tabs.svelte";
 	import { onUiEvent } from "$lib/palette/events";
 	import { overlayStack, OverlayLayer } from "$lib/state/overlays.svelte";
@@ -140,9 +141,9 @@
 	);
 	$effect(() => {
 		if (!needsTicker) return;
-		nowMs = Date.now();
-		const timer = setInterval(() => (nowMs = Date.now()), 1000);
-		return () => clearInterval(timer);
+		return retainClock(1_000, (t) => {
+			nowMs = t;
+		});
 	});
 
 	const pillCtx = $derived(pill ? ctxForSelection(pill) : null);
@@ -199,10 +200,9 @@
 	$effect(() => {
 		if (rotationPaused || reducedMotion) return;
 		if (pill?.kind !== "running" || runningSegments.length < 2) return;
-		const timer = setInterval(() => {
+		return retainClock(3_000, () => {
 			rotationIndex = (rotationIndex + 1) % Math.max(1, runningSegments.length);
-		}, 3000);
-		return () => clearInterval(timer);
+		});
 	});
 
 	const pillText = $derived.by(() => {

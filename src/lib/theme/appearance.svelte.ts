@@ -13,7 +13,10 @@
  * Fonts load on demand: each fontsource package is a dynamic import that
  * Vite code-splits into its own CSS/font chunk, so only the selected faces
  * are ever fetched (and cached for the session). Inter ships statically —
- * it is the default body font and has no chunk at all.
+ * it is the default body font and has no chunk at all. All eight style
+ * sheets (nova included) load the same way: `.style-<name>`-scoped rules
+ * are inert until the chunk lands and the class is stamped, so eager
+ * shipping would be pure boot cost.
  *
  * The config persists to localStorage "mygitui.appearance". Every mutation
  * normalizes through {@link normalizeAppearance}, so persisted or decoded
@@ -117,11 +120,13 @@ const FONT_LOADERS: Record<string, () => Promise<unknown>> = {
 };
 
 /**
- * Style sheets beyond the default load on demand (one code-split CSS chunk
- * per style, kept in the document once fetched). Nova ships with app.css —
- * see the `@import` there.
+ * Style sheets load on demand (one code-split CSS chunk per style, kept
+ * in the document once fetched) — nova included: its scoped rules are
+ * inert until the `.style-nova` class lands with the chunk, and shipping
+ * them in the boot stylesheet cost ~113 KiB on every launch.
  */
 const STYLE_LOADERS: Partial<Record<string, () => Promise<unknown>>> = {
+	nova: () => import("./styles/style-nova.css"),
 	vega: () => import("./styles/style-vega.css"),
 	maia: () => import("./styles/style-maia.css"),
 	lyra: () => import("./styles/style-lyra.css"),
@@ -360,7 +365,7 @@ class AppearanceStore {
 		});
 	}
 
-	/** The style sheet chunk for a style (null: static like nova, unknown). */
+	/** The style sheet chunk for a style (null: unknown style name). */
 	#styleChunk(name: string): Promise<unknown> | null {
 		const styleLoader = STYLE_LOADERS[name];
 		if (!styleLoader) return null;
@@ -481,8 +486,8 @@ class AppearanceStore {
 			this.#applyFontVars();
 
 			// Style sheet: the class activates a sheet, so defer it until that
-			// sheet's chunk is in the document (nova is static, others load on
-			// demand once and stay — preloads share the same in-flight chunk).
+			// sheet's chunk is in the document (all styles load on demand
+			// once and stay — preloads share the same in-flight chunk).
 			// Last selection wins the race.
 			const chunk = this.#styleChunk(config.style);
 			if (chunk) {

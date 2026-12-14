@@ -34,11 +34,18 @@ describe("appearance store", () => {
     appearance.init();
   });
 
-  it("init() injects no CSS for the default config, but selects the style", () => {
+  it("init() injects no CSS for the default config, but selects the style", async () => {
     // The defaults are exactly what app.css ships — a token element would
-    // only duplicate work. The style class still selects nova's sheet.
+    // only duplicate work. The style class still selects nova's sheet
+    // (nova loads on demand like every style now, so the class lands
+    // with its chunk).
     expect(document.getElementById("mygitui-appearance")).toBeNull();
-    expect(document.documentElement.classList.contains("style-nova")).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(document.documentElement.classList.contains("style-nova")).toBe(true);
+      },
+      { timeout: 15_000 },
+    );
   });
 
   it("set() writes the token element; reset() drops it again", async () => {
@@ -53,7 +60,12 @@ describe("appearance store", () => {
     appearance.reset();
     expect(document.getElementById("mygitui-appearance")).toBeNull();
     expect(window.localStorage.getItem(APPEARANCE_CSS_CACHE_KEY)).toBeNull();
-    expect(document.documentElement.classList.contains("style-nova")).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(document.documentElement.classList.contains("style-nova")).toBe(true);
+      },
+      { timeout: 15_000 },
+    );
   });
 
   it("set() normalizes, persists, and applies live", async () => {

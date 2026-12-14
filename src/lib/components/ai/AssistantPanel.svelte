@@ -35,6 +35,7 @@
   import { describeError } from "$lib/errors";
   import { formatRelativeTime } from "$lib/git/format";
   import { ai } from "$lib/ai/ai.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import {
     aiElapsedLabel,
     aiFeatureLabel,
@@ -155,9 +156,9 @@
   let now = $state(Date.now());
   $effect(() => {
     if (!busy && liveApprovalJobs.length === 0) return;
-    now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 1000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   let listEl = $state<HTMLElement | null>(null);

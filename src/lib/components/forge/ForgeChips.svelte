@@ -25,6 +25,7 @@
   import { untrack } from "svelte";
   import type { IconifyIcon } from "@iconify/types";
   import { tabStore, refreshStatus } from "$lib/stores/tabs.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { forgeStore, openExternal } from "$lib/stores/forge.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
 import { checkoutRefusal } from "$lib/forge/checkoutGuard";
@@ -88,9 +89,9 @@ import { checkoutRefusal } from "$lib/forge/checkoutGuard";
   );
   $effect(() => {
     if (!chipsNeedTick) return;
-    now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   let chipAnchor = $state<HTMLElement | null>(null);
