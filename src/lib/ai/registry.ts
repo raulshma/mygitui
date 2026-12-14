@@ -222,6 +222,13 @@ export const AI_FEATURES: readonly AiFeatureDef[] = [
     keywords: "release notes changelog range compare generate",
     streaming: true,
   },
+  {
+    kind: "detect-actions",
+    title: "Detect repo actions with AI",
+    buttonLabel: "Detect with AI",
+    icon: "bolt",
+    keywords: "detect actions scripts commands run build test lint suggest ai detected projects",
+  },
 ];
 
 /** The registry entry for `kind` (undefined for unknown kinds). Custom

@@ -34,6 +34,7 @@ const ALL_KINDS: FeatureKind[] = [
   "diagnose-action",
   "conflict-assist",
   "release-notes",
+  "detect-actions",
 ];
 
 describe("AI feature registry", () => {

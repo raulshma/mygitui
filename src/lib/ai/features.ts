@@ -566,6 +566,161 @@ export function releaseNotesPrompt(
   };
 }
 
+/**
+ * One runnable action the AI proposed for a repository: a short human
+ * label, the single-line shell command to run from the repo root, its
+ * static-detection kind (`run` | `watch` | `test` | `build` | `lint` |
+ * `install`), whether it is long-lived (`watch`), and the evidence that
+ * backs it (`why`, e.g. "package.json script `dev`"). The UI lands these
+ * in a review dialog; nothing runs or persists until the user saves.
+ */
+export interface DetectedAction {
+  name: string;
+  command: string;
+  kind: "run" | "watch" | "test" | "build" | "lint" | "install";
+  watch: boolean;
+  why: string;
+}
+
+/** Hard cap on AI-proposed actions kept from one answer. */
+export const DETECTED_ACTIONS_MAX = 12;
+
+/** Hard cap for the gathered project context a detect run sends (chars). */
+export const DETECT_ACTIONS_CONTEXT_CHARS = 24_000;
+
+/** Kinds the static detector already speaks; anything else coerces to `run`. */
+const DETECTED_ACTION_KINDS: ReadonlySet<DetectedAction["kind"]> = new Set([
+  "run",
+  "watch",
+  "test",
+  "build",
+  "lint",
+  "install",
+]);
+
+/** Caps one model-supplied field to `max` chars (single line for commands). */
+function capDetectedField(value: string, max: number): string {
+  return value.trim().slice(0, max);
+}
+
+/** Truncates the project context to the detect budget, line-aligned. */
+function capDetectContext(text: string): string {
+  if (text.length <= DETECT_ACTIONS_CONTEXT_CHARS) return text;
+  const capped = text.slice(0, DETECT_ACTIONS_CONTEXT_CHARS);
+  const lastNewline = capped.lastIndexOf("\n");
+  const shown = lastNewline > 0 ? capped.slice(0, lastNewline) : capped;
+  return `${shown}\n\n[project context truncated: showing first ${shown.length} of ${text.length} characters]`;
+}
+
+/**
+ * System + user prompt proposing the runnable actions a repository
+ * supports, from caller-gathered project evidence (manifests, the static
+ * detector's own output, script/CI listings — see the Actions panel
+ * gatherer). The output contract is strict JSON only; the parser is the
+ * enforcement point, and the review dialog is the human gate before
+ * anything is saved as a custom action.
+ */
+export function detectActionsPrompt(context: string): { system: string; prompt: string } {
+  const system = [
+    "You detect the runnable developer actions a repository supports, inside a desktop Git client.",
+    "Base every proposal strictly on the evidence in the provided project data (manifests, scripts, Makefile targets, README, CI workflow commands, and the statically detected scripts listed in it). Do not invent tools, scripts or flags the repository does not evidence.",
+    "Prefer actions that are NOT already listed under 'Already detected statically' — omit a proposal when it merely repeats one of those. If the evidence only repeats what is already detected, return an empty actions list.",
+    "Commands are single-line shell commands run from the repository root. No placeholders, no secrets, and no destructive one-liners (no recursive deletes, no force-pushes, no piping downloads into a shell). Prefer the repository's own wrappers (make <target>, npm run <script>, ./gradlew …, ./scripts/<name>).",
+    "Propose at most 12 actions, most useful first (run/dev, test, build, lint, install). `name` is a short human label; `why` cites the evidence file or entry it came from.",
+    'Output ONLY a JSON object of exactly this shape, no code fences, no commentary: {"actions":[{"name":"...","command":"...","kind":"run","watch":false,"why":"..."}]}. `kind` is one of run, watch, test, build, lint, install; `watch` is true for long-lived dev servers / watchers.',
+    GUARDRAILS,
+  ].join("\n\n");
+  const prompt = [
+    "Repository project data:",
+    "",
+    capDetectContext(context),
+    "",
+    "Return the JSON object only.",
+  ].join("\n");
+  return { system, prompt };
+}
+
+/**
+ * Dedupe key for a shell command: whitespace-collapsed (case-sensitive —
+ * shell commands are). Shared with the save-side dedupe in the Actions
+ * panel so a proposal that repeats a saved/detected command is flagged
+ * with the same notion of equality the parser uses here.
+ */
+export function detectedActionCommandKey(command: string): string {
+  return command.trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Parses a detect-actions answer into validated proposals. Tolerant of
+ * code fences and of prose around the JSON payload (first `{…}`/`[…]` span),
+ * strict per entry: non-empty single-line name/command, kind whitelist,
+ * field caps, duplicate commands dropped (first wins), list capped at
+ * {@link DETECTED_ACTIONS_MAX}. Throws `AiError("bad-response")` when no
+ * JSON action list exists at all; an explicitly empty list parses to `[]`.
+ */
+export function parseDetectedActions(text: string): DetectedAction[] {
+  let clean = text.trim();
+  const fence = clean.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
+  if (fence) clean = fence[1].trim();
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clean);
+  } catch {
+    // Salvage the first balanced-looking JSON span so a chatty model that
+    // wrapped the payload in prose still yields its actions.
+    const start = clean.search(/[[{]/);
+    const end = Math.max(clean.lastIndexOf("}"), clean.lastIndexOf("]"));
+    if (start < 0 || end <= start) {
+      throw new AiError("bad-response", "AI returned no usable action list", {});
+    }
+    try {
+      parsed = JSON.parse(clean.slice(start, end + 1));
+    } catch {
+      throw new AiError("bad-response", "AI returned no usable action list", {});
+    }
+  }
+
+  const entries: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray((parsed as { actions?: unknown } | null)?.actions)
+      ? ((parsed as { actions: unknown[] }).actions)
+      : [];
+  if (!Array.isArray(parsed) && !Array.isArray((parsed as { actions?: unknown } | null)?.actions)) {
+    throw new AiError("bad-response", "AI returned no usable action list", {});
+  }
+
+  const seen = new Set<string>();
+  const out: DetectedAction[] = [];
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    if (typeof e.name !== "string" || typeof e.command !== "string") continue;
+    // Custom actions are single-line shell strings (the panel edits them
+    // in one-line inputs); a multi-line command is a malformed proposal.
+    if (/[\r\n]/.test(e.command.trim())) continue;
+    const name = capDetectedField(e.name, 80);
+    const command = capDetectedField(e.command, 500);
+    if (name.length === 0 || command.length === 0) continue;
+    const key = detectedActionCommandKey(command);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rawKind = typeof e.kind === "string" ? e.kind.trim().toLowerCase() : "";
+    const kind = (DETECTED_ACTION_KINDS.has(rawKind as DetectedAction["kind"])
+      ? rawKind
+      : "run") as DetectedAction["kind"];
+    out.push({
+      name,
+      command,
+      kind,
+      watch: kind === "watch" || e.watch === true,
+      why: typeof e.why === "string" ? capDetectedField(e.why, 200) : "",
+    });
+    if (out.length >= DETECTED_ACTIONS_MAX) break;
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Git data → prompt text (pure renderers over FileDiff)
 // ---------------------------------------------------------------------------
@@ -686,6 +841,7 @@ const GATHER_LABELS: Partial<Record<FeatureKind, string>> = {
   "pr-title-body": "reading commits and diff",
   "review-staged": "reading staged diff",
   "stash-message": "reading staged diff",
+  "detect-actions": "reading project files",
 };
 
 /** Inputs a runner accepts (pre-gathered data or the id to gather for). */
@@ -739,6 +895,13 @@ export interface FeatureCtx {
    * `template` (pr-title-body's pull-request template).
    */
   customTemplate?: string;
+  // -- detect-actions (the caller pre-gathers project evidence)--------------
+  /**
+   * detect-actions: the gathered project context (static detection summary
+   * + manifest/script/README/CI evidence, already capped by the gatherer;
+   * the prompt builder re-caps defensively).
+   */
+  detectContext?: string;
 }
 
 /** A finished feature run. */
@@ -750,6 +913,8 @@ export interface FeatureOutcome {
   message?: { subject: string; body: string };
   /** branch-name: parsed kebab-case name. */
   branchName?: string;
+  /** detect-actions: the validated AI proposals (review before saving). */
+  detectedActions?: DetectedAction[];
   /** explain-hunk / review-staged: the free-form text (same as result.text). */
   text?: string;
 }
@@ -1027,6 +1192,13 @@ export async function runFeature(
       );
       break;
     }
+    case "detect-actions": {
+      if (!ctx.detectContext || ctx.detectContext.trim().length === 0) {
+        throw new AiError("unknown", "detect-actions needs the gathered project context", {});
+      }
+      built = detectActionsPrompt(ctx.detectContext);
+      break;
+    }
   }
 
   return finishFeature(kind, ctx, built, deps, hooks);
@@ -1118,6 +1290,12 @@ async function finishFeature(
     case "explain-blame":
     case "diagnose-workflow":
     case "diagnose-action":
+      break;
+    case "detect-actions":
+      // Structured JSON contract: parse + validate; the review dialog is
+      // the human gate before any proposal becomes a custom action.
+      outcome.detectedActions = parseDetectedActions(result.text);
+      break;
     case "release-notes":
     default:
       // Free-form markdown answers; the text field carries them as-is.

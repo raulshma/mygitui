@@ -10,6 +10,10 @@ import {
   branchNamePrompt,
   capDiff,
   commitMessagePrompt,
+  detectActionsPrompt,
+  DETECT_ACTIONS_CONTEXT_CHARS,
+  DETECTED_ACTIONS_MAX,
+  detectedActionCommandKey,
   diffSummaryText,
   explainHunkPrompt,
   formatFileDiff,
@@ -17,6 +21,7 @@ import {
   MAX_DIFF_CHARS,
   parseBranchName,
   parseCommitMessage,
+  parseDetectedActions,
   prTitleBodyPrompt,
   reviewStagedPrompt,
   runFeature,
@@ -927,5 +932,129 @@ describe("diagnoseFailureAgenticPrompt (chunk 4)", () => {
     expect(diagnoseLogTail(long)).toHaveLength(DIAGNOSE_AGENTIC_LOG_CHARS);
     expect(diagnoseLogTail(long)).toBe(long.slice(-DIAGNOSE_AGENTIC_LOG_CHARS));
     expect(diagnoseLogTail("abcdef", 3)).toBe("def");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// detect-actions (AI repo-action detection)
+// ---------------------------------------------------------------------------
+
+describe("detectActionsPrompt", () => {
+  it("carries the context and the strict JSON contract", () => {
+    const built = detectActionsPrompt("## package.json\n{}");
+    expect(built.system).toContain("Output ONLY a JSON object");
+    expect(built.system).toContain("npm run <script>");
+    expect(built.prompt).toContain("## package.json\n{}");
+    expect(built.prompt).toContain("Return the JSON object only.");
+  });
+
+  it("caps oversized context with an explicit truncation note", () => {
+    const huge = ("line\n".repeat(10_000)).trimEnd();
+    const built = detectActionsPrompt(huge);
+    expect(built.prompt.length).toBeLessThan(DETECT_ACTIONS_CONTEXT_CHARS + 200);
+    expect(built.prompt).toContain("[project context truncated:");
+  });
+});
+
+describe("parseDetectedActions", () => {
+  it("parses the object shape and coerces kind/watch", () => {
+    const out = parseDetectedActions(
+      JSON.stringify({
+        actions: [
+          { name: "Dev server", command: "make dev", kind: "watch", why: "Makefile target" },
+          { name: "Tests", command: "make test", kind: "test", watch: false, why: "Makefile" },
+          { name: "Mystery", command: "make mystery", kind: "explode", why: "" },
+        ],
+      }),
+    );
+    expect(out).toEqual([
+      { name: "Dev server", command: "make dev", kind: "watch", watch: true, why: "Makefile target" },
+      { name: "Tests", command: "make test", kind: "test", watch: false, why: "Makefile" },
+      { name: "Mystery", command: "make mystery", kind: "run", watch: false, why: "" },
+    ]);
+  });
+
+  it("tolerates fences, a bare array, and prose around the payload", () => {
+    const fenced = "```json\n[{\"name\":\"A\",\"command\":\"run-a\"}]\n```";
+    expect(parseDetectedActions(fenced)).toHaveLength(1);
+    const prose = 'Here you go: {"actions":[{"name":"B","command":"run-b"}]} hope that helps';
+    expect(parseDetectedActions(prose)[0]?.command).toBe("run-b");
+  });
+
+  it("drops malformed entries, duplicate commands and multiline commands", () => {
+    const out = parseDetectedActions(
+      JSON.stringify({
+        actions: [
+          { name: "A", command: "run-a" },
+          { name: "A again", command: "  run-a  " },
+          { name: "", command: "run-empty-name" },
+          { name: "No command", command: "   " },
+          { name: "Multi", command: "echo one\necho two" },
+          { name: 42, command: "run-numeric-name" },
+          "not-an-object",
+          { name: "B", command: "run-b" },
+        ],
+      }),
+    );
+    expect(out.map((a) => a.command)).toEqual(["run-a", "run-b"]);
+  });
+
+  it("caps the list and parses an explicitly empty list to []", () => {
+    const many = {
+      actions: Array.from({ length: DETECTED_ACTIONS_MAX + 5 }, (_, i) => ({
+        name: `A${i}`,
+        command: `cmd-${i}`,
+      })),
+    };
+    expect(parseDetectedActions(JSON.stringify(many))).toHaveLength(DETECTED_ACTIONS_MAX);
+    expect(parseDetectedActions('{"actions":[]}')).toEqual([]);
+  });
+
+  it("throws bad-response when no JSON action list exists", () => {
+    for (const junk of ["no json here", '{"nope":1}', ""]) {
+      expect(() => parseDetectedActions(junk)).toThrowError(AiError);
+      expect(() => parseDetectedActions(junk)).toThrowError("AI returned no usable action list");
+    }
+  });
+
+  it("detectedActionCommandKey collapses whitespace only", () => {
+    expect(detectedActionCommandKey("  npm   test ")).toBe("npm test");
+    expect(detectedActionCommandKey("Make Test")).not.toBe(
+      detectedActionCommandKey("make test"),
+    );
+  });
+});
+
+describe("detect-actions runner", () => {
+  it("requires pre-gathered context and parses proposals into the outcome", async () => {
+    const deps = makeDeps({
+      generate: () =>
+        JSON.stringify({
+          actions: [{ name: "Dev", command: "make dev", kind: "run", watch: true, why: "Makefile" }],
+        }),
+    });
+    const outcome = await runFeature(
+      "detect-actions",
+      { repoId: "r1", detectContext: "## Makefile\ndev:\n\tvite" },
+      deps,
+    );
+    expect(outcome.detectedActions).toEqual([
+      { name: "Dev", command: "make dev", kind: "run", watch: true, why: "Makefile" },
+    ]);
+    expect(deps.generate.mock.calls[0][0].prompt).toContain("## Makefile");
+    await expect(runFeature("detect-actions", { repoId: "r1" }, deps)).rejects.toMatchObject({
+      kind: "unknown",
+    });
+    await expect(
+      runFeature("detect-actions", { repoId: "r1", detectContext: "  " }, deps),
+    ).rejects.toMatchObject({ kind: "unknown" });
+  });
+
+  it("still gates on repo opt-in before any generation", async () => {
+    const deps = makeDeps({ optedIn: false });
+    await expect(
+      runFeature("detect-actions", { repoId: "r1", detectContext: "ctx" }, deps),
+    ).rejects.toMatchObject({ kind: "opt-in" });
+    expect(deps.generate.mock.calls).toHaveLength(0);
   });
 });

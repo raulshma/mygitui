@@ -195,6 +195,39 @@ export class ActionsStore {
     return def;
   }
 
+  /**
+   * Adds many defs at once (the AI detect-actions review dialog saves a
+   * batch): same trim/validation as {@link addDef} per input, but the
+   * defs array is replaced once and persisted once — a 12-action save is
+   * one storage write, not twelve. Invalid inputs are skipped silently
+   * (callers that need tallies validate beforehand, e.g. the dialog's
+   * save planner). Returns the created defs in input order.
+   */
+  addDefs(inputs: readonly ActionDefInput[]): ActionDef[] {
+    const created: ActionDef[] = [];
+    for (const input of inputs) {
+      const name = input.name.trim();
+      const command = input.command.trim();
+      if (!name || !command) continue;
+      created.push({
+        id: nextDefId(),
+        name,
+        command,
+        scope: input.scope,
+        ...(input.scope === "repo" && input.repoRoot !== undefined
+          ? { repoRoot: input.repoRoot }
+          : {}),
+        ...(input.shortcut !== undefined && input.shortcut !== ""
+          ? { shortcut: input.shortcut }
+          : {}),
+      });
+    }
+    if (created.length === 0) return created;
+    this.defs = [...this.defs, ...created];
+    this.#persist();
+    return created;
+  }
+
   /** Patches a def by id (undefined fields keep their value); persists. */
   updateDef(id: string, patch: Partial<Omit<ActionDef, "id">>): void {
     const next = this.defs.map((def) =>

@@ -25,6 +25,11 @@
   } from "./shortcutModel";
   import { detectPlatform } from "$lib/palette/keybinds";
   import { toast } from "$lib/toast";
+  import AiFeatureButton from "$lib/components/ai/AiFeatureButton.svelte";
+  import { ai, type AiRunOptions } from "$lib/ai/ai.svelte";
+  import type { DetectedAction, FeatureOutcome } from "$lib/ai/features";
+  import { gatherDetectContext } from "./detectActionsGather";
+  import DetectActionsDialog from "./DetectActionsDialog.svelte";
   import {
     actionsStore,
     startActionsEvents,
@@ -92,6 +97,43 @@
   let addName = $state("");
   let addCommand = $state("");
   let addScope = $state<"global" | "repo">("repo");
+
+  // -- AI action detection --------------------------------------------------
+  // The button gathers bounded project evidence (static summary first) and
+  // runs the single-shot detect-actions feature through the shared AI
+  // button (consent prompt, job ticket, status-bar row). Proposals land
+  // in the review dialog; nothing is saved until the user confirms there.
+
+  let detectOpen = $state(false);
+  let detectedActions = $state<DetectedAction[]>([]);
+
+  const detectedCommands = $derived(
+    projects.flatMap((project) => project.scripts.map((script) => script.command)),
+  );
+  const savedCommands = $derived(actionsStore.defs.map((def) => def.command));
+
+  async function runDetect(opts?: AiRunOptions): Promise<FeatureOutcome> {
+    const context = await gatherDetectContext(
+      repoId,
+      projectsStore.projectsFor(repoId),
+    );
+    return ai.run(
+      "detect-actions",
+      { repoId, detectContext: context },
+      undefined,
+      opts,
+    );
+  }
+
+  function onDetectResult(outcome: FeatureOutcome): void {
+    const proposals = outcome.detectedActions ?? [];
+    if (proposals.length === 0) {
+      toast("AI found no additional actions for this repository", { kind: "info" });
+      return;
+    }
+    detectedActions = proposals;
+    detectOpen = true;
+  }
 
   /** Opens a run's detail + log in the center editor. */
   function openRun(runId: string): void {
@@ -247,6 +289,21 @@
   <header class="section-head flex flex-wrap items-baseline gap-2">
     <h3 class="section-title m-0 text-sm font-semibold">Detected projects</h3>
     <span class="section-hint text-ui-micro text-muted-foreground">Run or watch from the repo root</span>
+    <AiFeatureButton
+      {repoId}
+      root={root}
+      kind="detect-actions"
+      label="Detect with AI…"
+      title="Use AI to detect this repository's runnable actions, then save the ones you pick as custom actions"
+      ariaLabel="Detect actions with AI"
+      confirmText="Send this repository's project files (manifests, scripts, README excerpts and CI commands) to the AI backend to detect runnable actions? Nothing is saved until you review the proposals."
+      errorPrefix="AI action detection failed"
+      gateVisibility={false}
+      compact
+      disabled={projectsLoading}
+      run={runDetect}
+      onResult={onDetectResult}
+    />
     <Button
       variant="outline"
       size="xs"
@@ -526,5 +583,15 @@
         </li>
       {/each}
     </ul>
+  {/if}
+
+  {#if detectOpen}
+    <DetectActionsDialog
+      bind:open={detectOpen}
+      actions={detectedActions}
+      repoRoot={root}
+      {savedCommands}
+      {detectedCommands}
+    />
   {/if}
 </section>

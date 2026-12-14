@@ -156,6 +156,26 @@ describe("ActionsStore config", () => {
     expect(storage.dump()).toBe("");
   });
 
+  it("addDefs adds a batch with one persist and skips invalid inputs", () => {
+    const storage = fakeStorage();
+    const store = new ActionsStore(storage);
+    const created = store.addDefs([
+      { name: " Dev ", command: " make dev ", scope: "repo", repoRoot: "/tmp/repo-1" },
+      { name: "", command: "make test", scope: "global" },
+      { name: "Lint", command: "make lint", scope: "global" },
+    ]);
+    expect(created.map((d) => d.name)).toEqual(["Dev", "Lint"]);
+    expect(store.defs).toHaveLength(2);
+    expect(store.defsFor("/tmp/repo-1").map((d) => d.name)).toEqual(["Dev", "Lint"]);
+    // One persisted snapshot carries the whole batch.
+    const reloaded = new ActionsStore(storage);
+    expect(reloaded.defs.map((d) => d.name)).toEqual(["Dev", "Lint"]);
+    // Empty / all-invalid batches create nothing and persist nothing new.
+    expect(store.addDefs([])).toEqual([]);
+    expect(store.addDefs([{ name: " ", command: "x", scope: "global" }])).toEqual([]);
+    expect(store.defs).toHaveLength(2);
+  });
+
   it("updates and removes defs by id", () => {
     const store = new ActionsStore(fakeStorage());
     const def = store.addDef({ name: "A", command: "a", scope: "global" })!;

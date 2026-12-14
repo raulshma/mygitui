@@ -193,6 +193,7 @@ export type FeatureKind =
   | "diagnose-action"
   | "conflict-assist"
   | "release-notes"
+  | "detect-actions"
   | `custom.${string}`;
 
 /** A model offered by a backend (flattened; selection lists + defaults). */
