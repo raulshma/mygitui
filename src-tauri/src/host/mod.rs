@@ -16,6 +16,20 @@ pub mod sessions;
 
 use std::path::PathBuf;
 
+/// Serializes tests that point the process-global host env vars
+/// (`MYGITUI_HOST_DATA` / `MYGITUI_CLIENT_DATA` / `XDG_RUNTIME_DIR`)
+/// at per-test temp dirs and boot a real daemon against them
+/// (`proxy_e2e_tests`, `invoke_e2e_tests`, the TCP-pairing and relay
+/// e2e tests). Env vars are per-process, so two such tests running
+/// in parallel flip each other's socket/identity dirs mid-flight —
+/// a proxied call then lands on the *other* test's daemon and fails
+/// with e.g. "repo not open" for a repo opened moments earlier.
+/// Acquire before the first `set_var` and hold to the end of the
+/// test; the spawned daemon only binds its socket path from the env
+/// values live at spawn time, so the lock makes those stable.
+#[cfg(test)]
+pub(crate) static HOST_ENV_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Per-Host-user data dir (spec 05.2).
 pub fn host_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("MYGITUI_HOST_DATA") {

@@ -1389,8 +1389,12 @@ mod relay_e2e_tests {
     use super::*;
     use std::time::Duration;
 
+    // Holding the env lock across awaits is the point (see
+    // `HOST_ENV_TEST_LOCK`); contenders are other test threads.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn relay_end_to_end_paired_session() {
+        let _env_guard = crate::host::HOST_ENV_TEST_LOCK.lock();
         // Isolated dirs (identity/client stores resolve via env).
         let base = std::env::temp_dir().join(format!(
             "mygitui-relay-e2e-{}-{}",

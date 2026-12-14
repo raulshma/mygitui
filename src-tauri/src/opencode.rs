@@ -1205,7 +1205,12 @@ mod tests {
             2,
             "project first, scratch second: {candidates:?}"
         );
-        assert_eq!(candidates[0], project.canonicalize().unwrap());
+        // Candidates are the resolved real path with any Windows
+        // verbatim prefix stripped (see `strip_verbatim`).
+        assert_eq!(
+            candidates[0],
+            strip_verbatim(project.canonicalize().unwrap())
+        );
         assert!(candidates[1].ends_with("mygitui-opencode"));
 
         // No project (no active repository): scratch only.
@@ -1237,7 +1242,7 @@ mod tests {
         // Trusted workspace: ONLY the (resolved) project, never scratch.
         let forced = working_dir_candidates(Some(&project), true);
         assert_eq!(forced.len(), 1, "force must not fall back: {forced:?}");
-        assert_eq!(forced[0], project.canonicalize().unwrap());
+        assert_eq!(forced[0], strip_verbatim(project.canonicalize().unwrap()));
 
         // Force with an unresolvable project yields NO candidates (the
         // start fails honestly rather than silently moving to scratch).

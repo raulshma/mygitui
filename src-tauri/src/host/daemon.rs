@@ -8681,8 +8681,12 @@ mod e2e_tests {
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
+    // Holding the env lock across awaits is the point (see
+    // `HOST_ENV_TEST_LOCK`); contenders are other test threads.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn tcp_ws_pairing_then_paired_session() {
+        let _env_guard = crate::host::HOST_ENV_TEST_LOCK.lock();
         use crate::host::client::{connect_tcp_ws_pinned, ClientIdentity};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let base = std::env::temp_dir().join(format!(
