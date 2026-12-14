@@ -1067,7 +1067,7 @@ fn run_ai_job_blocking(
     token: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     // 1) Ensure the daemon-managed opencode serve is running (idempotent).
-    let state = daemon.opencode.start(Some(root), false);
+    let state = daemon.opencode.start();
     let url = state.url.clone().ok_or_else(|| {
         state
             .error
@@ -1075,15 +1075,14 @@ fn run_ai_job_blocking(
             .unwrap_or_else(|| "opencode serve did not start".into())
     })?;
     let password = state.password.clone().unwrap_or_default();
-    // 2) Create a session (Host-configured provider/auth via the serve).
-    let created = opencode_http_json_retry(
-        &url,
-        "POST",
-        "/api/session",
-        &json!({"title": feature}),
-        &password,
-        token,
-    )?;
+    // 2) Create a session bound to the repository (the server itself runs
+    //    from a neutral cwd; workspaces are addressed per request).
+    let mut create_body = json!({"title": feature});
+    if let Some(directory) = crate::opencode::normalize_directory(root) {
+        create_body["location"] = json!({"directory": directory});
+    }
+    let created =
+        opencode_http_json_retry(&url, "POST", "/api/session", &create_body, &password, token)?;
     let oc_session = created["data"]["id"]
         .as_str()
         .or_else(|| created["id"].as_str())
@@ -4774,16 +4773,11 @@ async fn dispatch_engine_op2(
         }
         "opencode_serve_status" => Some(Response::ok(json!(daemon.opencode.status()))),
         "opencode_serve_start" => {
-            let cwd = sp_opt(p, "cwd").map(std::path::PathBuf::from);
-            // `force_cwd` is the user-trusted-workspace retry (see
-            // opencode.rs); accept camelCase too for older Clients
-            // that forward protocol-style params.
-            let force_cwd = bparam(p, "force_cwd", false) || bparam(p, "forceCwd", false);
+            // Older Clients still send `cwd`/`force_cwd`; the server runs
+            // from a neutral cwd and addresses workspaces per request.
             let registry = daemon.opencode.clone();
             Some(
-                match run_blocking(move || {
-                    Ok::<_, String>(registry.start(cwd.as_deref(), force_cwd))
-                }) {
+                match run_blocking(move || Ok::<_, String>(registry.start())) {
                     Ok(v) => Response::ok(json!(v)),
                     Err(e) => Response::err("engine", e),
                 },

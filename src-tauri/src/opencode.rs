@@ -14,6 +14,13 @@
 //! to the server over HTTP as before; this module only owns the process
 //! lifecycle.
 //!
+//! The server process runs from a neutral, trusted local directory — never
+//! the workspace (t3 parity): workspaces are addressed per request
+//! (`location.directory` on 2.x, `x-opencode-directory` on 1.x), so startup
+//! never traverses user paths that Windows may reject as untrusted mount
+//! points (junctions, redirected folders). The daemon's AI jobs pass the
+//! repository the same way via [`normalize_directory`].
+//!
 //! Child environments go through [`crate::cli::apply_sanitized_env`] (PATH
 //! stays — opencode needs it to locate runtimes/shims; its config/auth under
 //! HOME/APPDATA/XDG_CONFIG_HOME passes through the same allowlist).
@@ -87,14 +94,6 @@ pub struct OpencodeServeState {
     /// Generated `OPENCODE_PASSWORD` of a running managed 2.x server
     /// (in-memory only, never persisted; `None` on 1.x servers).
     pub password: Option<String>,
-    /// The requested workspace the server could NOT run inside (it sits
-    /// on an untrusted mount point — Windows ERROR_UNTRUSTED_MOUNT_POINT
-    /// through a junction/subst/WSL mount the runtime won't traverse),
-    /// when the server fell back to a scratch workspace instead. The
-    /// frontend uses this to offer a one-time "run inside this folder"
-    /// trust prompt; `None` when the server runs in the workspace (or
-    /// no workspace was requested).
-    pub untrusted_workspace: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +257,11 @@ fn kill_child(child: &mut Child) {
 /// Runs `<binary> --version` (bounded); resolves `x.y.z` + major.
 fn probe_version(binary: &Path) -> Option<(String, u32)> {
     let mut command = build_command(binary, &["--version"]);
+    // Same neutral cwd as the managed server: an inherited app cwd below a
+    // Windows junction/redirected folder would fail the probe before startup.
+    if let Some(dir) = server_working_dirs().into_iter().next() {
+        command.current_dir(dir);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -527,10 +531,6 @@ struct ServeEntry {
     port: u16,
     url: Arc<Mutex<String>>,
     password: Arc<Mutex<Option<String>>>,
-    /// Requested workspace refused as untrusted (see
-    /// [`OpencodeServeState::untrusted_workspace`]); set only when this
-    /// entry is the scratch-workspace fallback.
-    untrusted_workspace: Option<String>,
 }
 
 /// Owns the managed server child; `Drop` kills it (app-exit backstop, same
@@ -644,8 +644,8 @@ fn startup_error(message: String, output: &Mutex<VecDeque<String>>) -> String {
 }
 
 /// Strips the `\\?\` verbatim prefix Windows `canonicalize()` adds (dunce
-/// style). OpenCode resolves its workspace with forward-slash-friendly
-/// logic; a verbatim UNC cwd confuses its project detection.
+/// style). OpenCode's per-request directory resolution rejects both the
+/// verbatim prefix and backslashes — see [`normalize_directory`].
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
@@ -657,114 +657,63 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// True when a startup failure is the OS/runtime refusing to traverse
-/// the workspace because it contains an untrusted mount point — on
-/// Windows this is ERROR_UNTRUSTED_MOUNT_POINT (448): Bun's
-/// component-wise path traversal will not cross junctions/subst/WSL
-/// mounts it does not trust, and the child exits immediately. There is
-/// no opencode-side trust switch for this; the mitigations are
-/// resolving the workspace to its final real path
-/// ([`resolve_workspace_path`]) or, failing that, restarting the
-/// server from a plain scratch directory (sessions carry their own
-/// `directory` per request, so model lists and prompts keep working).
+/// Forward-slash directory string for OpenCode's per-request workspace
+/// (`location.directory` on 2.x, `x-opencode-directory` on 1.x): OpenCode's
+/// project resolution rejects backslashes and `\\?\` prefixes (mirrors the
+/// frontend's `normalizeDirectory`). `None` when the path is empty.
+pub(crate) fn normalize_directory(path: &Path) -> Option<String> {
+    let stripped = strip_verbatim(path.to_path_buf());
+    let normalized = stripped.to_string_lossy().replace('\\', "/");
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// True when a startup failure is the OS/runtime refusing to traverse a
+/// path because it contains an untrusted mount point — Windows
+/// ERROR_UNTRUSTED_MOUNT_POINT (448): the runtime's component-wise path
+/// traversal will not cross a junction/subst/redirected folder it does not
+/// trust, and the child exits immediately. There is no opencode-side trust
+/// switch for this, so the managed server never uses the workspace as its
+/// cwd ([`server_working_dirs`]) and retries only between neutral
+/// candidates when this specific refusal appears.
 fn is_untrusted_mount_error(text: &str) -> bool {
     text.to_ascii_lowercase().contains("untrusted mount")
 }
 
-/// Final (fully resolved) path of an open directory handle via
-/// `GetFinalPathNameByHandleW` (Windows only). Unlike
-/// `fs::canonicalize`, the final-path API also resolves subst drives
-/// and nested junctions to the real on-disk location — exactly the
-/// path shape whose traversal does NOT cross an untrusted mount
-/// point, which is what lets the server run *inside* the workspace
-/// after the user trusts it.
-#[cfg(windows)]
-fn final_path_of(dir: &Path) -> Option<PathBuf> {
-    use std::os::windows::io::AsRawHandle;
-    type Handle = *mut std::ffi::c_void;
-    extern "system" {
-        fn GetFinalPathNameByHandleW(
-            handle: Handle,
-            buffer: *mut u16,
-            length: u32,
-            flags: u32,
-        ) -> u32;
-    }
-    let file = std::fs::File::open(dir).ok()?;
-    let handle = file.as_raw_handle() as Handle;
-    // Flags 0 = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS: the API returns
-    // the `\\?\`-prefixed DOS path, which `strip_verbatim` normalizes.
-    let mut buf = vec![0u16; 1024];
-    loop {
-        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
-        if n == 0 {
-            return None;
-        }
-        if (n as usize) < buf.len() {
-            buf.truncate(n as usize);
-            return Some(PathBuf::from(String::from_utf16_lossy(&buf)));
-        }
-        // Buffer too small: `n` is the required size INCLUDING the NUL.
-        buf.resize(n as usize, 0);
-    }
-}
-
-/// Resolves a requested workspace to the real directory the server
-/// should run in: the final path with every junction/subst/symlink
-/// resolved away (so runtime path traversal crosses only real
-/// directories), when `path` names an existing directory.
-fn resolve_workspace_path(path: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    if let Some(final_path) = final_path_of(path) {
-        let resolved = strip_verbatim(final_path);
-        if resolved.is_dir() {
-            return Some(resolved);
-        }
-    }
-    let resolved = path.canonicalize().ok()?;
-    if !resolved.is_dir() {
-        return None;
-    }
-    Some(strip_verbatim(resolved))
-}
-
-/// Workspace candidates for the managed server, best first: the
-/// requested project (fully resolved to its real path), then a
-/// private empty scratch directory under the OS temp dir. The scratch
-/// candidate is the fallback both for startups with no active
-/// repository and for workspaces the runtime refuses to traverse (see
-/// [`is_untrusted_mount_error`]); when the requested project already IS
-/// the scratch dir the list holds just one entry. With `force_cwd`
-/// (the user explicitly trusted this workspace) the scratch candidate
-/// is omitted: the server runs inside the resolved workspace or the
-/// start fails honestly instead of silently falling back.
-fn working_dir_candidates(cwd: Option<&Path>, force_cwd: bool) -> Vec<PathBuf> {
+/// Neutral working-directory candidates for the managed server, best
+/// first. The server serves every workspace per request, so its process
+/// cwd only has to be a local, junction-free directory: `%SystemRoot%\
+/// System32` (the classic trusted Windows child cwd), then `%SystemRoot%`
+/// and the system drive root; the OS temp dir then `/` elsewhere. `%TEMP%`
+/// is deliberately not a Windows candidate — it often sits below a
+/// redirected user profile. Non-existent entries are skipped and resolved
+/// paths are deduped.
+fn server_working_dirs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    if let Some(cwd) = cwd {
-        if let Some(resolved) = resolve_workspace_path(cwd) {
-            if !out.contains(&resolved) {
-                out.push(resolved);
-            }
+    let mut push = |path: PathBuf| {
+        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        let resolved = strip_verbatim(resolved);
+        if resolved.is_dir() && !out.contains(&resolved) {
+            out.push(resolved);
         }
-    }
-    if force_cwd {
-        return out;
-    }
-    let fallback = std::env::temp_dir().join("mygitui-opencode");
-    if std::fs::create_dir_all(&fallback).is_ok() {
-        match fallback.canonicalize() {
-            Ok(resolved) => {
-                let resolved = strip_verbatim(resolved);
-                if !out.contains(&resolved) {
-                    out.push(resolved);
-                }
-            }
-            Err(_) => {
-                if !out.contains(&fallback) {
-                    out.push(fallback);
-                }
-            }
+    };
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(root);
+            push(root.join("System32"));
+            push(root);
         }
+        push(PathBuf::from(r"C:\Windows\System32"));
+        push(PathBuf::from(r"C:\"));
+    }
+    #[cfg(not(windows))]
+    {
+        push(std::env::temp_dir());
+        push(PathBuf::from("/"));
     }
     out
 }
@@ -796,7 +745,6 @@ impl OpenCodeServerRegistry {
             port: Some(entry.port),
             error: None,
             password,
-            untrusted_workspace: entry.untrusted_workspace.clone(),
         }
     }
 
@@ -812,9 +760,10 @@ impl OpenCodeServerRegistry {
 
     /// Starts the managed server (idempotent: returns the live one). Lets
     /// OpenCode choose a loopback port and waits until it accepts connects.
-    /// `force_cwd` (user-trusted workspace): run only inside the
-    /// resolved workspace — no scratch fallback.
-    pub fn start(&self, cwd: Option<&Path>, force_cwd: bool) -> OpencodeServeState {
+    /// The child runs from a neutral directory ([`server_working_dirs`]),
+    /// never the workspace; candidates are retried only when the runtime
+    /// refuses path traversal as an untrusted mount point.
+    pub fn start(&self) -> OpencodeServeState {
         // A settings refresh and a feature request can arrive together.
         // Coalesce those starts here too, instead of briefly running two
         // OpenCode servers and killing whichever loses the registry race.
@@ -834,35 +783,22 @@ impl OpenCodeServerRegistry {
             };
         };
 
-        let candidates = working_dir_candidates(cwd, force_cwd);
+        let candidates = server_working_dirs();
         if candidates.is_empty() {
             return OpencodeServeState {
-                error: Some("could not prepare an OpenCode workspace directory".into()),
+                error: Some(
+                    "could not find a local working directory trusted by Windows for opencode"
+                        .into(),
+                ),
                 ..OpencodeServeState::default()
             };
         }
-        // Try the project workspace first; when the runtime refuses to
-        // traverse it (untrusted mount point), retry once from the
-        // scratch workspace before surfacing the failure — and REPORT
-        // the refused workspace in the state, so the frontend can
-        // offer its one-time trust prompt instead of silently
-        // deviating. Sessions still address the project per request,
-        // so the fallback only loses the server process's own cwd.
         let mut last_error: Option<String> = None;
-        let mut refused_workspace: Option<String> = None;
         for (attempt, working_dir) in candidates.iter().enumerate() {
-            // Only the project candidate (index 0, when a cwd was
-            // requested) can be "refused"; a later success is the
-            // scratch fallback and inherits the report (attempt 0
-            // passes `None` because nothing was refused yet).
-            let untrusted_for_this = refused_workspace.clone();
-            match self.try_start(&binary, detection.major, working_dir, untrusted_for_this) {
+            match self.try_start(&binary, detection.major, working_dir) {
                 Ok(state) => return state,
                 Err(error) => {
                     let untrusted = is_untrusted_mount_error(&error);
-                    if untrusted && attempt == 0 && cwd.is_some() {
-                        refused_workspace = Some(working_dir.display().to_string());
-                    }
                     last_error = Some(error);
                     if untrusted && attempt + 1 < candidates.len() {
                         continue;
@@ -874,10 +810,11 @@ impl OpenCodeServerRegistry {
         let error = last_error.unwrap_or_else(|| "opencode server did not start".to_string());
         let error = if is_untrusted_mount_error(&error) {
             format!(
-                "{error} — the OpenCode workspace appears to be on an untrusted mount point \
-                 (a FUSE/network/sandbox volume opencode refuses to traverse); retrying from \
-                 a scratch workspace did not help either. Move the repository to a local \
-                 disk, or start opencode yourself and use Attach mode in AI settings"
+                "{error} — the OpenCode runtime could not traverse a path it needs \
+                 (Windows untrusted mount point: a junction, symlink, subst drive, or \
+                 redirected folder). Run mygitui without elevation, install opencode and \
+                 its config/data directories on a plain local path, or start opencode \
+                 yourself and use Attach mode in AI settings"
             )
         } else {
             error
@@ -891,15 +828,13 @@ impl OpenCodeServerRegistry {
     /// One spawn + readiness attempt from `working_dir`. On success the
     /// child is registered and its state returned; on failure the
     /// child has been reaped and the (output-annotated) error text is
-    /// returned for the caller's retry/report decision.
+    /// returned for the caller's retry decision.
     fn try_start(
         &self,
         binary: &str,
         major: Option<u32>,
         working_dir: &Path,
-        untrusted_workspace: Option<String>,
     ) -> Result<OpencodeServeState, String> {
-        let working_dir = working_dir.to_path_buf();
         let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
             return Err("no free local port available".into());
         };
@@ -1009,7 +944,6 @@ impl OpenCodeServerRegistry {
                         port,
                         url: announced,
                         password: managed_password,
-                        untrusted_workspace: untrusted_workspace.clone(),
                     });
                     drop(guard);
                     return Ok(self.status());
@@ -1070,20 +1004,15 @@ pub fn opencode_serve_status(
 /// an `OpencodeServeState` either way.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn opencode_serve_start(
-    cwd: Option<String>,
-    force_cwd: Option<bool>,
     registry: tauri::State<'_, OpenCodeServerRegistry>,
 ) -> Result<OpencodeServeState, String> {
     let registry = registry.inner().clone();
-    let force_cwd = force_cwd.unwrap_or(false);
-    let state = tauri::async_runtime::spawn_blocking(move || {
-        registry.start(cwd.as_deref().map(Path::new), force_cwd)
-    })
-    .await
-    .unwrap_or_else(|e| OpencodeServeState {
-        error: Some(format!("opencode serve start task failed: {e}")),
-        ..OpencodeServeState::default()
-    });
+    let state = tauri::async_runtime::spawn_blocking(move || registry.start())
+        .await
+        .unwrap_or_else(|e| OpencodeServeState {
+            error: Some(format!("opencode serve start task failed: {e}")),
+            ..OpencodeServeState::default()
+        });
     Ok(state)
 }
 
@@ -1197,66 +1126,47 @@ mod tests {
     }
 
     #[test]
-    fn working_dir_candidates_prefer_project_then_scratch_and_dedupe() {
-        let project = unique_dir("candidates");
-        let candidates = working_dir_candidates(Some(&project), false);
+    fn server_working_dirs_are_existing_local_directories() {
+        let dirs = server_working_dirs();
+        assert!(!dirs.is_empty(), "a neutral server cwd is always available");
+        assert!(dirs.iter().all(|dir| dir.is_dir()), "missing cwd: {dirs:?}");
+        // Every candidate is resolved and verbatim-free (no `\\?\` prefix).
+        assert!(dirs
+            .iter()
+            .all(|dir| !dir.to_string_lossy().starts_with(r"\\?\")));
+        // The workspace and temp dir are never consulted on Windows: both
+        // can sit below a junction/redirected profile.
+        #[cfg(not(windows))]
         assert_eq!(
-            candidates.len(),
-            2,
-            "project first, scratch second: {candidates:?}"
+            dirs[0],
+            strip_verbatim(std::env::temp_dir().canonicalize().unwrap())
         );
-        // Candidates are the resolved real path with any Windows
-        // verbatim prefix stripped (see `strip_verbatim`).
-        assert_eq!(
-            candidates[0],
-            strip_verbatim(project.canonicalize().unwrap())
-        );
-        assert!(candidates[1].ends_with("mygitui-opencode"));
-
-        // No project (no active repository): scratch only.
-        let scratch_only = working_dir_candidates(None, false);
-        assert_eq!(scratch_only.len(), 1);
-        assert!(scratch_only[0].ends_with("mygitui-opencode"));
-
-        // A project path that no longer resolves falls through to scratch
-        // instead of failing the whole start.
-        let missing = project.join("does-not-exist");
-        let fallen = working_dir_candidates(Some(&missing), false);
-        assert_eq!(fallen.len(), 1);
-        assert!(fallen[0].ends_with("mygitui-opencode"));
-
-        // The scratch dir as the requested project dedupes to one entry.
-        let scratch = std::env::temp_dir().join("mygitui-opencode");
-        let deduped = working_dir_candidates(Some(&scratch), false);
-        assert_eq!(
-            deduped.len(),
-            1,
-            "scratch-as-cwd must not duplicate: {deduped:?}"
-        );
-        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]
-    fn working_dir_candidates_force_cwd_omits_scratch() {
-        let project = unique_dir("force-cwd");
-        // Trusted workspace: ONLY the (resolved) project, never scratch.
-        let forced = working_dir_candidates(Some(&project), true);
-        assert_eq!(forced.len(), 1, "force must not fall back: {forced:?}");
-        assert_eq!(forced[0], strip_verbatim(project.canonicalize().unwrap()));
-
-        // Force with an unresolvable project yields NO candidates (the
-        // start fails honestly rather than silently moving to scratch).
-        let missing = project.join("does-not-exist");
-        assert!(working_dir_candidates(Some(&missing), true).is_empty());
-        assert!(working_dir_candidates(None, true).is_empty());
-        let _ = std::fs::remove_dir_all(&project);
+    fn normalize_directory_uses_forward_slashes_and_strips_verbatim() {
+        assert_eq!(
+            normalize_directory(Path::new(r"\\?\C:\Code\repo")),
+            Some("C:/Code/repo".into())
+        );
+        assert_eq!(
+            normalize_directory(Path::new(r"C:\Code\repo")),
+            Some("C:/Code/repo".into())
+        );
+        assert_eq!(
+            normalize_directory(Path::new("/home/u/repo")),
+            Some("/home/u/repo".into())
+        );
+        assert_eq!(normalize_directory(Path::new("")), None);
     }
 
     #[test]
-    fn serve_state_defaults_to_no_untrusted_workspace() {
+    fn serve_state_defaults_to_stopped() {
         let state = OpencodeServeState::default();
         assert!(!state.running);
-        assert_eq!(state.untrusted_workspace, None);
+        assert!(state.error.is_none());
+        assert!(state.url.is_none());
+        assert!(state.password.is_none());
     }
 
     #[test]
@@ -1421,7 +1331,7 @@ mod tests {
     #[ignore = "shells out to real opencode"]
     fn serve_start_status_stop_roundtrip() {
         let registry = OpenCodeServerRegistry::default();
-        let started = registry.start(None, false);
+        let started = registry.start();
         assert!(started.running, "start failed: {:?}", started.error);
         let url = started.url.expect("running server has a URL");
         assert!(url.starts_with("http://127.0.0.1:"));

@@ -97,14 +97,6 @@ export interface AiConfig {
   chatRuntimeMode?: AiRuntimeMode;
   /** Per-repository opt-in: AI features stay off until the user allows. */
   repoOptIn: Record<string, boolean>;
-  /**
-   * Workspaces (real paths) the user chose to keep on the scratch
-   * OpenCode workspace after the runtime refused to traverse them
-   * (Windows ERROR_UNTRUSTED_MOUNT_POINT through a junction/subst/WSL
-   * mount). Remembering a path silences the one-time trust prompt for
-   * it; absent = ask once per path.
-   */
-  untrustedScratchWorkspaces?: string[];
 }
 
 /**

@@ -3876,7 +3876,6 @@ function emptyServeState(): OpencodeServeState {
     port: null,
     error: null,
     password: null,
-    untrusted_workspace: null,
   };
 }
 
@@ -3884,7 +3883,6 @@ function emptyServeState(): OpencodeServeState {
 function withPasswordDefault(state: OpencodeServeState): OpencodeServeState {
   const normalized = { ...state };
   normalized.password = state.password ?? null;
-  normalized.untrusted_workspace = state.untrusted_workspace ?? null;
   return normalized;
 }
 
@@ -3903,19 +3901,12 @@ export async function opencodeServeStatus(): Promise<OpencodeServeState> {
 }
 
 /**
- * Starts (or returns the running) managed opencode server. `forceCwd`
- * is the user-trusted-workspace retry: run only inside `cwd` (resolved
- * to its real path), never falling back to the scratch workspace.
+ * Starts (or returns the running) managed opencode server. The server
+ * runs from a neutral directory; repositories are addressed per request.
  */
-export async function opencodeServeStart(
-  cwd?: string,
-  forceCwd?: boolean,
-): Promise<OpencodeServeState> {
+export async function opencodeServeStart(): Promise<OpencodeServeState> {
   if (!isTauri()) return emptyServeState();
-  const state = await call<OpencodeServeState>("opencode_serve_start", {
-    cwd: cwd ?? null,
-    force_cwd: forceCwd ?? false,
-  });
+  const state = await call<OpencodeServeState>("opencode_serve_start", {});
   return withPasswordDefault(state);
 }
 

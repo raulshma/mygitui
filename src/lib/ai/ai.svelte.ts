@@ -30,7 +30,7 @@ import {
 } from "$lib/ipc/client";
 import { isTauri } from "$lib/entry/dragdrop";
 import { registerRepoEvictor } from "$lib/state/repoEvictors";
-import { SSH_SCHEME, tabStore } from "$lib/stores/tabs.svelte";
+import { tabStore } from "$lib/stores/tabs.svelte";
 import { ConnectionSupervisor } from "./connection";
 import type { SupervisorOptions } from "./connection";
 import { OpenCodeProvider } from "./opencode";
@@ -75,7 +75,6 @@ import { AGENTIC_FEATURES } from "./registry";
 import type { AiFeatureTag } from "./registry";
 
 import { describeError } from "$lib/errors";
-import { toast } from "$lib/toast";
 
 /** localStorage key for the non-secret AI config. */
 export const AI_STORAGE_KEY = "mygitui.ai";
@@ -85,16 +84,6 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem?(key: string): void;
-}
-
-/**
- * Workspace for a managed-serve start. The opencode CLI is spawned
- * locally, so a remote tab's `ssh://` root is not a usable workspace —
- * pass `undefined` and the Rust side falls back to its default scratch
- * workspace (the same path it takes when no repository is active).
- */
-export function localServeCwd(root: string | null | undefined): string | undefined {
-  return typeof root === "string" && !root.startsWith(SSH_SCHEME) ? root : undefined;
 }
 
 /**
@@ -124,43 +113,6 @@ function touchManagedServeIdleTimer(): void {
 }
 
 /**
- * Workspaces already shown the untrusted-mount trust prompt this
- * session (the persisted "use scratch" choice lives in the AI config;
- * this set only stops toast spam within one run).
- */
-const promptedUntrustedWorkspaces = new Set<string>();
-
-/**
- * The managed server fell back to a scratch workspace because the
- * runtime (Windows ERROR_UNTRUSTED_MOUNT_POINT) would not traverse the
- * requested workspace. Offer the one-time trust prompt: run OpenCode
- * inside the folder's resolved real path, or remember scratch for it.
- * `ai` is referenced lazily (module init order, same as the idle
- * timer) — this only runs after a real start, never during import.
- */
-function noteUntrustedWorkspace(path: string | null | undefined): void {
-  if (!path || promptedUntrustedWorkspaces.has(path)) return;
-  promptedUntrustedWorkspaces.add(path);
-  if (ai.isUntrustedScratchRemembered(path)) return;
-  const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-  toast(`OpenCode can't run inside ${name} — Windows won't traverse its mount (untrusted mount point). Using a scratch workspace instead.`, {
-    kind: "info",
-    actions: [
-      {
-        label: "Run in folder",
-        run: () => {
-          void ai.retryUntrustedInFolder(path).catch(() => undefined);
-        },
-      },
-      {
-        label: "Use scratch here",
-        run: () => ai.rememberUntrustedScratch(path),
-      },
-    ],
-  });
-}
-
-/**
  * Managed opencode serve bridge (Rust IPC). The provider only receives it
  * inside a Tauri webview; everywhere else managed mode degrades to attach.
  */
@@ -170,10 +122,9 @@ const managedServeBridge: ManagedServe = {
     if (state.running) touchManagedServeIdleTimer();
     return state;
   },
-  start: async (cwd) => {
-    const state = await opencodeServeStart(localServeCwd(cwd ?? tabStore.active?.root));
+  start: async () => {
+    const state = await opencodeServeStart();
     if (state.running) touchManagedServeIdleTimer();
-    noteUntrustedWorkspace(state.untrusted_workspace);
     return state;
   },
 };
@@ -385,12 +336,6 @@ export function parseAiConfig(raw: string | null): AiConfig {
       if (typeof value === "boolean") config.repoOptIn[repoId] = value;
     }
   }
-  if (Array.isArray(obj.untrustedScratchWorkspaces)) {
-    const paths = obj.untrustedScratchWorkspaces.filter(
-      (v): v is string => typeof v === "string" && v.length > 0,
-    );
-    if (paths.length > 0) config.untrustedScratchWorkspaces = paths;
-  }
   return config;
 }
 
@@ -556,56 +501,6 @@ export class AiStore {
     unsub?.();
     this.#supervisor.reset("opencode");
     await opencodeServeStop().catch(() => {});
-  }
-
-  /** True when the user already chose the scratch workspace for `path`. */
-  isUntrustedScratchRemembered(path: string): boolean {
-    return this.config.untrustedScratchWorkspaces?.includes(path) ?? false;
-  }
-
-  /** Remembers "use scratch" for `path` (persisted; silences the prompt). */
-  rememberUntrustedScratch(path: string): void {
-    const list = this.config.untrustedScratchWorkspaces ?? [];
-    if (list.includes(path)) return;
-    this.config.untrustedScratchWorkspaces = [...list, path];
-    this.#persist();
-  }
-
-  /**
-   * The trust-prompt action: restart the managed server FORCED inside
-   * the workspace's resolved real path (the path shape whose traversal
-   * does not cross the untrusted mount). On success the supervisor is
-   * re-probed so status/liveness track the new server. When the
-   * runtime still refuses (e.g. a WSL/network mount with no local real
-   * path), remember scratch for this folder and restart the normal
-   * scratch serve so AI keeps working.
-   */
-  async retryUntrustedInFolder(path: string): Promise<boolean> {
-    await this.stopManagedServe().catch(() => undefined);
-    const cwd = localServeCwd(path);
-    const forced = await opencodeServeStart(cwd, true).catch(() => null);
-    if (forced?.running && !forced.untrusted_workspace) {
-      touchManagedServeIdleTimer();
-      // The forced start has no scratch fallback, so a running server
-      // is necessarily inside the workspace. Re-probe so the health
-      // chip + SSE liveness follow the NEW server (rotated password).
-      this.#supervisor.reset("opencode");
-      await this.supervisor.check("opencode").catch(() => undefined);
-      const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-      toast(`OpenCode is now running inside ${name}.`, { kind: "success" });
-      return true;
-    }
-    this.rememberUntrustedScratch(path);
-    const fallback = await opencodeServeStart(cwd).catch(() => null);
-    if (fallback?.running) {
-      touchManagedServeIdleTimer();
-      await this.supervisor.check("opencode").catch(() => undefined);
-    }
-    toast(
-      "OpenCode still can't run inside that folder — staying on the scratch workspace.",
-      { kind: "error" },
-    );
-    return false;
   }
 
   // -- configuration ---------------------------------------------------------

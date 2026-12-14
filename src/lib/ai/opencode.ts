@@ -310,7 +310,7 @@ export interface ManagedServe {
   /** Current managed-server state (starts nothing). */
   status(): Promise<ManagedServeState>;
   /** Starts the managed server (idempotent) / returns its state. */
-  start(cwd?: string): Promise<ManagedServeState>;
+  start(): Promise<ManagedServeState>;
 }
 
 /** Options for building an {@link OpenCodeProvider}. */
@@ -824,7 +824,7 @@ export class OpenCodeProvider implements AiProvider {
       this.#managedPassword = null;
       return null;
     }
-    const started = await managed.start(this.#options.directory?.()).catch(() => null);
+    const started = await managed.start().catch(() => null);
     if (started?.running && started.url) {
       this.#managedPassword = started.password ?? null;
       return { ...started, url: started.url, password: this.#managedPassword };

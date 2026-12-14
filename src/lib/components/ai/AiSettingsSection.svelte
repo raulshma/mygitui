@@ -703,48 +703,6 @@
       </p>
     </div>
 
-    {#if serveState?.untrusted_workspace}
-      <!-- Untrusted-mount workspace: the server fell back to scratch
-           because Windows won't let it traverse this folder's mount.
-           Offer the same trust choice as the toast prompt: run OpenCode
-           inside the folder's resolved real path, or keep scratch. -->
-      <div
-        class="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5"
-        role="alert"
-      >
-        <p class="m-0 text-ui-meta text-foreground">
-          OpenCode can't run inside this workspace — Windows refuses path traversal through
-          its mount/junction (<span class="font-mono">untrusted mount point</span>). The
-          managed server is running from a scratch workspace; sessions still work in this repo.
-        </p>
-        <p class="m-0 font-mono text-ui-micro text-muted-foreground [overflow-wrap:anywhere]">
-          {serveState.untrusted_workspace}
-        </p>
-        <div class="flex flex-wrap gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={ai.config.opencodeEnabled === false}
-            onclick={() => {
-              const path = serveState!.untrusted_workspace!;
-              void ai.retryUntrustedInFolder(path).then(() => readInstallState());
-            }}
-          >
-            Run OpenCode in this folder
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            onclick={() => ai.rememberUntrustedScratch(serveState!.untrusted_workspace!)}
-          >
-            Use scratch workspace for this folder
-          </Button>
-        </div>
-      </div>
-    {/if}
-
     <!-- OpenCode enable switch -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->

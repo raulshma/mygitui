@@ -16,14 +16,4 @@ error: string | null,
  * Generated `OPENCODE_PASSWORD` of a running managed 2.x server
  * (in-memory only, never persisted; `None` on 1.x servers).
  */
-password: string | null, 
-/**
- * The requested workspace the server could NOT run inside (it sits
- * on an untrusted mount point — Windows ERROR_UNTRUSTED_MOUNT_POINT
- * through a junction/subst/WSL mount the runtime won't traverse),
- * when the server fell back to a scratch workspace instead. The
- * frontend uses this to offer a one-time "run inside this folder"
- * trust prompt; `None` when the server runs in the workspace (or
- * no workspace was requested).
- */
-untrusted_workspace: string | null, };
+password: string | null, };

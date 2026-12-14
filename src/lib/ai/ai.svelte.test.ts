@@ -8,7 +8,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileDiff } from "$lib/ipc/types";
 import { tabStore, resetTabStore } from "$lib/stores/tabs.svelte";
-import { AiStore, localServeCwd, parseAiConfig, AI_STORAGE_KEY } from "./ai.svelte";
+import { AiStore, parseAiConfig, AI_STORAGE_KEY } from "./ai.svelte";
 import type { AiProbeResult, AiProvider, ProviderSet } from "./provider";
 import type { FeatureGitClient } from "./features";
 import { OpenCodeProvider } from "./opencode";
@@ -151,23 +151,6 @@ beforeEach(() => {
 // Config persistence
 // ---------------------------------------------------------------------------
 
-describe("localServeCwd", () => {
-  it("passes local tab roots through as the managed workspace", () => {
-    expect(localServeCwd("/home/alice/agent-repos/mygitui")).toBe(
-      "/home/alice/agent-repos/mygitui",
-    );
-    expect(localServeCwd("C:\\Code\\repo")).toBe("C:\\Code\\repo");
-  });
-
-  it("drops ssh:// remote tab roots (managed serve is a local process)", () => {
-    expect(
-      localServeCwd("ssh://dev-6c4a837b-a7ef-45c2-a5cd-409e856e7916/home/alice/agent-repos/mygitui"),
-    ).toBeUndefined();
-    expect(localServeCwd(undefined)).toBeUndefined();
-    expect(localServeCwd(null)).toBeUndefined();
-  });
-});
-
 describe("AiStore config persistence", () => {
   it("defaults to opencode + fallback allowed, nothing opted in", () => {
     const { store } = makeHarness();
@@ -193,26 +176,6 @@ describe("AiStore config persistence", () => {
     expect(second.config.opencodeUrl).toBe("http://localhost:9999");
     expect(second.config.allowFallback).toBe(false);
     expect(second.isOptedIn("repo-1")).toBe(true);
-  });
-
-  it("round-trips untrusted-scratch workspace choices and filters junk", () => {
-    const storage = memStorage();
-    const first = new AiStore({ storage, providers: {} });
-    expect(first.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(false);
-    first.rememberUntrustedScratch("D:\\Code\\repo");
-    first.rememberUntrustedScratch("D:\\Code\\repo"); // idempotent
-    first.rememberUntrustedScratch("C:\\Code\\other");
-    expect(first.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(true);
-
-    const second = new AiStore({ storage, providers: {} });
-    expect(second.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(true);
-    expect(second.isUntrustedScratchRemembered("C:\\Code\\other")).toBe(true);
-    expect(second.isUntrustedScratchRemembered("C:\\Code\\elsewhere")).toBe(false);
-
-    const parsed = parseAiConfig(
-      JSON.stringify({ untrustedScratchWorkspaces: ["ok", 42, "", null, "also-ok"] }),
-    );
-    expect(parsed.untrustedScratchWorkspaces).toEqual(["ok", "also-ok"]);
   });
 
   it("falls back to defaults on malformed storage content", () => {
