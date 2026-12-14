@@ -37,6 +37,7 @@
     machineDirname,
     machineJoin,
     machineKey,
+    machinePathSegments,
     machineRefForTab,
     sameMachine,
     type MachineEntry,
@@ -82,6 +83,7 @@
   const iconRefresh = $derived(appIcon("refresh")!);
   const iconLink = $derived(appIcon("link")!);
   const iconLock = $derived(appIcon("lock")!);
+  const iconHome = $derived(appIcon("home-rounded")!);
 
   /** Menu icons are optional in MenuEntry; normalize null away. */
   function menuIcon(name: string) {
@@ -326,7 +328,14 @@
       conflictDecisions = Object.fromEntries(plan.conflicts.map((c) => [c.path, "rename" as ConflictPolicy]));
       return;
     }
-    await executeCopyRequest({ ...args, destDir: plan.destDir }, new Map());
+    try {
+      await executeCopyRequest({ ...args, destDir: plan.destDir }, new Map());
+    } catch (err) {
+      // The store records per-entry failures itself; this is the last
+      // line of defence so a transfer can never surface as an
+      // unhandled rejection in the pane's fire-and-forget callers.
+      toast(`Transfer failed: ${String(err)}`, { kind: "error" });
+    }
   }
 
   async function executeCopyRequest(
@@ -384,7 +393,11 @@
       reportResult(result, "Extracted");
       return;
     }
-    await executeCopyRequest(req, decisions);
+    try {
+      await executeCopyRequest(req, decisions);
+    } catch (err) {
+      toast(`Transfer failed: ${String(err)}`, { kind: "error" });
+    }
   }
 
   async function pasteInto(destDir?: string): Promise<void> {
@@ -848,12 +861,21 @@
 
   function onRowDragStart(event: DragEvent, entry: MachineEntry): void {
     if (readonlyPane) return;
-    if (!pane.selection.includes(entry.path)) {
-      machineFilesStore.selectPath(side, entry.path, "set");
-    }
-    const paths = machineFilesStore.selectedEntries(side).map((e) => e.path);
+    // Compute the payload WITHOUT mutating selection first, and defer
+    // the selection write past dragstart: synchronously re-rendering
+    // the virtual list (which replaces the drag-source row node)
+    // inside dragstart aborts the native drag in WebKitGTK — and has
+    // been observed taking the whole webview down. The drag carries
+    // the entry's path either way; the visual selection catches up a
+    // tick later.
+    const paths = pane.selection.includes(entry.path)
+      ? machineFilesStore.selectedEntries(side).map((e) => e.path)
+      : [entry.path];
     event.dataTransfer?.setData(CUSTOM_DRAG_TYPE, JSON.stringify({ ref: pane.ref, paths }));
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "all";
+    if (!pane.selection.includes(entry.path)) {
+      setTimeout(() => machineFilesStore.selectPath(side, entry.path, "set"), 0);
+    }
   }
 
   function dropIntent(event: DragEvent, source: MachineRef): "copy" | "cut" {
@@ -879,23 +901,36 @@
     const targetDir = destDir ?? pane.path;
     if (custom) {
       event.preventDefault();
+      let payload: { ref: MachineRef; paths: string[] };
       try {
-        const payload = JSON.parse(custom) as { ref: MachineRef; paths: string[] };
-        if (readonlyPane) {
-          toast("Observer on this Host — this pane is read-only.", { kind: "error" });
-          return;
-        }
-        const operation = dropIntent(event, payload.ref);
-        await runTransfer({
-          source: payload.ref,
-          sourcePaths: payload.paths,
-          dest: pane.ref,
-          destDir: targetDir,
-          operation,
-        });
+        payload = JSON.parse(custom) as { ref: MachineRef; paths: string[] };
       } catch {
-        // Malformed payload: ignore the drop.
+        toast("Ignored a malformed drop.", { kind: "error" });
+        return;
       }
+      if (
+        !payload ||
+        typeof payload.ref !== "object" ||
+        payload.ref === null ||
+        !Array.isArray(payload.paths) ||
+        payload.paths.length === 0 ||
+        payload.paths.some((p) => typeof p !== "string")
+      ) {
+        toast("Ignored a malformed drop.", { kind: "error" });
+        return;
+      }
+      if (readonlyPane) {
+        toast("Observer on this Host — this pane is read-only.", { kind: "error" });
+        return;
+      }
+      const operation = dropIntent(event, payload.ref);
+      await runTransfer({
+        source: payload.ref,
+        sourcePaths: payload.paths,
+        dest: pane.ref,
+        destDir: targetDir,
+        operation,
+      });
       return;
     }
     const paths = pathsFromDataTransfer(event.dataTransfer);
@@ -1026,6 +1061,36 @@
     >
       <Icon icon={iconMore} size={15} />
     </Button>
+  </div>
+
+  <!-- Breadcrumb trail: Home + every path prefix (filesystem root
+       included) is a jump target, so the whole system is browsable by
+       clicking — not only by typing an absolute path. -->
+  <div
+    class="flex flex-none items-center gap-0.5 overflow-x-auto border-b border-border px-2 py-1 text-ui-sm"
+    aria-label="Path breadcrumbs"
+  >
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-xs"
+      class="flex-none"
+      title="Home folder"
+      onclick={() => void machineFilesStore.navigate(side, pane.ref, "")}
+    >
+      <Icon icon={iconHome} size={14} />
+    </Button>
+    {#each machinePathSegments(pane.path) as seg (seg.path)}
+      <span class="flex-none text-muted-foreground" aria-hidden="true">›</span>
+      <button
+        type="button"
+        class="flex-none rounded px-1 py-0.5 font-medium whitespace-nowrap hover:bg-accent"
+        title={seg.path}
+        onclick={() => void machineFilesStore.navigate(side, pane.ref, seg.path)}
+      >
+        {seg.label}
+      </button>
+    {/each}
   </div>
 
   {#if searchOpen}

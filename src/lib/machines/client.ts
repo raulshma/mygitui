@@ -422,37 +422,56 @@ export async function machineAclRemove(
 
 // -- Recursive walk + verification ----------------------------------------------
 
+/** Depth cap for tree walks (real folder trees stay far below this). */
+export const MACHINE_WALK_MAX_DEPTH = 64;
+/** Entry cap for tree walks — verification of a bigger tree is refused honestly. */
+export const MACHINE_WALK_MAX_ENTRIES = 100_000;
+
 /**
  * Every file under `path` on a Machine (symlinks to files resolve as
- * leaves; symlinked dirs are walked through). Depth-capped; used for
- * hash verification and recursive size/counts.
+ * leaves; symlinked dirs are walked through). Used for hash
+ * verification and recursive size/counts.
+ *
+ * Bounded and loop-safe: an index-pointer queue (no `shift()`), paths
+ * deduped at enqueue time, and depth/entry caps — a symlinked-dir
+ * loop (`link -> parent`) expands through ever-new lexical paths, so
+ * without caps it would spin (and balloon memory) forever instead of
+ * failing fast with a descriptive error.
  */
 export async function walkMachineFiles(ref: MachineRef, path: string): Promise<string[]> {
   const out: string[] = [];
-  const visited = new Set<string>();
+  const seen = new Set<string>([path]);
   const queue: Array<{ path: string; depth: number }> = [{ path, depth: 0 }];
-  while (queue.length > 0) {
-    const next = queue.shift()!;
-    if (next.depth > 512) {
-      throw new Error(`folder tree deeper than 512 levels at ${next.path}`);
+  let head = 0;
+  while (head < queue.length) {
+    const next = queue[head++]!;
+    if (next.depth > MACHINE_WALK_MAX_DEPTH) {
+      throw new Error(`folder tree deeper than ${MACHINE_WALK_MAX_DEPTH} levels at ${next.path}`);
     }
     const info = await machineStat(ref, next.path);
-    let isDir = info.kind === "dir";
-    if (info.kind === "symlink") {
+    let listing: Awaited<ReturnType<typeof machineList>> | null = null;
+    if (info.kind === "dir") {
+      listing = await machineList(ref, next.path);
+    } else if (info.kind === "symlink") {
       // A symlink to a directory walks as a tree (materialized on
       // copy); a symlink to a file is a leaf. Listing decides.
       try {
-        await machineList(ref, next.path);
-        isDir = true;
+        listing = await machineList(ref, next.path);
       } catch {
-        isDir = false;
+        listing = null;
       }
     }
-    if (isDir) {
-      if (visited.has(next.path)) continue;
-      visited.add(next.path);
-      const listing = await machineList(ref, next.path);
-      for (const e of listing.entries) queue.push({ path: e.path, depth: next.depth + 1 });
+    if (listing !== null) {
+      for (const e of listing.entries) {
+        if (seen.has(e.path)) continue;
+        seen.add(e.path);
+        if (seen.size > MACHINE_WALK_MAX_ENTRIES) {
+          throw new Error(
+            `folder tree exceeds ${MACHINE_WALK_MAX_ENTRIES} entries at ${next.path} — walk a subfolder instead`,
+          );
+        }
+        queue.push({ path: e.path, depth: next.depth + 1 });
+      }
     } else {
       out.push(next.path);
     }
@@ -485,14 +504,32 @@ export async function verifyCopiedTree(
   const srcByRel = new Map(srcFiles.map((p) => [relUnder(sourcePath, p), p]));
   const dstByRel = new Map(dstFiles.map((p) => [relUnder(destPath, p), p]));
   const mismatches: string[] = [];
+  const pairs: Array<[string, string, string]> = [];
   for (const [rel, srcPath] of srcByRel) {
     const dstPath = dstByRel.get(rel);
     if (!dstPath) {
       mismatches.push(rel || machineBasename(sourcePath));
       continue;
     }
-    const [a, b] = await Promise.all([machineHash(source, srcPath), machineHash(dest, dstPath)]);
-    if (a !== b) mismatches.push(rel || machineBasename(sourcePath));
+    pairs.push([rel, srcPath, dstPath]);
+  }
+  // Bounded fan-out: hashing a large tree must not open unbounded
+  // parallel protocol requests (memory/storm), in source order.
+  const HASH_CONCURRENCY = 8;
+  for (let i = 0; i < pairs.length; i += HASH_CONCURRENCY) {
+    const batch = pairs.slice(i, i + HASH_CONCURRENCY);
+    const settled = await Promise.all(
+      batch.map(async ([, srcPath, dstPath]) => {
+        const [a, b] = await Promise.all([
+          machineHash(source, srcPath),
+          machineHash(dest, dstPath),
+        ]);
+        return a === b ? null : srcPath;
+      }),
+    );
+    for (let j = 0; j < settled.length; j++) {
+      if (settled[j] !== null) mismatches.push(batch[j]![0] || machineBasename(sourcePath));
+    }
   }
   for (const rel of dstByRel.keys()) {
     if (!srcByRel.has(rel)) mismatches.push(rel || machineBasename(destPath));

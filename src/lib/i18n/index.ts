@@ -55,7 +55,7 @@ const catalogs: Record<Locale, Catalog> = {
     // Pilot surfaces (item 69) — the strings routed through t() to prove
     // the resolution path; keep this block small until locales are wanted.
     "common.noRepository": "no repository",
-    "palette.searchPlaceholder": "Type a command… ({repo})",
+    "palette.searchPlaceholder": "Type a command or search…",
     "shortcuts.title": "Keyboard shortcuts",
     "toaster.dismiss": "Dismiss notification",
     "toaster.repeated": "Repeated {count} times",

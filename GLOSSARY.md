@@ -87,7 +87,7 @@ A mygitui instance — desktop app or browser — attached to a **Host**'s **Ses
 _Avoid_: frontend, window
 
 **Machine files**:
-The top-level screen for browsing and managing files across **Machines**, independent of any **Checkout** or **Session**.
+The top-level screen for browsing and managing files across **Machines**, independent of any **Checkout** or **Session**; its primary job is copying and moving files between **Machines** with full transfer visibility, while general browsing and editing are secondary. Git-aware work inside a **Checkout** stays with the Checkout Files panel.
 _Avoid_: hosts file, file explorer, Files panel
 
 **Machine**:

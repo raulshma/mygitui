@@ -210,6 +210,8 @@ export class MachineFilesStore {
   transferConcurrency = $state(2);
 
   #searchGen: Record<MachinePaneSide, number> = { left: 0, right: 0 };
+  /** Per-pane listing generation: a stale load never overwrites a newer navigation. */
+  #loadGen: Record<MachinePaneSide, number> = { left: 0, right: 0 };
   #activeJobs = 0;
   #activeDestKeys = new Set<string>();
   #queue: QueuedJob[] = [];
@@ -245,26 +247,31 @@ export class MachineFilesStore {
   /** Loads a pane's current folder (resolving `""` to the Machine home). */
   async loadPane(side: MachinePaneSide): Promise<void> {
     const pane = this.pane(side);
+    const gen = ++this.#loadGen[side];
+    const { ref, path } = pane;
     pane.loading = true;
     pane.error = null;
     try {
-      const listing = await machineList(pane.ref, pane.path);
-      const current = this.pane(side);
-      current.path = listing.path;
-      current.allEntries = listing.entries;
-      current.truncated = listing.truncated;
-      current.loaded = true;
-      current.loading = false;
+      const listing = await machineList(ref, path);
+      // A newer load/navigation superseded this one (e.g. a transfer's
+      // post-copy reload racing the user's own navigation): discard
+      // the stale listing instead of clobbering the pane.
+      if (gen !== this.#loadGen[side]) return;
+      pane.path = listing.path;
+      pane.allEntries = listing.entries;
+      pane.truncated = listing.truncated;
+      pane.loaded = true;
+      pane.loading = false;
       this.applyView(side);
       this.persistPane(side);
       // Prune selection to entries that still exist in this folder.
-      const names = new Set(current.allEntries.map((e) => e.path));
-      current.selection = current.selection.filter((p) => names.has(p));
+      const names = new Set(pane.allEntries.map((e) => e.path));
+      pane.selection = pane.selection.filter((p) => names.has(p));
     } catch (err) {
-      const current = this.pane(side);
-      current.loading = false;
-      current.loaded = true;
-      current.error = String(err);
+      if (gen !== this.#loadGen[side]) return;
+      pane.loading = false;
+      pane.loaded = true;
+      pane.error = String(err);
     }
   }
 
@@ -405,24 +412,42 @@ export class MachineFilesStore {
     const visited = new Set<string>();
     const queue: Array<{ path: string; depth: number }> = [{ path: pane.path, depth: 0 }];
     const showHidden = pane.showHidden;
-    let truncatedDeep = false;
+    // Hard bounds: a symlinked-dir loop (link -> parent) otherwise
+    // expands exponentially through lexical paths and hangs/OOMs the
+    // webview instead of answering. Depth 64 + dir/result caps turn
+    // any such tree into an honest partial-result note.
+    const MAX_DEPTH = 64;
+    const MAX_DIRS = 20_000;
+    const MAX_RESULTS = 5_000;
+    let capped = false;
+    let head = 0;
     try {
-      while (queue.length > 0) {
+      outer: while (head < queue.length) {
         if (gen !== this.#searchGen[side]) return;
-        const next = queue.shift()!;
-        if (next.depth > 512) {
-          truncatedDeep = true;
+        const next = queue[head++]!;
+        if (next.depth > MAX_DEPTH) {
+          capped = true;
           continue;
         }
         if (visited.has(next.path)) continue;
         visited.add(next.path);
+        if (visited.size > MAX_DIRS) {
+          capped = true;
+          break;
+        }
         const listing = await machineList(pane.ref, next.path);
         for (const entry of listing.entries) {
           if (gen !== this.#searchGen[side]) return;
           if (!showHidden && entry.name.startsWith(".")) continue;
-          if (entry.name.toLowerCase().includes(needle)) results.push(entry);
+          if (entry.name.toLowerCase().includes(needle)) {
+            results.push(entry);
+            if (results.length >= MAX_RESULTS) {
+              capped = true;
+              break outer;
+            }
+          }
           if (entry.kind === "dir") queue.push({ path: entry.path, depth: next.depth + 1 });
-          else if (entry.kind === "symlink") {
+          else if (entry.kind === "symlink" && !visited.has(entry.path)) {
             // Follow symlinked dirs: a successful listing means the
             // target is a directory (broken/file links fail here).
             try {
@@ -445,8 +470,8 @@ export class MachineFilesStore {
     if (gen !== this.#searchGen[side]) return;
     pane.searchResults = results;
     pane.searching = false;
-    if (truncatedDeep) {
-      pane.error = "Search stopped: folder tree deeper than 512 levels (results may be partial)";
+    if (capped) {
+      pane.error = "Search stopped early: folder tree too deep or too large (results may be partial)";
     }
     this.applyView(side);
   }
@@ -574,7 +599,8 @@ export class MachineFilesStore {
       },
     };
     const destKey = `${machineKey(args.dest)}:${args.destDir}`;
-    await this.#enqueue(transferId, destKey, async () => {
+    try {
+      await this.#enqueue(transferId, destKey, async () => {
       // Classify entries by decision first (skip/conflict-free).
       interface Work {
         path: string;
@@ -693,12 +719,24 @@ export class MachineFilesStore {
           result.failed.push({ path: entry.path, error: String(err) });
         }
       }
-    });
-
-    fileTransferStore.finishTransfer(repoKey, transferId);
-    fileTransferStore.clearTransferShaping(transferId);
-    this.#cancelled.delete(transferId);
-    this.jobResults = { ...this.jobResults, [transferId]: result };
+      });
+    } catch (err) {
+      // Per-entry failures are already collected inside the queued run;
+      // anything reaching here is an orchestration failure (queue,
+      // shaping, bookkeeping). Record it as a failed entry instead of
+      // letting it escape as an unhandled rejection from the pane's
+      // `void` callers — a failed copy must never take the app down.
+      if (!this.#cancelled.has(transferId)) {
+        result.failed.push({ path: args.sourcePaths[0] ?? "", error: String(err) });
+      } else {
+        result.cancelled = true;
+      }
+    } finally {
+      fileTransferStore.finishTransfer(repoKey, transferId);
+      fileTransferStore.clearTransferShaping(transferId);
+      this.#cancelled.delete(transferId);
+      this.jobResults = { ...this.jobResults, [transferId]: result };
+    }
     await Promise.all([this.loadPane("left"), this.loadPane("right")]).catch(() => undefined);
     return result;
   }

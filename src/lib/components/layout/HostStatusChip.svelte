@@ -3,15 +3,15 @@
    * HostStatusChip — the footer Host readout + overload popover
    * (ADR 0010): ONE persistent chip in the StatusBar extras cluster.
    *
-   * Host target: always labelled with the Host's name plus compact
-   * ICON segments (cpu / memory / hard-drive glyph + value, no text
-   * labels); at Narrow width the RAM/disk segments hide (name + CPU
-   * remain). There is deliberately NO tooltip — the values speak for
-   * themselves (`aria-label` still spells them out for assistive tech)
-   * and clicking opens the popover: raw gauges (pressure-toned),
-   * per-disk table, severe-kind explanations with the T3 dismissal
-   * row, and — when the Host is unreachable — an explicit unavailable
-   * state with no numbers (a stale sample is never shown as current).
+   * Host target: a compact footer chip — the Host's name plus the CPU
+   * segment only (icon + value, no text label). Memory and storage
+   * stay OUT of the footer; they live in the click popover with the
+   * raw gauges (pressure-toned), per-disk table, severe-kind
+   * explanations with the T3 dismissal row, and — when the Host is
+   * unreachable — an explicit unavailable state with no numbers (a
+   * stale sample is never shown as current). There is deliberately
+   * NO tooltip — the value speaks for itself (`aria-label` still
+   * spells out CPU/RAM/disk for assistive tech).
    *
    * Pressure toning: a non-dismissed `severe` kind tones the chip AND
    * its segment red; any `elevated` kind tones its segment (and, when
@@ -35,7 +35,6 @@
     formatBytes,
     formatCpuPercent,
     memoryText,
-    storageText,
   } from "$lib/stores/hostResources.svelte";
   import type { HostResources, PressureKind, PressureLevel } from "$lib/ipc/hosts";
   import Icon from "$lib/components/icons/Icon.svelte";
@@ -64,10 +63,17 @@
   const iconClose = $derived(appIcon("close")!);
   const iconRefresh = $derived(appIcon("refresh")!);
   const iconCpu = $derived(appIcon("cpu")!);
-  const iconMemory = $derived(appIcon("memory")!);
-  const iconDisk = $derived(appIcon("hard-drive")!);
 
   const target = $derived(hostResources.target);
+  /**
+   * Footer label: for legacy Devices the target label is
+   * `<name> · <host/IP>` — the IP/host half stays in the popover and
+   * the aria title, never in the compact footer chip.
+   */
+  const shortLabel = $derived.by(() => {
+    if (target === null) return "";
+    return target.kind === "device" ? (target.label.split(" · ")[0] ?? target.label) : target.label;
+  });
   const resources = $derived(hostResources.resources);
   const isDevice = $derived(target?.kind === "device");
   const severe = $derived(hostResources.severeKinds());
@@ -228,14 +234,17 @@
   {#if isDevice && resources === null}
     <!-- Legacy Device without a live sample yet: probed over SSH, so
          this state is transient (loading) or an honest failure — never a
-         permanent "unavailable", and no tooltip: the state is printed
-         inline (`perf unavailable` / `perf via SSH…`). -->
+         permanent "unavailable". Compact footer form: cloud + device
+         NAME (no IP/host) + connection word; the probe state itself
+         rides the aria-label. -->
     <span
       class="sb-device inline-flex flex-none items-center gap-ui-2 px-ui-1"
       class:text-foreground={deviceConnected}
       data-status={deviceConnected ? "connected" : "disconnected"}
       role="status"
-      aria-label={hostResources.error ?? deviceHint}
+      aria-label={hostResources.error !== null
+        ? `perf unavailable: ${hostResources.error}`
+        : (deviceHint || hostResources.error || "")}
     >
       <span
         class="inline-flex flex-none items-center"
@@ -246,12 +255,9 @@
         <Icon icon={iconCloud} size={12} />
       </span>
       {#if deviceLabel !== null}
-        <span class="sb-device-name min-w-0 max-w-56 truncate">{deviceLabel}</span>
+        <span class="sb-device-name min-w-0 max-w-40 truncate">{deviceLabel.split(" · ")[0]}</span>
       {/if}
       <span class="flex-none">{deviceStatusWord}</span>
-      <span class="sb-host-perf-na flex-none text-muted-foreground wm-narrow:hidden">
-        {hostResources.error !== null ? "· perf unavailable" : "· perf via SSH…"}
-      </span>
     </span>
   {:else}
     <span class="sb-host relative inline-flex flex-none items-center">
@@ -283,8 +289,10 @@
             <Icon icon={iconHost} size={12} />
           {/if}
         </span>
-        <span class="sb-host-name min-w-0 max-w-40 truncate">{target.label}</span>
+        <span class="sb-host-name min-w-0 max-w-32 truncate">{shortLabel}</span>
         {#if resources !== null}
+          <!-- Compact footer: CPU only. RAM/storage gauges live in the
+               popover (the chip still tones for their pressure). -->
           {@const segClass = (kind: PressureKind) =>
             segmentLevel(kind) === 'severe'
               ? 'text-destructive'
@@ -300,26 +308,6 @@
               <Icon icon={iconCpu} size={12} />
             </span>
             <span>{formatCpuPercent(resources.cpuPercent)}</span>
-          </span>
-          <span
-            class="sb-host-seg flex-none inline-flex items-center gap-ui-1 wm-narrow:hidden {segClass('memory')}"
-            data-kind="memory"
-            data-level={segmentLevel('memory')}
-          >
-            <span class="inline-flex flex-none items-center" aria-hidden="true">
-              <Icon icon={iconMemory} size={12} />
-            </span>
-            <span>{memoryText(resources)}</span>
-          </span>
-          <span
-            class="sb-host-seg flex-none inline-flex items-center gap-ui-1 wm-narrow:hidden {segClass('disk')}"
-            data-kind="disk"
-            data-level={segmentLevel('disk')}
-          >
-            <span class="inline-flex flex-none items-center" aria-hidden="true">
-              <Icon icon={iconDisk} size={12} />
-            </span>
-            <span>{storageText(resources)}</span>
           </span>
         {:else if hostResources.error !== null}
           <span class="flex-none">unavailable</span>

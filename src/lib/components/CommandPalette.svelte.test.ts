@@ -116,11 +116,12 @@ describe("CommandPalette", () => {
     openPalette();
     await tick();
     expect(screen.getByRole("dialog", { name: "Command palette" })).toBeTruthy();
-    // The combobox carries the mode prefix + the active tab in its
-    // placeholder and has focus.
+    // The combobox has a short placeholder, the mode chip shows ">",
+    // the active repository rides as quiet context, and the input has focus.
     const input = searchInput();
-    expect(input.placeholder).toContain("Type a command… (r1)");
-    expect(input.placeholder).toContain("@");
+    expect(input.placeholder).toBe("Type a command or search…");
+    expect(document.querySelector(".mode-chip")!.textContent).toBe(">");
+    expect(document.body.textContent).toContain("r1");
     expect(document.activeElement).toBe(input);
   });
 
@@ -133,6 +134,9 @@ describe("CommandPalette", () => {
     expect(list()).not.toContain("Tab: r1");
 
     await fireEvent.input(searchInput(), { target: { value: "@" } });
+    // Go-to mode: the mode chip flips to "@" and the placeholder follows.
+    expect(document.querySelector(".mode-chip")!.textContent).toBe("@");
+    expect(searchInput().placeholder).toContain("Go to");
     // Go-to mode: the open tab + panel jumps, no plain commands.
     expect(list()).toContain("Tab: r1");
     expect(list()).toContain("Focus Status panel");

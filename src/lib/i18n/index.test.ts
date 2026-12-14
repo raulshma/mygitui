@@ -37,11 +37,8 @@ describe("i18n groundwork", () => {
     expect(t("common.noRepository")).toBe("no repository");
   });
 
-  it("interpolates the pilot's {vars} (palette placeholder, repeat count)", () => {
-    expect(t("palette.searchPlaceholder", { repo: "r1" })).toBe("Type a command… (r1)");
-    expect(t("palette.searchPlaceholder", { repo: "no repository" })).toBe(
-      "Type a command… (no repository)",
-    );
+  it("interpolates the pilot's {vars} (repeat count)", () => {
+    expect(t("palette.searchPlaceholder")).toBe("Type a command or search…");
     expect(t("toaster.repeated", { count: 3 })).toBe("Repeated 3 times");
   });
 

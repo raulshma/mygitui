@@ -497,13 +497,18 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "host_relay_import",
 ]);
 
-function isLocalOnlyCommand(command: string): boolean {
+export function isLocalOnlyCommand(command: string): boolean {
   return (
     LOCAL_ONLY_COMMANDS.has(command) ||
     command.startsWith("device_") ||
     command.startsWith("rshell_") ||
     // ADB talks to this machine's daemon/USB targets — never a daemon's.
-    command.startsWith("adb_")
+    command.startsWith("adb_") ||
+    // Machine-files Client-process lanes (Local/Device, ADR 0011): Host
+    // panes use the sessionless `host.machine*` daemon ops, so a proxied
+    // `machine_*` command would run against the wrong machine's
+    // filesystem. Mirrors daemon-side `CLIENT_LOCAL_OPS`.
+    command.startsWith("machine_")
   );
 }
 
@@ -3865,13 +3870,21 @@ export type { OpencodeDetection, OpencodeServeState };
 
 /** Inert managed-serve state for non-Tauri runtimes (no probe, no spawn). */
 function emptyServeState(): OpencodeServeState {
-  return { running: false, url: null, port: null, error: null, password: null };
+  return {
+    running: false,
+    url: null,
+    port: null,
+    error: null,
+    password: null,
+    untrusted_workspace: null,
+  };
 }
 
 /** Normalizes a serve-registry reply for old backends that omit `password`. */
 function withPasswordDefault(state: OpencodeServeState): OpencodeServeState {
   const normalized = { ...state };
   normalized.password = state.password ?? null;
+  normalized.untrusted_workspace = state.untrusted_workspace ?? null;
   return normalized;
 }
 
@@ -3889,13 +3902,19 @@ export async function opencodeServeStatus(): Promise<OpencodeServeState> {
   return withPasswordDefault(state);
 }
 
-/** Starts (or returns the running) managed opencode server. */
+/**
+ * Starts (or returns the running) managed opencode server. `forceCwd`
+ * is the user-trusted-workspace retry: run only inside `cwd` (resolved
+ * to its real path), never falling back to the scratch workspace.
+ */
 export async function opencodeServeStart(
   cwd?: string,
+  forceCwd?: boolean,
 ): Promise<OpencodeServeState> {
   if (!isTauri()) return emptyServeState();
   const state = await call<OpencodeServeState>("opencode_serve_start", {
     cwd: cwd ?? null,
+    force_cwd: forceCwd ?? false,
   });
   return withPasswordDefault(state);
 }

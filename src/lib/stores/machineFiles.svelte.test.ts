@@ -43,6 +43,8 @@ let copyImpl: ((req: {
 function seed() {
   fsMap = {
     [machineKey(LOCAL)]: {
+      "/": [entry("/home", "dir"), entry("/etc", "dir")],
+      "/home": [entry("/home/u", "dir")],
       "/home/u": [
         entry("/home/u/a.txt", "file"),
         entry("/home/u/dir", "dir"),
@@ -61,6 +63,8 @@ function seed() {
       for (const e of entries) statMap[e.path] = e;
     }
   }
+  statMap["/"] = entry("/", "dir");
+  statMap["/home"] = entry("/home", "dir");
   statMap["/home/u"] = entry("/home/u", "dir");
   statMap["/srv"] = entry("/srv", "dir");
   statMap["/home/u/dir"] = entry("/home/u/dir", "dir");
@@ -226,6 +230,21 @@ describe("MachineFilesStore panes", () => {
     store.clearSelection("left");
     store.selectAllVisible("left");
     expect(store.pane("left").selection.length).toBe(3);
+  });
+
+  it("goParent climbs above home to the filesystem root, then stops", async () => {
+    const store = await loadedStore();
+    expect(store.pane("left").path).toBe("/home/u");
+    await store.goParent("left");
+    expect(store.pane("left").path).toBe("/home");
+    await store.goParent("left");
+    expect(store.pane("left").path).toBe("/");
+    // At the root, Up is a no-op (parent of "/" is "/").
+    await store.goParent("left");
+    expect(store.pane("left").path).toBe("/");
+    // And the root listing is navigable from a fresh jump, too.
+    await store.navigate("left", LOCAL, "/");
+    expect(store.pane("left").entries.map((e) => e.name)).toEqual(["etc", "home"]);
   });
 
   it("search finds names recursively in the pane folder only", async () => {

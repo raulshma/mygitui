@@ -183,6 +183,26 @@ describe("AiStore config persistence", () => {
     expect(second.isOptedIn("repo-1")).toBe(true);
   });
 
+  it("round-trips untrusted-scratch workspace choices and filters junk", () => {
+    const storage = memStorage();
+    const first = new AiStore({ storage, providers: {} });
+    expect(first.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(false);
+    first.rememberUntrustedScratch("D:\\Code\\repo");
+    first.rememberUntrustedScratch("D:\\Code\\repo"); // idempotent
+    first.rememberUntrustedScratch("C:\\Code\\other");
+    expect(first.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(true);
+
+    const second = new AiStore({ storage, providers: {} });
+    expect(second.isUntrustedScratchRemembered("D:\\Code\\repo")).toBe(true);
+    expect(second.isUntrustedScratchRemembered("C:\\Code\\other")).toBe(true);
+    expect(second.isUntrustedScratchRemembered("C:\\Code\\elsewhere")).toBe(false);
+
+    const parsed = parseAiConfig(
+      JSON.stringify({ untrustedScratchWorkspaces: ["ok", 42, "", null, "also-ok"] }),
+    );
+    expect(parsed.untrustedScratchWorkspaces).toEqual(["ok", "also-ok"]);
+  });
+
   it("falls back to defaults on malformed storage content", () => {
     const store = new AiStore({ storage: memStorage({ [AI_STORAGE_KEY]: "{not json" }), providers: {} });
     expect(store.config.backend).toBe("opencode");
@@ -1264,6 +1284,19 @@ describe("AiStore.agenticAvailable / runAgenticWithFallback (chunk 4)", () => {
     const { store: store5, opencode: opencode5 } = makeHarness();
     withConnection(opencode5, "throws");
     expect(await store5.agenticAvailable()).toBe(false);
+  });
+
+  it("runAgentic refuses when OpenRouter is the preferred backend (no alternate-backend bypass)", async () => {
+    const { store, opencode } = makeHarness();
+    store.setOptIn("r1", true);
+    store.setBackend("openrouter");
+    await expect(
+      store.runAgentic({ repoId: "r1", prompt: "p", feature: "chat" }),
+    ).rejects.toMatchObject({ kind: "unavailable" });
+    expect(opencode.runAgentic).not.toHaveBeenCalled();
+    // agenticAvailable agrees: no agentic path exists under OpenRouter.
+    withConnection(opencode, "v2");
+    expect(await store.agenticAvailable()).toBe(false);
   });
 
   it("runAgenticWithFallback runs agentic when a v2 path exists", async () => {

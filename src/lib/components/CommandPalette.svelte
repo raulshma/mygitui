@@ -39,6 +39,7 @@
   } from "$lib/palette/palette.svelte";
   import { commandIcon } from "$lib/palette/commandIcons";
   import { t } from "$lib/i18n";
+  import { appIcon } from "$lib/components/icons/library.svelte";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { trapTab } from "$lib/components/safety/trapTab";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -48,6 +49,15 @@
   const ctx = $derived(activeCtx());
 
   let query = $state("");
+  /** Active prefix mode (`>` commands / `@` go-to) for the mode chip. */
+  const paletteMode = $derived(parsePaletteQuery(query).mode);
+  /** Repository context shown quietly at the search row's right edge. */
+  const repoName = $derived(
+    tabStore.tabs.length > 0
+      ? (tabStore.active?.name ?? "")
+      : t("common.noRepository"),
+  );
+  const iconSearch = $derived(appIcon("search")!);
   let activeIndex = $state(0);
   let inputEl: HTMLInputElement | null = $state(null);
   let panelEl: HTMLElement | null = $state(null);
@@ -236,12 +246,12 @@
 
 {#if open}
   <div
-    class="scrim fixed inset-0 z-70 flex justify-center items-start pt-[10vh] bg-black/50"
+    class="scrim fixed inset-0 z-70 flex justify-center items-start pt-[8vh] bg-black/55 backdrop-blur-[2px]"
     role="presentation"
     onclick={close}
   >
     <div
-      class="panel flex flex-col overflow-hidden w-[min(36rem,calc(100vw-2rem))] bg-popover text-popover-foreground rounded-xl shadow-lg"
+      class="panel flex flex-col overflow-hidden w-[min(40rem,calc(100vw-2rem))] rounded-2xl border border-border/60 bg-popover text-popover-foreground shadow-2xl"
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
@@ -250,37 +260,46 @@
       onclick={(event) => event.stopPropagation()}
       onkeydown={onPanelKeydown}
     >
-      <Input
-        class="search m-3 h-auto rounded-full border-0 bg-muted px-4 py-2.5 text-sm shadow-none ring-0 focus-visible:border-0 focus-visible:ring-2 focus-visible:ring-ring/50"
-        type="text"
-        role="combobox"
-        aria-expanded="true"
-        aria-controls="palette-list"
-        aria-activedescendant={flat.length > 0 ? optionId(activeIndex) : undefined}
-        aria-label="Search commands"
-        aria-autocomplete="list"
-        placeholder={`${
-          parsePaletteQuery(query).mode === "goto" ? "@ go to: " : "> "
-        }${t("palette.searchPlaceholder", {
-          repo:
-            tabStore.tabs.length > 0
-              ? (tabStore.active?.name ?? "")
-              : t("common.noRepository"),
-        })} · @ toggle go-to · > commands`}
-        bind:value={query}
-        bind:ref={inputEl}
-        onkeydown={onInputKeydown}
-      />
+      <!-- Search row: mode chip (the typed prefix made visible), a
+           borderless input, and the active repository as quiet context
+           — no cramped all-in-one placeholder. -->
+      <div class="flex flex-none items-center gap-3 border-b border-border/70 px-4">
+        <span
+          class="mode-chip flex-none rounded-md bg-primary/10 px-2 py-0.5 font-mono text-ui-sm font-semibold text-primary-ink"
+          aria-hidden="true">{paletteMode === "goto" ? "@" : ">"}</span
+        >
+        <Input
+          class="search h-auto flex-1 border-0 bg-transparent px-0 py-3 text-[15px] shadow-none ring-0 focus-visible:border-0 focus-visible:ring-0"
+          type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="palette-list"
+          aria-activedescendant={flat.length > 0 ? optionId(activeIndex) : undefined}
+          aria-label="Search commands"
+          aria-autocomplete="list"
+          placeholder={paletteMode === "goto"
+            ? "Go to a tab, repo or panel…"
+            : t("palette.searchPlaceholder")}
+          bind:value={query}
+          bind:ref={inputEl}
+          onkeydown={onInputKeydown}
+        />
+        {#if repoName !== ""}
+          <span class="hidden max-w-44 flex-none truncate text-ui-micro text-muted-foreground sm:block" title={repoName}>
+            {repoName}
+          </span>
+        {/if}
+      </div>
       <ul
         id="palette-list"
-        class="list list-none m-0 px-2 pb-2 max-h-[55vh] overflow-y-auto"
+        class="list m-0 max-h-[52vh] list-none space-y-0.5 overflow-y-auto p-2 [scrollbar-width:thin]"
         role="listbox"
         aria-label="Commands"
       >
         {#each rows as row (row.key)}
           {#if row.kind === "section"}
             <li
-              class="section px-3 pt-2.5 pb-1 text-ui-micro font-bold uppercase tracking-[0.08em] text-primary-ink select-none"
+              class="section px-2.5 pt-2.5 pb-1 text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase select-none"
               role="presentation"
             >{row.name}</li>
           {:else}
@@ -288,9 +307,9 @@
             {@const isActive = i === activeIndex}
             <li
               id={optionId(i)}
-              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0 {isActive
-                ? 'bg-accent text-accent-foreground'
-                : 'text-popover-foreground'}"
+              class="option flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2 {isActive
+                ? 'bg-primary/10 text-foreground shadow-[inset_2px_0_0_var(--primary)]'
+                : 'text-popover-foreground hover:bg-accent/60'}"
               class:active={isActive}
               role="option"
               aria-selected={isActive}
@@ -305,39 +324,47 @@
             >
               {#if row.icon}
                 <span
-                  class="cmd-icon shrink-0 inline-flex items-center justify-center size-4 {isActive
-                    ? 'text-accent-foreground'
-                    : 'text-muted-foreground'}"
+                  class="cmd-icon inline-flex size-6 flex-none items-center justify-center rounded-md {isActive
+                    ? 'bg-primary/15 text-primary-ink'
+                    : 'bg-muted text-muted-foreground'}"
                   aria-hidden="true"
                 >
-                  <Icon icon={row.icon} size={16} />
+                  <Icon icon={row.icon} size={14} />
                 </span>
               {/if}
-              <span class="label flex-1 min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
+              <span class="label min-w-0 flex-1 overflow-hidden font-medium text-ellipsis whitespace-nowrap">
                 {#if row.runs === null}
                   {row.entry.command.title}
                 {:else}
-                  {#each row.runs as run, j (j)}{#if run.hit}<span class="hl font-bold {isActive ? 'underline' : 'text-primary-ink'}">{run.text}</span>{:else}{run.text}{/if}{/each}
+                  {#each row.runs as run, j (j)}{#if run.hit}<span class="hl font-bold text-primary-ink">{run.text}</span>{:else}{run.text}{/if}{/each}
                 {/if}
               </span>
               {#if row.shortcut !== null}
-                <Kbd class="shortcut shrink-0">{row.shortcut}</Kbd>
+                <Kbd class="shortcut shrink-0 opacity-80">{row.shortcut}</Kbd>
               {/if}
             </li>
           {/if}
         {/each}
         {#if flat.length === 0}
           <li
-            class="none px-3 py-4 text-muted-foreground text-ui-base"
+            class="none flex flex-col items-center gap-2 px-3 py-10 text-center text-muted-foreground"
             role="option"
             aria-disabled="true"
             aria-selected="false"
           >
-            No commands match “{query}”
+            <span class="inline-flex" aria-hidden="true"><Icon icon={iconSearch} size={20} /></span>
+            <span>No commands match “{query}”</span>
           </li>
         {/if}
       </ul>
-      <footer class="hintbar px-4 pt-2 pb-3 border-t border-border text-muted-foreground text-ui-micro">↑↓ navigate · ↵ run · esc close · @ go to tab/repo/panel · &gt; commands</footer>
+      <footer class="hintbar flex flex-none flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/70 px-4 py-2 text-ui-micro text-muted-foreground">
+        <span class="inline-flex items-center gap-1.5"><Kbd>↑↓</Kbd> navigate</span>
+        <span class="inline-flex items-center gap-1.5"><Kbd>↵</Kbd> run</span>
+        <span class="inline-flex items-center gap-1.5"><Kbd>esc</Kbd> close</span>
+        <span class="flex-1"></span>
+        <span><span class="font-mono font-semibold text-primary-ink">@</span> go to tab/repo/panel</span>
+        <span><span class="font-mono font-semibold text-primary-ink">&gt;</span> commands</span>
+      </footer>
     </div>
   </div>
 {/if}

@@ -78,9 +78,10 @@ generated output — do not commit it.
   Host/Device/Local machine, copy/cut/move files and directories
   between them with a queued transfers tray (progress, speed/ETA,
   pause/resume, SHA-256 verification, conflict preflight), plus
-  archive create/extract and OS-native permission editing. (The
-  ADR 0011 proof bar — a real two-daemon GUI run — is the remaining
-  acceptance gate before calling it fully featured.)
+  archive create/extract and OS-native permission editing. (Proven
+  end-to-end against two real daemons through the GUI — copy, move,
+  conflict-skip, and mid-transfer pause/resume; see
+  `docs/spec/multi-machine/10-machine-files-proof.md`.)
 
 - **Working copy**: status tree, whole-file + hunk + line-granular staging,
   discard (checkpoint-backed), `.gitignore` quick-add and template gallery

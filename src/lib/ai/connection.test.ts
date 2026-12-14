@@ -321,6 +321,52 @@ describe("ensureReady (selection + fallback)", () => {
     });
   });
 
+  it("never probes the alternate backend when fallback is disabled", async () => {
+    const h = makeHarness({ backend: "opencode", allowFallback: false });
+    h.opencode.probe = { status: "down" };
+    // Even a healthy alternate must stay untouched: no check, no generate.
+    await expect(h.supervisor.ensureReady()).rejects.toMatchObject({ kind: "unavailable" });
+    expect(h.openrouter.check).not.toHaveBeenCalled();
+    expect(h.openrouter.generateMock).not.toHaveBeenCalled();
+
+    await expect(h.supervisor.generate({ prompt: "hi" })).rejects.toMatchObject({
+      kind: "unavailable",
+    });
+    expect(h.openrouter.check).not.toHaveBeenCalled();
+    expect(h.openrouter.generateMock).not.toHaveBeenCalled();
+  });
+
+  it("checkAll probes only the preferred backend when fallback is disabled", async () => {
+    const h = makeHarness({ backend: "openrouter", allowFallback: false });
+    await h.supervisor.checkAll();
+    expect(h.openrouter.check).toHaveBeenCalledTimes(1);
+    expect(h.opencode.check).not.toHaveBeenCalled();
+  });
+
+  it("checkAll probes both backends when fallback is allowed (default)", async () => {
+    const h = makeHarness({ backend: "openrouter", allowFallback: true });
+    await h.supervisor.checkAll();
+    expect(h.openrouter.check).toHaveBeenCalledTimes(1);
+    expect(h.opencode.check).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not arm probe retries for the alternate backend when fallback is disabled", async () => {
+    const h = makeHarness({ backend: "opencode", allowFallback: false });
+    h.openrouter.probe = { status: "down" };
+    await h.supervisor.check("openrouter");
+    const calls = h.openrouter.check.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(RETRY_MAX_MS * 3);
+    expect(h.openrouter.check.mock.calls.length).toBe(calls);
+  });
+
+  it("does not let the alternate backend's unauthenticated state relabel a fallback-disabled failure", async () => {
+    const h = makeHarness({ backend: "opencode", allowFallback: false });
+    h.opencode.probe = { status: "down", error: "server down" };
+    h.openrouter.probe = { status: "unauthenticated", error: "bad key" };
+    await h.supervisor.check("openrouter");
+    await expect(h.supervisor.ensureReady()).rejects.toMatchObject({ kind: "unavailable" });
+  });
+
   it("throws AiError unavailable when nothing is usable", async () => {
     const h = makeHarness({ backend: "opencode", allowFallback: true });
     h.opencode.probe = { status: "down" };

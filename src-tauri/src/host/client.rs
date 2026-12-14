@@ -408,7 +408,7 @@ pub async fn connect_tcp_ws(
             }
         }
     });
-    connect_over_channels(identity, host_stub, tx, crx, "tcp").await
+    connect_over_channels(identity, host_stub, tx, crx, "paired").await
 }
 
 /// SSH-carried transport: russh exec channel running the Broker, stdio

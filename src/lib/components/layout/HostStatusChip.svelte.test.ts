@@ -1,11 +1,12 @@
 /**
- * HostStatusChip tests (ADR 0010): host target renders name + live
- * ICON segments (no text labels, no tooltip — the aria-label spells
- * the values out); popover carries gauges/disks and, at severe
- * pressure, the explanation + dismissal row (dismissing tones the
- * chip down); elevated pressure tones the chip amber; unreachable
- * Host renders an explicit unavailable state; legacy Device targets
- * render the degraded device chip with no popover.
+ * HostStatusChip tests (ADR 0010): host target renders a COMPACT chip
+ * (name + CPU segment only — RAM/storage/IP never reach the footer;
+ * no tooltip, the aria-label spells every value out); the popover
+ * carries the full gauges/disks and, at severe pressure, the
+ * explanation + dismissal row (dismissing tones the chip down);
+ * elevated pressure tones the chip amber; unreachable Host renders
+ * an explicit unavailable state; legacy Device targets render the
+ * degraded device chip (name only) with no popover.
  */
 import {
   cleanup,
@@ -81,32 +82,36 @@ afterEach(() => {
 });
 
 describe("HostStatusChip", () => {
-  it("host target: name + CPU/RAM/disk segments, popover gauges + disks", async () => {
+  it("host target: compact chip (name + CPU only), popover carries RAM/storage/disks", async () => {
     hostResources.sync(HOST, true);
     render(HostStatusChip);
 
     const chip = await screen.findByRole("button", { name: /minipc/ });
-    // Icon segments: glyph + bare value (no "CPU"/"RAM"/"Disk" text)…
+    // Icon segment: glyph + bare value (no "CPU"/"RAM"/"Disk" text)…
     await waitFor(() => expect(chip.textContent).toContain("23%"));
-    expect(chip.textContent).toContain("9 GiB / 16 GiB");
-    expect(chip.textContent).toContain("412 GiB free");
+    // …and RAM/storage never reach the compact footer chip…
+    expect(chip.textContent).not.toContain("9 GiB / 16 GiB");
+    expect(chip.textContent).not.toContain("412 GiB free");
     expect(chip.textContent).not.toContain("CPU");
     expect(chip.textContent).not.toContain("RAM");
-    // …each led by its icon, tagged by kind + level for styling/tests,
-    // and the accessible name still spells every value out.
-    for (const kind of ["cpu", "memory", "disk"]) {
-      const seg = chip.querySelector<HTMLElement>(`[data-kind="${kind}"]`);
-      expect(seg).not.toBeNull();
-      expect(seg!.querySelector("svg")).not.toBeNull();
-      expect(seg!.dataset.level).toBe("none");
-    }
+    const seg = chip.querySelector<HTMLElement>('[data-kind="cpu"]');
+    expect(seg).not.toBeNull();
+    expect(seg!.querySelector("svg")).not.toBeNull();
+    expect(seg!.dataset.level).toBe("none");
+    expect(chip.querySelector('[data-kind="memory"]')).toBeNull();
+    expect(chip.querySelector('[data-kind="disk"]')).toBeNull();
+    // …while the accessible name still spells every value out.
     expect(chip.getAttribute("aria-label")).toContain("CPU 23%");
+    expect(chip.getAttribute("aria-label")).toContain("RAM 9 GiB / 16 GiB");
+    expect(chip.getAttribute("aria-label")).toContain("Disk 412 GiB free");
     expect(chip.dataset.pressure).toBe("none");
 
     await fireEvent.click(chip);
     const popover = await screen.findByRole("dialog", { name: /Host resources for minipc/ });
     expect(within(popover).getByText("23%")).toBeTruthy();
+    // RAM + storage remain fully visible in the dialog.
     expect(within(popover).getByText(/9 GiB \/ 16 GiB/)).toBeTruthy();
+    expect(within(popover).getByText(/412 GiB free of 1 TiB/)).toBeTruthy();
     // Full per-disk table in the popover (labels + mounts).
     expect(within(popover).getByText(/\/mnt\/data/)).toBeTruthy();
     expect(within(popover).getByText(/400 GiB \/ 500 GiB used/)).toBeTruthy();
@@ -171,8 +176,8 @@ describe("HostStatusChip", () => {
     const cpuSeg = chip.querySelector<HTMLElement>('[data-kind="cpu"]');
     expect(cpuSeg!.dataset.level).toBe("elevated");
     expect(cpuSeg!.className).toContain("text-amber-600");
-    const memSeg = chip.querySelector<HTMLElement>('[data-kind="memory"]');
-    expect(memSeg!.dataset.level).toBe("none");
+    // Memory has no footer segment any more (popover only).
+    expect(chip.querySelector('[data-kind="memory"]')).toBeNull();
   });
 
   it("unreachable Host: explicit unavailable state, no stale numbers", async () => {
@@ -228,9 +233,13 @@ describe("HostStatusChip", () => {
       },
     });
     expect(container.querySelector(".sb-device")).not.toBeNull();
-    expect(container.textContent).toContain("nas · 192.168.1.9");
+    // Name only in the footer — never the IP/host half.
+    expect(container.querySelector(".sb-device-name")!.textContent).toBe("nas");
+    expect(container.textContent).not.toContain("192.168.1.9");
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("perf unavailable");
+      expect(
+        container.querySelector(".sb-device")!.getAttribute("aria-label"),
+      ).toContain("perf unavailable");
     });
     expect(screen.queryByRole("button", { name: /nas/ })).toBeNull();
   });

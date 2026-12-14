@@ -27,10 +27,11 @@
    * time, worst-state collapse below 1024px), the in-progress git state
  * (merge/rebase/…), the auto-fetch + GitHub cadence popover, and the
    * remote device connection — for a remote repo that chip also names the
-   * device (`<name> · <host/IP>`), the persistent home for the identity
-   * the tab row and repo header deliberately do not print.
-   * Rightmost (ADR 0010): the Host readout chip — the active Tab's
-   * Host name + live resources (CPU/RAM/disk) with severe-pressure
+   * device (name only in the footer; the host/IP half stays in its
+   * tooltip), the persistent home for the identity the tab row and
+   * repo header deliberately do not print.
+   * Rightmost (ADR 0010): the compact Host readout chip — the active
+   * Tab's Host name + CPU (RAM/storage live in its popover) with severe-pressure
    * toning and a details/dismissal popover; with the feature on it
    * also covers paired-Host tabs (which previously showed no footer
    * host identity) and renders legacy Device tabs degraded.
@@ -1502,7 +1503,9 @@
               <Icon icon={iconCloud} size={12} />
             </span>
             {#if deviceChip !== null}
-              <span class="sb-device-name min-w-0 max-w-56 truncate">{deviceChip}</span>
+              <!-- Name only in the footer; the host/IP half of the chip
+                   label stays in the tooltip (deviceHint). -->
+              <span class="sb-device-name min-w-0 max-w-40 truncate">{deviceChip.split(" · ")[0]}</span>
             {/if}
             <span class="flex-none">{deviceStatusWord}</span>
           </span>

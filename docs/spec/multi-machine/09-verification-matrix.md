@@ -23,6 +23,20 @@ Daemon-side protocol/session/pairing/relay behaviour is additionally covered
 by 1115+ Rust unit/E2E tests (framing, resume-gap, editor locks, approval
 race, Noise impersonation, pairing lockout) run on Linux.
 
+**Machine files two-daemon GUI proof (ADR 0011 gate) — PASS 2026-12-14:**
+Linux desktop GUI against two real daemon processes on one machine
+(Local Host daemon :9410 ↔ env-isolated second instance :9411, both panes
+as paired Hosts): GUI-driven copy (301 files, sha256-identical), move with
+verified source deletion, conflict preflight resolved Skip (destination
+mtime/hash untouched), and mid-file pause/resume with partial retention
+and byte-identical landing. Evidence and runbook:
+[10-machine-files-proof.md](10-machine-files-proof.md). The run also fixed
+two bugs it exposed — direct-TCP paired sessions always failing the Hello
+handshake (auth_mode `"tcp"` vs `"paired"` in `connect_tcp_ws`, with a
+production-path regression step in `tcp_ws_pairing_then_paired_session`),
+and Local-lane `machine_*` commands being proxied to the Local Host daemon
+instead of staying Client-process.
+
 ## 2. Known partials (labelled in UI/contracts, not silent)
 
 - Stream-as-request ops (`repo_log_stream` etc.) return `{"pages": [...]}` with

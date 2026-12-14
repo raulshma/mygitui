@@ -252,7 +252,13 @@ export class ConnectionSupervisor {
         // Down may fix itself (server starts up) → keep probing with
         // backoff. Unauthenticated needs a user action (credentials) —
         // retrying the probe would never recover, so it stays quiet.
-        if (result.status === "down") this.#armRetry(backend, attempts);
+        // A NON-preferred backend whose use is gated off (`allowFallback`
+        // disabled) is never retry-probed either: probing it would wake
+        // the alternate backend (network call / managed-server spawn)
+        // the user explicitly said not to use.
+        if (result.status === "down" && this.#retryWanted(backend)) {
+          this.#armRetry(backend, attempts);
+        }
       }
     })();
 
@@ -274,8 +280,26 @@ export class ConnectionSupervisor {
     this.#setStatus(backend, initialStatus());
   }
 
-  /** Probes both backends (settings "test connection", initial refresh). */
+  /**
+   * Whether the probe-retry loop may run for `backend`: always for the
+   * preferred backend; for the alternate only when fallback is allowed.
+   */
+  #retryWanted(backend: AiBackend): boolean {
+    const config = this.#getConfig();
+    return backend === config.backend || config.allowFallback !== false;
+  }
+
+  /**
+   * Probes the backends (settings "test connection", initial refresh).
+   * With fallback disabled only the preferred backend is probed — the
+   * alternate is not even health-checked, let alone spawned/called.
+   */
   async checkAll(options?: AiProbeOptions): Promise<void> {
+    const config = this.#getConfig();
+    if (config.allowFallback === false) {
+      await this.check(config.backend, options).catch(() => {});
+      return;
+    }
     await Promise.allSettled([
       this.check("opencode", options),
       this.check("openrouter", options),
@@ -359,8 +383,11 @@ export class ConnectionSupervisor {
     }
 
     const preferredError = this.statuses[preferred].error;
+    // With fallback disabled the alternate backend's state is irrelevant
+    // to this request — never let it relabel the preferred failure.
     const failed =
-      preferredStatus === "unauthenticated" || this.statuses[other].status === "unauthenticated";
+      preferredStatus === "unauthenticated" ||
+      (allowFallback && this.statuses[other].status === "unauthenticated");
     throw new AiError(
       failed ? "unauthenticated" : "unavailable",
       failed
@@ -430,7 +457,9 @@ export class ConnectionSupervisor {
         lastCheck: this.#now(),
         error: err.message,
       });
-      this.#armRetry(provider.id, this.#attempts.get(provider.id) ?? 1);
+      if (this.#retryWanted(provider.id)) {
+        this.#armRetry(provider.id, this.#attempts.get(provider.id) ?? 1);
+      }
     }
   }
 }

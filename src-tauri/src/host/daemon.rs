@@ -1056,7 +1056,7 @@ fn run_ai_job_blocking(
     token: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     // 1) Ensure the daemon-managed opencode serve is running (idempotent).
-    let state = daemon.opencode.start(Some(root));
+    let state = daemon.opencode.start(Some(root), false);
     let url = state.url.clone().ok_or_else(|| {
         state
             .error
@@ -1261,6 +1261,10 @@ async fn dispatch(
         && is_mutating_op(&req.op)
         && !PREAUTH_OPS.contains(&req.op.as_str())
         && !SESSIONLESS_HOST_OPS.contains(&req.op.as_str())
+        // Client-local ops (spec 04 C/F) are refused by classification in
+        // dispatch below; the session gate would otherwise mask that
+        // honest refusal behind a misleading forbidden_role.
+        && !CLIENT_LOCAL_OPS.contains(&req.op.as_str())
     {
         let sid = req.session_id.clone().or_else(|| {
             p["sessionId"]
@@ -4760,9 +4764,15 @@ async fn dispatch_engine_op2(
         "opencode_serve_status" => Some(Response::ok(json!(daemon.opencode.status()))),
         "opencode_serve_start" => {
             let cwd = sp_opt(p, "cwd").map(std::path::PathBuf::from);
+            // `force_cwd` is the user-trusted-workspace retry (see
+            // opencode.rs); accept camelCase too for older Clients
+            // that forward protocol-style params.
+            let force_cwd = bparam(p, "force_cwd", false) || bparam(p, "forceCwd", false);
             let registry = daemon.opencode.clone();
             Some(
-                match run_blocking(move || Ok::<_, String>(registry.start(cwd.as_deref()))) {
+                match run_blocking(move || {
+                    Ok::<_, String>(registry.start(cwd.as_deref(), force_cwd))
+                }) {
                     Ok(v) => Response::ok(json!(v)),
                     Err(e) => Response::err("engine", e),
                 },
@@ -8798,6 +8808,39 @@ mod e2e_tests {
         );
         assert!(resources["pressure"]["cpu"].is_string(), "{resources}");
         assert!(resources["os"].is_string(), "{resources}");
+
+        // 3c) Production connect path (`connect_host` → `connect_tcp_ws`):
+        // regression for the auth_mode mix-up that made every direct-TCP
+        // paired session fail the Hello handshake (the pinned-helper
+        // steps above bypass `connect_tcp_ws`).
+        let prod_host = crate::host::client::PairedHost {
+            host_id: daemon.identity.host_id(),
+            display_name: "tcp-host".into(),
+            fingerprint: conn.hello_ack.fingerprint.clone(),
+            endpoints: vec![crate::host::client::Endpoint {
+                transport: crate::host::client::TransportKind::Tcp,
+                address: Some("127.0.0.1".into()),
+                port: Some(port),
+                socket_path: None,
+                ssh_host: None,
+                ssh_user: None,
+                broker_path: None,
+                ssh_alias: None,
+            }],
+            host_pubkey_b64: String::new(),
+            tls_spki_pin: pin.clone(),
+            paired_at: crate::mgp::utc_now_iso(),
+            relay_url: None,
+        };
+        let conn4 = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::host::client::connect_host(&identity, &prod_host),
+        )
+        .await
+        .expect("production connect timeout")
+        .expect("production connect_host (direct TCP paired session)");
+        let info4 = conn4.request("host.info", None, json!({})).await.unwrap();
+        assert_eq!(info4["hostId"], daemon.identity.host_id());
 
         // 4) Static bundle route answers (404 JSON until a bundle is
         // installed on the Host — spec 05.5 — but the TLS HTTP surface

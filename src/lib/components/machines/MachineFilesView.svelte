@@ -10,7 +10,7 @@
    * activates that tab and opens the file there (one shared editor
    * buffer, Q27) instead of duplicating it in a machine editor tab.
    */
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import SplitPane from "$lib/components/layout/SplitPane.svelte";
   import { clampRatio } from "$lib/layout/layoutModel";
   import { readSplitRatio, writeSplitRatio } from "$lib/layout/splitPrefs";
@@ -103,12 +103,19 @@
 
   // Durable transfer history (Q31): restore persisted machine
   // history into the shared store once, then mirror changes back.
+  //
+  // The write runs UNTRACKED: this effect reads prefs.transferHistory
+  // (for stable `at` stamps), and writing it inside the tracked scope
+  // re-triggered the effect on its own output — new array identity
+  // every pass, `Date.now()` churn for not-yet-persisted ids — which
+  // could spin the effect/render loop after a successful copy.
   let lastHistoryJson = "";
   $effect(() => {
     const machineHistory = fileTransferStore.history.filter((t) =>
       t.repo_id.startsWith("machine:"),
     );
     const atById = new Map(machineFilesPrefs.transferHistory.map((h) => [h.transferId, h.at]));
+    const now = Date.now();
     const entries = machineHistory.map((t) => ({
       transferId: t.transfer_id,
       repoKey: t.repo_id,
@@ -125,13 +132,13 @@
       createdPaths: t.created_paths,
       sourceLabel: t.sourceLabel,
       destLabel: t.destLabel,
-      at: atById.get(t.transfer_id) ?? Date.now(),
+      at: atById.get(t.transfer_id) ?? now,
       retry: machineFilesStore.jobResults[t.transfer_id]?.retryDescriptor ?? null,
     }));
     const json = JSON.stringify(entries);
     if (json !== lastHistoryJson) {
       lastHistoryJson = json;
-      machineFilesPrefs.setTransferHistory(entries);
+      untrack(() => machineFilesPrefs.setTransferHistory(entries));
     }
   });
 

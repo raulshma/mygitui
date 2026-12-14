@@ -1806,6 +1806,19 @@ describe("ipc client phase-5 wrappers", () => {
   });
 });
 
+describe("isLocalOnlyCommand classification", () => {
+  it("keeps Machine-files Client-process lanes (machine_*) local, mirroring daemon CLIENT_LOCAL_OPS", async () => {
+    const { isLocalOnlyCommand } = await import("./client");
+    expect(isLocalOnlyCommand("machine_list_dir")).toBe(true);
+    expect(isLocalOnlyCommand("machine_home_dir")).toBe(true);
+    expect(isLocalOnlyCommand("machine_copy_local")).toBe(true);
+    expect(isLocalOnlyCommand("machine_read_file")).toBe(true);
+    // Session-scoped repo ops stay proxy-eligible.
+    expect(isLocalOnlyCommand("repo_status")).toBe(false);
+    expect(isLocalOnlyCommand("host_relay_export")).toBe(true);
+  });
+});
+
 describe("inter-host relay transport guard", () => {
   it("rejects relay legs under a non-Tauri (browser) transport with a desktop-only error", async () => {
     // A set transport simulates the browser Client: no Tauri invoke, no

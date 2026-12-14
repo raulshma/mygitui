@@ -792,7 +792,7 @@ describe("StatusBar", () => {
     expect(document.querySelector(".sb-device-name")).toBeNull();
   });
 
-  it("names the active repo's device (name · host/IP) beside its footer connection status", () => {
+  it("names the active repo's device (name only; IP stays in the tooltip) beside its footer connection status", () => {
     remoteDevices.devices = [
       {
         profile: {
@@ -815,11 +815,12 @@ describe("StatusBar", () => {
 
     const chip = document.querySelector<HTMLElement>(".sb-device-name");
     expect(chip).not.toBeNull();
-    expect(chip!.textContent).toBe("Pi server · 192.168.1.42");
+    expect(chip!.textContent).toBe("Pi server");
     expect(screen.getByText("connected")).not.toBeNull();
     const device = document.querySelector<HTMLElement>(".sb-device");
     expect(device!.dataset.status).toBe("connected");
-    expect(device!.textContent).toContain("Pi server · 192.168.1.42");
+    expect(device!.textContent).toContain("Pi server");
+    expect(device!.textContent).not.toContain("192.168.1.42");
     expect(device!.textContent).toContain("connected");
   });
 

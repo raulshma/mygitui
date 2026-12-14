@@ -272,11 +272,8 @@ mod tests {
         assert_eq!(key("https://github.com/acme/jellyplay.git"), expected);
         assert_eq!(key("https://github.com/acme/jellyplay"), expected);
         assert_eq!(key("https://github.com/acme/jellyplay/"), expected);
-        assert_eq!(
-            key("ssh://git@github.com:22/acme/jellyplay.git"),
-            expected
-        );
-        assert_eq!(key("git://github.com/RaulShma/JellyPlay"), expected);
+        assert_eq!(key("ssh://git@github.com:22/acme/jellyplay.git"), expected);
+        assert_eq!(key("git://github.com/Acme/JellyPlay"), expected);
     }
 
     #[test]
@@ -293,8 +290,8 @@ mod tests {
 
     #[test]
     fn display_name_keeps_original_case() {
-        let n = normalize_git_remote("git@GitHub.com:RaulShma/JellyPlay.git").unwrap();
-        assert_eq!(n.display_name, "RaulShma/JellyPlay");
+        let n = normalize_git_remote("git@GitHub.com:Acme/JellyPlay.git").unwrap();
+        assert_eq!(n.display_name, "Acme/JellyPlay");
         assert_eq!(n.canonical_key, "github.com/acme/jellyplay");
     }
 
@@ -355,10 +352,7 @@ mod tests {
             identity.origin_key.as_deref(),
             Some("github.com/acme/jellyplay-fork")
         );
-        assert_eq!(
-            identity.grouping_key(),
-            "github.com/acme/jellyplay-fork"
-        );
+        assert_eq!(identity.grouping_key(), "github.com/acme/jellyplay-fork");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -382,10 +376,7 @@ mod tests {
         // Upstream is primary; a differing origin becomes the grouping
         // key (fork rule) — same result the on-disk path produces.
         let fork = identity_from_remotes(&[
-            (
-                "origin".into(),
-                "git@github.com:acme/jellyplay.git".into(),
-            ),
+            ("origin".into(), "git@github.com:acme/jellyplay.git".into()),
             (
                 "upstream".into(),
                 "https://github.com/upstream/jellyplay.git".into(),
@@ -403,7 +394,7 @@ mod tests {
         // reads the URL as configured on the device).
         let same = identity_from_remotes(&[(
             "origin".into(),
-            "https://github.com/RaulShma/JellyPlay.git".into(),
+            "https://github.com/Acme/JellyPlay.git".into(),
         )])
         .expect("identity");
         assert_eq!(same.grouping_key(), "github.com/acme/jellyplay");
