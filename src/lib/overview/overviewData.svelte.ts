@@ -42,6 +42,7 @@ import type {
   RepoStatus,
   RepoSummary,
 } from "$lib/ipc/types";
+import { tick } from "svelte";
 import { onRepoChange } from "$lib/events/repoEvents";
 import { runRepoEvictors } from "$lib/state/repoEvictors";
 import { forgeStore } from "$lib/stores/forge.svelte";
@@ -142,9 +143,17 @@ const realWarmerIpc: WarmerIpc = {
  */
 export class OverviewWarmer {
   readonly #ipc: WarmerIpc;
-  /** root → warmed repo id. */
+  /**
+   * Canonical root key (`repoKey`: separators unified, trailing slashes
+   * stripped, lowercased) → warmed repo id. The warmer is fed library
+   * roots (first-seen spelling wins) while `deactivate` keeps sessions by
+   * tab roots (daemon `info.root` spelling) — keying every map by
+   * `repoKey` makes those spellings meet, so a warmed session that became
+   * a genuine tab survives the Overview exit instead of being closed
+   * from under it ("repo not open" in the fresh tab).
+   */
   readonly #warmed = new Map<string, RepoId>();
-  /** In-flight warm opens (a double-expand must not open twice). */
+  /** In-flight warm opens (a double-expand must not open twice), by key. */
   readonly #pending = new Map<string, Promise<RepoId | null>>();
   /** Bumped by closeExcept/clear: an open landing after the bump is torn
    *  back down instead of leaking a session past the Overview's exit. */
@@ -156,11 +165,11 @@ export class OverviewWarmer {
 
   /** The warmed repo id for `root`, or null (not warmed). */
   idFor(root: string): RepoId | null {
-    return this.#warmed.get(root) ?? null;
+    return this.#warmed.get(repoKey(root)) ?? null;
   }
 
   isWarmed(root: string): boolean {
-    return this.#warmed.has(root);
+    return this.#warmed.has(repoKey(root));
   }
 
   /**
@@ -168,9 +177,10 @@ export class OverviewWarmer {
    * id, or null when the open failed (the row stays summary-tier).
    */
   warm(root: string): Promise<RepoId | null> {
-    const existing = this.#warmed.get(root);
+    const key = repoKey(root);
+    const existing = this.#warmed.get(key);
     if (existing) return Promise.resolve(existing);
-    const pending = this.#pending.get(root);
+    const pending = this.#pending.get(key);
     if (pending) return pending;
     const epoch = this.#epoch;
     const run = this.#ipc
@@ -186,7 +196,7 @@ export class OverviewWarmer {
           });
           return null;
         }
-        this.#warmed.set(root, info.repo_id);
+        this.#warmed.set(key, info.repo_id);
         return info.repo_id;
       })
       .catch((err: unknown) => {
@@ -194,9 +204,9 @@ export class OverviewWarmer {
         return null;
       })
       .finally(() => {
-        this.#pending.delete(root);
+        this.#pending.delete(key);
       });
-    this.#pending.set(root, run);
+    this.#pending.set(key, run);
     return run;
   }
 
@@ -205,17 +215,27 @@ export class OverviewWarmer {
    * tabs). Close failures are swallowed (the session is forgotten either
    * way — the backend close is best-effort, like `tabStore.closeTab`).
    */
-  async closeExcept(keepRoots: string[]): Promise<void> {
+  async closeExcept(
+    keepRoots: string[],
+    opts?: { keepIds?: readonly RepoId[] },
+  ): Promise<void> {
     this.#epoch += 1;
-    const keep = new Set(keepRoots.map((root) => root.toLowerCase()));
+    const keep = new Set(keepRoots.map((root) => repoKey(root)));
+    // Belt-and-braces: a warmed session the daemon handed to a fresh tab
+    // (`repo_open` dedupes by root) IS that tab's session — never close
+    // it on Overview exit, whatever root spelling each side carries.
+    // `deactivate` passes the open tabs' ids; id equality is exact.
+    const keepIds = new Set(opts?.keepIds ?? []);
+    const isKept = (key: string, repoId: RepoId): boolean =>
+      keep.has(key) || keepIds.has(repoId);
     const entries = [...this.#warmed.entries()];
     this.#warmed.clear();
-    for (const [root, repoId] of entries) {
-      if (keep.has(root.toLowerCase())) this.#warmed.set(root, repoId);
+    for (const [key, repoId] of entries) {
+      if (isKept(key, repoId)) this.#warmed.set(key, repoId);
     }
     await Promise.all(
       entries
-        .filter(([root]) => !keep.has(root.toLowerCase()))
+        .filter(([key, repoId]) => !isKept(key, repoId))
         .map(([, repoId]) => {
           forgeStore.registerRepoDevice(repoId, null);
           runRepoEvictors(repoId);
@@ -231,9 +251,10 @@ export class OverviewWarmer {
    * closes it best-effort. Returns whether the root was warmed.
    */
   async closeRoot(root: string): Promise<boolean> {
-    const repoId = this.#warmed.get(root);
+    const key = repoKey(root);
+    const repoId = this.#warmed.get(key);
     if (repoId === undefined) return false;
-    this.#warmed.delete(root);
+    this.#warmed.delete(key);
     forgeStore.registerRepoDevice(repoId, null);
     runRepoEvictors(repoId);
     await this.#ipc.close(repoId).catch((err: unknown) => {
@@ -908,8 +929,21 @@ export class OverviewData {
     this.scanning = false;
     this.#unlisten?.();
     this.#unlisten = null;
-    const keep = tabStore.tabs.map((tab) => tab.root);
-    await this.#warmer.closeExcept(keep);
+    // Snapshot the genuine tabs NOW, then yield one tick and union with
+    // the live list. Opening the first tab from the zero-tabs landing
+    // flips `showOverview` off in the same Svelte flush that splices the
+    // tab, so this unmount cleanup can run before the splice is visible
+    // here — closing the very session the daemon just handed to that tab
+    // ("repo not open" in the fresh tab). Root-spelling matching is
+    // canonical (`repoKey`), and tab ids ride along as an exact guard.
+    const keepRoots = tabStore.tabs.map((tab) => tab.root);
+    const keepIds = tabStore.tabs.map((tab) => tab.id);
+    await tick();
+    for (const tab of tabStore.tabs) {
+      keepRoots.push(tab.root);
+      keepIds.push(tab.id);
+    }
+    await this.#warmer.closeExcept(keepRoots, { keepIds });
   }
 
   /** Applies the open tabs' live status to their rows (no IPC). */

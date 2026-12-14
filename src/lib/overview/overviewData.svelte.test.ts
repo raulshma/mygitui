@@ -172,6 +172,45 @@ describe("OverviewWarmer", () => {
     expect(warmer.isWarmed("/repos/alpha")).toBe(false);
   });
 
+  it("closeExcept keeps genuine tabs across separator/trailing-slash variants", async () => {
+    const ipc = fakeIpc();
+    const warmer = new OverviewWarmer(ipc);
+    await warmer.warm("C:\\repos\\alpha");
+    await warmer.warm("/repos/beta/");
+    await warmer.warm("ssh://vps-server/srv/repo/");
+    await warmer.closeExcept(["C:/repos/alpha/", "/repos/beta", "ssh://vps-server/srv/repo"]);
+    expect(ipc.closed).toEqual([]);
+    expect(warmer.isWarmed("C:\\repos\\alpha")).toBe(true);
+    expect(warmer.isWarmed("/repos/beta/")).toBe(true);
+    expect(warmer.isWarmed("ssh://vps-server/srv/repo/")).toBe(true);
+  });
+
+  it("warm and lookups key by canonical root (separator variants coalesce)", async () => {
+    const ipc = fakeIpc();
+    const warmer = new OverviewWarmer(ipc);
+    const [a, b] = await Promise.all([
+      warmer.warm("/repos/alpha/"),
+      warmer.warm("\\repos\\alpha"),
+    ]);
+    expect(a).toBe(b);
+    expect(ipc.opened).toEqual(["/repos/alpha/"]);
+    expect(warmer.idFor("C:\\repos\\alpha")).toBeNull();
+    expect(warmer.idFor("/repos/alpha")).toBe(a);
+    expect(warmer.isWarmed("ssh://vps-server/srv/repo")).toBe(false);
+    await warmer.warm("ssh://vps-server/srv/repo/");
+    expect(warmer.idFor("ssh://vps-server/srv/repo")).not.toBeNull();
+  });
+
+  it("closeExcept never closes a warmed id that is now an open tab (any root spelling)", async () => {
+    const ipc = fakeIpc();
+    const warmer = new OverviewWarmer(ipc);
+    await warmer.warm("/repos/alpha/");
+    const tabId = warmer.idFor("/repos/alpha/")!;
+    await warmer.closeExcept([], { keepIds: [tabId] });
+    expect(ipc.closed).toEqual([]);
+    expect(warmer.isWarmed("/repos/alpha/")).toBe(true);
+  });
+
   it("an open landing after closeExcept is closed, not leaked", async () => {
     const ipc = fakeIpc();
     let release!: (info: { repo_id: RepoId; root: string }) => void;
