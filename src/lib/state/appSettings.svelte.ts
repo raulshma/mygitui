@@ -140,6 +140,20 @@ export interface AppSettingsData {
    * its polling lane; overload warnings are then deliberately absent.
    */
   hostResourcesFooterEnabled: boolean;
+  /**
+   * Show the footer quick-targets chip (the adapted mini-mode menu over
+   * the Local Host, paired Hosts and legacy Devices). Default on. The
+   * chip additionally hides per-repository — see
+   * `quickTargetsHiddenRepos` — and the global off switch wins over both.
+   */
+  quickTargetsFooterEnabled: boolean;
+  /**
+   * Repo roots (tab root paths) where the quick-targets chip is hidden by
+   * the user's per-repository choice ("Hide for this repository" in the
+   * dialog). Unhide per repo in Settings → Performance or via the
+   * palette command; "Show everywhere" there clears the whole list.
+   */
+  quickTargetsHiddenRepos: string[];
 }
 
 export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
@@ -167,7 +181,12 @@ export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
   unmountClosedOverlays: true,
   graphMaxDpr: 1.5,
   hostResourcesFooterEnabled: true,
+  quickTargetsFooterEnabled: true,
+  quickTargetsHiddenRepos: [],
 };
+
+/** Cap on per-repo quick-targets hides (defensive; the list is user-curated). */
+export const QUICK_TARGETS_HIDDEN_MAX = 256;
 
 /** Commit-history cap bounds (`0` = unlimited). */
 export const HISTORY_COMMIT_LIMIT_MIN = 0;
@@ -298,6 +317,20 @@ export function parseAppSettings(data: unknown): AppSettingsData {
   }
   if (typeof raw.hostResourcesFooterEnabled === "boolean") {
     out.hostResourcesFooterEnabled = raw.hostResourcesFooterEnabled;
+  }
+  if (typeof raw.quickTargetsFooterEnabled === "boolean") {
+    out.quickTargetsFooterEnabled = raw.quickTargetsFooterEnabled;
+  }
+  if (Array.isArray(raw.quickTargetsHiddenRepos)) {
+    const seen = new Set<string>();
+    const roots: string[] = [];
+    for (const root of raw.quickTargetsHiddenRepos) {
+      if (typeof root !== "string" || root.length === 0 || seen.has(root)) continue;
+      seen.add(root);
+      roots.push(root);
+      if (roots.length >= QUICK_TARGETS_HIDDEN_MAX) break;
+    }
+    out.quickTargetsHiddenRepos = roots;
   }
   return out;
 }
@@ -439,6 +472,47 @@ export class AppSettingsStore {
   /** Footer Host readout chip + polling (ADR 0010; default on). */
   get hostResourcesFooterEnabled(): boolean {
     return this.#value.hostResourcesFooterEnabled;
+  }
+
+  /** Footer quick-targets chip master switch (default on). */
+  get quickTargetsFooterEnabled(): boolean {
+    return this.#value.quickTargetsFooterEnabled;
+  }
+
+  /** Repo roots where the quick-targets chip is hidden per-repository. */
+  get quickTargetsHiddenRepos(): string[] {
+    return this.#value.quickTargetsHiddenRepos;
+  }
+
+  /** True when the user hid the quick-targets chip for `root`. */
+  quickTargetsHiddenFor(root: string | null | undefined): boolean {
+    return root != null && this.#value.quickTargetsHiddenRepos.includes(root);
+  }
+
+  /**
+   * Chip visibility for a tab root (`null` = no active repo, where only
+   * the global switch applies): global on AND not hidden for this repo.
+   */
+  isQuickTargetsVisibleFor(root: string | null | undefined): boolean {
+    return this.#value.quickTargetsFooterEnabled && !this.quickTargetsHiddenFor(root);
+  }
+
+  /** Hides or shows the quick-targets chip for one repo root; persists. */
+  setQuickTargetHidden(root: string, hidden: boolean): void {
+    const current = this.#value.quickTargetsHiddenRepos;
+    const next = hidden
+      ? current.includes(root)
+        ? current
+        : [...current, root]
+      : current.filter((entry) => entry !== root);
+    if (next === current) return;
+    this.update({ quickTargetsHiddenRepos: next });
+  }
+
+  /** Clears every per-repository quick-targets hide; persists. */
+  clearQuickTargetsHidden(): void {
+    if (this.#value.quickTargetsHiddenRepos.length === 0) return;
+    this.update({ quickTargetsHiddenRepos: [] });
   }
 
   /** Patch settings and persist (partial update, validated on write). */

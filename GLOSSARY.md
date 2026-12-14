@@ -34,6 +34,10 @@ _Avoid_: permission config, guardrails
 The per-feature execution preference: auto (agentic when available, otherwise single-shot), single-shot, or off.
 _Avoid_: agentic toggle
 
+**AI-detected action**:
+A runnable shell action proposed by the `detect-actions` **AI feature** from gathered project evidence (the static detector's summary, manifests, `scripts/` heads, CI `run:` lines), reviewed in a dialog before it becomes a custom action — duplicates of saved/detected commands start unticked, scope (this repo / global) is chosen per item, and saving dedupes again against the edited commands. Until saved it is only a proposal.
+_Avoid_: AI script, generated action
+
 **Context chip**:
 An optional, user-toggled piece of repository context attached to a chat message.
 _Avoid_: context block
@@ -109,6 +113,10 @@ _Avoid_: overload (unqualified), load
 **Device perf probe**:
 One bounded SSH exec sampling a legacy **Device**'s raw resources in the **Host resources** shape, so the footer chip shows live numbers without a daemon. Pressure is graded crudely from raw ratios (no stall signals on this lane); a failed probe renders the error, never fabricated numbers.
 _Avoid_: device daemon, CLI stats
+
+**Quick targets menu**:
+The footer chip + popover adapting adb_helper's mini-mode composition onto mygitui targets: the **Local Host** daemon card, paired **Host** Sessions (open checkout / close session), legacy **Device** connect lifecycle, direct-TCP Host **Pairing**, and the active repository's last operation. It loads one-shot on open over the existing stores — no polling of its own — and target selection is dialog-local (it never reattaches the active Tab). Always shown unless switched off globally (Settings → Performance) or hidden for the active repository from the menu itself (unhide there or via the palette).
+_Avoid_: mini mode in mygitui copy (that names the adb_helper window mode), target switcher
 
 **Host file relay**:
 The chunked byte lane between a **Client** and a paired **Host**'s daemon (capability `host.fileRelay.v1`): sessionless tree-scan plus range read/write/remove ops the Client streams over, so a transfer can cross machines with the Client process orchestrating progress and cancellation. Same-machine transfers never use it — they run on the one daemon that holds both ends.

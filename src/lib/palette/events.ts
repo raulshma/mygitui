@@ -171,6 +171,12 @@ export interface UiEventMap {
    */
   "ai-open-activity": undefined;
   /**
+   * Open the recent-operations popover for a repo (the status bar owns the
+   * popover + its anchor; emitted by the quick-targets dialog's
+   * last-operation footer, the adapted mini-mode history click-through).
+   */
+  "op-history-open": { repoId: string };
+  /**
    * Open a GitHub Actions run in the main editor:
    * `{ repoId, runId }`. Emitted by the forge sidebar's Actions tab.
    */

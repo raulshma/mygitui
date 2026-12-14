@@ -1112,6 +1112,32 @@
           set: (value) => settings.update({ hostResourcesFooterEnabled: value }),
         },
         {
+          kind: "toggle",
+          id: "quick-targets-footer",
+          title: "Quick targets menu in the status bar",
+          description:
+            "Footer menu over the Local Host, paired Hosts and legacy Devices: daemon start, Host sessions, device connect/disconnect, Host pairing, and the last operation. It can also be hidden for an individual repository from the menu itself.",
+          keywords: "quick targets hosts devices menu mini daemon pairing connect footer status bar machines",
+          get: () => settings.quickTargetsFooterEnabled,
+          set: (value) => settings.update({ quickTargetsFooterEnabled: value }),
+        },
+        {
+          kind: "action",
+          id: "quick-targets-hidden-repos",
+          title: "Quick targets hidden repositories",
+          description: () =>
+            settings.quickTargetsHiddenRepos.length === 0
+              ? "The quick targets menu is shown for every repository."
+              : `Hidden for ${settings.quickTargetsHiddenRepos.length} repositor${settings.quickTargetsHiddenRepos.length === 1 ? "y" : "ies"}: ${settings.quickTargetsHiddenRepos.slice(0, 3).join(", ")}${settings.quickTargetsHiddenRepos.length > 3 ? ` (+${settings.quickTargetsHiddenRepos.length - 3} more)` : ""}.`,
+          keywords: "quick targets hidden repositories per repo show everywhere footer",
+          buttons: [
+            {
+              label: "Show everywhere",
+              onclick: () => settings.clearQuickTargetsHidden(),
+            },
+          ],
+        },
+        {
           kind: "action",
           id: "about",
           title: "mygitui",

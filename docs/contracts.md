@@ -1206,6 +1206,9 @@ palette command stays visible when AI is off (the way back in).
 - `ai-open-activity` — status-bar AI rows deep-link into the assistant
   panel's Activity tab (job history + usage aggregates today/7d/per
   feature).
+- `op-history-open { repoId }` — opens the status bar's recent-operations
+  popover for a repo (emitted by the quick-targets dialog's
+  last-operation footer; the status bar owns the popover and anchor).
 
 **Assistant panel** (`panel id "assistant"` in `layoutModel.ts` +
 RepoView snippet + `panel.focus-assistant` palette command, Ctrl+Alt+A):
@@ -1232,9 +1235,12 @@ user through the normal flows.
 | `diagnose-action` | ActionRunView log header, next to Copy log (failed runs) | action name/command/exit code + last 40k chars of output |
 | `conflict-assist` | ConflictEditor per-conflict "AI suggest" button | both conflict sides + the marked file content (8k cap); the parsed suggestion (markers stripped by `parseConflictSuggestion`) lands in the Edit textarea — the user reviews and marks resolved themselves |
 | `release-notes` | CommitDetail compare-tab bar (range carries its commits) | range label + selected commits (newest first) + aggregate file stats (`statSummaryText`) |
+| `detect-actions` | Actions panel "Detect with AI…" (Detected projects header) | caller-gathered project evidence via `ctx.detectContext` (static-detection summary + root layout + capped manifests + `scripts/` heads + CI workflow `run:` lines, 24k cap; `detectActionsGather.ts`). Strict-JSON proposals are parsed/validated (`parseDetectedActions`) and land in a review dialog — per-row scope (repo/global), duplicates of saved/detected commands pre-unticked — then save as custom actions through one bulk `addDefs` persist |
 
 All six stream where the UI wants it, land in the activity log, and
-respect the master + per-feature switches. `CompareResult` gains optional
+respect the master + per-feature switches (`detect-actions` is
+single-shot structured output: it parses at completion instead of
+streaming, and is not agentic-eligible). `CompareResult` gains optional
 `commits` (row multi-selections only; plain two-ref compares hide the
 release-notes button rather than send an empty commit list).
 

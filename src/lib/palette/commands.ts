@@ -62,6 +62,7 @@ import {
   tabStore,
 } from "$lib/stores/tabs.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
+import { appSettings } from "$lib/state/appSettings.svelte";
 import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
 import { OVERVIEW_FILTERS } from "$lib/overview/overviewModel";
 import {
@@ -1364,6 +1365,17 @@ export const COMMANDS: Command[] = [
     section: "App",
     keywords: ["ssh", "remote", "device", "machine", "connect"],
     run: () => emitUiEvent("open-add-device"),
+  },
+  {
+    id: "app.show-quick-targets",
+    title: "Show quick targets menu for this repository",
+    section: "App",
+    keywords: ["quick targets", "hosts", "devices", "menu", "footer", "hidden", "unhide", "mini"],
+    when: (ctx) => ctx.root !== null,
+    run: (ctx) => {
+      appSettings.setQuickTargetHidden(ctx.root!, false);
+      ok("Quick targets menu shown for this repository");
+    },
   },
   {
     id: "app.keybinds-reset",

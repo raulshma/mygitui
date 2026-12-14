@@ -72,7 +72,7 @@
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import OpLogStrip from "$lib/components/panels/OpLogStrip.svelte";
   import OpHistoryPopover from "$lib/components/layout/OpHistoryPopover.svelte";
-  import { emitUiEvent } from "$lib/palette/events";
+  import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import {
     fetchDefaultRemote,
     pullCurrentBranch,
@@ -100,6 +100,7 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import ForgeChips from "$lib/components/forge/ForgeChips.svelte";
   import HostStatusChip from "$lib/components/layout/HostStatusChip.svelte";
+  import QuickTargetsChip from "$lib/components/layout/QuickTargetsChip.svelte";
   import TransfersStatusChip from "$lib/components/layout/TransfersStatusChip.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
   import type { ChipId } from "$lib/forge/indication.svelte";
@@ -208,6 +209,9 @@
   /** The global file-transfers popover: same one-at-a-time rule. */
   let transfersPopOpen = $state(false);
 
+  /** The quick-targets popover (adapted mini-mode dialog): same rule. */
+  let quickPopOpen = $state(false);
+
   /** Minutes options (0 = off); the radio rows of the git-fetch section. */
   const CADENCE_OPTIONS = [0, 1, 5, 15, 30, 60] as const;
 
@@ -219,6 +223,7 @@
     openChip = null; // one popover at a time across the right cluster
     hostPopOpen = false;
     transfersPopOpen = false;
+    quickPopOpen = false;
     if (cadenceOpen) {
       cadenceOpen = false;
       cadenceAnchor?.focus();
@@ -234,6 +239,7 @@
       cadenceOpen = false;
       hostPopOpen = false;
       transfersPopOpen = false;
+      quickPopOpen = false;
     }
   });
 
@@ -243,6 +249,7 @@
       cadenceOpen = false;
       openChip = null;
       transfersPopOpen = false;
+      quickPopOpen = false;
     }
   });
 
@@ -252,6 +259,26 @@
       cadenceOpen = false;
       openChip = null;
       hostPopOpen = false;
+      quickPopOpen = false;
+    }
+  });
+
+  // Opening the quick-targets popover closes the others (same rule).
+  $effect(() => {
+    if (quickPopOpen) {
+      cadenceOpen = false;
+      openChip = null;
+      hostPopOpen = false;
+      transfersPopOpen = false;
+    }
+  });
+
+  // The quick-targets chip unmounts when hidden for the active repo (or
+  // switched off): an open popover state must not survive the unmount
+  // (it would resurrect unanchored when the chip returns).
+  $effect(() => {
+    if (!appSettings.isQuickTargetsVisibleFor(active?.root ?? null)) {
+      quickPopOpen = false;
     }
   });
 
@@ -744,6 +771,22 @@
     histRepoId = null;
     histTriggerEl?.focus();
   }
+
+  // The quick-targets dialog's last-operation footer click-through: open
+  // this repo's recent-ops popover (anchored to the idle history chip when
+  // it is rendered — the common case once an op has completed).
+  $effect(() => {
+    return onUiEvent("op-history-open", ({ repoId: targetRepoId }) => {
+      histRepoId = targetRepoId;
+      histTriggerEl ??= document.querySelector<HTMLButtonElement>(".sb-hist") ?? null;
+      logRepoId = null;
+      cadenceOpen = false;
+      openChip = null;
+      hostPopOpen = false;
+      transfersPopOpen = false;
+      quickPopOpen = false;
+    });
+  });
 
   // A popover whose history was evicted (tab close clears it with the
   // other per-repo caches) has nothing left to list — close it, like the
@@ -1373,6 +1416,21 @@
           </button>
         {/snippet}
       </Hint>
+    {/if}
+    {#if appSettings.isQuickTargetsVisibleFor(active?.root ?? null)}
+      <!-- Quick targets (adapted mini-mode dialog over the Local Host,
+           paired Hosts and legacy Devices): always shown unless switched
+           off globally or hidden for the active repository (Settings →
+           Performance). Independent of the Host-resources toggle below. -->
+      <QuickTargetsChip
+        bind:open={quickPopOpen}
+        repoId={repoId}
+        repoRoot={active?.root ?? null}
+        activeDeviceId={active?.deviceId ?? null}
+        activeHostId={active?.hostId ?? null}
+        localHostId={hostResources.localHostId}
+        localLabel={hostResources.localLabel}
+      />
     {/if}
     {#if appSettings.hostResourcesFooterEnabled}
       <!-- ADR 0010: the Host readout chip (live resources + overload

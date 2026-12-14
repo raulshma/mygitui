@@ -83,7 +83,22 @@ describe("parseAppSettings", () => {
       unmountClosedOverlays: false,
       graphMaxDpr: 1,
       hostResourcesFooterEnabled: true,
+      quickTargetsFooterEnabled: true,
+      quickTargetsHiddenRepos: [],
     });
+  });
+
+  it("validates quick-targets footer settings (toggle + per-repo hides)", () => {
+    expect(parseAppSettings({ quickTargetsFooterEnabled: false }).quickTargetsFooterEnabled).toBe(false);
+    expect(parseAppSettings({ quickTargetsFooterEnabled: "off" }).quickTargetsFooterEnabled).toBe(true);
+    // Hidden roots: strings only, deduped, empties dropped.
+    expect(
+      parseAppSettings({
+        quickTargetsHiddenRepos: ["/a", "/b", "/a", "", 42, null, "/c"],
+      }).quickTargetsHiddenRepos,
+    ).toEqual(["/a", "/b", "/c"]);
+    expect(parseAppSettings({ quickTargetsHiddenRepos: "nope" }).quickTargetsHiddenRepos).toEqual([]);
+    expect(parseAppSettings({}).quickTargetsHiddenRepos).toEqual([]);
   });
 
   it("drops non-boolean GitHub switches and defaults them on", () => {
@@ -197,5 +212,37 @@ describe("AppSettingsStore", () => {
     store.reset();
     const reloaded = new AppSettingsStore(storage);
     expect(reloaded.value).toEqual(APP_SETTINGS_DEFAULTS);
+  });
+
+  it("quick-targets visibility: global toggle + per-repo hide round-trip", () => {
+    const storage = memoryStorage();
+    const store = new AppSettingsStore(storage);
+    // Default on everywhere, including the no-repo (Overview) case.
+    expect(store.isQuickTargetsVisibleFor(null)).toBe(true);
+    expect(store.isQuickTargetsVisibleFor("/repo")).toBe(true);
+
+    store.setQuickTargetHidden("/repo", true);
+    expect(store.quickTargetsHiddenFor("/repo")).toBe(true);
+    expect(store.isQuickTargetsVisibleFor("/repo")).toBe(false);
+    expect(store.isQuickTargetsVisibleFor("/other")).toBe(true);
+    expect(store.isQuickTargetsVisibleFor(null)).toBe(true);
+    // Persisted across reload; re-hiding is a no-op (no duplicate roots).
+    store.setQuickTargetHidden("/repo", true);
+    const reloaded = new AppSettingsStore(storage);
+    expect(reloaded.quickTargetsHiddenRepos).toEqual(["/repo"]);
+
+    reloaded.setQuickTargetHidden("/repo", false);
+    expect(reloaded.quickTargetsHiddenRepos).toEqual([]);
+    reloaded.setQuickTargetHidden("/a", true);
+    reloaded.setQuickTargetHidden("/b", true);
+    expect(reloaded.quickTargetsHiddenRepos).toEqual(["/a", "/b"]);
+    reloaded.clearQuickTargetsHidden();
+    expect(reloaded.quickTargetsHiddenRepos).toEqual([]);
+
+    // The global switch wins over every per-repo state.
+    reloaded.setQuickTargetHidden("/repo", true);
+    reloaded.update({ quickTargetsFooterEnabled: false });
+    expect(reloaded.isQuickTargetsVisibleFor("/other")).toBe(false);
+    expect(reloaded.isQuickTargetsVisibleFor(null)).toBe(false);
   });
 });
