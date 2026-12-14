@@ -5,7 +5,7 @@ name = "mygitui"
 # fixed avoids Cargo.lock churn and CI cache invalidation on releases.
 version = "0.0.0"
 description = "Fast, configurable Git GUI with AI-assisted workflows"
-authors = ["acme"]
+authors = ["raulshma"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
