@@ -1,21 +1,23 @@
 # Resource utilization audit (2026-12-14)
 
 Why did resource utilization appear to jump 2×+, and what actually costs
-CPU/RAM at idle? Measured on this machine (debug build; GUI launch was not
-possible headless here — root-owned Xorg, no cookie — so the Rust GUI
-process itself is the one unmeasured component; see Limitations).
+CPU/RAM at idle? Measured on this machine with the debug build: the
+daemon standalone, the frontend in Chromium (mocked backend), and the
+full GUI under a Broadway display (session restored, idle).
 
 ## Measurements (idle, no interaction)
 
 | Component | CPU (idle, % of one core) | RSS |
 |---|---|---|
-| Host daemon (`mygitui host daemon`, debug) | **0.07%** over 30 s | 74 MiB |
+| Host daemon (`mygitui host daemon`, debug) | **0.07%** over 30 s | 74–81 MiB |
 | Frontend (Chromium + mocked backend, repo open, 20 s) | **0.20%** total tree; renderer 0.10% | JS heap stable ≈31 MB (+72 KB/20 s — no leak) |
-| Vite dev server (dev only, not shipped) | 0.00% | **213 MiB** |
+| Full GUI (Broadway, debug binary + vite-served frontend, 30 s) | main 0.33% · WebProcess 0.43% · Network 0.00% · daemon 0.07% → **≈0.83% aggregate** | main 236 MiB · WebProcess 254 MiB · Network 63 MiB · daemon 81 MiB (≈634 MiB summed, shared pages double-counted) |
+| Vite dev server (dev only, not shipped) | 0.00% | **213–302 MiB** |
 
-Method: `/proc/<pid>/stat` utime+stime deltas for the daemon; Chromium
-process-tree deltas via Playwright (mocked Tauri IPC). Debug-build numbers
-overstate release-build cost.
+Method: `/proc/<pid>/stat` utime+stime deltas. Debug-build numbers
+overstate release-build cost (the 632 MB debug binary maps substantial
+symbol pages into the main process's RSS; the vite-served frontend is
+unminified). The shipped release has neither the dev server nor symbols.
 
 ## Lane inventory (always-on candidates, audited in code)
 
@@ -63,10 +65,12 @@ overstate release-build cost.
 
 ## Limitations / next measurements
 
-- Release GUI process + WebKitGTK web process could not be launched in
-  the audit environment (no usable display). Re-measure on a desktop:
-  `pidstat -p <main,webprocess,daemon> 5` at idle with N repos open,
-  once minimized and once visible, and compare against v0.5.0.
+- GUI numbers above are debug-binary + dev-frontend under Broadway.
+  Re-measure the **release** build on a desktop (`pidstat -p
+  <main,webprocess,daemon> 5` at idle with N repos open, minimized vs
+  visible) and compare against v0.5.0 before attributing the remaining
+  delta. Expect main-process RSS to drop the most (no debuginfo);
+  WebProcess heap/DOM is workload-shaped (open tabs, panels, history).
 - Active-use profiling (builds touching thousands of files) remains
   event-driven by design; `docs/` perf gates (`src-tauri/benches/perf.rs`,
   nightly baseline) cover the hot paths that regress silently.

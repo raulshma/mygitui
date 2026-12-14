@@ -43,6 +43,18 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
+/** Proposal kind a def was detected/saved with (display badge only). */
+export type ActionKind = "run" | "watch" | "test" | "build" | "lint" | "install";
+
+const ACTION_KINDS: ReadonlySet<string> = new Set([
+  "run",
+  "watch",
+  "test",
+  "build",
+  "lint",
+  "install",
+]);
+
 /** One user-defined shell action. */
 export interface ActionDef {
   id: string;
@@ -50,6 +62,14 @@ export interface ActionDef {
   command: string;
   /** `global` shows for every repo; `repo` only for `repoRoot`'s. */
   scope: "global" | "repo";
+  /**
+   * Detection kind (`run`/`watch`/…) when the def came from AI detection
+   * or a detected script — display metadata only; execution is the
+   * command either way. Absent for hand-written defs.
+   */
+  kind?: ActionKind;
+  /** Long-lived watcher detected alongside `kind` (badge only). */
+  watch?: boolean;
   /**
    * Repo binding for `scope: "repo"` defs: the repo's root path, which is
    * stable across relaunches (unlike the backend's per-process `repo_id`).
@@ -70,6 +90,10 @@ export interface ActionDefInput {
   scope: "global" | "repo";
   repoRoot?: string;
   shortcut?: string;
+  /** Detection kind carried from AI proposals (badge only). */
+  kind?: ActionKind;
+  /** Watcher flag carried from AI proposals (badge only). */
+  watch?: boolean;
 }
 
 /** One observed action run (streamed from `action-output` events). */
@@ -132,10 +156,35 @@ function parseDefs(raw: string | null): ActionDef[] {
         scope: d.scope,
         ...(d.repoRoot !== undefined ? { repoRoot: d.repoRoot } : {}),
         ...(d.shortcut !== undefined ? { shortcut: d.shortcut } : {}),
+        ...(typeof d.kind === "string" && ACTION_KINDS.has(d.kind)
+          ? { kind: d.kind as ActionKind }
+          : {}),
+        ...(d.watch === true ? { watch: true } : {}),
       });
     }
   }
   return out;
+}
+
+/** Validates + shapes one creation input (shared by addDef/addDefs). */
+function buildDef(input: ActionDefInput): ActionDef | null {
+  const name = input.name.trim();
+  const command = input.command.trim();
+  if (!name || !command) return null;
+  return {
+    id: nextDefId(),
+    name,
+    command,
+    scope: input.scope,
+    ...(input.scope === "repo" && input.repoRoot !== undefined
+      ? { repoRoot: input.repoRoot }
+      : {}),
+    ...(input.shortcut !== undefined && input.shortcut !== ""
+      ? { shortcut: input.shortcut }
+      : {}),
+    ...(input.kind !== undefined ? { kind: input.kind } : {}),
+    ...(input.watch === true ? { watch: true } : {}),
+  };
 }
 
 let defCounter = 0;
@@ -175,24 +224,11 @@ export class ActionsStore {
 
   /** Adds a def (trimmed name/command required) and persists. */
   addDef(input: ActionDefInput): ActionDef | null {
-    const name = input.name.trim();
-    const command = input.command.trim();
-    if (!name || !command) return null;
-    const def: ActionDef = {
-      id: nextDefId(),
-      name,
-      command,
-      scope: input.scope,
-      ...(input.scope === "repo" && input.repoRoot !== undefined
-        ? { repoRoot: input.repoRoot }
-        : {}),
-      ...(input.shortcut !== undefined && input.shortcut !== ""
-        ? { shortcut: input.shortcut }
-        : {}),
-    };
-    this.defs = [...this.defs, def];
+    const built = buildDef(input);
+    if (built === null) return null;
+    this.defs = [...this.defs, built];
     this.#persist();
-    return def;
+    return built;
   }
 
   /**
@@ -206,21 +242,8 @@ export class ActionsStore {
   addDefs(inputs: readonly ActionDefInput[]): ActionDef[] {
     const created: ActionDef[] = [];
     for (const input of inputs) {
-      const name = input.name.trim();
-      const command = input.command.trim();
-      if (!name || !command) continue;
-      created.push({
-        id: nextDefId(),
-        name,
-        command,
-        scope: input.scope,
-        ...(input.scope === "repo" && input.repoRoot !== undefined
-          ? { repoRoot: input.repoRoot }
-          : {}),
-        ...(input.shortcut !== undefined && input.shortcut !== ""
-          ? { shortcut: input.shortcut }
-          : {}),
-      });
+      const built = buildDef(input);
+      if (built !== null) created.push(built);
     }
     if (created.length === 0) return created;
     this.defs = [...this.defs, ...created];

@@ -57,8 +57,7 @@ export interface QuickLocalHost {
   detail: string;
 }
 
-export const LOCAL_TARGET_ID = "local";
-
+/** Row-id builders (stable keys for the list; selection uses kind+refId). */
 export function hostTargetId(hostId: string): string {
   return `host:${hostId}`;
 }
@@ -67,14 +66,18 @@ export function deviceTargetId(deviceId: string): string {
   return `device:${deviceId}`;
 }
 
-/** Splits a target row id back into `(kind, refId)` (`refId` null for local). */
-export function parseQuickTargetId(
-  id: string,
-): { kind: QuickTargetKind; refId: string | null } {
-  if (id === LOCAL_TARGET_ID) return { kind: "local", refId: null };
-  if (id.startsWith("host:")) return { kind: "host", refId: id.slice(5) };
-  if (id.startsWith("device:")) return { kind: "device", refId: id.slice(7) };
-  return { kind: "local", refId: null };
+/** The selection identity of a target (kind + registry ref). */
+export interface QuickTargetRef {
+  kind: QuickTargetKind;
+  refId: string | null;
+}
+
+/** Two refs (or a target vs a ref) name the same target. */
+export function sameQuickTarget(
+  a: QuickTargetRef | null,
+  b: QuickTargetRef | null,
+): boolean {
+  return a !== null && b !== null && a.kind === b.kind && a.refId === b.refId;
 }
 
 /** Endpoint summary for a paired Host row: transports, then addresses. */
@@ -129,7 +132,7 @@ export function buildQuickTargets(input: {
   if (input.local !== null) {
     if (input.local.registered) connected += 1;
     targets.push({
-      id: LOCAL_TARGET_ID,
+      id: "local",
       kind: "local",
       refId: null,
       label: input.local.label,
@@ -184,27 +187,27 @@ export function buildQuickTargets(input: {
 /**
  * Default dialog selection (mini mode's active-target rule, adapted):
  * the active tab's Device, else its paired Host, else the Local Host,
- * else the first row, else `local` (the card renders its empty state).
+ * else the first row, else `null` (the card renders its empty state).
  */
-export function defaultQuickTargetId(input: {
-  activeDeviceId: string | null;
-  activeHostId: string | null;
-  localHostId: string | null;
-  targets: readonly QuickTarget[];
-}): string {
-  const has = (id: string): boolean => input.targets.some((t) => t.id === id);
-  if (input.activeDeviceId !== null && has(deviceTargetId(input.activeDeviceId))) {
-    return deviceTargetId(input.activeDeviceId);
+export function defaultQuickTarget(
+  targets: readonly QuickTarget[],
+  input: {
+    activeDeviceId: string | null;
+    activeHostId: string | null;
+    localHostId: string | null;
+  },
+): QuickTarget | null {
+  const find = (kind: QuickTargetKind, refId: string | null): QuickTarget | undefined =>
+    targets.find((t) => t.kind === kind && t.refId === refId);
+  if (input.activeDeviceId !== null) {
+    const hit = find("device", input.activeDeviceId);
+    if (hit !== undefined) return hit;
   }
-  if (
-    input.activeHostId !== null &&
-    input.activeHostId !== input.localHostId &&
-    has(hostTargetId(input.activeHostId))
-  ) {
-    return hostTargetId(input.activeHostId);
+  if (input.activeHostId !== null && input.activeHostId !== input.localHostId) {
+    const hit = find("host", input.activeHostId);
+    if (hit !== undefined) return hit;
   }
-  if (has(LOCAL_TARGET_ID)) return LOCAL_TARGET_ID;
-  return input.targets[0]?.id ?? LOCAL_TARGET_ID;
+  return find("local", null) ?? targets[0] ?? null;
 }
 
 /** Spoken/printed tally for the dialog header + chip aria-label. */

@@ -231,13 +231,24 @@
   /** Seconds options (0 = off); the radio rows of the GitHub section. */
   const FORGE_CADENCE_OPTIONS = [0, 30, 60, 300] as const;
 
+  /**
+   * One-popover-at-a-time rule for the right cluster, gathered in one
+   * place: close every exclusive popover except `except` (omit to close
+   * all). Each popover's open-effect below just names itself.
+   */
+  type ExclusivePopover = "cadence" | "chip" | "host" | "transfers" | "quick" | "adb";
+  function closeExclusivePopovers(except?: ExclusivePopover): void {
+    if (except !== "cadence") cadenceOpen = false;
+    if (except !== "chip") openChip = null;
+    if (except !== "host") hostPopOpen = false;
+    if (except !== "transfers") transfersPopOpen = false;
+    if (except !== "quick") quickPopOpen = false;
+    if (except !== "adb") adbPopOpen = false;
+  }
+
   function toggleCadence(event: MouseEvent): void {
     const trigger = event.currentTarget as HTMLElement;
-    openChip = null; // one popover at a time across the right cluster
-    hostPopOpen = false;
-    transfersPopOpen = false;
-    quickPopOpen = false;
-    adbPopOpen = false;
+    closeExclusivePopovers("cadence");
     if (cadenceOpen) {
       cadenceOpen = false;
       cadenceAnchor?.focus();
@@ -249,57 +260,27 @@
 
   // A chip popover opened by the chips component closes the cadence popover.
   $effect(() => {
-    if (openChip !== null) {
-      cadenceOpen = false;
-      hostPopOpen = false;
-      transfersPopOpen = false;
-      quickPopOpen = false;
-      adbPopOpen = false;
-    }
+    if (openChip !== null) closeExclusivePopovers("chip");
   });
 
   // Opening the Host readout popover closes the others (same rule).
   $effect(() => {
-    if (hostPopOpen) {
-      cadenceOpen = false;
-      openChip = null;
-      transfersPopOpen = false;
-      quickPopOpen = false;
-      adbPopOpen = false;
-    }
+    if (hostPopOpen) closeExclusivePopovers("host");
   });
 
   // Opening the transfers popover closes the others (same rule).
   $effect(() => {
-    if (transfersPopOpen) {
-      cadenceOpen = false;
-      openChip = null;
-      hostPopOpen = false;
-      quickPopOpen = false;
-      adbPopOpen = false;
-    }
+    if (transfersPopOpen) closeExclusivePopovers("transfers");
   });
 
   // Opening the quick-targets popover closes the others (same rule).
   $effect(() => {
-    if (quickPopOpen) {
-      cadenceOpen = false;
-      openChip = null;
-      hostPopOpen = false;
-      transfersPopOpen = false;
-      adbPopOpen = false;
-    }
+    if (quickPopOpen) closeExclusivePopovers("quick");
   });
 
   // Opening the Android mini menu closes the others (same rule).
   $effect(() => {
-    if (adbPopOpen) {
-      cadenceOpen = false;
-      openChip = null;
-      hostPopOpen = false;
-      transfersPopOpen = false;
-      quickPopOpen = false;
-    }
+    if (adbPopOpen) closeExclusivePopovers("adb");
   });
 
   // The Android chip is desktop-only + settings-gated: never leave its
@@ -834,12 +815,7 @@
       histRepoId = targetRepoId;
       histTriggerEl ??= document.querySelector<HTMLButtonElement>(".sb-hist") ?? null;
       logRepoId = null;
-      cadenceOpen = false;
-      openChip = null;
-      hostPopOpen = false;
-      transfersPopOpen = false;
-      quickPopOpen = false;
-      adbPopOpen = false;
+      closeExclusivePopovers();
     });
   });
 

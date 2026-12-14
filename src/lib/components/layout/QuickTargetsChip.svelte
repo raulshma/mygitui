@@ -51,11 +51,11 @@
   } from "$lib/ipc/hosts";
   import {
     buildQuickTargets,
-    defaultQuickTargetId,
+    defaultQuickTarget,
     quickTargetCountsLabel,
     quickTargetsChipLabel,
-    LOCAL_TARGET_ID,
     type QuickTarget,
+    type QuickTargetKind,
   } from "./quickTargetsModel";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -100,7 +100,8 @@
   let loaded = $state(false);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
-  let selectedId = $state<string>(LOCAL_TARGET_ID);
+  /** Explicit pick (`null` = derive the active tab's target). */
+  let selectedRef = $state<{ kind: QuickTargetKind; refId: string | null } | null>(null);
   let busy = $state(false);
 
   const localRegistered = $derived((localStatus?.fingerprint ?? "").length > 0);
@@ -123,11 +124,16 @@
   const targets = $derived(built.targets);
   const counts = $derived(built.counts);
   const chipLabel = $derived(quickTargetsChipLabel(counts));
-  const selected: QuickTarget | null = $derived(
-    targets.find((t) => t.id === selectedId) ?? targets[0] ?? null,
-  );
+  const selected: QuickTarget | null = $derived.by(() => {
+    const ref = selectedRef;
+    if (ref !== null) {
+      const hit = targets.find((t) => t.kind === ref.kind && t.refId === ref.refId);
+      if (hit !== undefined) return hit;
+    }
+    return defaultQuickTarget(targets, { activeDeviceId, activeHostId, localHostId });
+  });
 
-  async function refreshTargets(applyDefaultSelection: boolean): Promise<void> {
+  async function refreshTargets(): Promise<void> {
     loading = true;
     try {
       const [hostsResult, localResult] = await Promise.allSettled([
@@ -145,23 +151,6 @@
       loadError =
         failed?.status === "rejected" ? describeError(failed.reason) : null;
       loaded = true;
-      if (applyDefaultSelection) {
-        const fresh = buildQuickTargets({
-          local: {
-            label: localLabel,
-            registered: localRegistered,
-            detail: "",
-          },
-          hosts,
-          devices: remoteDevices.devices,
-        });
-        selectedId = defaultQuickTargetId({
-          activeDeviceId,
-          activeHostId,
-          localHostId,
-          targets: fresh.targets,
-        });
-      }
     } finally {
       loading = false;
     }
@@ -265,7 +254,7 @@
         kind: "success",
       });
       hostResources.ensureLocalHost();
-      await refreshTargets(false);
+      await refreshTargets();
     } catch (err) {
       toast(describeError(err), { kind: "error" });
     } finally {
@@ -330,7 +319,7 @@
       });
       pairStep = "done";
       toast("Paired. The Host record is pinned on this Client.", { kind: "success" });
-      await refreshTargets(false);
+      await refreshTargets();
     } catch (err) {
       toast(describeError(err), { kind: "error" });
     } finally {
@@ -394,7 +383,7 @@
     // Opening re-resolves the target list (one-shot) and re-defaults the
     // selection to the active tab's target — the Stores' live lanes carry
     // updates from there, so nothing polls while the popover sits open.
-    void refreshTargets(true);
+    void refreshTargets();
     const onPointerDown = (event: PointerEvent): void => {
       const t = event.target as Node | null;
       if (popEl?.contains(t) || anchorEl?.contains(t)) return;
@@ -479,7 +468,7 @@
           type="button"
           aria-label="Refresh targets"
           disabled={loading || busy}
-          onclick={() => void refreshTargets(false)}
+          onclick={() => void refreshTargets()}
         >
           <Icon icon={iconRefresh} size={12} />
         </button>
@@ -517,7 +506,7 @@
             variant="outline"
             class="flex-none"
             disabled={loading}
-            onclick={() => void refreshTargets(false)}>Retry</Button
+            onclick={() => void refreshTargets()}>Retry</Button
           >
         </div>
       {/if}
@@ -732,12 +721,12 @@
           {#each targets as target (target.id)}
             <button
               type="button"
-              class="flex w-full cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary {selectedId ===
-              target.id
+              class="flex w-full cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary {selected?.kind ===
+              target.kind && selected.refId === target.refId
                 ? 'border-primary bg-card'
                 : 'border-border hover:bg-accent'}"
-              aria-pressed={selectedId === target.id}
-              onclick={() => (selectedId = target.id)}
+              aria-pressed={selected?.kind === target.kind && selected.refId === target.refId}
+              onclick={() => (selectedRef = { kind: target.kind, refId: target.refId })}
             >
               <span
                 class="size-1.5 flex-none rounded-full {dotClass(target.status)}"

@@ -3,12 +3,14 @@
  * menu (adb_helper mini parity on mygitui seams).
  *
  * Resource posture (the load-bearing design constraint):
- * - The backend snapshot is wire-only (no process spawn; see
- *   `src-tauri/src/adb.rs`), and this store polls it ONLY while the menu
- *   is open (`startPolling`/`stopPolling` from the chip's open effect,
- *   2 s cadence — adb_helper polls its whole-app engine at 500 ms; a
- *   popover here polls only while visible, and the footer chip shows
- *   the last snapshot for free).
+ * - The backend snapshot is wire-first (warm polls spawn nothing; see
+ *   `src-tauri/src/adb.rs`), and this store polls it through a
+ *   PollScheduler lane ONLY while the menu is open (`startPolling` /
+ *   `stopPolling` from the chip's open effect, 2 s cadence — hidden
+ *   pause + backoff are the scheduler's, manual scans bypass hidden
+ *   via `scheduler.refresh`; adb_helper polls its whole-app engine at
+ *   500 ms, a popover here polls only while visible, and the footer
+ *   chip shows the last snapshot for free).
  * - Logcat and deploy stream through the EXISTING action runner
  *   (coalesced output, 5k-line cap, cancel, run history) instead of a
  *   second streaming lane: logcat is `adb -s <serial> logcat -v
@@ -51,11 +53,20 @@ import { tabStore } from "$lib/stores/tabs.svelte";
 import { emitUiEvent } from "$lib/palette/events";
 import { describeError } from "$lib/errors";
 import { toast } from "$lib/toast";
+import {
+  loadVersioned,
+  writeEnvelope,
+  type StorageLike,
+} from "$lib/state/persist";
+import { pollScheduler, type PollScheduler } from "./pollScheduler.svelte";
 
 /** Poll cadence while the menu is open (closed = zero adb traffic). */
 export const ADB_POLL_MS = 2_000;
 
-/** localStorage key for the persisted selected serial. */
+/** PollScheduler lane key for the open-menu snapshot poll. */
+export const ADB_LANE_KEY = "adb:menu";
+
+/** localStorage key for the persisted selected serial (versioned envelope). */
 export const ADB_SELECTED_KEY = "mygitui.adbSelectedSerial";
 
 /** The backend surface the store needs (tests inject fakes). */
@@ -175,12 +186,27 @@ function shortSerial(serial: string): string {
   return serial.length > 18 ? `${serial.slice(0, 18)}…` : serial;
 }
 
-function loadSelectedSerial(): string | null {
+/** Returns `localStorage` when available, else `null` (never throws). */
+function defaultAdbStorage(): StorageLike | null {
   try {
-    return globalThis.localStorage?.getItem(ADB_SELECTED_KEY) || null;
+    return globalThis.localStorage ?? null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Reads the persisted selected serial through the versioned envelope
+ * (the plain-string legacy shape also parses — `readEnvelope` treats
+ * unversioned payloads as v1 data — but new writes are enveloped).
+ */
+function loadSelectedSerial(storage: StorageLike | null): string | null {
+  return loadVersioned<string>({
+    storage,
+    key: ADB_SELECTED_KEY,
+    parse: (data) =>
+      typeof data === "string" && adbSerialValid(data) ? data : null,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -197,29 +223,34 @@ export class AdbStore {
   /** Busy op keys (`daemon-start`, `scrcpy:<serial>`, …) → true. */
   busyOps = $state<Record<string, boolean>>({});
   /** Persisted selected target serial (`null` = dialog default). */
-  selectedSerial = $state<string | null>(loadSelectedSerial());
+  selectedSerial = $state<string | null>(null);
   /** Logcat action-run id per serial (the stream the runner owns). */
   logcatRuns = $state<Record<string, string>>({});
 
   readonly #client: AdbClientLike;
-  #timer: ReturnType<typeof setInterval> | null = null;
-  #inFlight = false;
+  readonly #scheduler: PollScheduler;
+  readonly #storage: StorageLike | null;
 
-  constructor(client: AdbClientLike = defaultClient()) {
+  constructor(
+    client: AdbClientLike = defaultClient(),
+    scheduler: PollScheduler = pollScheduler,
+    storage: StorageLike | null = defaultAdbStorage(),
+  ) {
     this.#client = client;
+    this.#scheduler = scheduler;
+    this.#storage = storage;
+    this.selectedSerial = loadSelectedSerial(storage);
   }
 
   // -- selection -------------------------------------------------------------
 
-  /** Selects the active target and persists it across restarts. */
+  /**
+   * Selects the active target and persists it (versioned envelope;
+   * `null` clears — the parse side reads a null payload as no pick).
+   */
   select(serial: string | null): void {
     this.selectedSerial = serial;
-    try {
-      if (serial === null) globalThis.localStorage?.removeItem(ADB_SELECTED_KEY);
-      else globalThis.localStorage?.setItem(ADB_SELECTED_KEY, serial);
-    } catch {
-      // Storage unavailable: selection stays session-local.
-    }
+    writeEnvelope(this.#storage, ADB_SELECTED_KEY, serial);
   }
 
   /**
@@ -242,36 +273,50 @@ export class AdbStore {
 
   // -- polling (open-menu only) ------------------------------------------------
 
-  /** Starts the 2 s poll (immediate first fetch); idempotent. */
+  /**
+   * Starts the 2 s PollScheduler lane (immediate first fetch); idempotent.
+   * The scheduler owns hidden-pause/backoff/serialization for the lane.
+   */
   startPolling(): void {
-    if (this.#timer !== null) return;
-    void this.refresh();
-    this.#timer = setInterval(() => void this.refresh(), ADB_POLL_MS);
+    if (this.#scheduler.intervalOf(ADB_LANE_KEY) > 0) return;
+    this.#scheduler.register(ADB_LANE_KEY, {
+      intervalMs: ADB_POLL_MS,
+      work: async () => {
+        if (!(await this.#fetchSnapshot())) {
+          throw new Error(this.error ?? "adb snapshot failed");
+        }
+      },
+    });
+    void this.#scheduler.refresh(ADB_LANE_KEY);
   }
 
   /** Stops polling; the last snapshot stays for the footer chip. */
   stopPolling(): void {
-    if (this.#timer !== null) clearInterval(this.#timer);
-    this.#timer = null;
+    this.#scheduler.unregister(ADB_LANE_KEY);
   }
 
   /**
-   * One snapshot fetch; overlapping calls collapse to one in flight.
-   * While the window is hidden the poll tick skips its fetch entirely
-   * (PollScheduler hidden-pause parity; a manual scan click cannot
-   * happen while hidden, so this only ever defers background ticks).
+   * One snapshot fetch. While the lane is registered this delegates to
+   * `scheduler.refresh` (serial, hidden-bypassing manual refresh);
+   * unregistered (chip mount fetch, tests) it fetches directly.
    */
   async refresh(): Promise<void> {
-    if (this.#inFlight) return;
-    if (typeof document !== "undefined" && document.hidden) return;
-    this.#inFlight = true;
+    if (this.#scheduler.intervalOf(ADB_LANE_KEY) > 0) {
+      await this.#scheduler.refresh(ADB_LANE_KEY);
+      return;
+    }
+    await this.#fetchSnapshot();
+  }
+
+  /** The actual fetch; resolves false (with `error` set) on failure. */
+  async #fetchSnapshot(): Promise<boolean> {
     try {
       this.snapshot = await this.#client.snapshot();
       this.error = null;
+      return true;
     } catch (err) {
       this.error = describeError(err);
-    } finally {
-      this.#inFlight = false;
+      return false;
     }
   }
 

@@ -25,6 +25,7 @@ import type {
   ProjectInfo,
 } from "$lib/ipc/types";
 import {
+  ADB_LANE_KEY,
   ADB_POLL_MS,
   ADB_SELECTED_KEY,
   AdbStore,
@@ -182,39 +183,69 @@ describe("pure helpers", () => {
   });
 });
 
-describe("polling lifecycle", () => {
-  it("polls only between start and stop, one in flight at a time", async () => {
-    vi.useFakeTimers();
-    const client = fakeClient();
-    const store = new AdbStore(client);
-    store.startPolling();
-    store.startPolling(); // idempotent
-    await vi.waitFor(() => expect(store.snapshot).not.toBeNull());
-    expect(client.snapshot).toHaveBeenCalledTimes(1);
+/** Minimal PollScheduler stand-in recording registrations. */
+function fakeScheduler() {
+  const lanes = new Map<string, { intervalMs: number; work: () => Promise<void> }>();
+  return {
+    lanes,
+    register: vi.fn((key: string, opts: { intervalMs: number; work: () => Promise<void> }) => {
+      lanes.set(key, opts);
+      return () => lanes.delete(key);
+    }),
+    unregister: vi.fn((key: string) => {
+      lanes.delete(key);
+    }),
+    refresh: vi.fn(async (key: string) => {
+      await lanes.get(key)?.work();
+    }),
+    intervalOf: (key: string) => (lanes.has(key) ? (lanes.get(key)?.intervalMs ?? 0) : 0),
+  };
+}
 
-    await vi.advanceTimersByTimeAsync(ADB_POLL_MS);
+describe("polling lifecycle", () => {
+  it("registers the scheduler lane on start (idempotent) and unregisters on stop", async () => {
+    const client = fakeClient();
+    const scheduler = fakeScheduler();
+    const store = new AdbStore(client, scheduler as never);
+    store.startPolling();
+    store.startPolling(); // idempotent — never double-registers
+
+    expect(scheduler.register).toHaveBeenCalledTimes(1);
+    const [key, opts] = scheduler.register.mock.calls[0] as unknown as [
+      string,
+      { intervalMs: number },
+    ];
+    expect(key).toBe(ADB_LANE_KEY);
+    expect(opts.intervalMs).toBe(ADB_POLL_MS);
+    // Immediate first fetch rides the lane's manual refresh.
+    await vi.waitFor(() => expect(client.snapshot).toHaveBeenCalledTimes(1));
+    expect(store.snapshot?.devices[0]?.serial).toBe("ser1");
+
+    // Lane ticks run the work; failures surface via `error` + throw (backoff).
+    await scheduler.lanes.get(ADB_LANE_KEY)?.work();
     expect(client.snapshot).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(ADB_POLL_MS * 2);
-    expect(client.snapshot).toHaveBeenCalledTimes(4);
 
     store.stopPolling();
-    await vi.advanceTimersByTimeAsync(ADB_POLL_MS * 3);
-    expect(client.snapshot).toHaveBeenCalledTimes(4);
-    expect(store.snapshot?.devices[0]?.serial).toBe("ser1");
+    expect(scheduler.unregister).toHaveBeenCalledWith(ADB_LANE_KEY);
+    expect(scheduler.lanes.has(ADB_LANE_KEY)).toBe(false);
   });
 
-  it("skips fetches while the document is hidden (poll ticks defer)", async () => {
+  it("refresh() delegates to the scheduler lane while registered (manual scans bypass hidden pause there)", async () => {
     const client = fakeClient();
-    const store = new AdbStore(client);
-    Object.defineProperty(document, "hidden", { value: true, configurable: true });
-    try {
-      await store.refresh();
-      expect(client.snapshot).not.toHaveBeenCalled();
-    } finally {
-      Object.defineProperty(document, "hidden", { value: false, configurable: true });
-    }
+    const scheduler = fakeScheduler();
+    const store = new AdbStore(client, scheduler as never);
+    store.startPolling();
+    await vi.waitFor(() => expect(client.snapshot).toHaveBeenCalledTimes(1));
+
     await store.refresh();
-    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    expect(scheduler.refresh).toHaveBeenCalledWith(ADB_LANE_KEY);
+    // The fake lane's refresh ran the work exactly once more.
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+
+    store.stopPolling();
+    // Unregistered: refresh fetches directly (chip mount fetch path).
+    await store.refresh();
+    expect(client.snapshot).toHaveBeenCalledTimes(3);
   });
 
   it("records snapshot errors without spinning", async () => {
@@ -241,7 +272,11 @@ describe("selection", () => {
     expect(store.activeTarget()?.serial).toBe("on1");
 
     store.select("off1");
-    expect(localStorage.getItem(ADB_SELECTED_KEY)).toBe("off1");
+    // Persisted as a versioned envelope, never a bare string.
+    expect(JSON.parse(localStorage.getItem(ADB_SELECTED_KEY) ?? "")).toEqual({
+      v: 1,
+      data: "off1",
+    });
     expect(store.activeTarget()?.serial).toBe("off1");
 
     // A vanished pick falls back instead of wedging the dialog.
@@ -249,7 +284,13 @@ describe("selection", () => {
     expect(store.activeTarget()?.serial).toBe("on2");
 
     store.select(null);
-    expect(localStorage.getItem(ADB_SELECTED_KEY)).toBeNull();
+    expect(JSON.parse(localStorage.getItem(ADB_SELECTED_KEY) ?? "")).toEqual({
+      v: 1,
+      data: null,
+    });
+    // A fresh store over the same storage reads the enveloped pick back.
+    store.select("on2");
+    expect(new AdbStore(fakeClient()).selectedSerial).toBe("on2");
   });
 });
 

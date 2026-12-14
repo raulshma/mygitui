@@ -160,16 +160,28 @@ describe("ActionsStore config", () => {
     const storage = fakeStorage();
     const store = new ActionsStore(storage);
     const created = store.addDefs([
-      { name: " Dev ", command: " make dev ", scope: "repo", repoRoot: "/tmp/repo-1" },
+      {
+        name: " Dev ",
+        command: " make dev ",
+        scope: "repo",
+        repoRoot: "/tmp/repo-1",
+        kind: "watch",
+        watch: true,
+      },
       { name: "", command: "make test", scope: "global" },
-      { name: "Lint", command: "make lint", scope: "global" },
+      { name: "Lint", command: "make lint", scope: "global", kind: "lint" },
     ]);
     expect(created.map((d) => d.name)).toEqual(["Dev", "Lint"]);
     expect(store.defs).toHaveLength(2);
     expect(store.defsFor("/tmp/repo-1").map((d) => d.name)).toEqual(["Dev", "Lint"]);
+    // kind/watch ride along (AI-detection metadata) and survive reload.
+    expect(created[0]).toMatchObject({ kind: "watch", watch: true });
+    expect(created[1]).toMatchObject({ kind: "lint" });
+    expect(created[1]?.watch).toBeUndefined();
     // One persisted snapshot carries the whole batch.
     const reloaded = new ActionsStore(storage);
     expect(reloaded.defs.map((d) => d.name)).toEqual(["Dev", "Lint"]);
+    expect(reloaded.defs[0]).toMatchObject({ kind: "watch", watch: true });
     // Empty / all-invalid batches create nothing and persist nothing new.
     expect(store.addDefs([])).toEqual([]);
     expect(store.addDefs([{ name: " ", command: "x", scope: "global" }])).toEqual([]);

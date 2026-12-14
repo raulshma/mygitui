@@ -3,8 +3,8 @@
 //!
 //! Two lanes, chosen per operation:
 //! - Wire host queries (`host:version`, `host:devices-l`, `host:connect`,
-//!   `host:kill`) over one short TCP round-trip each. No process spawn for
-//!   status polls, and — critically — no autostart side effect: the `adb`
+//!   `host:kill`) over one short TCP round-trip each. Warm status polls
+//!   spawn nothing, and — critically — no autostart side effect: the `adb`
 //!   CLI starts the server on almost any invocation, which would make a
 //!   stopped daemon read as running. This is the same reason adb_helper
 //!   speaks the protocol for polling.
@@ -14,9 +14,10 @@
 //!   Every CLI run is timeout-bounded and its output capped.
 //!
 //! Resource posture: snapshot polls are one version query + one
-//! devices-l query (milliseconds, no fork); `getprop` metadata is fetched
-//! once per online serial and cached (re-fetched only while empty, the
-//! adb_helper `describe` rule); logcat/deploy do NOT run here at all —
+//! devices-l query (milliseconds, no fork when warm); `getprop` metadata
+//! is fetched once per online serial and cached (re-fetched only while
+//! empty, the adb_helper `describe` rule; cold misses enrich in one
+//! parallel wave of at most 4 shells); logcat/deploy do NOT run here —
 //! the FE drives them through the existing action runner. A command
 //! history ring (cap 50) backs the dialog's last-command footer/overlay.
 //! All user-supplied serials/addresses/codes are validated before use.
@@ -141,7 +142,7 @@ const CLI_START_TIMEOUT: Duration = Duration::from_secs(10);
 const CLI_PAIR_TIMEOUT: Duration = Duration::from_secs(20);
 const CLI_TCPIP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_REBOOT_TIMEOUT: Duration = Duration::from_secs(6);
-const CLI_GETPROP_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CLI_GETPROP_TIMEOUT: Duration = Duration::from_millis(1_500);
 const CLI_RSA_TIMEOUT: Duration = Duration::from_secs(3);
 const TCPIP_PORT: u16 = 5555;
 /// History ring depth (mini overlay depth; bounded memory).
@@ -151,9 +152,11 @@ const OUTPUT_CAP_CHARS: usize = 4_000;
 /// CLI stdout/stderr retained per run (devices/getprop/pair outputs are
 /// small; the cap only guards a pathological binary).
 const CLI_OUTPUT_CAP_BYTES: u64 = 1 << 20;
-/// Online devices enriched with getprop per snapshot (the rest wait for
-/// the next poll; cached serials cost nothing).
-const MAX_ENRICH_PER_SNAPSHOT: usize = 8;
+/// Online devices enriched with getprop per snapshot, fetched in
+/// parallel (the rest wait for the next poll; cached serials cost
+/// nothing). Bounds a cold-cache snapshot's shell-outs to one short
+/// wave instead of a sequential chain.
+const MAX_ENRICH_PER_SNAPSHOT: usize = 4;
 
 #[derive(Default)]
 struct AdbState {
@@ -617,8 +620,9 @@ fn shell_getprop(binary: &std::path::Path, serial: &str) -> HashMap<String, Stri
 
 /// Enriches online targets from the per-serial props cache: a getprop
 /// shell runs only on a cache miss (and only while it keeps answering
-/// empty), at most `MAX_ENRICH_PER_SNAPSHOT` per call. Entries for
-/// vanished serials are pruned.
+/// empty), at most `MAX_ENRICH_PER_SNAPSHOT` per call, in parallel.
+/// Warm polls therefore spawn nothing; a cold poll pays one short wave.
+/// Entries for vanished serials are pruned.
 fn describe(binary: Option<&std::path::Path>, devices: &mut [AdbTarget]) {
     {
         let live: std::collections::HashSet<&str> =
@@ -626,33 +630,52 @@ fn describe(binary: Option<&std::path::Path>, devices: &mut [AdbTarget]) {
         let mut state = state().lock().expect("adb state poisoned");
         state.props_cache.retain(|serial, _| live.contains(serial.as_str()));
     }
-    let mut enriched = 0usize;
-    for device in devices.iter_mut() {
-        if device.state != AdbDeviceState::Online {
-            continue;
-        }
-        let cached = {
-            let state = state().lock().expect("adb state poisoned");
-            state.props_cache.get(&device.serial).cloned()
-        };
-        if let Some((version, api, abi)) = cached {
-            if device.android_version.is_empty() {
-                device.android_version = version;
+    // Fill from cache; collect the misses worth one shell wave.
+    let mut misses: Vec<usize> = Vec::new();
+    {
+        let state = state().lock().expect("adb state poisoned");
+        for (index, device) in devices.iter_mut().enumerate() {
+            if device.state != AdbDeviceState::Online {
+                continue;
             }
-            if device.api_level == 0 {
-                device.api_level = api;
+            match state.props_cache.get(&device.serial) {
+                Some((version, api, abi)) => {
+                    if device.android_version.is_empty() {
+                        device.android_version = version.clone();
+                    }
+                    if device.api_level == 0 {
+                        device.api_level = *api;
+                    }
+                    if device.abi.is_empty() {
+                        device.abi = abi.clone();
+                    }
+                }
+                None => {
+                    if misses.len() < MAX_ENRICH_PER_SNAPSHOT {
+                        misses.push(index);
+                    }
+                }
             }
-            if device.abi.is_empty() {
-                device.abi = abi;
-            }
-            continue;
         }
-        if enriched >= MAX_ENRICH_PER_SNAPSHOT {
-            continue;
-        }
-        let Some(binary) = binary else { break };
-        enriched += 1;
-        let props = shell_getprop(binary, &device.serial);
+    }
+    let Some(binary) = binary else { return };
+    if misses.is_empty() {
+        return;
+    }
+    let fetched: Vec<(usize, HashMap<String, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = misses
+            .iter()
+            .map(|&index| {
+                let serial = devices[index].serial.as_str();
+                scope.spawn(move || (index, shell_getprop(binary, serial)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+    for (index, props) in fetched {
         let version = props
             .get("ro.build.version.release")
             .cloned()
@@ -665,10 +688,14 @@ fn describe(binary: Option<&std::path::Path>, devices: &mut [AdbTarget]) {
         if version.is_empty() && api == 0 && abi.is_empty() {
             continue; // retried next poll; an empty answer caches nothing
         }
-        let mut state = state().lock().expect("adb state poisoned");
-        state
-            .props_cache
-            .insert(device.serial.clone(), (version.clone(), api, abi.clone()));
+        let serial = devices[index].serial.clone();
+        {
+            let mut state = state().lock().expect("adb state poisoned");
+            state
+                .props_cache
+                .insert(serial, (version.clone(), api, abi.clone()));
+        }
+        let device = &mut devices[index];
         device.android_version = version;
         device.api_level = api;
         device.abi = abi;

@@ -102,7 +102,7 @@ camelCase conversion anywhere). TS types are not hand-mirrored:
    plus the payload types declared next to their commands/events
    (`forge.rs`, `pty.rs`, `engine/stats.rs`, `ops.rs`, `auth.rs`,
    `actions.rs`, `watcher.rs`, `editors.rs`, `opencode.rs`,
-   `diagnostics.rs`, `graph/types.rs`, `ipc_commands.rs`,
+   `diagnostics.rs`, `graph/types.rs`, `ipc_commands.rs`, `adb.rs`,
    `remote/{actions,commands,prompts,transport}.rs`).
 2. `cargo test export_bindings` (wrapped as `npm run gen:types`) regenerates
    one file per type into `src/lib/ipc/gen/<RustTypeName>.ts` (destination
@@ -1052,6 +1052,27 @@ Arbitrary-absolute-path filesystem operations backing the Machine files screen (
 | `machine_archive_create` / `machine_archive_extract` / `machine_archive_list` | local absolute sources/archive/dest + `transfer_id, repo_id` (create adds `format: "zip"\|"tar"\|"tar.gz"`) | `FileTransferResult` / `MachineArchiveEntry[]` | Client-local archive engine (zip/tar/flate2; `zip`/`tar`/`flate2` promoted to direct deps). Extract is safety-checked per entry (traversal/absolute/link-escape entries collected as errors, nothing written outside the destination); progress + pause/cancel via the transfer registry. Remote Machines stage through Client temp via the copy lanes (`$lib/machines/client`) |
 
 **Daemon ops** (capability `host.machineFiles.v1`, sessionless — paired trust class like `host.fileRelay.v1`): `host.machineHomeDir` → `{path}`; `host.machineListDir`/`host.machineStat` → the `Machine*` DTOs above (serde shapes); `host.machineCreateEntry` `{path, kind}`; `host.machineRename` `{path, newPath, overwrite}`; `host.machineDelete` `{path, recursive}` (refuses `.git` basenames, like `host.removePath`); `host.machineCommitWrite` `{tempPath, destPath, expectedMtimeMs, mode}` → stat DTO (editor atomic landing for chunk-written temp files: mtime guard + rename-replace + mode); `host.machineHash` → `{sha256}`; `host.machineChmod`/`host.machineSetReadonly` → `{changed}`; `host.machineAclList`/`host.machineAclApply`/`host.machineAclRemove` (Windows daemons; other OSes error labelled). Read-only ops (`machineHomeDir/ListDir/Stat/Hash`) are exempt in `is_mutating_op`; mutating ops are sessionless but refuse **Observer-only** Clients (attached as Observer in some Session and Driver in none) via the dispatch pre-check — no-Session paired Clients keep the relay-style trust. Older daemons without the capability degrade to an explicit "update the Host" error, never a raw unknown-op. Editor reads on Hosts chunk-loop the existing `host.readFileChunk` (1 MiB/op); writes chunk into a temp sibling via `host.writeFileChunk` and land via `host.machineCommitWrite`.
+
+---
+
+## Commands (Android mini menu — desktop-local ADB)
+
+Native mini-mode backend (`src-tauri/src/adb.rs`): the footer Android menu's daemon/device operations against **this machine's** adb server + attached Android targets. All twelve commands are **Client-local** (`adb_*` prefix in `LOCAL_ONLY_COMMANDS` — never proxied to a daemon, unavailable to browser Clients). Two lanes: wire host queries (`host:version`/`host:devices-l`/`host:connect`/`host:kill` over TCP — no process spawn, no autostart side effect, so a stopped daemon never reads as running) and CLI argv (never a shell; timeout-bounded, output-capped) for what the wire cannot express. Serials/addresses/pairing codes are validated before use (serial charset, `host[:port]`, exactly 6 digits). Every mutating op records a history entry (ring cap 50: `{label, response, duration_ms, failed}`); logcat and install-&-launch deliberately run FE-side through the M4 action runner, not here. Payload types are ts-rs single-sourced (`gen/Adb{Snapshot,Target,DeviceState,Transport,CommandResult,HistoryEntry}.ts`).
+
+| Command | Args | Returns | Notes |
+|---|---|---|---|
+| `adb_snapshot` | — | `AdbSnapshot` | `{available, adb_path, endpoint, daemon_running, latency_ms, devices, scrcpy_running}`; devices-l round-trip times the latency; getprop metadata cached per serial (cold misses enrich ≤4 parallel shells/snapshot) |
+| `adb_history` | — | `AdbHistoryEntry[]` | recorded ops, oldest first |
+| `adb_daemon_start` | — | `AdbCommandResult` | CLI `start-server` (10 s) |
+| `adb_daemon_restart` | — | `AdbCommandResult` | `host:kill` then start-server, sequentially; two history entries |
+| `adb_daemon_kill` | — | `AdbCommandResult` | wire `host:kill`; no-op success when already stopped |
+| `adb_connect` | `address` | `AdbCommandResult` | wire `host:connect:<address>`; `failed` reply text = failed |
+| `adb_pair` | `address, code` | `AdbCommandResult` | CLI `adb pair` (20 s; SPAKE/TLS is CLI-only) |
+| `adb_tcpip` | `serial` | `AdbCommandResult` | CLI `tcpip 5555` |
+| `adb_reboot` | `serial` | `AdbCommandResult` | CLI `reboot` (the wire service hangs up as the device drops) |
+| `adb_prompt_rsa` | `serial` | `AdbCommandResult` | CLI `shell getprop ro.build.version.sdk`; an `unauthorized` failure IS the prompt being triggered |
+| `adb_scrcpy_start` | `serial` | `AdbCommandResult` | detached `scrcpy -s <serial> --video-bit-rate 8M --max-fps 60 --stay-awake`, tracked by serial backend-side; missing binary errors with an install hint |
+| `adb_scrcpy_stop` | `serial` | `AdbCommandResult` | kills the tracked child |
 
 ---
 

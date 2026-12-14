@@ -461,6 +461,14 @@
               <option value="global">global</option>
               <option value="repo">this repo</option>
             </select>
+            {#if def.watch || def.kind}
+              <Badge
+                variant="outline"
+                class="h-auto flex-none rounded-full border-transparent bg-secondary px-2 py-px text-ui-micro font-semibold uppercase tracking-[0.03em] text-secondary-foreground"
+              >
+                {def.watch ? "watch" : def.kind}
+              </Badge>
+            {/if}
             <!-- M12: shortcut capture — focus, press e.g. Ctrl+Shift+R;
                  Escape clears, blur cancels. -->
             <Hint label="Focus and press a key combination (e.g. Ctrl+Shift+R). Escape clears.">

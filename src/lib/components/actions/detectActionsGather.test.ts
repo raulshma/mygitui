@@ -189,18 +189,30 @@ describe("gatherDetectContext", () => {
   it("assembles static summary, manifests, scripts and CI evidence with bounded reads", async () => {
     fakeRepo({
       "package.json": '{"scripts":{"dev":"vite","e2e":"playwright test"}}',
+      "packages/web/package.json": '{"scripts":{"e2e":"playwright test --project=webkit"}}',
       Makefile: "dev:\n\tvite\n\nseed:\n\t./scripts/test.sh --seed",
       "scripts/test.sh": "#!/bin/sh\nnpm run test:e2e\n",
       ".github/workflows/ci.yml": "steps:\n  - run: npm ci\n  - run: npm run e2e\n",
       "README.md": "# Web\nRun `make seed` after install.",
     });
-    const context = await gatherDetectContext("r1", [NODE]);
+    const nestedWeb: ProjectInfo = {
+      ...NODE,
+      name: "web-client",
+      path: "packages/web",
+      scripts: [
+        { id: "node:packages/web:e2e", label: "e2e", command: "npm --prefix \"packages/web\" run e2e", kind: "test", watch: false },
+      ],
+    };
+    const context = await gatherDetectContext("r1", [NODE, nestedWeb]);
     // Static do-not-duplicate list first.
     expect(context).toContain("## Already detected statically");
     expect(context).toContain("npm run dev");
     // Manifest + script + workflow evidence.
     expect(context).toContain("## package.json");
     expect(context).toContain("playwright test");
+    // Nested member manifest head joins the evidence (bounded to 4 projects).
+    expect(context).toContain("## packages/web/package.json");
+    expect(context).toContain("playwright test --project=webkit");
     expect(context).toContain("## Makefile");
     expect(context).toContain("./scripts/test.sh --seed");
     expect(context).toContain("## scripts/test.sh");

@@ -9,13 +9,13 @@ import type { PairedHost } from "$lib/ipc/hosts";
 import type { DeviceInfo } from "$lib/ipc/types";
 import {
   buildQuickTargets,
-  defaultQuickTargetId,
+  defaultQuickTarget,
   deviceTargetId,
   hostDetail,
   hostTargetId,
-  parseQuickTargetId,
   quickTargetCountsLabel,
   quickTargetsChipLabel,
+  sameQuickTarget,
 } from "./quickTargetsModel";
 
 function host(over: Partial<PairedHost> = {}): PairedHost {
@@ -104,19 +104,18 @@ describe("buildQuickTargets", () => {
   });
 });
 
-describe("target ids", () => {
-  it("round-trips local/host/device ids", () => {
-    expect(parseQuickTargetId("local")).toEqual({ kind: "local", refId: null });
-    expect(parseQuickTargetId(hostTargetId("h-9"))).toEqual({ kind: "host", refId: "h-9" });
-    expect(parseQuickTargetId(deviceTargetId("d-9"))).toEqual({
-      kind: "device",
-      refId: "d-9",
-    });
-    expect(parseQuickTargetId("garbage")).toEqual({ kind: "local", refId: null });
+describe("target refs", () => {
+  it("compares by kind + refId (ids stay row keys only)", () => {
+    expect(hostTargetId("h-9")).toBe("host:h-9");
+    expect(deviceTargetId("d-9")).toBe("device:d-9");
+    expect(sameQuickTarget({ kind: "host", refId: "h" }, { kind: "host", refId: "h" })).toBe(true);
+    expect(sameQuickTarget({ kind: "host", refId: "h" }, { kind: "device", refId: "h" })).toBe(false);
+    expect(sameQuickTarget(null, { kind: "local", refId: null })).toBe(false);
+    expect(sameQuickTarget({ kind: "local", refId: null }, { kind: "local", refId: null })).toBe(true);
   });
 });
 
-describe("defaultQuickTargetId", () => {
+describe("defaultQuickTarget", () => {
   const targets = buildQuickTargets({
     local: { label: "Local Host", registered: true, detail: "" },
     hosts: [host()],
@@ -124,40 +123,38 @@ describe("defaultQuickTargetId", () => {
   }).targets;
 
   it("prefers the active tab's device, then its paired host, then local", () => {
-    const base = { localHostId: "local-1", targets };
+    const base = { localHostId: "local-1" };
     expect(
-      defaultQuickTargetId({ ...base, activeDeviceId: "d1", activeHostId: "h1" }),
+      defaultQuickTarget(targets, { ...base, activeDeviceId: "d1", activeHostId: "h1" })?.id,
     ).toBe(deviceTargetId("d1"));
     expect(
-      defaultQuickTargetId({ ...base, activeDeviceId: null, activeHostId: "h1" }),
+      defaultQuickTarget(targets, { ...base, activeDeviceId: null, activeHostId: "h1" })?.id,
     ).toBe(hostTargetId("h1"));
     // The Local Host id as the tab's host still resolves to the local row.
     expect(
-      defaultQuickTargetId({ ...base, activeDeviceId: null, activeHostId: "local-1" }),
+      defaultQuickTarget(targets, { ...base, activeDeviceId: null, activeHostId: "local-1" })?.kind,
     ).toBe("local");
     expect(
-      defaultQuickTargetId({ ...base, activeDeviceId: null, activeHostId: null }),
+      defaultQuickTarget(targets, { ...base, activeDeviceId: null, activeHostId: null })?.kind,
     ).toBe("local");
   });
 
-  it("falls back to the first row, then to local on an empty list", () => {
+  it("falls back to the first row, then to null on an empty list", () => {
     const noLocal = targets.filter((t) => t.kind !== "local");
     expect(
-      defaultQuickTargetId({
+      defaultQuickTarget(noLocal, {
         activeDeviceId: "missing",
         activeHostId: null,
         localHostId: null,
-        targets: noLocal,
-      }),
+      })?.id,
     ).toBe(hostTargetId("h1"));
     expect(
-      defaultQuickTargetId({
+      defaultQuickTarget([], {
         activeDeviceId: null,
         activeHostId: null,
         localHostId: null,
-        targets: [],
       }),
-    ).toBe("local");
+    ).toBeNull();
   });
 });
 

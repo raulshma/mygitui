@@ -1142,7 +1142,7 @@
           id: "adb-menu-footer",
           title: "Android mini menu in the status bar",
           description:
-            "Footer Android menu (the native mini-mode panel): adb daemon start/restart/kill, device list, scrcpy, logcat, install & launch, TCP/IP, reboot, wireless connect and pairing. Desktop only; it polls only while open. Turning this off hides the chip.",
+            "Footer Android menu implementing adb_helper's mini mode: adb daemon start/restart/kill, device list, scrcpy, logcat, install & launch, TCP/IP, reboot, wireless connect and pairing. Desktop only; it polls only while open. Turning this off hides the chip.",
           keywords: "android adb mini scrcpy logcat daemon devices pairing wireless footer status bar platform-tools",
           get: () => settings.adbMenuFooterEnabled,
           set: (value) => settings.update({ adbMenuFooterEnabled: value }),

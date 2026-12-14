@@ -69,6 +69,22 @@ const MANIFEST_FILES: readonly string[] = [
   "Pipfile",
 ];
 
+/**
+ * Per-kind manifest candidates for NESTED static projects (monorepo
+ * members): their scripts are already in the static summary with exact
+ * commands; the manifest head adds the evidence behind them (e.g. a
+ * member's own `e2e` script the detector surfaced only as a label).
+ */
+const PROJECT_MANIFESTS: Partial<Record<string, readonly string[]>> = {
+  node: ["package.json"],
+  rust: ["Cargo.toml"],
+  python: ["pyproject.toml", "requirements.txt"],
+  go: ["go.mod"],
+  ruby: ["Gemfile"],
+  php: ["composer.json"],
+  android: ["build.gradle.kts", "build.gradle", "app/build.gradle.kts", "app/build.gradle"],
+};
+
 /** One prioritized evidence block for {@link buildDetectContext}. */
 export interface DetectContextSection {
   title: string;
@@ -290,6 +306,10 @@ export interface DetectedSaveRow {
   command: string;
   scope: "global" | "repo";
   selected: boolean;
+  /** Proposal kind carried onto the saved def (badge metadata). */
+  kind?: DetectedAction["kind"];
+  /** Proposal watcher flag carried onto the saved def (badge metadata). */
+  watch?: boolean;
 }
 
 /** Outcome of {@link planDetectedSaves}: accepted rows + skip tallies. */
@@ -329,7 +349,13 @@ export function planDetectedSaves(
       continue;
     }
     taken.add(key);
-    accepted.push({ name, command, scope: row.scope });
+    accepted.push({
+      name,
+      command,
+      scope: row.scope,
+      ...(row.kind !== undefined ? { kind: row.kind } : {}),
+      ...(row.watch === true ? { watch: true } : {}),
+    });
   }
   return { accepted, skippedInvalid, skippedDuplicate };
 }
@@ -393,6 +419,20 @@ export async function gatherDetectContext(
   manifestPaths.forEach((name, index) => {
     const body = manifestBodies[index]! ?? null;
     if (body !== null) sections.push({ title: name, body });
+  });
+  // Nested (non-root) static projects: up to 4 members' manifest heads.
+  const nestedPaths = projects
+    .filter((project) => project.path !== ".")
+    .slice(0, 4)
+    .flatMap((project) =>
+      (PROJECT_MANIFESTS[project.kind] ?? []).map((file) => `${project.path}/${file}`),
+    );
+  const nestedBodies = await mapPool(nestedPaths, 4, (path) =>
+    readCapped(repoId, path, MANIFEST_CHARS),
+  );
+  nestedPaths.forEach((path, index) => {
+    const body = nestedBodies[index]! ?? null;
+    if (body !== null) sections.push({ title: path, body });
   });
   scriptEntries.forEach((entry, index) => {
     const body = scriptBodies[index]! ?? null;

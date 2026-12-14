@@ -94,6 +94,8 @@
         command: row.command,
         scope: row.scope,
         ...(row.scope === "repo" ? { repoRoot } : {}),
+        ...(row.kind !== undefined ? { kind: row.kind } : {}),
+        ...(row.watch === true ? { watch: true } : {}),
       })),
     );
     const skipped: string[] = [];

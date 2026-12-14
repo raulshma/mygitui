@@ -22,7 +22,9 @@
    * by the StatusBar (HostStatusChip idiom: outside-click/Escape close,
    * focus restore).
    */
+  import { onMount } from "svelte";
   import { adbStore, adbDeviceCounts, adbLatencyLabel, androidInstallScript } from "$lib/stores/adb.svelte";
+  import ThemeToggle from "$lib/components/ThemeToggle.svelte";
   import { projectsStore } from "$lib/stores/projects.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { emitUiEvent } from "$lib/palette/events";
@@ -34,6 +36,12 @@
   import { Input } from "$lib/components/ui/input/index.js";
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
+
+  // One-shot snapshot on mount so the chip badge/status is populated
+  // from launch (mini's persistent header); polling remains open-only.
+  onMount(() => {
+    if (adbStore.snapshot === null) void adbStore.refresh();
+  });
 
   const iconDevices = $derived(appIcon("devices")!);
   const iconRefresh = $derived(appIcon("refresh")!);
@@ -223,6 +231,7 @@
         >
           <Icon icon={iconRefresh} size={12} />
         </button>
+        <ThemeToggle />
         <button
           class="cursor-pointer rounded-sm border border-border px-1.5 py-px text-ui-meta hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
           type="button"
