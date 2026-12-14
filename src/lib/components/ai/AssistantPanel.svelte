@@ -5,9 +5,10 @@
    *
    * Chat: per-root conversation threads from `ai.chat` (`chat.svelte.ts`
    * owns gathering, prompt assembly, streaming and persistence — this
-   * component is presentation + the context-chip selection). Answers are
-   * advisory by contract: the panel states it in a persistent banner and
-   * offers no apply/mutation affordances. Context chips (staged diff,
+   * component is presentation + the context-chip selection). The
+   * banner states the turn's capability honestly per mode: single-shot
+   * answers from context only; Tools turns may use repo tools under
+   * the runtime mode + approvals. Context chips (staged diff,
    * recent commits, the center pane's current file, pasted notes) select
    * what the next turn gathers. While a turn streams, the bubble mirrors
    * the same `AiJob` the status bar renders — one source of truth.
@@ -414,7 +415,7 @@
         <!-- Per-repo opt-in: the panel's first-use consent, one click. -->
         <EmptyState
           title="AI is not enabled for {repoName}."
-          hint="The assistant reads repo data you explicitly select (diffs, history, pasted notes) to answer questions. It never modifies anything."
+          hint="The assistant reads repo data you explicitly select (diffs, history, pasted notes) to answer questions. With Tools on it may also use repo tools under your runtime mode and approvals."
         >
           <Button
             class="h-auto whitespace-nowrap rounded-sm px-2 py-px text-ui-meta font-normal"
@@ -425,7 +426,7 @@
           </Button>
         </EmptyState>
       {:else}
-        <!-- Advisory contract, always visible above the transcript. -->
+        <!-- Capability contract, always visible above the transcript. -->
         <p
           class="banner flex flex-none items-start gap-1.5 border-b border-border bg-muted/50 px-2.5 py-1 text-ui-meta text-muted-foreground"
           role="note"
@@ -434,8 +435,14 @@
             <Icon icon={iconInfo} size={12} />
           </span>
           <span>
-            The assistant answers questions about this repository. It never
-            modifies anything — suggestions are applied by you.
+            {#if agentic}
+              Tools on: the assistant may read this repository and propose
+              actions — anything that needs approval waits for you.
+            {:else}
+              The assistant answers from the selected context only — it
+              cannot read or change the repo itself. Turn on Tools to let
+              it use repo tools.
+            {/if}
           </span>
         </p>
 
@@ -491,8 +498,25 @@
                   <p class="m-0 whitespace-pre-wrap leading-[1.45] [overflow-wrap:anywhere]">{message.text}</p>
                 {:else if message.error && message.text.length === 0}
                   <p class="m-0 text-destructive" role="alert">{message.error}</p>
+                  {#if message.degradedNote}
+                    <p
+                      class="mt-1 text-ui-micro text-amber-600 dark:text-amber-400"
+                      role="note"
+                    >
+                      {message.degradedNote}
+                    </p>
+                  {/if}
                 {:else}
                   <AiMarkdown text={message.text} />
+                  {#if message.degradedNote}
+                    <!-- Honest degrade: Tools was asked for but unavailable. -->
+                    <p
+                      class="mt-1 border-t border-border pt-1 text-ui-micro text-amber-600 dark:text-amber-400"
+                      role="note"
+                    >
+                      {message.degradedNote}
+                    </p>
+                  {/if}
                   {#if message.budgetStopped}
                     <!-- Budget stop (chunk 6): partial output, NOT an error. -->
                     <p
@@ -501,6 +525,10 @@
                     >
                       {budgetStopNote(message.budgetToolCalls ?? 0, message.elapsedMs ?? 0)}
                     </p>
+                  {/if}
+                  {#if message.progress}
+                    <!-- Finished agentic turn: its frozen progress timeline. -->
+                    <AgenticRunTranscript snapshot={message.progress} {now} />
                   {/if}
                 {/if}
               </div>

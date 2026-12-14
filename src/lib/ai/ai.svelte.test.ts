@@ -12,7 +12,7 @@ import { AiStore, localServeCwd, parseAiConfig, AI_STORAGE_KEY } from "./ai.svel
 import type { AiProbeResult, AiProvider, ProviderSet } from "./provider";
 import type { FeatureGitClient } from "./features";
 import { OpenCodeProvider } from "./opencode";
-import { AiError, defaultAiConfig, resolveAgenticBudget, resolveOpencode, resolveOpencodeMode } from "./types";
+import { AiError, defaultAiConfig, resolveAgenticBudget, resolveChatRuntimeMode, resolveOpencode, resolveOpencodeMode } from "./types";
 import type { AiBackend, AiResult } from "./types";
 
 const secrets = vi.hoisted(() => ({
@@ -33,6 +33,18 @@ vi.mock("$lib/ipc/client", () => ({
   // server behind an OpenRouter-configured backend).
   repoDiff: vi.fn(),
   streamLog: vi.fn(),
+  repoStatus: vi.fn(async () => ({
+    branch: "main",
+    head: "abc1234def",
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    merging: false,
+    rebasing: false,
+    sequencer: false,
+    bisecting: false,
+    entries: [],
+  })),
   opencodeDetect: vi.fn(async () => ({ installed: false, path: null, version: null, major: null })),
   opencodeServeStatus: vi.fn(async () => ({ running: false, url: null, port: null, error: null })),
   opencodeServeStart: vi.fn(async () => ({ running: false, url: null, port: null, error: null })),
@@ -283,6 +295,34 @@ describe("AiStore config persistence", () => {
     second.setAgenticBudget(undefined);
     const third = new AiStore({ storage, providers: {} });
     expect(third.config.agenticBudget).toBeUndefined();
+  });
+
+  it("parses the chat runtime mode, dropping unknown values; setter round-trips", () => {
+    const config = parseAiConfig(
+      JSON.stringify({ backend: "opencode", chatRuntimeMode: "full-access" }),
+    );
+    expect(config.chatRuntimeMode).toBe("full-access");
+    expect(resolveChatRuntimeMode(config)).toBe("full-access");
+
+    const unknown = parseAiConfig(
+      JSON.stringify({ backend: "opencode", chatRuntimeMode: "yolo" }),
+    );
+    expect(unknown.chatRuntimeMode).toBeUndefined();
+    expect(resolveChatRuntimeMode(unknown)).toBe("approval-required");
+
+    const storage = memStorage();
+    const store = new AiStore({ storage, providers: {} });
+    expect(store.chatRuntimeMode()).toBe("approval-required");
+    store.setChatRuntimeMode("auto-accept-edits");
+    expect(new AiStore({ storage, providers: {} }).chatRuntimeMode()).toBe(
+      "auto-accept-edits",
+    );
+    // Back to the default: the field is removed, not stored.
+    store.setChatRuntimeMode("approval-required");
+    expect(store.config.chatRuntimeMode).toBeUndefined();
+    expect(new AiStore({ storage, providers: {} }).chatRuntimeMode()).toBe(
+      "approval-required",
+    );
   });
 
   it("resolves the mode: explicit value wins, legacy URL implies attach, else managed", () => {
@@ -949,6 +989,7 @@ function fakeResult(controller: AgenticRunController, overrides?: Partial<Agenti
     controller,
     sessionID: "sess-1",
     elapsedMs: 42,
+    progress: controller.progressSnapshot(),
     ...overrides,
   };
 }

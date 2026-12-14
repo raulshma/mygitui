@@ -204,7 +204,7 @@
     <!-- Per-repo opt-in: the first-use consent, one click. -->
     <EmptyState
       title="AI is not enabled for {repoName}."
-      hint="The agent reads the staged diff and recent commits to answer questions. It never modifies anything."
+      hint="The agent reads the staged diff and recent commits to answer questions. With Tools on it may also use repo tools under your runtime mode and approvals."
     >
       <Button
         class="h-auto whitespace-nowrap rounded-sm px-2 py-px text-ui-meta font-normal"
@@ -217,7 +217,9 @@
   {:else}
     <header class="flex flex-none items-center gap-2 border-b border-border bg-popover px-2.5 py-1">
       <span class="min-w-0 truncate font-medium">{repoName}</span>
-      <span class="ml-auto flex-none text-ui-micro text-muted-foreground">advisory — never mutates</span>
+      <span class="ml-auto flex-none text-ui-micro text-muted-foreground"
+        >{agentic ? "tools on — approvals gate mutations" : "advisory — context only"}</span
+      >
       <Hint label="Clear this conversation">
         {#snippet child({ props })}
           <Button
@@ -263,8 +265,21 @@
               <p class="m-0 whitespace-pre-wrap leading-[1.45] [overflow-wrap:anywhere]">{message.text}</p>
             {:else if message.error && message.text.length === 0}
               <p class="m-0 text-destructive" role="alert">{message.error}</p>
+              {#if message.degradedNote}
+                <p class="mt-1 text-ui-micro text-amber-600 dark:text-amber-400" role="note">
+                  {message.degradedNote}
+                </p>
+              {/if}
             {:else}
               <AiMarkdown text={message.text} />
+              {#if message.degradedNote}
+                <p
+                  class="mt-1 border-t border-border pt-1 text-ui-micro text-amber-600 dark:text-amber-400"
+                  role="note"
+                >
+                  {message.degradedNote}
+                </p>
+              {/if}
               {#if message.budgetStopped}
                 <!-- Budget stop (chunk 6): partial output, NOT an error. -->
                 <p
@@ -273,6 +288,9 @@
                 >
                   {budgetStopNote(message.budgetToolCalls ?? 0, message.elapsedMs ?? 0)}
                 </p>
+              {/if}
+              {#if message.progress}
+                <AgenticRunTranscript snapshot={message.progress} {now} />
               {/if}
             {/if}
           </div>

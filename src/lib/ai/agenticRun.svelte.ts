@@ -5,13 +5,20 @@
  * `runAgentic` path. It owns the two halves of "the agent acts on the
  * repo with the user in the loop":
  *
- *   - **Approvals**: `permission.asked` events land here. Asks matching
- *     the app-side deny list (`evaluateAsk`) are auto-rejected without
- *     surfacing (attach-mode users may sit behind a looser server
- *     policy); everything else becomes a pending approval with a
- *     {@link AGENTIC_ASK_TIMEOUT_MS} auto-reject timer per ask (an
- *     unanswered ask must never wedge the run). `pending` is reactive
- *     `$state` so chunk 2's approval cards can bind to it directly.
+ *   - **Approvals**: `permission.asked` events land here as pending
+ *     approvals with a {@link AGENTIC_ASK_TIMEOUT_MS} auto-reject timer
+ *     per ask (an unanswered ask must never wedge the run). `pending`
+ *     is reactive `$state` so approval cards bind to it directly. The
+ *     session rules (`toolPolicy.ts`) decide what asks at all; there
+ *     is no app-side deny duplicate — every ask that reaches us is the
+ *     user's to decide.
+ *
+ *   - **Live progress**: the finer-grained v2 events (text/reasoning
+ *     deltas, tool input streaming + progress, step boundaries, live
+ *     usage, retries, compaction, shell/skill activity, child-session
+ *     events) accumulate into reactive display state the transcript
+ *     renders, capped per part/row. {@link progressSnapshot} freezes
+ *     the timeline onto the finished chat message.
  *
  *   - **Budget**: a wall-clock cap and a tool-call cap per run (constants
  *     in `types.ts`, overridable via `AiConfig.agenticBudget`). A breach
@@ -23,8 +30,7 @@
  */
 
 import { AGENTIC_TOOL_CALLS_MAX, AGENTIC_WALL_CLOCK_MS } from "./types";
-import type { AgenticBudget } from "./types";
-import { AGENTIC_DENY_MESSAGE, evaluateAsk } from "./toolPolicy";
+import type { AgenticBudget, AiUsage } from "./types";
 
 /** A decision for one pending approval (opencode reply vocabulary). */
 export type AgenticDecision = "once" | "always" | "reject";
@@ -50,7 +56,10 @@ export type AgenticBudgetReason = "wall-clock" | "tool-calls";
 export interface AgenticApprovalSummary {
   /** Total asks seen (the buckets below should add up to this). */
   asked: number;
-  /** Deny-list asks rejected without surfacing. */
+  /**
+   * Legacy bucket (pre-sessionRules deny duplicate): always 0 now —
+   * kept so persisted history rows keep parsing.
+   */
   autoRejected: number;
   /** Asks the user allowed ("once" or "always"). */
   approved: number;
@@ -87,6 +96,64 @@ export interface AgenticStep {
   status: "ok" | "failed" | null;
   /** Epoch ms the call was observed (transcript timestamps). */
   at: number;
+  /** Tool name (`session.tool.input.started` — the only name carrier). */
+  name: string | null;
+  /** Streaming raw input JSON text (`tool.input.delta`, capped). */
+  inputText: string;
+  /** Latest progress/output tail text (capped; `tool.progress`/result). */
+  outputTail: string;
+  /** Session that owns the call (the run's, or a child subagent's). */
+  sessionID: string | null;
+}
+
+/** One streaming text/reasoning part (live display accumulation). */
+export interface AgenticTextPart {
+  /** `sessionID:assistantMessageID:ordinal` (stable key). */
+  key: string;
+  /** Owning session (child subagent sessions prefix their rows). */
+  sessionID: string | null;
+  /** Accumulated text (capped per part — display only). */
+  text: string;
+  /** True once the matching `*.ended` event landed. */
+  done: boolean;
+}
+
+/** One shell invocation streamed by the server (`session.shell.*`). */
+export interface AgenticShellActivity {
+  /** Shell id (`ShellInfo.id`). */
+  id: string;
+  /** Command line. */
+  command: string;
+  /** Lifecycle status (`ShellInfo.status`). */
+  status: string;
+  /** Exit code once ended. */
+  exit: number | null;
+  /** Output tail (capped) once ended. */
+  outputTail: string;
+}
+
+/** One step boundary (`session.step.started` → ended/failed). */
+export interface AgenticStepBoundary {
+  /** Assistant message id of the step. */
+  assistantMessageID: string;
+  /** Agent that ran the step ("build", "plan", a subagent, …). */
+  agent: string;
+  /** Owning session. */
+  sessionID: string | null;
+  /** Epoch ms the step started. */
+  at: number;
+  /** Finish reason once ended (`stop`, `tool-calls`, …); `null` live. */
+  finish: string | null;
+}
+
+/** A scheduled retry (`session.retry.scheduled` / `session.status`). */
+export interface AgenticRetry {
+  /** Attempt number (1-based). */
+  attempt: number;
+  /** Epoch ms the retry fires at. */
+  at: number;
+  /** Human error message. */
+  message: string;
 }
 
 /** Injectable timer surface (tests; defaults to the globals). */
@@ -105,6 +172,18 @@ const defaultTimers: AgenticTimers = {
 
 /** Auto-reject timeout for one pending approval (120 s). */
 export const AGENTIC_ASK_TIMEOUT_MS = 120_000;
+
+/** Per-part cap for streamed text/reasoning display accumulation. */
+export const AGENTIC_PART_TEXT_CAP = 8_000;
+/** Per-step cap for streamed input JSON / progress output tails. */
+export const AGENTIC_STEP_INPUT_CAP = 2_000;
+export const AGENTIC_STEP_OUTPUT_CAP = 2_000;
+/** Cap for the persisted reasoning tail on a finished message. */
+export const AGENTIC_REASONING_SNAPSHOT_CAP = 4_000;
+/** Live window for streamed parts (newest kept). */
+export const AGENTIC_PART_WINDOW = 12;
+/** Live window for shell activities (newest kept). */
+export const AGENTIC_SHELL_WINDOW = 20;
 
 /** Reply message used when an approval times out unanswered. */
 export const AGENTIC_TIMEOUT_MESSAGE =
@@ -158,6 +237,28 @@ export class AgenticRunController {
   startedAt = $state(0);
   /** Approval running totals (result summary). */
   readonly summary = $state<AgenticApprovalSummary>(freshApprovalSummary());
+  /** Streaming text parts (root + child sessions), oldest first. */
+  readonly textParts = $state<AgenticTextPart[]>([]);
+  /** Streaming reasoning parts, oldest first (collapsible in the UI). */
+  readonly reasoningParts = $state<AgenticTextPart[]>([]);
+  /** Step boundaries (one per `session.step.started`), oldest first. */
+  readonly stepBoundaries = $state<AgenticStepBoundary[]>([]);
+  /** Latest live usage (`session.usage.updated`), cumulative totals. */
+  liveUsage = $state<AiUsage | null>(null);
+  /** Pending retry (cleared when progress resumes). */
+  retry = $state<AgenticRetry | null>(null);
+  /** Retries scheduled over the run (persisted tally). */
+  retryCount = $state(0);
+  /** Compaction in flight (cleared on ended; kept failed with error). */
+  compaction = $state<string | null>(null);
+  /** Compactions completed over the run (persisted tally). */
+  compactionCount = $state(0);
+  /** Shell activities, oldest first (window-capped). */
+  readonly shells = $state<AgenticShellActivity[]>([]);
+  /** Activated skill names, oldest first (window-capped with shells). */
+  readonly skills = $state<string[]>([]);
+  /** Latest `session.status` type ("busy" | "idle" | "retry"). */
+  sessionStatus = $state<string | null>(null);
 
   readonly #budget: AgenticBudget;
   readonly #now: () => number;
@@ -235,11 +336,12 @@ export class AgenticRunController {
   }
 
   /**
-   * Entry point for `permission.asked` events. Deny-list asks are
-   * auto-rejected WITHOUT enqueueing (bypassing the queue entirely);
-   * everything else joins `pending` with its own 120 s auto-reject timer.
-   * Once budget-stopped, late asks are rejected immediately — the run is
-   * over and nothing new should block on the user.
+   * Entry point for `permission.asked` events. Every ask joins
+   * `pending` with its own 120 s auto-reject timer — the session rules
+   * already gated what may auto-run, and there is no app-side deny
+   * list: the approval card is the gate. Once budget-stopped, late
+   * asks are rejected immediately — the run is over and nothing new
+   * should block on the user.
    */
   handlePermissionAsk(data: {
     id: string;
@@ -252,11 +354,6 @@ export class AgenticRunController {
     if (this.#seenAsks.has(data.id)) return;
     this.#seenAsks.add(data.id);
     this.summary.asked += 1;
-    if (evaluateAsk(data.action, data.resources) === "auto-reject") {
-      this.summary.autoRejected += 1;
-      void this.#reply(data.id, "reject", AGENTIC_DENY_MESSAGE).catch(() => {});
-      return;
-    }
     if (this.budgetStopped || this.#disposed) {
       // Run already settling: reject so the server is never left hanging.
       this.summary.cancelled += 1;
@@ -317,14 +414,29 @@ export class AgenticRunController {
   }
 
   /** Entry point for `session.tool.called` events (budget counter + log). */
-  handleToolCalled(data: { id: string; input: Record<string, unknown>; executed: boolean }): void {
-    if (this.steps.some((step) => step.id === data.id)) return;
+  handleToolCalled(data: {
+    id: string;
+    input: Record<string, unknown>;
+    executed: boolean;
+    sessionID?: string;
+  }): void {
+    const existing = this.#stepById(data.id);
+    if (existing !== undefined) {
+      // A step seeded early by tool.input.* gets its parsed input now.
+      if (Object.keys(existing.input).length === 0) existing.input = data.input;
+      if (data.sessionID) existing.sessionID = data.sessionID;
+      return;
+    }
     this.steps.push({
       id: data.id,
       input: data.input,
       executed: data.executed,
       status: null,
       at: this.#now(),
+      name: null,
+      inputText: "",
+      outputTail: "",
+      sessionID: data.sessionID ?? null,
     });
     if (this.steps.length >= this.#budget.maxToolCalls) {
       this.#stopForBudget("tool-calls");
@@ -332,10 +444,234 @@ export class AgenticRunController {
   }
 
   /** Entry point for `session.tool.success` / `session.tool.failed`. */
-  handleToolFinished(id: string, ok: boolean): void {
-    const step = this.steps.find((candidate) => candidate.id === id);
+  handleToolFinished(id: string, ok: boolean, output?: string): void {
+    const step = this.#stepById(id);
     if (step === undefined) return;
     step.status = ok ? "ok" : "failed";
+    if (output) step.outputTail = tailText(output, AGENTIC_STEP_OUTPUT_CAP);
+  }
+
+  /** `session.tool.input.started` — the only event carrying the tool name. */
+  handleToolInputStarted(data: { id: string; name: string; sessionID?: string }): void {
+    this.#ensureStep(data.id, data.sessionID).name = data.name;
+  }
+
+  /** `session.tool.input.delta` — raw input JSON fragments stream in. */
+  handleToolInputDelta(data: { id: string; delta: string; sessionID?: string }): void {
+    const step = this.#ensureStep(data.id, data.sessionID);
+    step.inputText = headText(step.inputText + data.delta, AGENTIC_STEP_INPUT_CAP);
+  }
+
+  /** `session.tool.input.ended` — the full input JSON text. */
+  handleToolInputEnded(data: { id: string; text: string; sessionID?: string }): void {
+    const step = this.#ensureStep(data.id, data.sessionID);
+    step.inputText = headText(data.text, AGENTIC_STEP_INPUT_CAP);
+  }
+
+  /**
+   * `session.tool.progress` — free-form metadata; keep a readable tail
+   * (`output`/`text`/`message`/first string value) for the row expand.
+   */
+  handleToolProgress(data: {
+    id: string;
+    metadata: Record<string, unknown>;
+    sessionID?: string;
+  }): void {
+    const step = this.#ensureStep(data.id, data.sessionID);
+    const text = progressText(data.metadata);
+    if (text !== null) {
+      const joined = `${step.outputTail}${step.outputTail ? "\n" : ""}${text}`;
+      step.outputTail = tailText(joined, AGENTIC_STEP_OUTPUT_CAP);
+    }
+  }
+
+  // -- live progress entry points ------------------------------------------------
+
+  /** `session.text.started|delta|ended` (root final text rides the provider). */
+  handleTextStarted(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+  }): void {
+    this.#ensurePart(this.textParts, data);
+  }
+
+  handleTextDelta(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+    delta: string;
+  }): void {
+    this.retry = null;
+    const part = this.#ensurePart(this.textParts, data);
+    part.text = tailText(part.text + data.delta, AGENTIC_PART_TEXT_CAP);
+  }
+
+  handleTextEnded(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+    text: string;
+  }): void {
+    const part = this.#ensurePart(this.textParts, data);
+    part.text = tailText(data.text, AGENTIC_PART_TEXT_CAP);
+    part.done = true;
+  }
+
+  /** `session.reasoning.started|delta|ended`. */
+  handleReasoningStarted(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+  }): void {
+    this.#ensurePart(this.reasoningParts, data);
+  }
+
+  handleReasoningDelta(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+    delta: string;
+  }): void {
+    const part = this.#ensurePart(this.reasoningParts, data);
+    part.text = tailText(part.text + data.delta, AGENTIC_PART_TEXT_CAP);
+  }
+
+  handleReasoningEnded(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    ordinal: number;
+    text: string;
+  }): void {
+    const part = this.#ensurePart(this.reasoningParts, data);
+    part.text = tailText(data.text, AGENTIC_PART_TEXT_CAP);
+    part.done = true;
+  }
+
+  /** `session.step.started` — a new model step begins (agent named). */
+  handleStepStarted(data: {
+    sessionID?: string;
+    assistantMessageID: string;
+    agent: string;
+  }): void {
+    this.retry = null;
+    this.stepBoundaries.push({
+      assistantMessageID: data.assistantMessageID,
+      agent: data.agent,
+      sessionID: data.sessionID ?? null,
+      at: this.#now(),
+      finish: null,
+    });
+    const keep = AGENTIC_PART_WINDOW * 4;
+    if (this.stepBoundaries.length > keep) {
+      this.stepBoundaries.splice(0, this.stepBoundaries.length - keep);
+    }
+  }
+
+  /** `session.step.ended` — stamps the finish reason on its boundary. */
+  handleStepEnded(data: { assistantMessageID: string; finish: string }): void {
+    const boundary = [...this.stepBoundaries]
+      .reverse()
+      .find((b) => b.assistantMessageID === data.assistantMessageID && b.finish === null);
+    if (boundary !== undefined) boundary.finish = data.finish;
+  }
+
+  /** `session.usage.updated` — cumulative live totals (provider-converted). */
+  handleUsage(usage: AiUsage): void {
+    this.liveUsage = usage;
+  }
+
+  /** `session.retry.scheduled` — the next attempt is out; show countdown. */
+  handleRetry(data: { attempt: number; at: number; message: string }): void {
+    this.retry = { attempt: data.attempt, at: data.at, message: data.message };
+    this.retryCount += 1;
+    this.sessionStatus = "retry";
+  }
+
+  /** `session.compaction.started`. */
+  handleCompactionStarted(): void {
+    this.compaction = "running";
+  }
+
+  /** `session.compaction.delta` — summary text streams (kept capped). */
+  handleCompactionDelta(text: string): void {
+    this.compaction = `running: ${tailText(text, 200)}`;
+  }
+
+  /** `session.compaction.ended`. */
+  handleCompactionEnded(): void {
+    this.compaction = null;
+    this.compactionCount += 1;
+  }
+
+  /** `session.compaction.failed`. */
+  handleCompactionFailed(message: string): void {
+    this.compaction = `failed: ${message.slice(0, 200)}`;
+  }
+
+  /** `session.shell.started` (`ShellInfo` fields, provider-extracted). */
+  handleShellStarted(data: { id: string; command: string; status: string }): void {
+    if (this.shells.some((s) => s.id === data.id)) return;
+    this.shells.push({
+      id: data.id,
+      command: data.command,
+      status: data.status,
+      exit: null,
+      outputTail: "",
+    });
+    if (this.shells.length > AGENTIC_SHELL_WINDOW) this.shells.shift();
+  }
+
+  /** `session.shell.ended` — stamps status/exit/output tail. */
+  handleShellEnded(data: {
+    id: string;
+    status: string;
+    exit: number | null;
+    output: string;
+  }): void {
+    let shell = this.shells.find((s) => s.id === data.id);
+    if (shell === undefined) {
+      this.handleShellStarted({ id: data.id, command: "", status: data.status });
+      shell = this.shells[this.shells.length - 1];
+      if (shell === undefined) return;
+    }
+    shell.status = data.status;
+    shell.exit = data.exit;
+    shell.outputTail = tailText(data.output, AGENTIC_STEP_OUTPUT_CAP);
+  }
+
+  /** `session.skill.activated` — a skill's instructions entered the run. */
+  handleSkillActivated(name: string): void {
+    this.skills.push(name);
+    if (this.skills.length > AGENTIC_SHELL_WINDOW) this.skills.shift();
+  }
+
+  /** `session.status` / `session.idle` — coarse liveness for the header. */
+  handleStatus(status: string): void {
+    this.sessionStatus = status;
+    if (status !== "retry") this.retry = null;
+  }
+
+  /**
+   * Freezes the run's progress timeline for persistence on the
+   * finished chat message: capped step views (with input/progress/
+   * output tails and child-session origin), the reasoning tail, shell
+   * rows, skill names and the step/retry/compaction tallies.
+   */
+  progressSnapshot(): AgenticProgressSnapshot {
+    const reasoning = [...this.reasoningParts].reverse()[0]?.text ?? null;
+    return {
+      steps: agenticStepViews(this.steps, AGENTIC_STEP_WINDOW),
+      reasoning:
+        reasoning !== null && reasoning.length > 0
+          ? tailText(reasoning, AGENTIC_REASONING_SNAPSHOT_CAP)
+          : null,
+      shells: this.shells.slice(-AGENTIC_SHELL_WINDOW).map((shell) => ({ ...shell })),
+      skills: [...this.skills],
+      stepCount: this.stepBoundaries.length,
+      retries: this.retryCount,
+      compactions: this.compactionCount,
+    };
   }
 
   /**
@@ -363,6 +699,55 @@ export class AgenticRunController {
   }
 
   // -- internals ----------------------------------------------------------------
+
+  #stepById(id: string): AgenticStep | undefined {
+    return this.steps.find((candidate) => candidate.id === id);
+  }
+
+  /**
+   * Finds (or seeds) the step for a tool id. Input events can precede
+   * `tool.called` (the name streams first), so progress handlers seed
+   * a placeholder the later `called` fills in; seeded placeholders do
+   * not count toward the tool-call budget until called lands.
+   */
+  #ensureStep(id: string, sessionID?: string): AgenticStep {
+    const existing = this.#stepById(id);
+    if (existing !== undefined) {
+      if (sessionID && existing.sessionID === null) existing.sessionID = sessionID;
+      return existing;
+    }
+    const step: AgenticStep = {
+      id,
+      input: {},
+      executed: false,
+      status: null,
+      at: this.#now(),
+      name: null,
+      inputText: "",
+      outputTail: "",
+      sessionID: sessionID ?? null,
+    };
+    this.steps.push(step);
+    return step;
+  }
+
+  #ensurePart(
+    parts: AgenticTextPart[],
+    data: { sessionID?: string; assistantMessageID: string; ordinal: number },
+  ): AgenticTextPart {
+    const key = `${data.sessionID ?? ""}:${data.assistantMessageID}:${data.ordinal}`;
+    const existing = parts.find((part) => part.key === key);
+    if (existing !== undefined) return existing;
+    const part: AgenticTextPart = {
+      key,
+      sessionID: data.sessionID ?? null,
+      text: "",
+      done: false,
+    };
+    parts.push(part);
+    if (parts.length > AGENTIC_PART_WINDOW) parts.splice(0, parts.length - AGENTIC_PART_WINDOW);
+    return part;
+  }
 
   /** Arms (or re-arms) one ask's 120 s auto-reject timer. */
   #armAskTimer(requestID: string): void {
@@ -416,6 +801,33 @@ export class AgenticRunController {
   }
 }
 
+// -- progress text helpers -------------------------------------------------------
+
+/** Keeps the FIRST `max` chars (streamed input JSON reads head-first). */
+function headText(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max);
+}
+
+/** Keeps the LAST `max` chars (outputs/progress read tail-first). */
+function tailText(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(text.length - max);
+}
+
+/**
+ * Best-effort readable text from a `session.tool.progress` metadata
+ * bag: the conventional keys first, then any string value.
+ */
+function progressText(metadata: Record<string, unknown>): string | null {
+  for (const key of ["output", "text", "message", "chunk", "content"]) {
+    const value = metadata[key];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  for (const value of Object.values(metadata)) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
+}
+
 // -- transcript views ----------------------------------------------------------
 
 /** Cap for the live transcript window (newest steps kept, oldest dropped). */
@@ -438,6 +850,32 @@ export interface AgenticStepView {
   status: "called" | "ok" | "failed";
   /** Epoch ms the call was observed. */
   at: number;
+  /** Server tool name when the input events named it. */
+  name?: string;
+  /** Streaming raw input JSON tail (expandable row detail). */
+  inputText?: string;
+  /** Progress/output tail (expandable row detail). */
+  outputTail?: string;
+  /** Owning session when a child subagent's (row prefix in the UI). */
+  sessionID?: string;
+}
+
+/** Frozen live-progress timeline persisted on a finished chat message. */
+export interface AgenticProgressSnapshot {
+  /** Tool rows, oldest first, capped (see {@link agenticStepViews}). */
+  steps: AgenticStepView[];
+  /** Latest reasoning part tail, capped; `null` when none streamed. */
+  reasoning: string | null;
+  /** Shell activities, oldest first, capped. */
+  shells: AgenticShellActivity[];
+  /** Activated skill names, oldest first, capped. */
+  skills: string[];
+  /** Model steps started over the run. */
+  stepCount: number;
+  /** Retries scheduled over the run. */
+  retries: number;
+  /** Compactions completed over the run. */
+  compactions: number;
 }
 
 /** First present non-empty string among `keys`. */
@@ -485,12 +923,19 @@ export function agenticStepViews(
   steps: readonly AgenticStep[],
   cap: number = AGENTIC_STEP_WINDOW,
 ): AgenticStepView[] {
-  return steps.slice(-Math.max(1, cap)).map((step) => ({
-    id: step.id,
-    ...stepLabel(step.input),
-    status: step.status === "ok" ? "ok" : step.status === "failed" ? "failed" : "called",
-    at: step.at,
-  }));
+  return steps.slice(-Math.max(1, cap)).map((step) => {
+    const label = step.name !== null && step.name.length > 0 ? { tool: step.name, args: stepLabel(step.input).args } : stepLabel(step.input);
+    return {
+      id: step.id,
+      ...label,
+      status: step.status === "ok" ? "ok" : step.status === "failed" ? "failed" : "called",
+      at: step.at,
+      ...(step.name !== null ? { name: step.name } : {}),
+      ...(step.inputText.length > 0 ? { inputText: step.inputText } : {}),
+      ...(step.outputTail.length > 0 ? { outputTail: step.outputTail } : {}),
+      ...(step.sessionID !== null ? { sessionID: step.sessionID } : {}),
+    };
+  });
 }
 
 // -- approval decisions --------------------------------------------------------

@@ -1,8 +1,10 @@
 /**
  * Unit tests for the agentic-run controller: the pending-approval queue
- * with its per-ask 120 s auto-reject timer (fake timers), the app-side
- * deny bypass that never surfaces a `git push` ask, and the budget caps
- * (tool calls + wall clock) that fire the interrupt and settle the run.
+ * with its per-ask 120 s auto-reject timer (fake timers), the budget
+ * caps (tool calls + wall clock) that fire the interrupt and settle
+ * the run, and the live-progress accumulation (text/reasoning deltas,
+ * tool input/progress streaming, steps, usage, retry, compaction,
+ * shell/skill rows, child-session origin) frozen by progressSnapshot.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +18,6 @@ import {
   safeDecision,
 } from "./agenticRun.svelte";
 import type { AgenticRunDeps, AgenticTimers } from "./agenticRun.svelte";
-import { AGENTIC_DENY_MESSAGE } from "./toolPolicy";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -175,32 +176,25 @@ describe("approvals — the pending queue", () => {
   });
 });
 
-describe("approvals — the deny bypass", () => {
-  it("auto-rejects a git push ask without queueing it", async () => {
+describe("approvals — every ask queues (no app-side deny list)", () => {
+  it("queues even a git push ask for the user to decide", () => {
     const { controller, replies } = makeController();
     controller.handlePermissionAsk({
       id: "r1",
       action: "shell",
       resources: ["git push origin main"],
     });
-    expect(replies).toEqual([
-      { requestID: "r1", decision: "reject", message: AGENTIC_DENY_MESSAGE },
-    ]);
-    expect(controller.pending).toEqual([]);
-    expect(controller.summary.autoRejected).toBe(1);
+    expect(replies).toEqual([]);
+    expect(controller.pending.map((approval) => approval.requestID)).toEqual(["r1"]);
+    expect(controller.summary.autoRejected).toBe(0);
     expect(controller.summary.asked).toBe(1);
-
-    // No ask timer was armed for the bypassed ask.
-    await vi.advanceTimersByTimeAsync(AGENTIC_ASK_TIMEOUT_MS + 1_000);
-    expect(replies).toHaveLength(1);
   });
 
-  it("still queues non-denied asks alongside a denied one", () => {
-    const { controller, replies } = makeController();
+  it("queues asks side by side, oldest first", () => {
+    const { controller } = makeController();
     controller.handlePermissionAsk({ id: "r1", action: "shell", resources: ["git push"] });
     controller.handlePermissionAsk({ id: "r2", action: "shell", resources: ["npm install"] });
-    expect(replies).toHaveLength(1);
-    expect(controller.pending.map((approval) => approval.requestID)).toEqual(["r2"]);
+    expect(controller.pending.map((approval) => approval.requestID)).toEqual(["r1", "r2"]);
   });
 
   it("ignores duplicate deliveries of an already-seen ask id", async () => {
@@ -216,10 +210,11 @@ describe("approvals — the deny bypass", () => {
       { requestID: "r1", decision: "reject", message: AGENTIC_TIMEOUT_MESSAGE },
     ]);
 
-    // The deny bypass dedupes too.
+    // Expired ids also dedupe: a redelivery after expiry is ignored.
     controller.handlePermissionAsk({ id: "push", action: "shell", resources: ["git push"] });
     controller.handlePermissionAsk({ id: "push", action: "shell", resources: ["git push"] });
-    expect(replies.filter((reply) => reply.requestID === "push")).toHaveLength(1);
+    expect(replies.filter((reply) => reply.requestID === "push")).toHaveLength(0);
+    expect(controller.pending.map((approval) => approval.requestID)).toEqual(["push"]);
   });
 });
 
@@ -327,8 +322,28 @@ describe("steps — tool-call log", () => {
     controller.handleToolCalled({ id: "t1", input: { command: "ls" }, executed: true });
     controller.handleToolCalled({ id: "t2", input: { path: "README.md" }, executed: false });
     expect(controller.steps).toEqual([
-      { id: "t1", input: { command: "ls" }, executed: true, status: null, at: expect.any(Number) },
-      { id: "t2", input: { path: "README.md" }, executed: false, status: null, at: expect.any(Number) },
+      {
+        id: "t1",
+        input: { command: "ls" },
+        executed: true,
+        status: null,
+        at: expect.any(Number),
+        name: null,
+        inputText: "",
+        outputTail: "",
+        sessionID: null,
+      },
+      {
+        id: "t2",
+        input: { path: "README.md" },
+        executed: false,
+        status: null,
+        at: expect.any(Number),
+        name: null,
+        inputText: "",
+        outputTail: "",
+        sessionID: null,
+      },
     ]);
   });
 
@@ -471,9 +486,11 @@ describe("agenticStepViews — transcript rows", () => {
     expect(agenticStepViews(controller.steps)).toEqual([
       { id: "t1", tool: "skill_name", args: "release", status: "called", at: expect.any(Number) },
     ]);
-    expect(agenticStepViews([{ id: "t", input: {}, executed: true, status: null, at: 1 }])).toEqual([
-      { id: "t", tool: "tool", args: "", status: "called", at: 1 },
-    ]);
+    expect(
+      agenticStepViews([
+        { id: "t", input: {}, executed: true, status: null, at: 1, name: null, inputText: "", outputTail: "", sessionID: null },
+      ]),
+    ).toEqual([{ id: "t", tool: "tool", args: "", status: "called", at: 1 }]);
   });
 
   it("keeps the newest cap entries, oldest first", () => {
@@ -483,6 +500,104 @@ describe("agenticStepViews — transcript rows", () => {
     }
     const views = agenticStepViews(controller.steps, 3);
     expect(views.map((view) => view.args)).toEqual(["cmd 4", "cmd 5", "cmd 6"]);
+  });
+});
+
+describe("live progress — streaming accumulation", () => {
+  it("accumulates text and reasoning parts by ordinal, ended replaces", () => {
+    const { controller } = makeController();
+    controller.handleTextStarted({ assistantMessageID: "m1", ordinal: 0 });
+    controller.handleTextDelta({ assistantMessageID: "m1", ordinal: 0, delta: "Hel" });
+    controller.handleTextDelta({ assistantMessageID: "m1", ordinal: 0, delta: "lo" });
+    expect(controller.textParts).toEqual([
+      expect.objectContaining({ text: "Hello", done: false }),
+    ]);
+    controller.handleTextEnded({ assistantMessageID: "m1", ordinal: 0, text: "Hello world" });
+    expect(controller.textParts[0]).toMatchObject({ text: "Hello world", done: true });
+
+    controller.handleReasoningDelta({ assistantMessageID: "m1", ordinal: 0, delta: "think" });
+    controller.handleReasoningDelta({ assistantMessageID: "m1", ordinal: 0, delta: "ing" });
+    expect(controller.reasoningParts[0]!.text).toBe("thinking");
+    expect(controller.progressSnapshot().reasoning).toBe("thinking");
+  });
+
+  it("streams tool name/input/progress into the step before called lands", () => {
+    const { controller } = makeController();
+    controller.handleToolInputStarted({ id: "t1", name: "bash", sessionID: "child-1" });
+    controller.handleToolInputDelta({ id: "t1", delta: '{"command":"ls' });
+    controller.handleToolInputDelta({ id: "t1", delta: '"}' });
+    controller.handleToolInputEnded({ id: "t1", text: '{"command":"ls -la"}' });
+    controller.handleToolProgress({ id: "t1", metadata: { output: "file-a" } });
+    controller.handleToolProgress({ id: "t1", metadata: { output: "file-b" } });
+    controller.handleToolCalled({ id: "t1", input: { command: "ls -la" }, executed: true });
+    controller.handleToolFinished("t1", true, "done output");
+
+    expect(controller.steps).toHaveLength(1);
+    const views = agenticStepViews(controller.steps);
+    expect(views[0]).toMatchObject({
+      tool: "bash",
+      name: "bash",
+      inputText: '{"command":"ls -la"}',
+      outputTail: "done output",
+      sessionID: "child-1",
+      status: "ok",
+    });
+    // The finish output replaced the progress tail (one tail per row).
+    expect(controller.steps[0]!.input).toEqual({ command: "ls -la" });
+  });
+
+  it("records steps, usage, retry, compaction, shells and skills", () => {
+    const { controller } = makeController();
+    controller.handleStepStarted({ assistantMessageID: "m1", agent: "build" });
+    controller.handleStepStarted({ assistantMessageID: "m2", agent: "plan", sessionID: "child-1" });
+    controller.handleStepEnded({ assistantMessageID: "m1", finish: "tool-calls" });
+    expect(controller.stepBoundaries).toEqual([
+      expect.objectContaining({ agent: "build", finish: "tool-calls" }),
+      expect.objectContaining({ agent: "plan", finish: null, sessionID: "child-1" }),
+    ]);
+
+    controller.handleUsage({ inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+    expect(controller.liveUsage).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+
+    controller.handleRetry({ attempt: 2, at: 12345, message: "rate limited" });
+    expect(controller.retry).toEqual({ attempt: 2, at: 12345, message: "rate limited" });
+    expect(controller.sessionStatus).toBe("retry");
+    controller.handleTextDelta({ assistantMessageID: "m2", ordinal: 0, delta: "x" });
+    expect(controller.retry).toBeNull();
+
+    controller.handleCompactionStarted();
+    expect(controller.compaction).toBe("running");
+    controller.handleCompactionEnded();
+    expect(controller.compaction).toBeNull();
+    expect(controller.compactionCount).toBe(1);
+
+    controller.handleShellStarted({ id: "sh1", command: "npm test", status: "running" });
+    controller.handleShellEnded({ id: "sh1", status: "exited", exit: 0, output: "ok" });
+    expect(controller.shells).toEqual([
+      { id: "sh1", command: "npm test", status: "exited", exit: 0, outputTail: "ok" },
+    ]);
+
+    controller.handleSkillActivated("release-notes");
+    expect(controller.skills).toEqual(["release-notes"]);
+
+    const snapshot = controller.progressSnapshot();
+    expect(snapshot.stepCount).toBe(2);
+    expect(snapshot.retries).toBe(1);
+    expect(snapshot.compactions).toBe(1);
+    expect(snapshot.shells).toHaveLength(1);
+    expect(snapshot.skills).toEqual(["release-notes"]);
+  });
+
+  it("caps streamed accumulation so a runaway part cannot wedge the UI", () => {
+    const { controller } = makeController();
+    controller.handleTextDelta({
+      assistantMessageID: "m1",
+      ordinal: 0,
+      delta: "x".repeat(20_000),
+    });
+    expect(controller.textParts[0]!.text.length).toBeLessThanOrEqual(8_000);
+    controller.handleToolInputDelta({ id: "t1", delta: "y".repeat(5_000) });
+    expect(controller.steps[0]!.inputText.length).toBeLessThanOrEqual(2_000);
   });
 });
 

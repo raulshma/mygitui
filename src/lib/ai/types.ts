@@ -17,6 +17,7 @@
  */
 
 import { describeError } from "$lib/errors";
+import type { AgenticProgressSnapshot } from "./agenticRun.svelte";
 
 /** Which AI backend a request should go to. */
 export type AiBackend = "opencode" | "openrouter";
@@ -80,6 +81,13 @@ export interface AiConfig {
    * to {@link AGENTIC_WALL_CLOCK_MS} / {@link AGENTIC_TOOL_CALLS_MAX}.
    */
   agenticBudget?: AiAgenticBudget;
+  /**
+   * Chat runtime mode (glossary "Runtime mode"): how much the agentic
+   * assistant may do without asking. Absent = `"approval-required"`.
+   * Only chat turns read it; diagnose runs always use the approval
+   * required rules.
+   */
+  chatRuntimeMode?: AiRuntimeMode;
   /** Per-repository opt-in: AI features stay off until the user allows. */
   repoOptIn: Record<string, boolean>;
   /**
@@ -138,6 +146,31 @@ export function resolveAgenticBudget(config: AiConfig): AgenticBudget {
  * context-gathered path, `"off"` disables the feature.
  */
 export type AiFeatureMode = "auto" | "single-shot" | "off";
+
+/**
+ * Runtime mode for agentic chat (glossary "Runtime mode"):
+ *   - `"approval-required"` — shell/edit/external tools ask first;
+ *   - `"auto-accept-edits"` — edits auto-allow, shell still asks;
+ *   - `"full-access"` — every tool auto-allows (session rules are a
+ *     single `{*, *, allow}`).
+ * The session-rule builder lives in `toolPolicy.ts`.
+ */
+export type AiRuntimeMode = "approval-required" | "auto-accept-edits" | "full-access";
+
+/** All chat runtime modes, canonical order (settings radio order). */
+export const AI_RUNTIME_MODES: readonly AiRuntimeMode[] = [
+  "approval-required",
+  "auto-accept-edits",
+  "full-access",
+] as const;
+
+/** Runtime mode used when config does not say. */
+export const DEFAULT_CHAT_RUNTIME_MODE: AiRuntimeMode = "approval-required";
+
+/** Resolves the effective chat runtime mode (absent = the default). */
+export function resolveChatRuntimeMode(config: AiConfig): AiRuntimeMode {
+  return config.chatRuntimeMode ?? DEFAULT_CHAT_RUNTIME_MODE;
+}
 
 /** Normalizes one persisted features entry (legacy booleans, junk). */
 export function parseFeatureMode(value: unknown): AiFeatureMode {
@@ -267,6 +300,14 @@ export interface AiResult {
   budgetStopped?: boolean;
   /** Tool calls observed before the budget stop (with `budgetStopped`). */
   budgetToolCalls?: number;
+  /**
+   * Live-progress timeline of an agentic run (tool rows with
+   * input/progress/output tails, reasoning tail, shell/skill rows,
+   * step/retry/compaction tallies), capped for persistence. Chat
+   * bubbles carry it so finished turns keep their progress visible,
+   * like T3's completed items. Absent on single-shot runs.
+   */
+  progress?: AgenticProgressSnapshot;
 }
 
 /** Uniform failure for anything AI: which backend and a safe message. */

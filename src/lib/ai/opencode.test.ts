@@ -30,7 +30,7 @@ import {
   __resetOpencodeClientFactories,
 } from "./opencode";
 import type { FetchLike } from "./opencode";
-import { buildToolPolicy, AGENTIC_DENY_MESSAGE } from "./toolPolicy";
+import { sessionRules } from "./toolPolicy";
 import { AGENTIC_ENDED_MESSAGE } from "./agenticRun.svelte";
 import type { AgenticRunController } from "./agenticRun.svelte";
 import { AiError } from "./types";
@@ -71,6 +71,11 @@ const FAKE_V2 = vi.hoisted(() => {
       remove: vi.fn(),
       interrupt: vi.fn(),
       switchModel: vi.fn(),
+      switchAgent: vi.fn(),
+      update: vi.fn(),
+    },
+    agent: {
+      list: vi.fn(),
     },
     permission: {
       reply: vi.fn(),
@@ -185,10 +190,21 @@ beforeEach(() => {
   FAKE_V2.session.remove.mockReset();
   FAKE_V2.session.interrupt.mockReset();
   FAKE_V2.session.switchModel.mockReset();
+  FAKE_V2.session.switchAgent.mockReset();
+  FAKE_V2.session.update.mockReset();
+  FAKE_V2.agent.list.mockReset();
   FAKE_V2.permission.reply.mockReset();
   FAKE_V2.permission.saved.list.mockReset();
   FAKE_V2.permission.saved.remove.mockReset();
   FAKE_V2.event.subscribe.mockReset();
+  // Agentic-run defaults: one build agent (no preserved path rules),
+  // no saved grants, agent switching/updating succeed silently.
+  FAKE_V2.agent.list.mockResolvedValue({
+    data: [{ id: "build", name: "build", permissions: [] }],
+  });
+  FAKE_V2.session.switchAgent.mockResolvedValue(undefined);
+  FAKE_V2.session.update.mockResolvedValue(undefined);
+  FAKE_V2.permission.saved.list.mockResolvedValue([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -1499,6 +1515,9 @@ describe("OpenCodeProvider.runAgentic (chunk 1)", () => {
     FAKE_V2.session.interrupt.mockResolvedValue(undefined);
     FAKE_V2.permission.reply.mockResolvedValue(undefined);
     FAKE_V2.session.switchModel.mockResolvedValue(undefined);
+    FAKE_V2.session.switchAgent.mockResolvedValue(undefined);
+    FAKE_V2.session.update.mockResolvedValue(undefined);
+    FAKE_V2.permission.saved.list.mockResolvedValue([]);
     const queue = v2EventQueue();
     // Each attempt subscribes afresh; the generator dies with its signal
     // so an aborted first attempt cannot consume the retry's events.
@@ -1547,7 +1566,8 @@ describe("OpenCodeProvider.runAgentic (chunk 1)", () => {
     expect(FAKE_V2.session.create).toHaveBeenCalledWith(
       expect.objectContaining({
         title: SESSION_TITLE,
-        permissions: buildToolPolicy(),
+        agent: "build",
+        permissions: sessionRules(),
       }),
     );
     expect(result.text).toBe("done");
@@ -1617,14 +1637,24 @@ describe("OpenCodeProvider.runAgentic (chunk 1)", () => {
     const result = await done;
     expect(result.text).toBe("tests pass");
     expect(result.steps).toEqual([
-      { id: "t1", input: { command: "npm test" }, executed: true, status: "ok", at: expect.any(Number) },
+      {
+        id: "t1",
+        input: { command: "npm test" },
+        executed: true,
+        status: "ok",
+        at: expect.any(Number),
+        name: null,
+        inputText: "",
+        outputTail: "",
+        sessionID: null,
+      },
     ]);
     expect(result.approvals).toMatchObject({ asked: 1, approved: 1, autoRejected: 0 });
     expect(result.budgetStopped).toBe(false);
     expect(FAKE_V2.session.interrupt).not.toHaveBeenCalled();
   });
 
-  it("auto-rejects deny-list asks (git push) without surfacing them", async () => {
+  it("surfaces even a git push ask to the user (no app-side deny list)", async () => {
     const queue = setupAgentic();
     const { done, controllerReady } = startRun();
     const controller = await controllerReady;
@@ -1635,6 +1665,10 @@ describe("OpenCodeProvider.runAgentic (chunk 1)", () => {
       action: "shell",
       resources: ["git push --force origin main"],
     });
+    await vi.waitFor(() => expect(controller.pending).toHaveLength(1));
+    expect(FAKE_V2.permission.reply).not.toHaveBeenCalled();
+
+    await controller.respond("req-push", "reject", "no pushes");
     queue.push("session.text.ended", {
       sessionID: "sess-v2",
       assistantMessageID: "m1",
@@ -1648,11 +1682,192 @@ describe("OpenCodeProvider.runAgentic (chunk 1)", () => {
       sessionID: "sess-v2",
       requestID: "req-push",
       decision: "reject",
-      message: AGENTIC_DENY_MESSAGE,
+      message: "no pushes",
     });
     expect(controller.pending).toEqual([]);
-    expect(result.approvals).toMatchObject({ asked: 1, autoRejected: 1, approved: 0 });
+    expect(result.approvals).toMatchObject({ asked: 1, autoRejected: 0, rejected: 1, approved: 0 });
     expect(result.text).toBe("cannot push");
+  });
+
+  it("reused sessions switch agent and update rules only when they changed", async () => {
+    const queue = setupAgentic();
+    // First run creates + keeps the session under approval-required.
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, text: "one",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+    const first = startRun({ keepSession: true });
+    await first.controllerReady;
+    await first.done;
+    expect(FAKE_V2.session.switchAgent).not.toHaveBeenCalled();
+    expect(FAKE_V2.session.update).not.toHaveBeenCalled();
+    expect(FAKE_V2.session.remove).not.toHaveBeenCalled();
+
+    // Second run REUSES the session: agent switches, rules unchanged
+    // (same provider instance? no — startRun builds a new provider per
+    // run, so applied-rules state is fresh and the update fires once).
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m2", ordinal: 0, text: "two",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+    const second = startRun({ sessionID: "sess-v2", runtimeMode: "auto-accept-edits" });
+    await second.controllerReady;
+    const secondResult = await second.done;
+    expect(secondResult.text).toBe("two");
+    expect(FAKE_V2.session.switchAgent).toHaveBeenCalledWith({
+      sessionID: "sess-v2",
+      agent: "build",
+    });
+    expect(FAKE_V2.session.update).toHaveBeenCalledWith({
+      sessionID: "sess-v2",
+      permissions: sessionRules({ runtimeMode: "auto-accept-edits" }),
+    });
+    expect(FAKE_V2.session.remove).not.toHaveBeenCalled();
+  });
+
+  it("full-access creates with the allow-all rules; plan names the plan agent", async () => {
+    const queue = setupAgentic();
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, text: "x",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+    const full = startRun({ runtimeMode: "full-access" });
+    await full.controllerReady;
+    await full.done;
+    expect(FAKE_V2.session.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: "build",
+        permissions: sessionRules({ runtimeMode: "full-access" }),
+      }),
+    );
+
+    FAKE_V2.session.create.mockClear();
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m2", ordinal: 0, text: "y",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+    const plan = startRun({ plan: true });
+    await plan.controllerReady;
+    await plan.done;
+    expect(FAKE_V2.session.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: "plan",
+        permissions: sessionRules({ plan: true }),
+      }),
+    );
+  });
+
+  it("preserves the agent's own path rules in the session rules", async () => {
+    const queue = setupAgentic();
+    FAKE_V2.agent.list.mockResolvedValue({
+      data: [
+        {
+          id: "build",
+          name: "build",
+          permissions: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "edit", resource: "docs/**", effect: "allow" },
+            { action: "shell", resource: "*", effect: "ask" },
+          ],
+        },
+      ],
+    });
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, text: "x",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+    const run = startRun();
+    await run.controllerReady;
+    await run.done;
+    expect(FAKE_V2.agent.list).toHaveBeenCalledWith(undefined);
+    expect(FAKE_V2.session.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        permissions: sessionRules({
+          agentPaths: [{ action: "edit", resource: "docs/**", effect: "allow" }],
+        }),
+      }),
+    );
+  });
+
+  it("streams progress events into the controller and the result snapshot", async () => {
+    const queue = setupAgentic();
+    const { done, controllerReady } = startRun();
+    const controller = await controllerReady;
+
+    queue.push("session.step.started", {
+      sessionID: "sess-v2", assistantMessageID: "m1", agent: "build",
+    });
+    queue.push("session.reasoning.delta", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, delta: "think",
+    });
+    queue.push("session.tool.input.started", {
+      sessionID: "sess-v2", assistantMessageID: "m1", id: "t1", name: "bash",
+    });
+    queue.push("session.tool.input.delta", {
+      sessionID: "sess-v2", assistantMessageID: "m1", id: "t1", delta: '{"command":"ls"}',
+    });
+    queue.push("session.tool.called", {
+      sessionID: "sess-v2", assistantMessageID: "m1", id: "t1",
+      input: { command: "ls" }, executed: true,
+    });
+    queue.push("session.tool.progress", {
+      sessionID: "sess-v2", assistantMessageID: "m1", id: "t1",
+      metadata: { output: "listing…" },
+    });
+    queue.push("session.usage.updated", {
+      sessionID: "sess-v2", cost: 0.01, tokens: { input: 100, output: 40, reasoning: 0, cache: { read: 0, write: 0 } },
+    });
+    queue.push("session.retry.scheduled", {
+      sessionID: "sess-v2", assistantMessageID: "m1", attempt: 1, at: 999_999,
+      error: { type: "x", message: "rate limited" },
+    });
+    queue.push("session.text.delta", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, delta: "par",
+    });
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, text: "partial",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+
+    const result = await done;
+    expect(controller.reasoningParts[0]?.text).toBe("think");
+    expect(controller.liveUsage).toMatchObject({ inputTokens: 100, outputTokens: 40 });
+    // The retry was scheduled, then the resumed text delta cleared it.
+    expect(controller.retry).toBeNull();
+    expect(result.usage).toMatchObject({ inputTokens: 100, outputTokens: 40 });
+    expect(result.progress.steps).toEqual([
+      expect.objectContaining({ id: "t1", tool: "bash", outputTail: "listing…", status: "called" }),
+    ]);
+    expect(result.progress.reasoning).toBe("think");
+    expect(result.progress.stepCount).toBe(1);
+    expect(result.progress.retries).toBe(1);
+  });
+
+  it("child-session events feed the transcript prefixed and never settle the run", async () => {
+    const queue = setupAgentic();
+    const { done, controllerReady } = startRun();
+    const controller = await controllerReady;
+
+    queue.push("session.created", {
+      sessionID: "child-1", parentID: "sess-v2", projectID: "p", slug: "c", version: "2",
+    });
+    queue.push("session.tool.called", {
+      sessionID: "child-1", assistantMessageID: "cm1", id: "ct1",
+      input: { command: "child ls" }, executed: true,
+    });
+    queue.push("session.execution.succeeded", { sessionID: "child-1" });
+    queue.push("session.text.ended", {
+      sessionID: "sess-v2", assistantMessageID: "m1", ordinal: 0, text: "root answer",
+    });
+    queue.push("session.execution.succeeded", { sessionID: "sess-v2" });
+
+    const result = await done;
+    expect(result.text).toBe("root answer");
+    expect(result.steps).toEqual([
+      expect.objectContaining({ id: "ct1", sessionID: "child-1" }),
+    ]);
+    expect(result.progress.steps[0]?.sessionID).toBe("child-1");
+    expect(controller.steps).toHaveLength(1);
   });
 
   it("stops at the tool-call cap: interrupts and settles budget-stopped with partial text", async () => {

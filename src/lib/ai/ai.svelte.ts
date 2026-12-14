@@ -39,11 +39,13 @@ import { OpenRouterProvider } from "./openrouter";
 import { runFeature } from "./features";
 import type { AiRunHooks, FeatureCtx, FeatureDeps, FeatureGitClient, FeatureOutcome } from "./features";
 import {
+  DEFAULT_CHAT_RUNTIME_MODE,
   defaultAiConfig,
   AiError,
   isAiError,
   parseFeatureMode,
   resolveAgenticBudget,
+  resolveChatRuntimeMode,
   resolveOpencode,
 } from "./types";
 import type {
@@ -52,6 +54,7 @@ import type {
   AiConfig,
   AiFeatureMode,
   AiResult,
+  AiRuntimeMode,
   FeatureKind,
   OpencodeMode,
 } from "./types";
@@ -252,6 +255,12 @@ export interface AiAgenticRunInput {
    * ticket (chunk 2 behavior).
    */
   ticket?: AiJobTicket;
+  /**
+   * Chat runtime mode for this run's session rules; absent =
+   * approval-required. The chat seam passes the configured mode
+   * (read live per turn); diagnose runs leave it unset.
+   */
+  runtimeMode?: AiRuntimeMode;
 }
 
 /** Shared frozen default for {@link AiStore.peekState} reads (never mutated). */
@@ -333,6 +342,13 @@ export function parseAiConfig(raw: string | null): AiConfig {
     if (budget.maxWallClockMs !== undefined || budget.maxToolCalls !== undefined) {
       config.agenticBudget = budget;
     }
+  }
+  if (
+    obj.chatRuntimeMode === "approval-required" ||
+    obj.chatRuntimeMode === "auto-accept-edits" ||
+    obj.chatRuntimeMode === "full-access"
+  ) {
+    config.chatRuntimeMode = obj.chatRuntimeMode;
   }
   if (typeof obj.features === "object" && obj.features !== null) {
     // Modes since chunk 5; legacy boolean entries migrate in place
@@ -451,6 +467,11 @@ export class AiStore {
             feature: "chat",
             ticket: input.ticket,
             onController: input.onController,
+            // Forward the turn's partial-text sink (the store keeps
+            // streamed text for a post-start failure's bubble) and the
+            // live-configured runtime mode for the session rules.
+            onDelta: input.onDelta,
+            runtimeMode: resolveChatRuntimeMode(this.config),
           }),
         deleteSession: (sessionID) => this.#removeAgenticSession(sessionID),
         model: (repoId) => modelChoice.overrideFor(repoId),
@@ -727,6 +748,18 @@ export class AiStore {
     this.#persist();
   }
 
+  /** Effective chat runtime mode (absent field = approval-required). */
+  chatRuntimeMode(): AiRuntimeMode {
+    return resolveChatRuntimeMode(this.config);
+  }
+
+  /** Persists the chat runtime mode (the default removes the field). */
+  setChatRuntimeMode(mode: AiRuntimeMode): void {
+    if (mode === DEFAULT_CHAT_RUNTIME_MODE) delete this.config.chatRuntimeMode;
+    else this.config.chatRuntimeMode = mode;
+    this.#persist();
+  }
+
   // -- secrets (OS keyring; NEVER localStorage) --------------------------------
 
   /** Stores the OpenRouter API key in the OS keyring. */
@@ -860,6 +893,7 @@ export class AiStore {
         model: input.model,
         sessionID: input.sessionID,
         keepSession: input.keepSession,
+        runtimeMode: input.runtimeMode,
         sessionKey: input.repoId,
         signal: ticket.signal,
         onServing: (backend, model) => ticket.serving(backend, model),
@@ -891,6 +925,7 @@ export class AiStore {
           ? { budgetStopped: true, budgetToolCalls: run.steps?.length ?? 0 }
           : {}),
         ...(run.usage !== undefined ? { usage: run.usage } : {}),
+        ...(run.progress !== undefined ? { progress: run.progress } : {}),
       };
     } catch (err) {
       if (!adopt) {

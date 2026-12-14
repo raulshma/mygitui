@@ -167,15 +167,23 @@ function parseAgenticRecord(raw: unknown): AiJobRecordAgentic | null {
       // each) — drop it, same parse-survives style as the object filter.
       return typeof step.id === "string" && step.id.length > 0;
     })
-    .map((step) => ({
-      id: step.id,
-      tool: typeof step.tool === "string" && step.tool.length > 0 ? step.tool : "tool",
-      args: typeof step.args === "string" ? step.args : "",
-      status: STATUSES.includes(step.status as string)
-        ? (step.status as AgenticStepView["status"])
-        : "called",
-      at: typeof step.at === "number" && Number.isFinite(step.at) ? step.at : 0,
-    }))
+    .map((step) => {
+      const extra = (value: unknown, max: number): string | undefined =>
+        typeof value === "string" && value.length > 0 ? value.slice(0, max) : undefined;
+      return {
+        id: step.id,
+        tool: typeof step.tool === "string" && step.tool.length > 0 ? step.tool : "tool",
+        args: typeof step.args === "string" ? step.args.slice(0, 500) : "",
+        status: STATUSES.includes(step.status as string)
+          ? (step.status as AgenticStepView["status"])
+          : "called",
+        at: typeof step.at === "number" && Number.isFinite(step.at) ? step.at : 0,
+        name: extra(step.name, 80),
+        inputText: extra(step.inputText, 2_000),
+        outputTail: extra(step.outputTail, 2_000),
+        sessionID: extra(step.sessionID, 200),
+      };
+    })
     .slice(0, JOB_AGENTIC_STEP_CAP);
   const approvals =
     typeof r.approvals === "object" && r.approvals !== null

@@ -1204,9 +1204,14 @@ pre-gathered context via `FeatureCtx` (their call sites own the data).
 `enabled?: boolean` (opt-out, default on) hides every AI affordance
 (feature buttons, health chip, palette `ai.*` commands, status-bar rows),
 refuses runs (`AiError` kind `opt-in`), and cancels all in-flight jobs.
-`features?: Record<string, boolean>` gates per feature (keys are
-`FeatureKind`s; parse-and-drop keeps boolean values only).
-`statusBar?: boolean` hides the rows without disabling AI. The Settings
+`features?: Record<string, AiFeatureMode>` gates per feature (keys are
+`FeatureKind`s; parse-and-drop normalizes each entry through
+`parseFeatureMode` — legacy booleans upgrade in place, absent = `"auto"`).
+`statusBar?: boolean` hides the rows without disabling AI.
+`chatRuntimeMode?: "approval-required" | "auto-accept-edits" | "full-access"`
+(absent = approval-required) shapes agentic chat session rules
+(`sessionRules` in `toolPolicy.ts`: named build/plan agent, base asks,
+saved grants, preserved agent path rules; ADR 0001 amendment). The Settings
 hub's AI section and AiSettings render the switches; the `ai.settings`
 palette command stays visible when AI is off (the way back in).
 
@@ -1235,16 +1240,26 @@ palette command stays visible when AI is off (the way back in).
 RepoView snippet + `panel.focus-assistant` palette command, Ctrl+Alt+A):
 registered last in `PANEL_IDS` so pre-M13 saved layouts load unchanged
 (the panel is simply absent until focused). Two tabs — Chat (per-root
-thread, advisory banner, context chips: staged diff (budgeted via
+thread, per-mode capability banner, context chips: staged diff (budgeted via
 `budgetedDiffText`), recent commits, the center pane's current file,
-pasted notes; quick prompts; streaming bubble mirroring the status-bar
-job; per-message `model · backend · duration · tokens` footer; cancel)
+pasted notes; branch + status incl. untracked always gathered for
+single-shot; quick prompts; streaming bubble mirroring the status-bar
+job; live agentic progress transcript (deltas, reasoning, tool rows
+with input/progress/output tails, steps, live usage, retry/compaction,
+shell/skill rows, child-subagent rows) during Tools turns and the
+frozen timeline (`ChatMessage.progress`, capped) on finished bubbles;
+per-message `model · backend · duration · tokens` footer; cancel)
 and Activity (app-wide history). The chat store (`src/lib/ai/chat.svelte.ts`)
 keeps its own per-root busy slot — a chat never blocks feature runs —
 but respects the master switch and per-repo opt-in, mints `feature:
-"chat"` jobs, and persists via the envelope above. The assistant is
-advisory by contract: it never mutates; suggestions are applied by the
-user through the normal flows.
+"chat"` jobs, and persists via the envelope above. Capability is
+honest per mode: single-shot answers from gathered context only and
+never claims tool use; Tools turns may use repo tools under the chat
+runtime mode + approvals. A Tools request no agentic path can serve
+degrades to single-shot with a visible persisted note (`degradedNote`:
+"Tools unavailable — answered from selected context only" + reason) —
+never silently (ADR 0001 amendment; diagnose features keep the
+pre-start silent fallback).
 
 **UI call sites (new features)**:
 

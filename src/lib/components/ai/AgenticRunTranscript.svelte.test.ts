@@ -128,4 +128,69 @@ describe("AgenticRunTranscript", () => {
     render(AgenticRunTranscript, { props: { job, now: 0 } });
     expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
   });
+
+  it("streams reasoning and expandable tool detail live", async () => {
+    const { job, controller } = boundJob();
+    controller.handleReasoningDelta({ assistantMessageID: "m1", ordinal: 0, delta: "weighing options" });
+    controller.handleToolInputStarted({ id: "t1", name: "bash" });
+    controller.handleToolCalled({ id: "t1", input: { command: "ls" }, executed: true });
+    controller.handleToolProgress({ id: "t1", metadata: { output: "file-a\nfile-b" } });
+    render(AgenticRunTranscript, { props: { job, now: 0 } });
+    await tick();
+
+    const log = screen.getByRole("log", { name: "Agent tool transcript" });
+    expect(log.textContent).toContain("Reasoning");
+    expect(log.textContent).toContain("weighing options");
+    expect(log.textContent).toContain("bash");
+    // Detail collapsed until toggled: the progress tail is hidden.
+    expect(log.textContent).not.toContain("file-b");
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle detail for bash" }));
+    await tick();
+    expect(log.textContent).toContain("file-b");
+  });
+
+  it("shows the retry countdown while a retry is scheduled", async () => {
+    const { job, controller } = boundJob();
+    controller.handleRetry({ attempt: 2, at: 30_000, message: "rate limited" });
+    render(AgenticRunTranscript, { props: { job, now: 5_000 } });
+    await tick();
+    const log = screen.getByRole("log", { name: "Agent tool transcript" });
+    expect(log.textContent).toContain("Retrying (attempt 2)");
+    expect(log.textContent).toContain("rate limited");
+  });
+
+  it("renders a finished turn's frozen snapshot without a job", async () => {
+    render(AgenticRunTranscript, {
+      props: {
+        now: 0,
+        snapshot: {
+          steps: [
+            {
+              id: "t1",
+              tool: "bash",
+              args: "ls",
+              status: "ok",
+              at: 1,
+              outputTail: "listing done",
+              sessionID: "child-1",
+            },
+          ],
+          reasoning: "past thinking",
+          shells: [{ id: "s1", command: "npm test", status: "exited", exit: 0, outputTail: "ok" }],
+          skills: ["release-notes"],
+          stepCount: 2,
+          retries: 0,
+          compactions: 0,
+        },
+      },
+    });
+    await tick();
+    const log = screen.getByRole("log", { name: "Agent tool transcript" });
+    expect(log.textContent).toContain("past thinking");
+    expect(log.textContent).toContain("subagent");
+    expect(log.textContent).toContain("npm test");
+    expect(log.textContent).toContain("release-notes");
+    // No approvals/budget chrome on a settled snapshot.
+    expect(screen.queryByText(/tool calls/)).toBeNull();
+  });
 });

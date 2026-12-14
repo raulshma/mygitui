@@ -13,11 +13,12 @@
    */
   import { onMount } from "svelte";
   import { ai } from "$lib/ai/ai.svelte";
-  import { AI_BACKENDS } from "$lib/ai/types";
+  import { AI_BACKENDS, AI_RUNTIME_MODES } from "$lib/ai/types";
   import type {
     AiAgenticBudget,
     AiBackend,
     AiFeatureMode,
+    AiRuntimeMode,
     ModelInfo,
     OpencodeMode,
   } from "$lib/ai/types";
@@ -48,6 +49,7 @@
   import { Badge } from "$lib/components/ui/badge/index.js";
 
   // Icons
+  const runtimeMode = $derived(ai.chatRuntimeMode());
   const iconBolt = $derived(appIcon("bolt")!);
   const iconCheck = $derived(appIcon("check")!);
   const iconRefresh = $derived(appIcon("refresh")!);
@@ -1029,13 +1031,52 @@
           </div>
           <span class="text-ui-micro text-muted-foreground">
             {currentMode === "auto"
-              ? "Agentic when a 2.x OpenCode server is connected; falls back to single-shot otherwise."
+              ? "Agentic when a 2.x OpenCode server is connected; chat shows a note when a turn is answered single-shot instead."
               : currentMode === "single-shot"
                 ? "Always gathers context up front and sends one prompt — never executes repository tools."
                 : "Completely turned off."}
           </span>
         </div>
       {/each}
+    </div>
+
+    <!-- Chat Runtime Mode (session rules for agentic chat turns) -->
+    <div class="flex flex-col gap-1.5 rounded-lg border border-border bg-background/50 p-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <span class="text-sm font-medium text-foreground">Chat runtime mode</span>
+        <div
+          class="flex flex-none items-center rounded-lg border border-border bg-muted/60 p-0.5"
+          role="radiogroup"
+          aria-label="Chat runtime mode"
+        >
+          {#each AI_RUNTIME_MODES as modeVal (modeVal)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={runtimeMode === modeVal}
+              disabled={!ai.isEnabled()}
+              class="rounded-md px-2.5 py-1 text-ui-meta transition-colors disabled:opacity-50 {runtimeMode ===
+              modeVal
+                ? 'bg-background font-medium text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'}"
+              onclick={() => ai.setChatRuntimeMode(modeVal as AiRuntimeMode)}
+            >
+              {modeVal === "approval-required"
+                ? "Approval required"
+                : modeVal === "auto-accept-edits"
+                  ? "Auto-accept edits"
+                  : "Full access"}
+            </button>
+          {/each}
+        </div>
+      </div>
+      <span class="text-ui-micro text-muted-foreground">
+        {runtimeMode === "approval-required"
+          ? "Shell commands, edits and outside-workspace access ask first; your saved “always” approvals and opencode agent rules still apply."
+          : runtimeMode === "auto-accept-edits"
+            ? "Edits are applied without asking; shell commands and outside-workspace access still ask."
+            : "The assistant may run any tool without asking. Saved approvals and agent rules still apply."}
+      </span>
     </div>
 
     <!-- Agentic Run Budget Box -->

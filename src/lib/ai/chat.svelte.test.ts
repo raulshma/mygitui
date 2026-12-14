@@ -89,6 +89,21 @@ function makeHarness(opts?: {
       if (opts?.gitError) throw opts.gitError;
       return [];
     }),
+    repoStatus: vi.fn(async () => {
+      if (opts?.gitError) throw opts.gitError;
+      return {
+        branch: "main",
+        head: "abc1234def",
+        detached: false,
+        ahead: 0,
+        behind: 0,
+        merging: false,
+        rebasing: false,
+        sequencer: false,
+        bisecting: false,
+        entries: [],
+      };
+    }),
     streamLog: vi.fn(async (_repoId, _filter, onPage) => {
       if (opts?.gitError) throw opts.gitError;
       onPage({
@@ -248,7 +263,22 @@ describe("ChatStore turns", () => {
     const store = new ChatStore({
       storage: null,
       jobs,
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
       router: {
         generateStream: (
           req: { signal?: AbortSignal },
@@ -292,7 +322,22 @@ describe("ChatStore turns", () => {
     const store = new ChatStore({
       storage,
       jobs,
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
       router: {
         generateStream: (req: { signal?: AbortSignal }) =>
           new Promise<AiResult>((_resolve, reject) => {
@@ -328,6 +373,39 @@ describe("ChatStore turns", () => {
     expect(prompt).toContain("(not available right now)");
     expect(prompt).toContain("### Pasted notes");
     expect(prompt).toContain("note");
+    // The branch/status block is gathered too (degraded here by gitError).
+    expect(git.repoStatus).toHaveBeenCalledTimes(1);
+    expect(prompt).toContain("### Repository state");
+  });
+
+  it("single-shot prompt carries branch + status incl. untracked", async () => {
+    const { store, git, router } = makeHarness({ stream: true });
+    (git.repoStatus as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      branch: "feat/x",
+      head: "abc1234def",
+      detached: false,
+      ahead: 1,
+      behind: 0,
+      merging: false,
+      rebasing: false,
+      sequencer: false,
+      bisecting: false,
+      entries: [
+        { path: "src/a.ts", old_path: null, index: "modified", worktree: "unmodified" },
+        { path: "new.txt", old_path: null, index: "unmodified", worktree: "untracked" },
+      ],
+    });
+    await store.send({
+      repoId: "r1",
+      root: "/repo",
+      question: "q",
+      context: { staged: false, commits: false, path: null, pasted: null },
+    });
+    const prompt = router.generateStream!.mock.calls[0]![0].prompt as string;
+    expect(prompt).toContain("Branch: `feat/x`");
+    expect(prompt).toContain("ahead 1");
+    expect(prompt).toContain("`M ` src/a.ts");
+    expect(prompt).toContain("` ?` new.txt");
   });
 
   it("the active file chip reports no working-copy changes for clean paths", async () => {
@@ -404,13 +482,43 @@ describe("ChatStore persistence", () => {
     const second = new ChatStore({
       storage,
       id: () => "x",
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
     });
     void second;
     const third = new ChatStore({
       storage,
       id: () => "x",
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
     });
     expect(third.conversationFor("/repo")).toHaveLength(2);
     expect(third.sessionFor("/repo")).toBe("sess-bound");
@@ -446,7 +554,22 @@ describe("ChatStore persistence", () => {
     storage.setItem(CHAT_STORAGE_KEY, JSON.stringify({ v: 1, data: { "/repo": flood } }));
     const store = new ChatStore({
       storage,
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
     });
     expect(store.conversationFor("/repo")).toHaveLength(CHAT_MESSAGE_CAP);
     expect(store.conversationFor("/repo")[0]!.text).toBe("m10");
@@ -608,7 +731,12 @@ describe("ChatStore failure hygiene + caps (M13 fixes)", () => {
 // Agentic chat (chunk 3): thread-bound sessions, chip orchestration, markers
 // ---------------------------------------------------------------------------
 
-import { CHAT_SYSTEM, agenticPrompt } from "./chat.svelte";
+import {
+  TOOLS_UNAVAILABLE_NOTE,
+  agenticPrompt,
+  chatSystemFor,
+  formatRepoState,
+} from "./chat.svelte";
 import type { ChatAgenticInput } from "./chat.svelte";
 
 /** A minimal successful runner result. */
@@ -641,7 +769,9 @@ describe("Agentic chat (chunk 3)", () => {
     expect(h.agentic).toHaveBeenCalledTimes(1);
     const input = h.agentic.mock.calls[0]![0] as ChatAgenticInput;
     expect(input.prompt).toBe("What changed?");
-    expect(input.system).toBe(CHAT_SYSTEM);
+    expect(input.system).toBe(chatSystemFor("agentic"));
+    expect(input.system).toContain("repository tools");
+    expect(input.system).not.toContain("NEVER modify");
     expect(input.sessionID).toBeUndefined(); // fresh session
     // The binding persists from the result; the turn records its mode.
     expect(h.store.sessionFor("/repo")).toBe("sess-9");
@@ -741,11 +871,13 @@ describe("Agentic chat (chunk 3)", () => {
     expect(h.router.generate).toHaveBeenCalledTimes(1);
     const reply = h.store.conversationFor("/repo").at(-1);
     expect(reply?.mode).toBe("single-shot");
+    // Chip was off: no degrade happened, so no note.
+    expect(reply?.degradedNote).toBeUndefined();
     // No binding written: the thread stays unbound.
     expect(h.store.sessionFor("/repo")).toBeNull();
   });
 
-  it("chip on without a runner seam degrades to single-shot (ADR 0001)", async () => {
+  it("chip on without a runner seam degrades VISIBLY to single-shot", async () => {
     const h = makeHarness(); // no agentic dep wired
     await h.store.send({
       repoId: "r1", root: "/repo", question: "q", context: CONTEXT, agentic: true,
@@ -753,6 +885,7 @@ describe("Agentic chat (chunk 3)", () => {
     expect(h.router.generate).toHaveBeenCalledTimes(1);
     const reply = h.store.conversationFor("/repo").at(-1);
     expect(reply?.mode).toBe("single-shot");
+    expect(reply?.degradedNote).toBe(TOOLS_UNAVAILABLE_NOTE);
     expect(h.store.sessionFor("/repo")).toBeNull();
   });
 
@@ -766,11 +899,14 @@ describe("Agentic chat (chunk 3)", () => {
     await h.store.send({
       repoId: "r1", root: "/repo", question: "q", context: CONTEXT, agentic: true,
     });
-    // The turn completed as today: single-shot ran, gather included.
+    // The turn completed as today: single-shot ran, gather included —
+    // but the degrade is visible on the bubble, with the reason.
     expect(h.git.repoDiff).toHaveBeenCalledTimes(1);
     expect(h.router.generate).toHaveBeenCalledTimes(1);
     const reply = h.store.conversationFor("/repo").at(-1);
     expect(reply?.mode).toBe("single-shot");
+    expect(reply?.degradedNote).toContain(TOOLS_UNAVAILABLE_NOTE);
+    expect(reply?.degradedNote).toContain("1.x");
     expect(h.store.sessionFor("/repo")).toBeNull();
   });
 
@@ -802,7 +938,22 @@ describe("Agentic chat (chunk 3)", () => {
     const reloaded = new ChatStore({
       storage,
       id: () => "x",
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
     });
     expect(reloaded.sessionFor("/repo")).toBe("sess-9");
   });
@@ -849,7 +1000,22 @@ describe("chat parse — mode marker + sibling session bindings (chunk 3 review)
     const store = new ChatStore({
       storage,
       id: () => "x",
-      git: { repoDiff: async () => [], streamLog: async () => {} },
+      git: {
+        repoDiff: async () => [],
+        streamLog: async () => {},
+        repoStatus: async () => ({
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        }),
+      },
     });
     expect(store.conversationFor("/repo")).toHaveLength(1);
     const dump = JSON.parse(storage.dump()[CHAT_STORAGE_KEY]!);
@@ -1139,6 +1305,110 @@ describe("Agentic chat — budget stops and single-shot retry (chunk 6)", () => 
   });
 });
 
+describe("formatRepoState", () => {
+  const base = {
+    branch: "main",
+    head: "abc1234def",
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    merging: false,
+    rebasing: false,
+    sequencer: false,
+    bisecting: false,
+    entries: [],
+  };
+
+  it("renders branch, position, sequencer state and clean tree", () => {
+    expect(formatRepoState({ ...base, ahead: 2, behind: 1, merging: true })).toContain(
+      "Branch: `main` at `abc1234d`",
+    );
+    expect(formatRepoState({ ...base, ahead: 2, behind: 1, merging: true })).toContain(
+      "ahead 2, behind 1",
+    );
+    expect(formatRepoState({ ...base, merging: true })).toContain("merge in progress");
+    expect(formatRepoState(base)).toContain("Working tree: clean");
+    expect(formatRepoState({ ...base, branch: null, detached: true })).toContain(
+      "Detached HEAD",
+    );
+  });
+
+  it("caps entries with an overflow count and codes untracked", () => {
+    const entries = Array.from({ length: 45 }, (_, i) => ({
+      path: `f${i}.ts`,
+      old_path: null,
+      index: "unmodified" as const,
+      worktree: "untracked" as const,
+    }));
+    const block = formatRepoState({ ...base, entries });
+    expect(block).toContain("45 changed entries");
+    expect(block).toContain("` ?` f0.ts");
+    expect(block).toContain("…and 5 more");
+    expect(block).not.toContain("f44.ts");
+  });
+});
+
+describe("progress + degrade persistence parsing", () => {
+  it("keeps a valid snapshot and the degrade note, drops junk", () => {
+    const parsed = parseChatThreads({
+      "/r": [
+        {
+          id: "a",
+          role: "assistant",
+          text: "x",
+          at: 1,
+          degradedNote: TOOLS_UNAVAILABLE_NOTE,
+          progress: {
+            steps: [
+              { id: "t1", tool: "bash", args: "ls", status: "ok", at: 3, outputTail: "done", sessionID: "child-1" },
+              { noId: true },
+            ],
+            reasoning: "thinking",
+            shells: [{ id: "s1", command: "ls", status: "exited", exit: 0, outputTail: "o" }],
+            skills: ["release"],
+            stepCount: 2,
+            retries: 1,
+            compactions: 0,
+          },
+        },
+        { id: "b", role: "assistant", text: "y", at: 2, degradedNote: 42, progress: "junk" },
+      ],
+    });
+    const [a, b] = parsed?.["/r"] ?? [];
+    expect(a?.degradedNote).toBe(TOOLS_UNAVAILABLE_NOTE);
+    expect(a?.progress?.steps).toEqual([
+      expect.objectContaining({ id: "t1", tool: "bash", outputTail: "done", sessionID: "child-1" }),
+    ]);
+    expect(a?.progress?.reasoning).toBe("thinking");
+    expect(a?.progress?.shells).toHaveLength(1);
+    expect(a?.progress?.stepCount).toBe(2);
+    expect(b?.degradedNote).toBeUndefined();
+    expect(b?.progress).toBeUndefined();
+  });
+
+  it("an agentic reply carries the runner's progress snapshot", async () => {
+    const h = makeHarness({ withAgentic: true });
+    (h.agentic as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...runnerResult(),
+      progress: {
+        steps: [],
+        reasoning: "r",
+        shells: [],
+        skills: [],
+        stepCount: 1,
+        retries: 0,
+        compactions: 0,
+      },
+    });
+    await h.store.send({
+      repoId: "r1", root: "/repo", question: "q", context: CONTEXT, agentic: true,
+    });
+    const reply = h.store.conversationFor("/repo").at(-1);
+    expect(reply?.progress?.reasoning).toBe("r");
+    expect(reply?.progress?.stepCount).toBe(1);
+  });
+});
+
 describe("diagnoseExecutionMode (chunk 6)", () => {
   it("auto + not forced → agentic; everything else → single-shot", async () => {
     const { diagnoseExecutionMode } = await import("./features");
@@ -1209,6 +1479,22 @@ describe("ChatStore split persistence & parallel context gather", () => {
     const gate = new Promise<void>((resolve) => (releaseAll = resolve));
 
     const git: ChatGitClient = {
+      repoStatus: vi.fn(async () => {
+        started.push("status");
+        await gate;
+        return {
+          branch: "main",
+          head: "abc1234def",
+          detached: false,
+          ahead: 0,
+          behind: 0,
+          merging: false,
+          rebasing: false,
+          sequencer: false,
+          bisecting: false,
+          entries: [],
+        };
+      }),
       repoDiff: vi.fn(async (_repoId, oldSide, newSide, paths) => {
         diffCalls.push({ oldSide, newSide, paths });
         started.push(`diff:${oldSide}->${newSide}`);
@@ -1282,9 +1568,10 @@ describe("ChatStore split persistence & parallel context gather", () => {
       },
     });
 
-    // All three IPC gathers must start concurrently before any settles.
-    await vi.waitFor(() => expect(started).toHaveLength(3));
-    expect(started.sort()).toEqual(["diff:head->index", "diff:head->worktree", "log"]);
+    // All four IPC gathers (status + staged + commits + file) must
+    // start concurrently before any settles.
+    await vi.waitFor(() => expect(started).toHaveLength(4));
+    expect(started.sort()).toEqual(["diff:head->index", "diff:head->worktree", "log", "status"]);
     expect(diffCalls).toContainEqual({
       oldSide: "head",
       newSide: "worktree",

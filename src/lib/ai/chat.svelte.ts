@@ -17,9 +17,11 @@
  * visible as feature runs: a status-bar row with phase + elapsed + cancel,
  * and an activity-history record afterwards.
  *
- * The advisory contract lives in {@link CHAT_SYSTEM}: the assistant never
- * mutates anything; it explains and suggests, and the user acts. Gathers
- * are best-effort — a chip whose data cannot be read degrades to a note
+ * The contract lives in {@link CHAT_SYSTEM} plus a per-mode line
+ * ({@link chatSystemFor}): single-shot turns only explain and suggest
+ * from gathered context; agentic turns may use repo tools under the
+ * user's runtime-mode permissions and approvals. Gathers are
+ * best-effort — a chip whose data cannot be read degrades to a note
  * in the prompt instead of failing the turn.
  *
  * Agentic mode (M13 chunk 3): a thread binds ONE opencode session 1:1
@@ -29,16 +31,17 @@
  * gather and transcript window — the server session owns history and the
  * agent reads the repo itself; pasted notes are part of the message and
  * always flow. The per-turn assistant bubble records the mode that
- * actually ran (`mode`), and an agentic request that cannot be served
- * (OpenRouter-only backend, 1.x server) silently degrades to single-shot
- * per ADR 0001.
+ * actually ran (`mode`), the frozen progress timeline (`progress`),
+ * and — when Tools was requested but no agentic path can serve
+ * (OpenRouter-only backend, 1.x server) — a visible degrade note
+ * (`degradedNote`) instead of silently answering single-shot.
  *
  * Lives in a `.svelte.ts` module because `$state` only compiles there.
  */
 
 import { loadVersioned, writeEnvelope } from "$lib/state/persist";
 import type { StorageLike } from "$lib/state/persist";
-import type { DiffSide, FileDiff, LogFilter, LogPage } from "$lib/ipc/types";
+import type { DiffSide, FileDiff, LogFilter, LogPage, RepoStatus } from "$lib/ipc/types";
 import { AiError } from "./types";
 import type { AiBackend, AiResult, AiUsage } from "./types";
 import type { FeatureRouter } from "./features";
@@ -49,7 +52,13 @@ import { isRetryableWithoutTools } from "./types";
 import { describeError } from "$lib/errors";
 import { AiJobStore } from "./jobs.svelte";
 import type { AiJobTicket } from "./jobs.svelte";
-import type { AgenticRunController } from "./agenticRun.svelte";
+import { AGENTIC_STEP_WINDOW } from "./agenticRun.svelte";
+import type {
+  AgenticProgressSnapshot,
+  AgenticRunController,
+  AgenticShellActivity,
+  AgenticStepView,
+} from "./agenticRun.svelte";
 
 /** localStorage key for the enveloped chat threads. */
 export const CHAT_STORAGE_KEY = "mygitui.ai.chat";
@@ -81,16 +90,33 @@ export const CHAT_COMMIT_COUNT = 10;
 /** Deadline for one chat turn (mirrors `runFeature`). */
 const CHAT_TIMEOUT_MS = 120_000;
 
-/** The assistant's advisory contract + answer style. */
+/** The assistant's shared contract + answer style (mode line added per turn). */
 export const CHAT_SYSTEM = [
   "You are the assistant inside mygitui, a desktop Git client.",
   "You help the developer understand and work with the currently open repository.",
-  "You NEVER modify the repository: no commits, no staging, no file writes, no commands executed.",
-  "You only explain and suggest — when action is needed, describe exactly what the user could run or click themselves.",
   "Answer in concise GitHub-flavored markdown; cite file paths and commit shas from the context when they matter.",
   "If the provided context does not contain the answer, say so instead of guessing.",
   "Never include secrets, API keys, tokens, passwords or credentials in your output, even if they appear in the provided data.",
 ].join(" ");
+
+/**
+ * Per-mode system prompt: honest about what this turn can actually do.
+ * Agentic turns may use repo tools under the user's runtime-mode
+ * permissions and approvals; single-shot turns have no tools at all
+ * and must never claim otherwise.
+ */
+export function chatSystemFor(mode: "agentic" | "single-shot"): string {
+  return mode === "agentic"
+    ? `${CHAT_SYSTEM} In this conversation you have repository tools (read, search, shell, edit). Tool use is gated by the user's runtime permissions and approvals — anything that needs approval waits for the user to decide. Prefer reading and explaining; edit files or run commands only when the request calls for it, and say plainly what you did.`
+    : `${CHAT_SYSTEM} In this conversation you have NO tools and cannot see the repository beyond the provided context: never claim you ran, checked, edited, staged or committed anything. When action is needed, describe exactly what the user could run or click themselves.`;
+}
+
+/**
+ * Honest-degrade banner text (ADR 0001 amendment): an agentic ("Tools")
+ * request that no agentic path can serve answers single-shot — visibly,
+ * never silently. Stored on the turn's bubble as `degradedNote`.
+ */
+export const TOOLS_UNAVAILABLE_NOTE = "Tools unavailable — answered from selected context only";
 
 /** One chat bubble. `role: "assistant"` carries serving metadata. */
 export interface ChatMessage {
@@ -132,6 +158,18 @@ export interface ChatMessage {
    * retryable.
    */
   retryable?: boolean;
+  /**
+   * Tools were requested but unavailable: the turn was answered
+   * single-shot from gathered context instead (see
+   * {@link TOOLS_UNAVAILABLE_NOTE}). The panel renders it as a notice
+   * on the bubble — the degrade is never silent.
+   */
+  degradedNote?: string;
+  /**
+   * Frozen live-progress timeline of an agentic turn (tool rows,
+   * reasoning tail, shell/skill rows, tallies), capped for storage.
+   */
+  progress?: AgenticProgressSnapshot;
 }
 
 /** Which context chips the user enabled for one turn. */
@@ -157,7 +195,8 @@ export interface ChatSendOptions {
   /**
    * Composer's agentic chip (per-run override; default derived from the
    * per-feature enabled state). When the agentic path cannot serve the
-   * turn, it silently degrades to single-shot (ADR 0001).
+   * turn, it degrades to single-shot with a visible note on the bubble
+   * (ADR 0001 as amended).
    */
   agentic?: boolean;
 }
@@ -218,6 +257,8 @@ export interface ChatGitClient {
     filter: LogFilter,
     onPage: (page: LogPage) => void,
   ): Promise<void>;
+  /** Branch + working-tree status (incl. untracked) for the state block. */
+  repoStatus(repoId: string): Promise<RepoStatus>;
 }
 
 /** Injectable dependencies (tests). */
@@ -301,6 +342,11 @@ export function parseChatThreads(data: unknown): Record<string, ChatMessage[]> |
             ? Math.max(0, Math.round(m.budgetToolCalls))
             : undefined,
         retryable: m.retryable === true ? true : undefined,
+        degradedNote:
+          typeof m.degradedNote === "string" && m.degradedNote.length > 0
+            ? capSafe(m.degradedNote, 300)
+            : undefined,
+        progress: parseProgressSnapshot(m.progress),
       });
     }
     if (messages.length > 0) out[root] = messages.slice(-CHAT_MESSAGE_CAP);
@@ -310,6 +356,80 @@ export function parseChatThreads(data: unknown): Record<string, ChatMessage[]> |
     delete out[stale];
   }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Parse-and-drop validation for one persisted progress snapshot:
+ * capped step views (extras kept when string-shaped), reasoning tail,
+ * shell rows, skill names and numeric tallies. Anything malformed
+ * drops to `undefined` (the bubble just renders no timeline).
+ */
+function parseProgressSnapshot(raw: unknown): AgenticProgressSnapshot | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.steps)) return undefined;
+  const STATUSES: readonly string[] = ["called", "ok", "failed"];
+  const str = (v: unknown, max: number): string =>
+    typeof v === "string" ? capSafe(v, max) : "";
+  const optStr = (v: unknown, max: number): string | undefined =>
+    typeof v === "string" && v.length > 0 ? capSafe(v, max) : undefined;
+  const steps: AgenticStepView[] = r.steps
+    .filter(
+      (s): s is Record<string, unknown> & { id: string } =>
+        typeof s === "object" &&
+        s !== null &&
+        typeof (s as { id?: unknown }).id === "string" &&
+        (s as { id: string }).id.length > 0,
+    )
+    .map((s) => ({
+      id: s.id,
+      tool: str(s.tool, 80) || "tool",
+      args: str(s.args, 500),
+      status: STATUSES.includes(s.status as string)
+        ? (s.status as AgenticStepView["status"])
+        : "called",
+      at: typeof s.at === "number" && Number.isFinite(s.at) ? s.at : 0,
+      name: optStr(s.name, 80),
+      inputText: optStr(s.inputText, 2_000),
+      outputTail: optStr(s.outputTail, 2_000),
+      sessionID: optStr(s.sessionID, 200),
+    }))
+    .slice(0, AGENTIC_STEP_WINDOW);
+  const shells: AgenticShellActivity[] = Array.isArray(r.shells)
+    ? r.shells
+        .filter(
+          (s): s is Record<string, unknown> & { id: string } =>
+            typeof s === "object" &&
+            s !== null &&
+            typeof (s as { id?: unknown }).id === "string" &&
+            (s as { id: string }).id.length > 0,
+        )
+        .map((s) => ({
+          id: s.id,
+          command: str(s.command, 500),
+          status: str(s.status, 40) || "running",
+          exit: typeof s.exit === "number" && Number.isFinite(s.exit) ? s.exit : null,
+          outputTail: str(s.outputTail, 2_000),
+        }))
+        .slice(0, 20)
+    : [];
+  const skills: string[] = Array.isArray(r.skills)
+    ? r.skills.filter((s): s is string => typeof s === "string").slice(0, 20)
+    : [];
+  const tally = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+  return {
+    steps,
+    reasoning:
+      typeof r.reasoning === "string" && r.reasoning.length > 0
+        ? capSafe(r.reasoning, 4_000)
+        : null,
+    shells,
+    skills,
+    stepCount: tally(r.stepCount),
+    retries: tally(r.retries),
+    compactions: tally(r.compactions),
+  };
 }
 
 /**
@@ -468,7 +588,15 @@ export class ChatStore {
      * failures surface honestly instead of degrading to single-shot, and
      * are retryable without tools (chunk 6). */
     let runStarted = false;
+    /** Honest-degrade note when Tools was requested but unavailable. */
+    let degradedNote: string | undefined;
     try {
+      if (opts.agentic === true && this.#agentic === null) {
+        // No agentic runner wired at all (e.g. a bare store): the chip
+        // asked for tools — say so on the bubble instead of silently
+        // answering single-shot.
+        degradedNote = TOOLS_UNAVAILABLE_NOTE;
+      }
       if (opts.agentic === true && this.#agentic !== null) {
         try {
           mode = "agentic";
@@ -484,7 +612,7 @@ export class ChatStore {
           const result = await this.#agentic({
             repoId: opts.repoId,
             prompt,
-            system: CHAT_SYSTEM,
+            system: chatSystemFor("agentic"),
             model: this.#model?.(opts.repoId) ?? undefined,
             sessionID: this.#session(opts.root) ?? undefined,
             ticket,
@@ -517,6 +645,9 @@ export class ChatStore {
             budgetStopped: result.budgetStopped === true ? true : undefined,
             budgetToolCalls:
               result.budgetStopped === true ? (result.budgetToolCalls ?? 0) : undefined,
+            // The frozen progress timeline rides the bubble so a
+            // finished turn keeps its tool/reasoning rows visible.
+            progress: result.progress,
           };
           ticket.done({
             backend: result.backend,
@@ -532,11 +663,12 @@ export class ChatStore {
           this.#setSession(opts.root, result.sessionID);
           return reply;
         } catch (agenticErr) {
-          // Pre-run refusal (OpenRouter-only backend, 1.x server): silently
-          // degrade to single-shot per ADR 0001. NEVER after the run
-          // dispatched (onController fired) or produced output — a mid-run
-          // server failure is not a capability gap, and re-executing the
-          // whole request would hide the agentic work and duplicate it.
+          // Pre-run refusal (OpenRouter-only backend, 1.x server):
+          // degrade to single-shot per ADR 0001 — but VISIBLY (the
+          // bubble carries the note). NEVER after the run dispatched
+          // (onController fired) or produced output — a mid-run server
+          // failure is not a capability gap, and re-executing the whole
+          // request would hide the agentic work and duplicate it.
           if (
             !(agenticErr instanceof AiError && agenticErr.kind === "unavailable") ||
             runStarted ||
@@ -544,6 +676,7 @@ export class ChatStore {
           ) {
             throw agenticErr;
           }
+          degradedNote = `${TOOLS_UNAVAILABLE_NOTE} (${describeError(agenticErr)})`;
         }
       }
 
@@ -554,7 +687,8 @@ export class ChatStore {
       ticket.phase("prompting", "building prompt");
       const history = this.conversationFor(opts.root).slice(-CHAT_WINDOW - 1, -1);
       const prompt = chatPrompt(opts.root, history, context, question);
-      ticket.promptPreview(`${CHAT_SYSTEM}\n\n${prompt}`);
+      const singleShotSystem = chatSystemFor("single-shot");
+      ticket.promptPreview(`${singleShotSystem}\n\n${prompt}`);
 
       timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
       const onExternalAbort = () => controller.abort();
@@ -570,7 +704,7 @@ export class ChatStore {
         this.#router.generateStream !== undefined
           ? await this.#router.generateStream(
               {
-                system: CHAT_SYSTEM,
+                system: singleShotSystem,
                 prompt,
                 sessionKey: opts.repoId,
                 signal: controller.signal,
@@ -579,7 +713,7 @@ export class ChatStore {
               onDelta,
             )
           : await this.#router.generate({
-              system: CHAT_SYSTEM,
+              system: singleShotSystem,
               prompt,
               sessionKey: opts.repoId,
               signal: controller.signal,
@@ -597,6 +731,7 @@ export class ChatStore {
         elapsedMs,
         usage: result.usage ?? null,
         mode,
+        degradedNote,
       };
       ticket.done({
         backend: result.backend,
@@ -622,6 +757,7 @@ export class ChatStore {
           at: this.#now(),
           cancelled: true,
           mode,
+          degradedNote,
         };
         ticket.cancelled();
         this.#append(opts.root, cancelled);
@@ -649,6 +785,7 @@ export class ChatStore {
         // cancelled and ordinary failures are not retryable.
         retryable:
           mode === "agentic" && isRetryableWithoutTools(err, runStarted) ? true : undefined,
+        degradedNote,
       };
       ticket.failed(message);
       this.#append(opts.root, failed);
@@ -755,6 +892,14 @@ export class ChatStore {
   ): Promise<string> {
     const git = this.#git ?? (await defaultGitClient());
 
+    // Branch + status (incl. untracked) always ride along: without
+    // them the single-shot assistant used to claim it had no branch
+    // or status data at all. Best-effort like every other block.
+    const stateTask: Promise<string> = Promise.resolve()
+      .then(() => git.repoStatus(repoId))
+      .then((status) => formatRepoState(status))
+      .catch(() => "### Repository state\n\n(not available right now)");
+
     const stagedTask: Promise<string | null> = selection.staged
       ? git
           .repoDiff(repoId, "head", "index")
@@ -796,13 +941,14 @@ export class ChatStore {
           .catch(() => `### Current file: \`${path}\`\n\n(not available right now)`)
       : Promise.resolve(null);
 
-    const [stagedBlock, commitsBlock, pathBlock] = await Promise.all([
+    const [stateBlock, stagedBlock, commitsBlock, pathBlock] = await Promise.all([
+      stateTask,
       stagedTask,
       commitsTask,
       pathTask,
     ]);
 
-    const blocks: string[] = [];
+    const blocks: string[] = [stateBlock];
     if (stagedBlock !== null) blocks.push(stagedBlock);
     if (commitsBlock !== null) blocks.push(commitsBlock);
     if (pathBlock !== null) blocks.push(pathBlock);
@@ -827,6 +973,78 @@ function transcriptLine(message: ChatMessage): string | null {
   // them so a failed exchange does not confuse the next answer.
   if (message.error || message.cancelled || message.text.length === 0) return null;
   return `assistant: ${message.text}`;
+}
+
+/** Entry cap for the repository-state block (the rest is summarized). */
+export const CHAT_STATE_ENTRY_CAP = 40;
+
+/** One-letter status code per ChangeKind (git short-status style). */
+function statusKindLetter(kind: string): string {
+  switch (kind) {
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "modified":
+      return "M";
+    case "renamed":
+      return "R";
+    case "copied":
+      return "C";
+    case "untracked":
+      return "?";
+    case "conflicted":
+      return "U";
+    case "typechanged":
+      return "T";
+    default:
+      return " ";
+  }
+}
+
+/**
+ * Renders the branch + working-tree status block for single-shot
+ * context: current branch (or detached HEAD), ahead/behind, any
+ * in-progress sequencer state, and changed entries (index/worktree
+ * codes, untracked included), capped with an overflow count.
+ */
+export function formatRepoState(status: RepoStatus): string {
+  const lines: string[] = ["### Repository state", ""];
+  const head = status.head ? ` at \`${status.head.slice(0, 8)}\`` : "";
+  if (status.branch) {
+    lines.push(`Branch: \`${status.branch}\`${head}`);
+  } else if (status.detached) {
+    lines.push(`Detached HEAD${head}`);
+  } else {
+    lines.push("Branch: (unknown)");
+  }
+  const position: string[] = [];
+  if (status.ahead > 0) position.push(`ahead ${status.ahead}`);
+  if (status.behind > 0) position.push(`behind ${status.behind}`);
+  if (position.length > 0) lines.push(`Position: ${position.join(", ")}.`);
+  const sequencer: string[] = [];
+  if (status.merging) sequencer.push("merge in progress");
+  if (status.rebasing) sequencer.push("rebase in progress");
+  if (status.sequencer) sequencer.push("cherry-pick/revert in progress");
+  if (status.bisecting) sequencer.push("bisect in progress");
+  if (sequencer.length > 0) lines.push(`In progress: ${sequencer.join(", ")}.`);
+  const entries = status.entries.filter(
+    (e) => e.index !== "ignored" && e.worktree !== "ignored",
+  );
+  if (entries.length === 0) {
+    lines.push("Working tree: clean (no staged, unstaged or untracked changes).");
+  } else {
+    lines.push(`Working tree: ${entries.length} changed entr${entries.length === 1 ? "y" : "ies"}:`);
+    for (const entry of entries.slice(0, CHAT_STATE_ENTRY_CAP)) {
+      const code = `${statusKindLetter(entry.index)}${statusKindLetter(entry.worktree)}`;
+      const path = entry.old_path ? `${entry.old_path} → ${entry.path}` : entry.path;
+      lines.push(`- \`${code}\` ${path}`);
+    }
+    if (entries.length > CHAT_STATE_ENTRY_CAP) {
+      lines.push(`- …and ${entries.length - CHAT_STATE_ENTRY_CAP} more`);
+    }
+  }
+  return lines.join("\n");
 }
 
 /** Builds the user prompt: repo header, context blocks, transcript, question. */
@@ -876,6 +1094,7 @@ async function defaultGitClient(): Promise<ChatGitClient> {
     repoDiff: (repoId, oldSide, newSide, paths) =>
       client.repoDiff(repoId, oldSide, newSide, paths),
     streamLog: (repoId, filter, onPage) => client.streamLog(repoId, filter, onPage),
+    repoStatus: (repoId) => client.repoStatus(repoId),
   };
 }
 

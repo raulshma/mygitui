@@ -27,12 +27,16 @@ A user decision resolving a pending repo-tool invocation: allow once, allow alwa
 _Avoid_: permission grant
 
 **Tool policy**:
-The rule set an agentic run is launched with, declaring which repo tools are auto-allowed, which require approval, and which are denied outright.
+The session rules an agentic run is launched with, built from the runtime mode: which repo tools are auto-allowed, which require approval, and which are denied — followed by saved "always" grants and the named agent's own preserved path rules.
 _Avoid_: permission config, guardrails
 
 **Feature mode**:
 The per-feature execution preference: auto (agentic when available, otherwise single-shot), single-shot, or off.
 _Avoid_: agentic toggle
+
+**Runtime mode**:
+The chat-wide permission posture for agentic turns: approval-required (shell/edit/outside-workspace ask), auto-accept-edits (edits allowed, shell still asks), or full-access (everything allowed). Persisted in AI settings; diagnose runs always use approval-required.
+_Avoid_: permission mode, autonomy level
 
 **AI-detected action**:
 A runnable shell action proposed by the `detect-actions` **AI feature** from gathered project evidence (the static detector's summary, manifests, `scripts/` heads, CI `run:` lines), reviewed in a dialog before it becomes a custom action — duplicates of saved/detected commands start unticked, scope (this repo / global) is chosen per item, and saving dedupes again against the edited commands. Until saved it is only a proposal.

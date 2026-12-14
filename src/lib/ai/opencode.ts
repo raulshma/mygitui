@@ -70,14 +70,17 @@ import { AgenticRunController } from "./agenticRun.svelte";
 import type {
   AgenticApprovalSummary,
   AgenticBudgetReason,
+  AgenticProgressSnapshot,
   AgenticStep,
 } from "./agenticRun.svelte";
-import { buildToolPolicy } from "./toolPolicy";
+import { agentFor, agentPathRules, sameRules, sessionRules } from "./toolPolicy";
+import type { SessionPermissionRule } from "./toolPolicy";
 import { AiError } from "./types";
 import type {
   AgenticBudget,
   AiBackend,
   AiResult,
+  AiRuntimeMode,
   AiUsage,
   ModelInfo,
   OpencodeResolve,
@@ -148,6 +151,14 @@ export const V2_MODEL_LIST_TIMEOUT_MS = 5_000;
 
 /** Spacing (ms) between empty v2 model-list re-reads — t3's `250 millis`. */
 export const V2_MODEL_LIST_RETRY_MS = 250;
+
+/**
+ * Empty agent-list retry budget (ms) — t3's agent loader: a freshly
+ * spawned server lists no agents for its first moments, so an empty
+ * `agent.list` is re-read (~250 ms spacing) for up to ~5 s before the
+ * run proceeds without preserved agent path rules.
+ */
+export const V2_AGENT_LIST_TIMEOUT_MS = 5_000;
 
 /**
  * v2 one-shot permissions (t3's `GENERATION_PERMISSIONS`): nothing in a
@@ -232,6 +243,19 @@ export interface AgenticRunOptions {
    * (pending approvals, steps) while the run is in flight.
    */
   onController?: (controller: AgenticRunController) => void;
+  /**
+   * Chat runtime mode for this run's session rules (see
+   * `toolPolicy.sessionRules`); absent = approval-required. Wired by
+   * `AiStore` from config for chat turns; diagnose runs omit it.
+   */
+  runtimeMode?: AiRuntimeMode;
+  /**
+   * Plan interaction: names the "plan" agent and denies edits in the
+   * session rules. Absent = the "build" agent.
+   */
+  plan?: boolean;
+  /** Extra roots auto-allowed for `external_directory` in the rules. */
+  extraRoots?: readonly string[];
 }
 
 /** Result of one agentic run ({@link OpenCodeProvider.runAgentic}). */
@@ -256,6 +280,8 @@ export interface AgenticRunResult {
   sessionID: string;
   /** Wall-clock round trip in milliseconds. */
   elapsedMs: number;
+  /** Frozen live-progress timeline (persisted on the chat bubble). */
+  progress: AgenticProgressSnapshot;
 }
 
 /** Title given to sessions mygitui creates on the server. */
@@ -729,6 +755,19 @@ export class OpenCodeProvider implements AiProvider {
    * after the retry budget, so the picker never flickers to empty.
    */
   #lastV2Models: ModelInfo[] = [];
+  /**
+   * Agent path rules per workspace directory (`agent.list`, in-memory
+   * only). A server lists agents lazily like models, so only non-empty
+   * reads are cached — an empty read after the retry budget must not
+   * pin "no agent paths" forever.
+   */
+  readonly #agentPathsCache = new Map<string, SessionPermissionRule[]>();
+  /**
+   * Session rules last applied per opencode session id, so a reused
+   * persistent session only gets a `session.update` when its rules
+   * actually changed (runtime mode / grants / agent config drift).
+   */
+  readonly #appliedRules = new Map<string, SessionPermissionRule[]>();
 
   constructor(options: OpenCodeOptions = {}) {
     this.#options = options;
@@ -1108,15 +1147,19 @@ export class OpenCodeProvider implements AiProvider {
   }
 
   /**
-   * Agentic run (M13, ADR 0001): prompts on a v2 session created with the
-   * {@link buildToolPolicy} permission ceiling and forwards
-   * `permission.asked` events into a per-run {@link AgenticRunController}
-   * instead of auto-rejecting them — deny-list asks are auto-rejected by
-   * the controller, the rest queue as pending approvals for the user
-   * (120 s auto-reject each). Budget caps (wall-clock, tool calls) are
-   * enforced by the controller; a breach interrupts the session and the
-   * run settles with the partial text kept. Single-shot generation is
-   * UNCHANGED: same neutered permissions, asks rejected inline.
+   * Agentic run (M13, ADR 0001 as amended): prompts on a v2 session
+   * that names an opencode agent ("build"/"plan") and carries
+   * T3-style {@link sessionRules} — runtime-mode base asks, then the
+   * server's saved grants, then the agent's preserved path rules.
+   * `permission.asked` events forward into a per-run
+   * {@link AgenticRunController} as pending approvals (120 s
+   * auto-reject each); the finer progress events (deltas, reasoning,
+   * tool input/progress, steps, usage, retry, compaction, shell,
+   * skills, child sessions) feed its live transcript state. Budget
+   * caps (wall-clock, tool calls) are enforced by the controller; a
+   * breach interrupts the session and the run settles with the
+   * partial text kept. Single-shot generation is UNCHANGED: same
+   * neutered permissions, asks rejected inline.
    *
    * The session is still removed at the end for now (persistent chat
    * sessions come later — see {@link #teardownV2Session}). UI wiring and
@@ -1174,29 +1217,62 @@ export class OpenCodeProvider implements AiProvider {
     // run succeeds (the caller binds them); a failure would leak them.
     let createdDuringRun = false;
     let succeeded = false;
+    // Named agent + T3-style session rules (ADR 0001 amendment): the
+    // agent is named at create (and switched on reuse), saved "always"
+    // grants and the agent's own path rules ride along best-effort —
+    // a failed gather degrades to the base asks, never blocks the run.
+    const agentName = agentFor(req.plan);
+    const rules = sessionRules({
+      runtimeMode: req.runtimeMode,
+      plan: req.plan,
+      grants: await this.#savedGrants(client),
+      agentPaths: await this.#agentPaths(client, normDirectory),
+      extraRoots: req.extraRoots,
+    });
     try {
       if (sessionID === undefined) {
-        sessionID = await this.#createV2Session(client, normDirectory, parsed);
+        sessionID = await this.#createV2Session(client, normDirectory, parsed, rules, agentName);
         created = true;
         createdDuringRun = persistent;
-      } else if (persistent && parsed !== null) {
+        this.#appliedRules.set(sessionID, rules);
+      } else if (persistent) {
         try {
           await client.session
-            .switchModel({
-              sessionID,
-              model: { providerID: parsed.providerID, id: parsed.modelID },
-            })
+            .switchAgent({ sessionID, agent: agentName })
             .catch((err: unknown) => {
-              throw v2ErrorToAiError(err, "session.switchModel");
+              throw v2ErrorToAiError(err, "session.switchAgent");
             });
+          if (parsed !== null) {
+            await client.session
+              .switchModel({
+                sessionID,
+                model: { providerID: parsed.providerID, id: parsed.modelID },
+              })
+              .catch((err: unknown) => {
+                throw v2ErrorToAiError(err, "session.switchModel");
+              });
+          }
+          // Reused sessions keep the rules they were created with; push
+          // the current ones only when they actually changed (runtime
+          // mode flip, new saved grant, agent config drift).
+          const applied = this.#appliedRules.get(sessionID);
+          if (applied === undefined || !sameRules(applied, rules)) {
+            await client.session
+              .update({ sessionID, permissions: rules })
+              .catch((err: unknown) => {
+                throw v2ErrorToAiError(err, "session.update");
+              });
+            this.#appliedRules.set(sessionID, rules);
+          }
         } catch (err) {
           // A stale binding fails the switch the same way the prompt
           // would: recreate-with-model-at-create instead of surfacing it
           // (outside the retry boundary this would wedge every turn).
           if (!isSessionLost(err, sessionID)) throw err;
-          sessionID = await this.#createV2Session(client, normDirectory, parsed);
+          sessionID = await this.#createV2Session(client, normDirectory, parsed, rules, agentName);
           created = true;
           createdDuringRun = true;
+          this.#appliedRules.set(sessionID, rules);
         }
       }
     } catch (err) {
@@ -1212,6 +1288,9 @@ export class OpenCodeProvider implements AiProvider {
       ...this.#options.agenticBudget?.(),
       ...req.budget,
     };
+    // Child-session ask routing: a subagent's permission ask must be
+    // replied to on the CHILD session, not the run's root session.
+    const askSessions = new Map<string, string>();
     const controller = new AgenticRunController({
       // Guaranteed assigned by the resolution block above; a session-lost
       // re-create mutates it (and this field) before any reply can flow.
@@ -1222,7 +1301,7 @@ export class OpenCodeProvider implements AiProvider {
       reply: (requestID, decision, message) =>
         client.permission
           .reply({
-            sessionID: sessionID as string,
+            sessionID: askSessions.get(requestID) ?? (sessionID as string),
             requestID,
             decision,
             message: message ?? undefined,
@@ -1249,7 +1328,7 @@ export class OpenCodeProvider implements AiProvider {
           text,
           req.signal,
           req.onDelta,
-          { controller },
+          { controller, askSessions },
         );
       } catch (err) {
         // A persisted session can vanish server-side (user deleted it in
@@ -1257,7 +1336,8 @@ export class OpenCodeProvider implements AiProvider {
         // policy-injected session and retry ONCE. The retry's session is
         // persistent too (the caller binds the new id from the result).
         if (!persistent || !isSessionLost(err, sessionID as string)) throw err;
-        sessionID = await this.#createV2Session(client, normDirectory, parsed);
+        sessionID = await this.#createV2Session(client, normDirectory, parsed, rules, agentName);
+        this.#appliedRules.set(sessionID, rules);
         created = true;
         createdDuringRun = true;
         controller.sessionID = sessionID;
@@ -1268,7 +1348,7 @@ export class OpenCodeProvider implements AiProvider {
           text,
           req.signal,
           req.onDelta,
-          { controller },
+          { controller, askSessions },
         );
       }
       succeeded = true;
@@ -1283,6 +1363,7 @@ export class OpenCodeProvider implements AiProvider {
         controller,
         sessionID,
         elapsedMs: Date.now() - started,
+        progress: controller.progressSnapshot(),
       };
     } catch (err) {
       if (req.signal?.aborted) {
@@ -1302,7 +1383,7 @@ export class OpenCodeProvider implements AiProvider {
   }
 
   /**
-   * Creates one policy-injected session ({@link buildToolPolicy}) with the
+   * Creates one agent-named, session-rule-injected session with the
    * run's workspace directory and model — shared by the throwaway and
    * session-lost-retry paths.
    */
@@ -1310,14 +1391,75 @@ export class OpenCodeProvider implements AiProvider {
     client: OpenCodeV2Client,
     normDirectory: string | undefined,
     parsed: { providerID: string; modelID: string } | null,
+    rules: readonly SessionPermissionRule[],
+    agentName: string,
   ): Promise<string> {
     const session = await client.session.create({
       title: SESSION_TITLE,
+      agent: agentName,
       ...(normDirectory ? { location: { directory: normDirectory } } : {}),
       ...(parsed ? { model: { providerID: parsed.providerID, id: parsed.modelID } } : {}),
-      permissions: buildToolPolicy(),
+      permissions: [...rules],
     });
     return session.id;
+  }
+
+  /**
+   * The server's saved "always" allow rules as session-rule grants
+   * (best-effort: any failure reads as no grants — the asks still
+   * surface as approvals, they just don't pre-allow).
+   */
+  async #savedGrants(client: OpenCodeV2Client): Promise<SessionPermissionRule[]> {
+    try {
+      const saved = await client.permission.saved.list({});
+      return (saved ?? []).map((rule) => ({
+        action: rule.action,
+        resource: rule.resource,
+        effect: "allow" as const,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The named agent's preserved path rules for one directory
+   * (`agent.list`, t3's empty-list retry, cached per directory).
+   * Best-effort: a failed list skips path rules (logged) rather than
+   * blocking the run — the base session asks still apply.
+   */
+  async #agentPaths(
+    client: OpenCodeV2Client,
+    normDirectory: string | undefined,
+  ): Promise<SessionPermissionRule[]> {
+    const cacheKey = normDirectory ?? "";
+    const cached = this.#agentPathsCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const location = normDirectory ? { location: { directory: normDirectory } } : undefined;
+    const deadline = Date.now() + V2_AGENT_LIST_TIMEOUT_MS;
+    let agents: Array<{ permissions?: unknown }> = [];
+    try {
+      for (;;) {
+        const out = await client.agent.list(location);
+        agents = (out?.data ?? []) as typeof agents;
+        if (agents.length > 0 || Date.now() >= deadline) break;
+        await delay(V2_MODEL_LIST_RETRY_MS);
+      }
+    } catch (err) {
+      console.warn(
+        `[ai] agent.list failed; session rules skip agent path preservation (${describeError(err)})`,
+      );
+      return [];
+    }
+    const paths: SessionPermissionRule[] = [];
+    for (const agent of agents) {
+      const permissions = Array.isArray(agent.permissions)
+        ? (agent.permissions as SessionPermissionRule[])
+        : [];
+      paths.push(...agentPathRules(permissions));
+    }
+    if (agents.length > 0) this.#agentPathsCache.set(cacheKey, paths);
+    return paths;
   }
 
   /**
@@ -1543,6 +1685,7 @@ export class OpenCodeProvider implements AiProvider {
    * it — this is the one seam to change.
    */
   async #teardownV2Session(client: OpenCodeV2Client, sessionID: string): Promise<void> {
+    this.#appliedRules.delete(sessionID);
     await client.session.remove({ sessionID }).catch(() => {});
   }
 
@@ -1562,7 +1705,7 @@ export class OpenCodeProvider implements AiProvider {
     text: string,
     signal?: AbortSignal,
     onDelta?: (delta: string) => void,
-    agentic?: { controller: AgenticRunController },
+    agentic?: { controller: AgenticRunController; askSessions?: Map<string, string> },
   ): Promise<{
     text: string;
     usage: AiUsage | undefined;
@@ -1598,6 +1741,10 @@ export class OpenCodeProvider implements AiProvider {
     }>((resolve, reject) => {
       void (async () => {
         const texts = new Map<string, string>();
+        // Child (subagent) session ids rooted in this run, learned from
+        // session.created/forked parent chains — their progress events
+        // feed the transcript (prefixed), never the settled answer.
+        const childSessions = new Set<string>();
         let v2Usage: AiUsage | undefined;
         try {
           // Subscribed first: the reply arrives only on this stream.
@@ -1616,22 +1763,226 @@ export class OpenCodeProvider implements AiProvider {
           for await (const event of events) {
             if (settled) return;
             const data = (event as { data?: { sessionID?: string } }).data;
-            if (!data || data.sessionID !== sessionID) continue;
+            if (!data) continue;
+            // Learn child sessions before the root filter: a created/
+            // forked child whose parent chain roots in this run joins
+            // the family; every other session's events stay dropped
+            // (the SSE stream is server-global).
+            if (event.type === "session.created" || event.type === "session.forked") {
+              const parentID = (data as { parentID?: string }).parentID;
+              if (
+                typeof data.sessionID === "string" &&
+                (parentID === sessionID || childSessions.has(parentID ?? ""))
+              ) {
+                childSessions.add(data.sessionID);
+              }
+              continue;
+            }
+            const isChild = childSessions.has(data.sessionID ?? "");
+            if (data.sessionID !== sessionID && !isChild) continue;
+            // Origin passed to the controller: undefined = root session.
+            const origin = isChild ? data.sessionID : undefined;
+            const runController = agentic?.controller;
             switch (event.type) {
+              case "session.text.started": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; ordinal: number };
+                  runController.handleTextStarted({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.text.delta": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; ordinal: number; delta: string };
+                  runController.handleTextDelta({ ...d, sessionID: origin });
+                }
+                break;
+              }
               case "session.text.ended": {
                 const d = data as { assistantMessageID: string; ordinal: number; text: string };
+                if (runController) runController.handleTextEnded({ ...d, sessionID: origin });
+                // Child-session text is subagent-internal: it feeds the
+                // transcript but never the settled answer or its stream.
+                if (isChild) break;
                 texts.set(`${d.assistantMessageID}:${d.ordinal}`, d.text);
                 // Each part completing is a real incremental chunk — parts
                 // arrive one by one as the model writes them.
                 if (d.text.length > 0) onDelta?.(d.text);
                 break;
               }
+              case "session.reasoning.started": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; ordinal: number };
+                  runController.handleReasoningStarted({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.reasoning.delta": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; ordinal: number; delta: string };
+                  runController.handleReasoningDelta({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.reasoning.ended": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; ordinal: number; text: string };
+                  runController.handleReasoningEnded({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.tool.input.started": {
+                if (runController) {
+                  const d = data as { id: string; name: string };
+                  runController.handleToolInputStarted({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.tool.input.delta": {
+                if (runController) {
+                  const d = data as { id: string; delta: string };
+                  runController.handleToolInputDelta({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.tool.input.ended": {
+                if (runController) {
+                  const d = data as { id: string; text: string };
+                  runController.handleToolInputEnded({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.tool.progress": {
+                if (runController) {
+                  const d = data as { id: string; metadata: Record<string, unknown> };
+                  runController.handleToolProgress({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.step.started": {
+                if (runController) {
+                  const d = data as { assistantMessageID: string; agent: string };
+                  runController.handleStepStarted({ ...d, sessionID: origin });
+                }
+                break;
+              }
+              case "session.step.streamed": {
+                if (runController) runController.handleStatus("busy");
+                break;
+              }
+              case "session.step.ended": {
+                const d = data as {
+                  assistantMessageID: string;
+                  finish?: string;
+                  cost?: unknown;
+                  tokens?: unknown;
+                };
+                if (d.finish) runController?.handleStepEnded({ assistantMessageID: d.assistantMessageID, finish: d.finish });
+                const stepUsage = usageFromV2Tokens(d.cost, d.tokens);
+                if (stepUsage) {
+                  v2Usage = stepUsage;
+                  runController?.handleUsage(stepUsage);
+                }
+                break;
+              }
+              case "session.step.failed": {
+                const d = data as { assistantMessageID: string };
+                runController?.handleStepEnded({ assistantMessageID: d.assistantMessageID, finish: "failed" });
+                break;
+              }
+              case "session.usage.updated": {
+                const d = data as { cost?: unknown; tokens?: unknown };
+                const usage = usageFromV2Tokens(d.cost, d.tokens);
+                if (usage) {
+                  v2Usage = usage;
+                  runController?.handleUsage(usage);
+                }
+                break;
+              }
+              case "session.retry.scheduled": {
+                const d = data as { attempt: number; at: number; error?: unknown };
+                runController?.handleRetry({
+                  attempt: d.attempt,
+                  at: d.at,
+                  message: summarizeError(d.error ?? "retry scheduled"),
+                });
+                break;
+              }
+              case "session.compaction.started": {
+                runController?.handleCompactionStarted();
+                break;
+              }
+              case "session.compaction.delta": {
+                const d = data as { text?: string };
+                if (d.text) runController?.handleCompactionDelta(d.text);
+                break;
+              }
+              case "session.compaction.ended": {
+                runController?.handleCompactionEnded();
+                break;
+              }
+              case "session.compaction.failed": {
+                const d = data as { error?: unknown };
+                runController?.handleCompactionFailed(summarizeError(d.error ?? "compaction failed"));
+                break;
+              }
+              case "session.shell.started": {
+                const d = data as { shell?: { id: string; command: string; status: string } };
+                if (d.shell) {
+                  runController?.handleShellStarted({
+                    id: d.shell.id,
+                    command: d.shell.command,
+                    status: d.shell.status,
+                  });
+                }
+                break;
+              }
+              case "session.shell.ended": {
+                const d = data as {
+                  shell?: { id: string; status: string; exit?: number | null };
+                  output?: { output?: string };
+                };
+                if (d.shell) {
+                  runController?.handleShellEnded({
+                    id: d.shell.id,
+                    status: d.shell.status,
+                    exit: typeof d.shell.exit === "number" ? d.shell.exit : null,
+                    output: d.output?.output ?? "",
+                  });
+                }
+                break;
+              }
+              case "session.skill.activated": {
+                const d = data as { name?: string };
+                if (d.name) runController?.handleSkillActivated(d.name);
+                break;
+              }
+              case "session.status": {
+                const d = data as {
+                  status?: { type?: string; attempt?: number; next?: number; message?: string };
+                };
+                const statusType = d.status?.type;
+                // The scheduled-retry event carries the countdown; the
+                // status event only flips the label (both firing for one
+                // retry must not double-count).
+                if (runController && statusType) {
+                  runController.handleStatus(statusType);
+                }
+                break;
+              }
+              case "session.idle": {
+                runController?.handleStatus("idle");
+                break;
+              }
               case "permission.asked": {
                 if (agentic) {
-                  // Agentic: asks go to the run's controller — deny-list
-                  // asks are auto-rejected there, the rest queue as
-                  // pending approvals for the user.
+                  // Agentic: asks queue as pending approvals for the
+                  // user. A child session's ask is remembered so the
+                  // reply lands on the child, not the root session.
                   const d = data as { id: string; action: string; resources: string[] };
+                  if (isChild && typeof data.sessionID === "string") {
+                    agentic.askSessions?.set(d.id, data.sessionID);
+                  }
                   agentic.controller.handlePermissionAsk(d);
                   break;
                 }
@@ -1649,21 +2000,34 @@ export class OpenCodeProvider implements AiProvider {
               case "session.tool.called": {
                 if (agentic) {
                   const d = data as { id: string; input: Record<string, unknown>; executed: boolean };
-                  agentic.controller.handleToolCalled(d);
+                  agentic.controller.handleToolCalled({ ...d, sessionID: origin });
                 }
                 break;
               }
-              case "session.tool.success":
-              case "session.tool.failed": {
+              case "session.tool.success": {
                 if (agentic) {
                   const d = data as { id: string };
-                  agentic.controller.handleToolFinished(d.id, event.type === "session.tool.success");
+                  agentic.controller.handleToolFinished(d.id, true, toolOutputText(data));
+                }
+                break;
+              }
+              case "session.tool.failed": {
+                if (agentic) {
+                  const d = data as { id: string; error?: unknown };
+                  agentic.controller.handleToolFinished(
+                    d.id,
+                    false,
+                    toolOutputText(data) ?? summarizeError(d.error ?? "tool failed"),
+                  );
                 }
                 break;
               }
               case "session.execution.succeeded": {
+                // Only the ROOT session settles the run — a child
+                // subagent finishing must not end the parent's wait.
+                if (isChild) break;
                 const d = data as { usage?: unknown; tokens?: unknown };
-                v2Usage = usageFromSdk(d.usage) ?? usageFromSdk(d.tokens);
+                v2Usage = usageFromSdk(d.usage) ?? usageFromSdk(d.tokens) ?? v2Usage;
                 const joined = [...texts.values()].join("\n").trim();
                 if (joined.length === 0) {
                   reject(
@@ -1677,6 +2041,7 @@ export class OpenCodeProvider implements AiProvider {
                 return;
               }
               case "session.execution.failed": {
+                if (isChild) break;
                 const d = data as { error?: unknown };
                 reject(
                   new AiError(
@@ -1688,6 +2053,7 @@ export class OpenCodeProvider implements AiProvider {
                 return;
               }
               case "session.execution.interrupted": {
+                if (isChild) break;
                 // Agentic: an interrupt fired by the budget controller
                 // settles the run as budget-stopped — partial text is
                 // kept for the caller. Any other interrupt (user abort)
@@ -1747,7 +2113,42 @@ export class OpenCodeProvider implements AiProvider {
     this.#clientKeyV2 = null;
     this.#managedPassword = null;
     this.#lastV2Models = [];
+    this.#agentPathsCache.clear();
+    this.#appliedRules.clear();
   }
+}
+
+/**
+ * Converts a v2 `{cost, tokens}` pair (`session.usage.updated`,
+ * `session.step.ended`) to {@link AiUsage} via the shared SDK mapper
+ * (tokens carry `input`/`output`; cost is a USD number).
+ */
+function usageFromV2Tokens(cost: unknown, tokens: unknown): AiUsage | undefined {
+  const t = (tokens ?? {}) as { input?: unknown; output?: unknown };
+  return usageFromSdk({
+    inputTokens: t.input,
+    outputTokens: t.output,
+    costUsd: typeof cost === "number" ? cost : undefined,
+  });
+}
+
+/**
+ * Joined text content of a `session.tool.success|failed` payload
+ * (`content: [{type:"text", text}, …]`), when present.
+ */
+function toolOutputText(data: unknown): string | undefined {
+  const content = (data as { content?: unknown } | null)?.content;
+  if (!Array.isArray(content)) return undefined;
+  const texts = content
+    .filter(
+      (part): part is { type: "text"; text: string } =>
+        typeof part === "object" &&
+        part !== null &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string",
+    )
+    .map((part) => part.text);
+  return texts.length > 0 ? texts.join("\n") : undefined;
 }
 
 /** Resolves after `ms` (spacing for the v2 model-list empty retry). */
