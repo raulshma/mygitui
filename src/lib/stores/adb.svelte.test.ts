@@ -26,8 +26,10 @@ import type {
 } from "$lib/ipc/types";
 import {
   ADB_LANE_KEY,
+  ADB_OP_TIMEOUT_MS,
   ADB_POLL_MS,
   ADB_SELECTED_KEY,
+  ADB_SNAPSHOT_TIMEOUT_MS,
   AdbStore,
   adbDeviceCounts,
   adbLatencyLabel,
@@ -219,7 +221,7 @@ describe("polling lifecycle", () => {
     expect(opts.intervalMs).toBe(ADB_POLL_MS);
     // Immediate first fetch rides the lane's manual refresh.
     await vi.waitFor(() => expect(client.snapshot).toHaveBeenCalledTimes(1));
-    expect(store.snapshot?.devices[0]?.serial).toBe("ser1");
+    await vi.waitFor(() => expect(store.snapshot?.devices[0]?.serial).toBe("ser1"));
 
     // Lane ticks run the work; failures surface via `error` + throw (backoff).
     await scheduler.lanes.get(ADB_LANE_KEY)?.work();
@@ -258,6 +260,32 @@ describe("polling lifecycle", () => {
     await store.refresh();
     expect(store.error).toContain("daemon unreachable");
     expect(store.snapshot).toBeNull();
+  });
+
+  it("bounds a hung snapshot so the lane can recover instead of wedging", async () => {
+    vi.useFakeTimers();
+    const client = fakeClient({
+      snapshot: vi.fn(() => new Promise<AdbSnapshot>(() => {})),
+    });
+    const store = new AdbStore(client);
+    const pending = store.refresh();
+    await vi.advanceTimersByTimeAsync(ADB_SNAPSHOT_TIMEOUT_MS);
+    await pending;
+    expect(store.error).toContain("timed out");
+    expect(store.snapshot).toBeNull();
+  });
+
+  it("bounds a hung history fetch, keeping the last known list", async () => {
+    vi.useFakeTimers();
+    const client = fakeClient({
+      history: vi.fn(() => new Promise<AdbHistoryEntry[]>(() => {})),
+    });
+    const store = new AdbStore(client);
+    store.history = [{ label: "adb kill-server", response: "ok", duration_ms: 9, failed: false }];
+    const pending = store.refreshHistory();
+    await vi.advanceTimersByTimeAsync(ADB_SNAPSHOT_TIMEOUT_MS);
+    await pending;
+    expect(store.history).toHaveLength(1);
   });
 });
 
@@ -315,6 +343,19 @@ describe("ops", () => {
     await store.scrcpyToggle("ser1");
     expect(client.scrcpyStart).toHaveBeenCalledWith("ser1");
     expect(client.scrcpyStop).not.toHaveBeenCalled();
+  });
+
+  it("bounds a hung op so its busy flag always clears (no reload needed)", async () => {
+    vi.useFakeTimers();
+    const client = fakeClient({
+      daemonStart: vi.fn(() => new Promise<AdbCommandResult>(() => {})),
+    });
+    const store = new AdbStore(client);
+    const pending = store.daemonStart();
+    expect(store.busyOps["daemon-start"]).toBe(true);
+    await vi.advanceTimersByTimeAsync(ADB_OP_TIMEOUT_MS);
+    await expect(pending).resolves.toBeNull();
+    expect(store.busyOps["daemon-start"]).toBeUndefined();
   });
 
   it("promptRsa returns the backend result for the dialog to phrase", async () => {

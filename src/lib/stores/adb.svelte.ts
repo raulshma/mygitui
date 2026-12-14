@@ -66,6 +66,36 @@ export const ADB_POLL_MS = 2_000;
 /** PollScheduler lane key for the open-menu snapshot poll. */
 export const ADB_LANE_KEY = "adb:menu";
 
+/**
+ * Backstop bounds on backend calls. The Rust lanes are internally
+ * timeout-capped (snapshot wire+getprop < ~5 s; ops ≤ the 20 s pair
+ * cap), so these only fire if a backend call itself wedges — without
+ * them a hung call would pin its busy flag and stall the poll lane's
+ * serial runner forever (the menu stayed dead until an app reload).
+ */
+export const ADB_SNAPSHOT_TIMEOUT_MS = 10_000;
+export const ADB_OP_TIMEOUT_MS = 30_000;
+
+/** Rejects `promise` when `ms` elapses first; timer cleared on settle. */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** localStorage key for the persisted selected serial (versioned envelope). */
 export const ADB_SELECTED_KEY = "mygitui.adbSelectedSerial";
 
@@ -311,7 +341,11 @@ export class AdbStore {
   /** The actual fetch; resolves false (with `error` set) on failure. */
   async #fetchSnapshot(): Promise<boolean> {
     try {
-      this.snapshot = await this.#client.snapshot();
+      this.snapshot = await withTimeout(
+        this.#client.snapshot(),
+        ADB_SNAPSHOT_TIMEOUT_MS,
+        "adb snapshot",
+      );
       this.error = null;
       return true;
     } catch (err) {
@@ -323,7 +357,11 @@ export class AdbStore {
   /** Refetches the recorded history (after ops / on open; never polled). */
   async refreshHistory(): Promise<void> {
     try {
-      this.history = await this.#client.history();
+      this.history = await withTimeout(
+        this.#client.history(),
+        ADB_SNAPSHOT_TIMEOUT_MS,
+        "adb history",
+      );
     } catch {
       // History is decorative until opened; keep the last known list.
     }
@@ -333,7 +371,9 @@ export class AdbStore {
 
   #withBusy<T>(key: string, fn: () => Promise<T>): Promise<T | null> {
     this.busyOps = { ...this.busyOps, [key]: true };
-    return fn()
+    // The timeout is the backstop that always releases the busy flag
+    // (and unblocks the post-op refresh) even if the backend wedges.
+    return withTimeout(fn(), ADB_OP_TIMEOUT_MS, "adb operation")
       .catch((err: unknown) => {
         toast(describeError(err), { kind: "error" });
         return null;

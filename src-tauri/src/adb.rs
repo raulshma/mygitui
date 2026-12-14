@@ -974,8 +974,14 @@ fn op_scrcpy_start(serial: &str) -> AdbCommandResult {
         .spawn()
     {
         Ok(child) => {
-            let mut state = state().lock().expect("adb state poisoned");
-            state.scrcpy.insert(serial.to_string(), child);
+            // Drop the guard before `record()` re-locks STATE: std
+            // Mutex is non-reentrant, so holding it across the call
+            // deadlocks this command (and wedges every later snapshot
+            // and op behind the same mutex) forever.
+            {
+                let mut state = state().lock().expect("adb state poisoned");
+                state.scrcpy.insert(serial.to_string(), child);
+            }
             record(
                 label,
                 started,
@@ -1197,6 +1203,47 @@ ZY22\t offline
         assert_eq!(capped.chars().count(), OUTPUT_CAP_CHARS + 1);
         assert!(capped.ends_with('…'));
         assert_eq!(cap_output("short"), "short");
+    }
+
+    /// Regression: the spawn path must drop the STATE guard before
+    /// `record()` re-locks it (std Mutex is non-reentrant — holding the
+    /// guard across `record()` deadlocks the command forever, which
+    /// wedged the whole mini menu: busy button stuck, polls frozen).
+    #[cfg(unix)]
+    #[test]
+    fn scrcpy_start_records_without_deadlocking_on_state_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mygitui-fake-scrcpy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fake scrcpy dir");
+        let script = dir.join("scrcpy");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("fake scrcpy script");
+        let mut perms = std::fs::metadata(&script)
+            .expect("fake scrcpy meta")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("fake scrcpy chmod");
+
+        let prev_path = std::env::var_os("PATH");
+        let joined = match &prev_path {
+            Some(prev) => format!("{}:{}", dir.display(), prev.to_string_lossy()),
+            None => dir.display().to_string(),
+        };
+        std::env::set_var("PATH", &joined);
+
+        let started = op_scrcpy_start("ser1");
+        let running = scrcpy_running();
+        let stopped = op_scrcpy_stop("ser1");
+
+        match prev_path {
+            Some(prev) => std::env::set_var("PATH", prev),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!started.failed, "start failed: {}", started.output);
+        assert!(running.contains(&"ser1".to_string()));
+        assert!(!stopped.failed, "stop failed: {}", stopped.output);
+        assert!(scrcpy_running().is_empty());
     }
 
     #[test]
