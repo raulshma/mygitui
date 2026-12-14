@@ -84,6 +84,7 @@
   import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
   import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { isTauri } from "$lib/entry/dragdrop";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import { describeError } from "$lib/errors";
@@ -350,9 +351,9 @@
   /** 30s ticker — staleness labels only need minute resolution. */
   $effect(() => {
     if (!hasAttentionBadges) return;
-    forgeNow = Date.now();
-    const timer = setInterval(() => (forgeNow = Date.now()), 30_000);
-    return () => clearInterval(timer);
+    return retainClock(30_000, (t) => {
+      forgeNow = t;
+    });
   });
 
   /** Tooltip line(s) of one merged attention badge. */

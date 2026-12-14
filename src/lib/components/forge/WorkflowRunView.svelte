@@ -15,6 +15,7 @@
    */
   import { untrack } from "svelte";
   import { pollScheduler } from "$lib/stores/pollScheduler.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import type { WorkflowJob, WorkflowStep } from "$lib/ipc/types";
   import { forgeStore, openExternal } from "$lib/stores/forge.svelte";
   import { toast } from "$lib/toast";
@@ -294,8 +295,9 @@
 
   $effect(() => {
     if (!active) return;
-    const timer = setInterval(() => (now = Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   // Final fetch when the run finishes (the poll may stop before the last

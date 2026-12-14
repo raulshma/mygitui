@@ -31,6 +31,7 @@
   import type { CloneProgressEvent } from "$lib/ipc/types";
   import { onCloneProgress } from "$lib/events/repoEvents";
   import { openTab } from "$lib/stores/tabs.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { toast } from "$lib/toast";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -114,8 +115,9 @@
   // "Contacting remote…").
   $effect(() => {
     if (!cloning || progress === null) return;
-    const timer = setInterval(() => (now = Date.now()), 5_000);
-    return () => clearInterval(timer);
+    return retainClock(5_000, (t) => {
+      now = t;
+    });
   });
 
   $effect(() => {

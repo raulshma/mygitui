@@ -39,7 +39,7 @@ import { opStore } from "$lib/stores/ops.svelte";
 import { workspaceSession } from "$lib/stores/workspaceSession.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
-import { evictFileIndex } from "$lib/components/files/QuickOpen.svelte";
+import { evictFileIndex } from "$lib/components/files/quickOpenModel";
 import { favoriteRepos, FAVORITES_LAUNCH_CAP } from "$lib/stores/favoriteRepos.svelte";
 import { libraryExclusions } from "$lib/stores/libraryExclusions.svelte";
 import { appSettings } from "$lib/state/appSettings.svelte";

@@ -33,9 +33,9 @@ import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { tabStore } from "$lib/stores/tabs.svelte";
 import { ConnectionSupervisor } from "./connection";
 import type { SupervisorOptions } from "./connection";
-import { OpenCodeProvider } from "./opencode";
 import type { ManagedServe } from "./opencode";
-import { OpenRouterProvider } from "./openrouter";
+import type { OpenCodeProvider } from "./opencode";
+import { lazyDefaultProviders } from "./lazyProviders";
 import { runFeature } from "./features";
 import type { AiRunHooks, FeatureCtx, FeatureDeps, FeatureGitClient, FeatureOutcome } from "./features";
 import {
@@ -376,27 +376,30 @@ export class AiStore {
     // managed-mode wiring below.
     const live = deps.isTauri ?? isTauri;
 
+    // Default wiring is LAZY (see `./lazyProviders`): the real provider
+    // modules + SDK graphs load on first probe/run instead of taxing the
+    // boot chunk for an opt-in feature. Injected test doubles pass
+    // straight through. Live getters: settings changes apply without
+    // rebuilding whichever adapter eventually constructs.
+    const lazyDefaults = lazyDefaultProviders({
+      resolve: () => {
+        const resolved = resolveOpencode(this.config);
+        // Outside Tauri there is no serve registry: managed degrades
+        // to the v1 attach autodiscovery (browser dev, tests).
+        return resolved === "managed" && !live() ? "attach" : resolved;
+      },
+      url: () => this.config.opencodeUrl ?? undefined,
+      defaultModel: () => this.config.opencodeModel,
+      // Agentic-run budget caps (M13), read live per run so settings
+      // changes apply without rebuilding the provider.
+      agenticBudget: () => resolveAgenticBudget(this.config),
+      managed: () => (live() ? managedServeBridge : null),
+      directory: opencodeDirectory,
+      password: () => secretsGet(SECRET_KEYS.opencodeServerPassword),
+    });
     const providers: ProviderSet = {
-      opencode:
-        deps.providers?.opencode ??
-        new OpenCodeProvider({
-          // Live getters: settings changes apply without rebuilding.
-          resolve: () => {
-            const resolved = resolveOpencode(this.config);
-            // Outside Tauri there is no serve registry: managed degrades
-            // to the v1 attach autodiscovery (browser dev, tests).
-            return resolved === "managed" && !live() ? "attach" : resolved;
-          },
-          url: () => this.config.opencodeUrl ?? undefined,
-          defaultModel: () => this.config.opencodeModel,
-          // Agentic-run budget caps (M13), read live per run so settings
-          // changes apply without rebuilding the provider.
-          agenticBudget: () => resolveAgenticBudget(this.config),
-          managed: () => (live() ? managedServeBridge : null),
-          directory: opencodeDirectory,
-          password: () => secretsGet(SECRET_KEYS.opencodeServerPassword),
-        }),
-      openrouter: deps.providers?.openrouter ?? new OpenRouterProvider(),
+      opencode: deps.providers?.opencode ?? lazyDefaults.opencode,
+      openrouter: deps.providers?.openrouter ?? lazyDefaults.openrouter,
     };
     this.#supervisor = new ConnectionSupervisor({
       providers,
@@ -456,7 +459,10 @@ export class AiStore {
       });
       // Passive startup probe: inspects attach-mode servers and any already-
       // running managed server without spawning a ~85 MB Bun `opencode serve`
-      // child process before the user actually invokes an AI feature.
+      // child process before the user actually invokes an AI feature. The
+      // lazy providers construct on this first probe (on the idle path
+      // below the parse cost stays off the boot critical path; the probe
+      // itself is the first real use either way).
       if (this.isEnabled()) {
         void this.supervisor.checkAll({ passive: true }).catch(() => {
           // Probe failures are recorded on the supervisor; nothing to do.

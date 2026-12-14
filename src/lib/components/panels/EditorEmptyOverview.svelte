@@ -20,6 +20,7 @@
   } from "$lib/components/panels/panelModel";
   import { formatRelativeTime, shortRefName } from "$lib/git/format";
   import { branchesFor } from "$lib/stores/refs.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { streamLog } from "$lib/ipc/client";
   import { forgeStore, openExternal } from "$lib/stores/forge.svelte";
   import { forgeChips } from "$lib/forge/chips.svelte";
@@ -171,11 +172,9 @@
   );
   $effect(() => {
     if (!hasRunning) return;
-    now = Date.now();
-    const interval = setInterval(() => {
-      now = Date.now();
-    }, 1_000);
-    return () => clearInterval(interval);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
 
   const degradedInfo = $derived.by(() => {

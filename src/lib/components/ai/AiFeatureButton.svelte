@@ -29,6 +29,7 @@
    */
   import { ai } from "$lib/ai/ai.svelte";
   import type { AiRunOptions } from "$lib/ai/ai.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { isAiError } from "$lib/ai/types";
   import type { FeatureOutcome } from "$lib/ai/features";
   import { AGENTIC_FEATURES, aiElapsedLabel, aiFeatureLabel, aiPhaseLabel } from "$lib/ai/registry";
@@ -138,9 +139,9 @@
   let now = $state(Date.now());
   $effect(() => {
     if (!busy) return;
-    now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return retainClock(1_000, (t) => {
+      now = t;
+    });
   });
   const hintLabel = $derived.by(() => {
     if (!busy) return title ?? label;

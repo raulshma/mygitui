@@ -13,6 +13,9 @@
  * final `RebaseState` stays visible for a completion summary. `start` is
  * idempotent per repo (calling it again mid-run never resets the timer) and
  * switching repos resets everything. `stop()` clears the timer and all state.
+ * Ticks skip their work while the window is hidden (the interval still
+ * fires, but no IPC runs; the next visible tick lands within one cadence)
+ * — a minimized window during a long conflict session costs nothing.
  *
  * Pause/conflict detection: while the backend reports an active, paused-for-
  * edit rebase the monitor also polls `conflicts()`; the first tick that sees
@@ -262,6 +265,9 @@ export class RebaseMonitor {
   async #tick(): Promise<void> {
     const repoId = this.#repoId;
     if (repoId === null || this.#inFlight) return;
+    // Hidden window: skip the IPC entirely (labels/state catch up on the
+    // next visible tick; conflict-resolution sessions are long).
+    if (typeof document !== "undefined" && document.hidden) return;
     this.#inFlight = true;
     const token = this.#token;
     try {

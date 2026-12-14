@@ -27,8 +27,6 @@
   } from "$lib/components/files/FileWorkspace.svelte";
   import { diffHunkActions, diffScopeSides, type DiffScope } from "$lib/components/panels/statusModel";
   import { fileForDiffTab, type DiffTab } from "$lib/components/panels/diffTabs";
-  import CommitDetail from "$lib/components/panels/CommitDetail.svelte";
-  import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
   import { createTextLoader } from "$lib/components/diff/textLoad";
   import Icon from "$lib/components/icons/Icon.svelte";
@@ -59,6 +57,20 @@
     null;
   let issuesCenterImport: Promise<typeof import("$lib/components/issues/IssuesCenter.svelte")> | null =
     null;
+  // DiffViewer + CommitDetail load on first render of their branch (the
+  // cached-promise pattern above): statically importing them pulled
+  // ~150 KiB into every RepoView chunk even for clean repos that only
+  // ever show the empty editor.
+  let commitDetailImport: Promise<typeof import("$lib/components/panels/CommitDetail.svelte")> | null =
+    null;
+  let diffViewerImport: Promise<typeof import("$lib/components/diff/DiffViewer.svelte")> | null =
+    null;
+  function loadCommitDetail() {
+    return (commitDetailImport ??= import("$lib/components/panels/CommitDetail.svelte"));
+  }
+  function loadDiffViewer() {
+    return (diffViewerImport ??= import("$lib/components/diff/DiffViewer.svelte"));
+  }
   function loadFileWorkspace() {
     return (fileWorkspaceImport ??= import("$lib/components/files/FileWorkspace.svelte"));
   }
@@ -442,29 +454,49 @@
       {/await}
     {/key}
   {:else if commit}
-    <CommitDetail
-      {repoId}
-      {root}
-      info={commit}
-      actionCount={historyActions?.count ?? 1}
-      actionBusy={historyActions?.busy ?? false}
-      onClose={onClose}
-      onSelectParent={onSelectParent}
-      onPopout={onPopoutCommit}
-      onCherryPick={historyActions?.cherryPick}
-      onRevert={historyActions?.revert}
-      onRebaseFromHere={historyActions?.rebaseFromHere}
-      onCheckout={historyActions?.checkout}
-    />
+    {#await loadCommitDetail()}
+      <p
+        class="estate estate-loading m-auto inline-flex items-center gap-ui-4 text-ui-base text-muted-foreground"
+        role="status"
+      >
+        <Spinner class="size-4" role="presentation" aria-hidden="true" />
+        Loading commit…
+      </p>
+    {:then CommitDetailModule}
+      <CommitDetailModule.default
+        {repoId}
+        {root}
+        info={commit}
+        actionCount={historyActions?.count ?? 1}
+        actionBusy={historyActions?.busy ?? false}
+        onClose={onClose}
+        onSelectParent={onSelectParent}
+        onPopout={onPopoutCommit}
+        onCherryPick={historyActions?.cherryPick}
+        onRevert={historyActions?.revert}
+        onRebaseFromHere={historyActions?.rebaseFromHere}
+        onCheckout={historyActions?.checkout}
+      />
+    {/await}
   {:else if compare}
-    <CommitDetail
-      {repoId}
-      {root}
-      info={null}
-      {compare}
-      onClose={onClose}
-      onCloseCompare={onCloseCompare}
-    />
+    {#await loadCommitDetail()}
+      <p
+        class="estate estate-loading m-auto inline-flex items-center gap-ui-4 text-ui-base text-muted-foreground"
+        role="status"
+      >
+        <Spinner class="size-4" role="presentation" aria-hidden="true" />
+        Loading compare…
+      </p>
+    {:then CommitDetailModule}
+      <CommitDetailModule.default
+        {repoId}
+        {root}
+        info={null}
+        {compare}
+        onClose={onClose}
+        onCloseCompare={onCloseCompare}
+      />
+    {/await}
   {:else if entry}
     <div class="file-editor flex min-h-0 min-w-0 flex-col">
       {#if diffTabs.length > 1}
@@ -809,19 +841,29 @@
                (the outgoing tab's scroll was captured to the workspace
                session while it was visible). -->
           {#key entry.path}
-            <DiffViewer
-              files={activeDiffFiles}
-              {repoId}
-              hunkStaging={hunkActions.staging}
-              hunkDiscard={hunkActions.discard}
-              {onMutated}
-              onLoadImage={imageLoader}
-              onLoadText={textLoader}
-              initialScrollTop={diffInitialScroll ?? undefined}
-              initialRow={diffInitialRow ?? undefined}
-              onScrollChange={onDiffScroll}
-              onOpenInEditor={onEditEntry ?? undefined}
-            />
+            {#await loadDiffViewer()}
+              <p
+                class="estate estate-loading m-auto inline-flex items-center gap-ui-4 text-ui-base text-muted-foreground"
+                role="status"
+              >
+                <Spinner class="size-4" role="presentation" aria-hidden="true" />
+                Loading diff view…
+              </p>
+            {:then DiffViewerModule}
+              <DiffViewerModule.default
+                files={activeDiffFiles}
+                {repoId}
+                hunkStaging={hunkActions.staging}
+                hunkDiscard={hunkActions.discard}
+                {onMutated}
+                onLoadImage={imageLoader}
+                onLoadText={textLoader}
+                initialScrollTop={diffInitialScroll ?? undefined}
+                initialRow={diffInitialRow ?? undefined}
+                onScrollChange={onDiffScroll}
+                onOpenInEditor={onEditEntry ?? undefined}
+              />
+            {/await}
           {/key}
         {/if}
       </div>

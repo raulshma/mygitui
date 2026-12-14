@@ -41,6 +41,7 @@
   } from "$lib/stores/hostClone";
   import HostPathPicker from "$lib/components/header/HostPathPicker.svelte";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+  import { retainClock } from "$lib/stores/clock.svelte";
   import { toast } from "$lib/toast";
 
   let {
@@ -147,8 +148,9 @@
 
   $effect(() => {
     if (!cloning || progress === null) return;
-    const timer = setInterval(() => (now = Date.now()), 5_000);
-    return () => clearInterval(timer);
+    return retainClock(5_000, (t) => {
+      now = t;
+    });
   });
 
   function close(): void {

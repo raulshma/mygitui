@@ -31,6 +31,14 @@ const forgePanelImport = lazyImport(() => import("$lib/components/forge/ForgePan
 const actionsPanelImport = lazyImport(() => import("$lib/components/actions/ActionsPanel.svelte"));
 const statsPanelImport = lazyImport(() => import("$lib/components/panels/StatsPanel.svelte"));
 const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen.svelte"));
+// Rarely-opened dialogs (conflict resolution, clean, credential prompt):
+// lazy like the panels above — statically importing them taxed every
+// RepoView chunk for features most sessions never touch. Each renders
+// only behind its open signal, so the first open pays the local chunk
+// load (~1–2 ms on the asset protocol) and later opens are instant.
+const conflictEditorImport = lazyImport(() => import("$lib/components/merge/ConflictEditor.svelte"));
+const cleanDialogImport = lazyImport(() => import("$lib/components/actions/CleanDialog.svelte"));
+const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.svelte"));
 </script>
 
 <script lang="ts">
@@ -103,7 +111,6 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
     WorkspaceCapture,
   } from "$lib/components/files/FileWorkspace.svelte";
   import StatusPanel from "$lib/components/panels/StatusPanel.svelte";
-  import ConflictEditor from "$lib/components/merge/ConflictEditor.svelte";
   import BisectBanner from "$lib/components/bisect/BisectBanner.svelte";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import PromptDialog from "$lib/components/safety/PromptDialog.svelte";
@@ -125,8 +132,6 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   import { Hint } from "$lib/components/ui/tooltip/index.js";
   import type { CompareResult } from "$lib/components/panels/compare";
   import type { HistoryCommitActions } from "$lib/components/panels/historySidebar";
-  import AuthDialog from "$lib/components/AuthDialog.svelte";
-  import CleanDialog from "$lib/components/actions/CleanDialog.svelte";
   import RepoHeader from "$lib/components/header/RepoHeader.svelte";
   // Startup: every panel that is not part of the first paint (status is the
   // default tab; diff is always visible) is dynamically
@@ -213,7 +218,7 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   } from "$lib/stores/workspaceSession.svelte";
   import { diffPrefs } from "$lib/diff/diffPrefs.svelte";
   import { railPins } from "$lib/stores/railPins.svelte";
-  import { startAuthEvents, startOpsEvents } from "$lib/stores/ops.svelte";
+  import { authStore, startAuthEvents, startOpsEvents } from "$lib/stores/ops.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { toast } from "$lib/toast";
@@ -3483,12 +3488,14 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
       tabindex="-1"
       bind:this={conflictDialogEl}
     >
-      <ConflictEditor
-        {repoId}
-        files={conflictFiles}
-        onResolved={onConflictsResolved}
-        onClose={onConflictsClosed}
-      />
+      {#await conflictEditorImport() then ConflictEditorModule}
+        <ConflictEditorModule.default
+          {repoId}
+          files={conflictFiles}
+          onResolved={onConflictsResolved}
+          onClose={onConflictsClosed}
+        />
+      {/await}
     </div>
   </div>
 {/if}
@@ -3503,7 +3510,9 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
   {/await}
 {/if}
 
-<CleanDialog
+{#if cleanOpen}
+  {#await cleanDialogImport() then CleanDialogModule}
+    <CleanDialogModule.default
       {repoId}
       open={cleanOpen}
       onClose={() => (cleanOpen = false)}
@@ -3512,7 +3521,13 @@ const quickOpenImport = lazyImport(() => import("$lib/components/files/QuickOpen
         void refreshStatus(repoId);
       }}
     />
-    <AuthDialog />
+  {/await}
+{/if}
+{#if authStore.pending}
+  {#await authDialogImport() then AuthDialogModule}
+    <AuthDialogModule.default />
+  {/await}
+{/if}
 
 <PromptDialog
   bind:open={saveLayoutOpen}

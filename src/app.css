@@ -9,7 +9,8 @@
  * token blocks below with a single injected style element (base color,
  * theme, chart color, radius, fonts) and selects one of the vendored style
  * sheets with a `style-<name>` class on <html>. The static values here are
- * the defaults (neutral base, nova style, Inter).
+ * the defaults (neutral base, Inter); the nova style sheet itself loads
+ * on demand like the other seven.
  *
  * The default (neutral) token sets mirror T3 Code's stock theme
  * (pingdotgg/t3code `apps/web/src/index.css`: zinc-25 canvas, true-black
@@ -32,10 +33,11 @@
 
 /* Vendored shadcn-svelte style sheets (component shapes per style), scoped
  * under their `.style-<name>` root class and layered below utilities so
- * call-site className overrides still win. The default (nova — the style
- * the ui components were generated from) ships eagerly; the other seven
- * load on demand via src/lib/theme/appearance.svelte.ts. */
-@import "./lib/theme/styles/style-nova.css" layer(components);
+ * call-site className overrides still win. All eight load on demand via
+ * src/lib/theme/appearance.svelte.ts (STYLE_LOADERS): their
+ * `.style-<name>`-scoped rules only match once the chunk lands and the
+ * class is stamped, so shipping any of them eagerly is pure boot cost —
+ * nova's was ~113 KiB of the boot stylesheet. */
 
 @custom-variant dark (&:is(.dark *));
 
