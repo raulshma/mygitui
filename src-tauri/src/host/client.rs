@@ -591,7 +591,7 @@ async fn connect_over_channels(
 /// `mygitui_error` envelope JSON — the FE rebuilds typed errors from
 /// it, detail included — while everything else keeps the legacy
 /// `"{code}: {message}"` string.
-fn format_response_error(e: &crate::mgp::ResponseErr) -> String {
+pub(crate) fn format_response_error(e: &crate::mgp::ResponseErr) -> String {
     match &e.detail {
         Some(detail) => {
             let detail = match detail {

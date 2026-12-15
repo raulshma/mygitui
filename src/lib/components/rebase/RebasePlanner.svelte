@@ -29,6 +29,7 @@
    * status-panel editor; a running rebase is never stopped by closing — the
    * shared monitor keeps watching, and RepoView's top banner carries
    * Continue/Abort while this dialog is hidden. */
+  import { untrack } from "svelte";
   import { rebaseStart, streamLog, autosquashPlan, commitMessage } from "$lib/ipc/client";
   import type { CommitInfo, RebaseStep } from "$lib/ipc/types";
   import { toast } from "$lib/toast";
@@ -214,8 +215,14 @@
 
   // Attach to (or confirm) monitoring; the monitor self-stops when idle, so
   // this is cheap while planning and re-engages instantly on Start.
+  // Untracked (QA2-#17): `start()` reads `monitor.polling`, so a tracked
+  // attach effect re-fired every time the monitor self-stopped on
+  // completion — restarting it in the same flush that should have settled
+  // this dialog to `done`, leaving it spinning on "waiting for rebase
+  // state…" forever. Repos are re-attached via the explicit `repoId` read.
   $effect(() => {
-    monitor.start(repoId);
+    const id = repoId;
+    untrack(() => monitor.start(id));
   });
 
   // A rebase that started before this dialog opened (or was resumed) flips

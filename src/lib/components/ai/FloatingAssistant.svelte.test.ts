@@ -209,6 +209,37 @@ describe("FloatingAssistant", () => {
     }
   });
 
+  it("a running pill with a tool segment does not loop the rotation effect (QA2-#19)", async () => {
+    const ticket = store.jobs.begin({
+      repoId: "r1",
+      root: "/repo",
+      repoName: "repo",
+      feature: "chat",
+    });
+    ticket.phase("generating");
+    const controller = new AgenticRunController({
+      sessionID: "sess-1",
+      reply: async () => undefined,
+      interrupt: async () => undefined,
+    });
+    store.jobs.bindAgentic(ticket.id, controller);
+    // Second pill segment (phase + tool) arms the rotation ticker whose
+    // subscribe-time synchronous tick used to re-trigger its own effect
+    // forever (`effect_update_depth_exceeded`).
+    controller.handleToolInputStarted({ id: "t1", name: "shell" });
+    try {
+      render(FloatingAssistant);
+      const pill = await screen.findByRole("button", { name: /AI assistant running/ });
+      expect(pill).toBeTruthy();
+      // Flush effects: pre-fix this throws the update-depth error.
+      await tick();
+      await tick();
+      expect(screen.getByRole("button", { name: /AI assistant running/ })).toBeTruthy();
+    } finally {
+      ticket.cancelled();
+    }
+  });
+
   it("a pending diagnose approval pills and opens the Activity cards", async () => {
     const ticket = store.jobs.begin({
       repoId: "r1",

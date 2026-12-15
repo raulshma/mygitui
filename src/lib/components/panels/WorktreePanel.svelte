@@ -115,9 +115,19 @@
     return norm(a) === norm(b);
   }
 
-  const linked = $derived(
-    list.filter((info) => !sameWorktreePath(info.path, root)),
-  );
+  const linked = $derived.by(() => {
+    // Dedupe by normalized path as well as dropping this tab's root: a
+    // backend list minted for a linked-worktree tab could otherwise
+    // surface the same path twice here (QA2-#14 `each_key_duplicate`).
+    const seen = new Set<string>();
+    return list.filter((info) => {
+      if (sameWorktreePath(info.path, root)) return false;
+      const key = info.path.replace(/[\\/]+$/, "");
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  });
 
   async function onPrune(): Promise<void> {
     busy = true;
@@ -136,8 +146,13 @@
   }
 
   $effect(() => {
-    // Reload when the repo switches.
+    // Reload when the repo switches. Clear the previous repo's list first
+    // (mirroring RepoPanel): `root` flips synchronously while `list` still
+    // holds the prior repo's rows, and filtering those against the new
+    // root could keep duplicate keys alive (QA2-#14).
     void repoId;
+    list = [];
+    error = null;
     formOpen = false;
     removeConfirmFor = null;
     lockReasonFor = null;

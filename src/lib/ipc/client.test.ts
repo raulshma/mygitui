@@ -1323,6 +1323,29 @@ describe("ipc client repo_read_file wrapper", () => {
     ]);
   });
 
+  it("readFile decodes the daemon {contentB64} envelope (Local-Host proxy lane)", async () => {
+    // The daemon answers repo_read_file with a JSON envelope, not raw
+    // bytes; coercing it with Uint8Array.from silently yielded empty
+    // content (QA2-#9 — blank conflict editor).
+    const bytes = [0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x20, 0x48, 0x0a];
+    const contentB64 = btoa(String.fromCharCode(...bytes));
+    const { transport } = mockTransport(() => ({ contentB64 }));
+    setTransport(transport);
+
+    await expect(readFile("repo-1", "src/a.ts")).resolves.toEqual(
+      Uint8Array.from(bytes),
+    );
+  });
+
+  it("readFile rejects an unrecognized payload shape instead of coercing to empty", async () => {
+    const { transport } = mockTransport(() => ({ nonsense: true }));
+    setTransport(transport);
+
+    await expect(readFile("repo-1", "src/a.ts")).rejects.toThrow(
+      /Unexpected file-bytes payload/,
+    );
+  });
+
   it("readFile resolves an empty array for a missing file (documented fallback)", async () => {
     const { transport } = mockTransport(() => []);
     setTransport(transport);

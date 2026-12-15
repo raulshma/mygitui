@@ -117,6 +117,12 @@
   let attrMtime = $state<number | null>(null);
   let attrBusy = $state(false);
   let attrError = $state<string | null>(null);
+  /** True once the current repo's .gitattributes read has landed (the
+   *  "no file yet" empty state must not render before it — QA2-#16). */
+  let attrLoaded = $state(false);
+  /** Monotonic reload token: only the latest reload's responses may land
+   *  (the panel is keep-alive across repo switches — QA2-#22). */
+  let reloadGeneration = 0;
   // Add-entry form state.
   let newPattern = $state("");
   let newLfs = $state(false);
@@ -154,74 +160,85 @@
     attrDraft = "";
     attrMtime = null;
     attrError = null;
+    attrLoaded = false;
     void reload();
   });
 
   async function reload(): Promise<void> {
     // Stale-response guard: the panel is keep-alive across repo switches —
     // a slow health/sparse/LFS response from repo A must never land after
-    // the switch to repo B.
+    // the switch to repo B. A monotonic generation token (CommitBar's
+    // pattern) covers same-repo re-reloads too, and the side reads fire
+    // IMMEDIATELY instead of after the health await: gating them on
+    // health meant a rapid switch (or a slow health read) could discard
+    // a response with no retry, leaving the previous repo's hooks/sparse
+    // values displayed under the new tab (QA2-#22).
     const id = repoId;
+    const generation = ++reloadGeneration;
+    const current = () => generation === reloadGeneration && id === repoId;
     error = null;
-    try {
-      const fresh = await repoHealth(id);
-      if (id !== repoId) return;
-      health = fresh;
-    } catch (err) {
-      if (id !== repoId) return;
-      error = err instanceof Error ? err.message : String(err);
-    }
     // Best-effort side reads: they refine the sparse + LFS sections and
     // degrade to a muted error line (with Retry) when they fail.
     sparseInfo(id)
       .then((info) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         sparseError = null;
         sparse = info;
         sparseText = info.patterns.join("\n");
       })
       .catch((err) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         sparseError = err instanceof Error ? err.message : String(err);
       });
     lfsStatus(id)
       .then((status) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         lfsError = null;
         lfs = status;
         if (status.installed) void loadLfsLocks(id);
       })
       .catch((err) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         lfsError = err instanceof Error ? err.message : String(err);
       });
     hooksList(id)
       .then((list) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         hooksError = null;
         hooks = list;
       })
       .catch((err) => {
-        if (id !== repoId) return;
+        if (!current()) return;
         hooksError = err instanceof Error ? err.message : String(err);
       });
-    loadAttributes(id);
+    void loadAttributes(id, generation);
+    try {
+      const fresh = await repoHealth(id);
+      if (!current()) return;
+      health = fresh;
+    } catch (err) {
+      if (!current()) return;
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   /** Reads .gitattributes (a missing file reads as empty) + its mtime. */
-  async function loadAttributes(id: string): Promise<void> {
+  async function loadAttributes(id: string, generation: number): Promise<void> {
+    const current = () => generation === reloadGeneration && id === repoId;
     try {
       const bytes = await readFile(id, ".gitattributes");
-      if (id !== repoId) return;
+      if (!current()) return;
       const text = new TextDecoder().decode(bytes);
       attrBaseline = text;
       attrDraft = text;
       attrError = null;
+      attrLoaded = true;
       const meta = await statFile(id, ".gitattributes").catch(() => null);
-      if (id !== repoId || meta === null) return;
+      if (!current() || meta === null) return;
       attrMtime = meta.mtime_ms;
     } catch (err) {
-      if (id !== repoId) return;
+      if (!current()) return;
+      attrLoaded = true;
       attrError = err instanceof Error ? err.message : String(err);
     }
   }
@@ -887,7 +904,9 @@
           </Button>
         </p>
       {:else}
-        {#if attrLines.length === 0 || attrLines.every((line) => line.kind === "raw" && line.text.trim() === "")}
+        {#if !attrLoaded}
+          <p class="state mb-1.5 text-xs text-muted-foreground">Loading .gitattributes…</p>
+        {:else if attrLines.length === 0 || attrLines.every((line) => line.kind === "raw" && line.text.trim() === "")}
           <p class="state mb-1.5 text-xs text-muted-foreground">
             No .gitattributes in the repository root yet — the first entry below creates it.
           </p>

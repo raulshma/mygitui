@@ -34,6 +34,13 @@ pub struct HostConnections {
     pub bridged: Mutex<std::collections::HashSet<String>>,
     /// Local-Host proxy: daemon RepoId -> SessionId (set on repo_open).
     pub repo_sessions: Mutex<HashMap<String, String>>,
+    /// Local-Host proxy: daemon RepoId -> workdir path (set on repo_open),
+    /// so a repo whose daemon died can be reopened by path (QA2-#23).
+    pub repo_roots: Mutex<HashMap<String, String>>,
+    /// Local-Host proxy: stale RepoId -> successor RepoId, minted when a
+    /// dead daemon's repo is reopened under a fresh id. Chains resolve
+    /// transitively; frontend tabs keep their original id forever.
+    pub repo_aliases: Mutex<HashMap<String, String>>,
     /// Highest event seq seen per Session (event bridge), for RESUME
     /// after a reconnect (spec 03.4).
     pub session_seqs: std::sync::Arc<Mutex<HashMap<String, u64>>>,
@@ -1293,7 +1300,7 @@ pub async fn local_proxy_core(
     emitter: Arc<dyn Fn(String, Value) + Send + Sync>,
 ) -> Result<Value, String> {
     let local = local_host_stub()?;
-    let conn = connection_for_with_emitter(state, &local.host_id, emitter)
+    let conn = connection_for_with_emitter(state, &local.host_id, emitter.clone())
         .await
         .map_err(transport_error)?;
     if op == "repo_open" {
@@ -1309,6 +1316,10 @@ pub async fn local_proxy_core(
             params["path"].as_str(),
             info["repo_id"].as_str().map(str::to_string),
         ) {
+            state
+                .repo_roots
+                .lock()
+                .insert(repo_id.clone(), path.to_string());
             if let Ok(sess) = conn
                 .request("session.open", None, json!({"path": path}))
                 .await
@@ -1331,6 +1342,20 @@ pub async fn local_proxy_core(
                 .await;
         }
     }
+    // Daemon-restart aliasing (QA2-#23): repo ids are minted per daemon
+    // process, so after a restart every frontend tab's id is stale. The
+    // first op against a stale id heals it (reopen by path + retry once,
+    // below); later ops rewrite through the alias map here so tabs never
+    // notice.
+    let mut params = params;
+    if let Some(rid) = params["repo_id"].as_str().map(str::to_string) {
+        let resolved = resolve_repo_alias(state, &rid);
+        if resolved != rid {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("repo_id".into(), json!(resolved));
+            }
+        }
+    }
     let sid = session_id.or_else(|| {
         params["repo_id"]
             .as_str()
@@ -1339,16 +1364,117 @@ pub async fn local_proxy_core(
     if let Some(sid) = &sid {
         note_host_session(state, &local.host_id, sid);
     }
-    conn.request(&op, sid.as_deref(), params)
-        .await
-        .map_err(|e| {
+    let result = conn.request(&op, sid.as_deref(), params.clone()).await;
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) if is_repo_not_open(&e) && op != "repo_close" => {
+            // The daemon rejected the op before dispatch (a previous
+            // daemon lifetime minted this id), so nothing executed and
+            // retrying once after a reopen-by-path is safe.
+            let stale_id = params["repo_id"].as_str().map(str::to_string);
+            match reopen_repo(state, &local.host_id, &emitter, stale_id.as_deref()).await {
+                Ok((conn2, new_id, new_sid)) => {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("repo_id".into(), json!(new_id));
+                    }
+                    conn2
+                        .request(&op, new_sid.as_deref(), params)
+                        .await
+                        .map_err(|e| {
+                            if is_transport_failure(&e) || is_stale_daemon_op_error(&e) {
+                                evict_connection(state, &local.host_id);
+                                transport_error(e)
+                            } else {
+                                e
+                            }
+                        })
+                }
+                // Heal unavailable (unknown root / reopen failed): surface
+                // the original error unchanged.
+                Err(_) => Err(e),
+            }
+        }
+        Err(e) => Err(
             if is_transport_failure(&e) || is_stale_daemon_op_error(&e) {
                 evict_connection(state, &local.host_id);
                 transport_error(e)
             } else {
                 e
-            }
-        })
+            },
+        ),
+    }
+}
+
+/// True when the daemon answered that the repo id belongs to a previous
+/// daemon lifetime (`repo_handle`'s "repo not open: {id}").
+fn is_repo_not_open(error: &str) -> bool {
+    error.contains("repo not open")
+}
+
+/// Follows the stale-id alias chain (`old -> new -> newer`) to the live
+/// id; unknown ids return themselves. Cycle-guarded.
+fn resolve_repo_alias(state: &HostConnections, repo_id: &str) -> String {
+    let aliases = state.repo_aliases.lock();
+    let mut current = repo_id.to_string();
+    for _ in 0..16 {
+        match aliases.get(&current) {
+            Some(next) if *next != current => current = next.clone(),
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Reopens the repo a stale id belonged to on a fresh daemon connection:
+/// evicts the dead connection, redials, replays `repo_open` +
+/// `session.open` by path, and records the alias + session mapping.
+/// Returns the new connection, the fresh repo id, and its Session id.
+async fn reopen_repo(
+    state: &HostConnections,
+    host_id: &str,
+    emitter: &Arc<dyn Fn(String, Value) + Send + Sync>,
+    stale_id: Option<&str>,
+) -> Result<(Arc<ProtocolConnection>, String, Option<String>), String> {
+    let stale_id = stale_id.ok_or("no repo_id to reopen")?;
+    let path = state
+        .repo_roots
+        .lock()
+        .get(stale_id)
+        .cloned()
+        .ok_or_else(|| format!("no recorded root for repo {stale_id}"))?;
+    evict_connection(state, host_id);
+    let conn = connection_for_with_emitter(state, host_id, emitter.clone())
+        .await
+        .map_err(transport_error)?;
+    let info = conn
+        .request("repo_open", None, json!({"path": path}))
+        .await?;
+    let new_id = info["repo_id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or("repo_open after restart returned no repo_id")?;
+    state.repo_roots.lock().insert(new_id.clone(), path.clone());
+    let mut new_sid = None;
+    if let Ok(sess) = conn
+        .request("session.open", None, json!({"path": path}))
+        .await
+    {
+        if let Some(sid) = sess["sessionId"].as_str() {
+            state
+                .repo_sessions
+                .lock()
+                .insert(new_id.clone(), sid.to_string());
+            note_host_session(state, host_id, sid);
+            new_sid = Some(sid.to_string());
+        }
+    }
+    if new_id != stale_id {
+        state
+            .repo_aliases
+            .lock()
+            .insert(stale_id.to_string(), new_id.clone());
+    }
+    Ok((conn, new_id, new_sid))
 }
 
 /// Persisted paired hosts (used by settings export, spec 06.5 — public
@@ -2009,5 +2135,36 @@ mod invoke_e2e_tests {
         assert!(ev.done);
         assert_eq!(ev.phase, FileTransferPhase::Done);
         assert_eq!(ev.pct, Some(100.0));
+    }
+
+    #[test]
+    fn repo_not_open_detection_matches_daemon_error() {
+        assert!(is_repo_not_open("engine: repo not open: abc-123"));
+        assert!(is_repo_not_open("repo not open: abc-123"));
+        assert!(!is_repo_not_open("engine: invalid path or ref: x"));
+        assert!(!is_repo_not_open("connection closed"));
+    }
+
+    #[test]
+    fn repo_alias_resolution_follows_chains_and_ignores_unknown() {
+        let state = HostConnections::default();
+        // Unknown id resolves to itself.
+        assert_eq!(resolve_repo_alias(&state, "live"), "live");
+        // Two daemon lifetimes: a -> b -> c.
+        {
+            let mut aliases = state.repo_aliases.lock();
+            aliases.insert("a".to_string(), "b".to_string());
+            aliases.insert("b".to_string(), "c".to_string());
+        }
+        assert_eq!(resolve_repo_alias(&state, "a"), "c");
+        assert_eq!(resolve_repo_alias(&state, "b"), "c");
+        assert_eq!(resolve_repo_alias(&state, "c"), "c");
+        // A corrupt cycle terminates instead of looping.
+        {
+            let mut aliases = state.repo_aliases.lock();
+            aliases.insert("c".to_string(), "a".to_string());
+        }
+        let resolved = resolve_repo_alias(&state, "a");
+        assert!(matches!(resolved.as_str(), "a" | "b" | "c"));
     }
 }

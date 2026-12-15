@@ -1,0 +1,8 @@
+node_modules
+src-tauri/target
+dist
+test-results
+.git
+QA-COMPUTER-USE.md
+.commandcode
+fixtures/signed/keys/signing_ed25519

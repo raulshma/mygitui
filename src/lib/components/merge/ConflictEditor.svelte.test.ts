@@ -75,4 +75,72 @@ describe("ConflictEditor initial mount", () => {
     await tick();
     expect(screen.getByText("unsaved")).toBeTruthy();
   });
+
+  it("decodes the daemon {contentB64} envelope and shows the conflict (QA2-#9)", async () => {
+    const contentB64 = btoa(String.fromCharCode(...conflictBytes));
+    setTransport(async (command) => {
+      if (command === "repo_read_file") return { contentB64 };
+      return undefined;
+    });
+
+    render(ConflictEditor, {
+      repoId: "r1",
+      files: [conflictedFile],
+      onResolved: vi.fn(),
+      onClose: vi.fn(),
+    });
+
+    await waitFor(() => {
+      const progress = document.querySelector(".progress")?.textContent?.replace(/\s+/g, " ");
+      expect(progress).toContain("0/1 conflicts in app.txt");
+    });
+  });
+
+  it("treats an empty load as a load error and never writes it back (QA2-#9)", async () => {
+    const commands: string[] = [];
+    setTransport(async (command) => {
+      commands.push(command);
+      if (command === "repo_read_file") return [];
+      return undefined;
+    });
+
+    render(ConflictEditor, {
+      repoId: "r1",
+      files: [conflictedFile],
+      onResolved: vi.fn(),
+      onClose: vi.fn(),
+    });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load app.txt");
+      expect(document.body.textContent).toContain("File loaded empty");
+    });
+    // No Mark-resolved path to the destructive empty write-back.
+    expect(screen.queryByRole("button", { name: /Mark resolved/ })).toBeNull();
+    expect(commands).not.toContain("repo_conflict_resolve");
+  });
+
+  it("dispatches rebase_abort (not merge_abort) for a rebase-sourced editor (QA2-#10)", async () => {
+    const commands: string[] = [];
+    setTransport(async (command) => {
+      commands.push(command);
+      if (command === "repo_read_file") return conflictBytes;
+      return undefined;
+    });
+
+    render(ConflictEditor, {
+      repoId: "r1",
+      files: [{ ...conflictedFile, source: "rebase" }],
+      onResolved: vi.fn(),
+      onClose: vi.fn(),
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Abort rebase" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Confirm abort?" }));
+
+    await waitFor(() => {
+      expect(commands).toContain("rebase_abort");
+    });
+    expect(commands).not.toContain("merge_abort");
+  });
 });

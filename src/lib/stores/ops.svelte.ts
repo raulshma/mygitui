@@ -161,6 +161,16 @@ const MAX_LOG_LINES = 500;
  */
 const OP_LOG_FLUSH_MS = 60;
 
+/**
+ * A running op with no `done` event after this long is orphaned (its
+ * daemon died mid-stream, the connection was evicted, …) and is swept
+ * from the status bar instead of stacking forever (QA2-#21). Long
+ * legit ops (clone/merge) stream intermediate progress — the sweep
+ * keys on first-seen, so raise only if a single op can run longer
+ * than this while still legitimately in flight.
+ */
+export const OP_STALE_MS = 30 * 60_000;
+
 /** Mirrors the backend's prompt timeout (`remote/prompts.rs`: 120 s) — a
  * request older than this can no longer be answered, so its dialog goes. */
 export const AUTH_PROMPT_TIMEOUT_MS = 120_000;
@@ -169,15 +179,79 @@ export const AUTH_PROMPT_TIMEOUT_MS = 120_000;
 export function kindLabel(kind: string): string {
   const known: Record<string, string> = {
     stage: "Stage",
+    stage_all: "Stage",
     commit: "Commit",
     branch: "Branch",
     fetch: "Fetch",
     pull: "Pull",
     push: "Push",
     clone: "Clone",
+    // Daemon raw op names (the wrapper's `kind` is the protocol op):
+    // friendly forms so the OpStore failure toast byte-matches the
+    // caller's own ("Merge abort failed: …" — QA2-#8 coalescing).
+    merge_abort: "Merge abort",
+    rebase_abort: "Rebase abort",
+    sequencer_abort: "Sequencer abort",
   };
   return known[kind] ?? kind.charAt(0).toUpperCase() + kind.slice(1);
 }
+
+/**
+ * Op kinds that are READS: their failures surface only through the
+ * caller's own error handling — never as an OpStore toast or a
+ * status-bar chip (QA2-#6/#15/#21). The daemon wrapper no longer emits
+ * progress for reads; this set is the defense-in-depth for older/event
+ * injection paths. In-process read-lane kinds emit no events at all, so
+ * listing them is harmless.
+ */
+export const READ_OP_KINDS: ReadonlySet<string> = new Set([
+  "repo_status",
+  "status",
+  "repo_status_counts",
+  "repo_summary",
+  "repo_refs",
+  "refs",
+  "repo_blame",
+  "blame",
+  "repo_diff",
+  "diff",
+  "repo_diff_stream",
+  "repo_blob",
+  "repo_merge_base",
+  "repo_log",
+  "repo_log_stream",
+  "repo_file_history",
+  "repo_read_file",
+  "repo_list_dir",
+  "repo_stat_file",
+  "repo_file_index",
+  "repo_health",
+  "repo_commit_message",
+  "branches",
+  "tags",
+  "tag_list",
+  "remotes",
+  "remote_branches",
+  "stash_list",
+  "stash_show",
+  "worktrees",
+  "submodules",
+  "sparse_info",
+  "lfs_status",
+  "lfs_locks",
+  "hooks_list",
+  "forge_snapshot",
+  "forge_context",
+  "forge_status",
+  "forge_hosts",
+  "commit_signature",
+  "describe",
+  "signing_info",
+  "conflicts",
+  "reflog",
+  "stats",
+  "preview",
+]);
 
 /**
  * Whether an op's final error means it was cancelled, not failed. The
@@ -323,12 +397,42 @@ export class OpStore {
    * session finished and the stale-clear deletes it, and both must see
    * (and not lose) every line that already arrived.
    */
+  /**
+   * Drops running entries whose first-seen timestamp is older than
+   * {@link OP_STALE_MS} (orphaned by a dead daemon/connection — their
+   * `done` will never arrive). Runs on every progress event; the ops
+   * map is small, so the scan is effectively free.
+   */
+  #sweepStaleOps(): void {
+    const now = Date.now();
+    let changed = false;
+    const ops = { ...this.ops };
+    for (const [repoId, list] of Object.entries(this.ops)) {
+      const kept = list.filter((op) => {
+        const first = this.#firstSeenAt.get(op.op_id);
+        if (first === undefined || now - first <= OP_STALE_MS) return true;
+        this.#firstSeenAt.delete(op.op_id);
+        changed = true;
+        return false;
+      });
+      if (kept.length !== list.length) {
+        if (kept.length === 0) delete ops[repoId];
+        else ops[repoId] = kept;
+      }
+    }
+    if (changed) this.ops = ops;
+  }
+
   applyProgress(p: OpProgress): void {
+    this.#sweepStaleOps();
     // Late progress for an op that was in flight when its repo closed:
     // drop it whole — it must not resurrect the ops entry or clear the
     // repo's tombstone (the matching `done` below still retires auth
     // dialogs and is history-guarded in `#recordHistory`).
     if (!p.done && this.#forgottenOps.has(p.op_id)) return;
+    // Reads never chip (QA2-#6/#15): the daemon wrapper already stays
+    // silent for them; this guards stray/older-daemon events.
+    if (!p.done && READ_OP_KINDS.has(p.kind)) return;
     this.#flushLogBuffer(p.repo_id);
     if (p.done) {
       this.#finishLog(p);
@@ -338,7 +442,7 @@ export class OpStore {
       // the dialog now instead of showing it until the backend's own 120 s
       // prompt timeout.
       this.onOpFinished(p.op_id);
-      if (p.error) {
+      if (p.error && !READ_OP_KINDS.has(p.kind)) {
         // A cancellation the user asked for is not a failure: announce it
         // as info so the strip/toast don't read as an error.
         if (isCancelledOp(p)) {

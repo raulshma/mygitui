@@ -28,15 +28,22 @@
    * appended for this lane) once per file, lazily on first selection.
    *
    * Top bar: the conflict source chip (merge / cherry-pick / revert /
-   * rebase), "Resolved: k of n" progress, Abort Merge (two-step confirm →
-   * `mergeAbort` + `onResolved`) and Done (enabled only when every file is
+   * rebase), "Resolved: k of n" progress, Abort (two-step confirm →
+   * the abort command matching the stamped source: mergeAbort /
+   * rebaseAbort / sequencerAbort, then `onResolved`) and Done (enabled only when every file is
    * marked → `onResolved`). Keyboard: Ctrl+Enter marks the current file
    * resolved, F3 jumps to the next unresolved conflict (next unmarked file
    * when the current one is clean). Errors toast; resolution is busy-gated
    * per file.
    */
   import { tick } from "svelte";
-  import { conflictResolve, mergeAbort, readFile } from "$lib/ipc/client";
+  import {
+    conflictResolve,
+    mergeAbort,
+    readFile,
+    rebaseAbort,
+    sequencerAbort,
+  } from "$lib/ipc/client";
   import type { ConflictFile } from "$lib/ipc/types";
   import { toast } from "$lib/toast";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -204,6 +211,16 @@ import type { FeatureOutcome } from "$lib/ai/features";
     if (texts[path] !== undefined || loadErrors[path] !== undefined) return;
     try {
       const bytes = await readFile(repoId, path);
+      // A file the engine lists as conflicted always has marker content on
+      // disk, so an empty load means the transport handed us nothing (the
+      // QA2-#9 envelope bug). Treating it as loaded would render 0/0
+      // conflicts and let "Mark resolved" write the empty buffer back,
+      // truncating the file. Surface it as a load error instead.
+      if (bytes.length === 0) {
+        loadErrors[path] =
+          "File loaded empty — the workdir copy should contain conflict markers. Retry the load.";
+        return;
+      }
       rawBytes[path] = bytes;
       const strict = decodeUtf8Strict(bytes);
       if (strict === null) {
@@ -453,9 +470,21 @@ import type { FeatureOutcome } from "$lib/ai/features";
       );
       return;
     }
+    const bytes = serializeFor(file.path);
+    const original = rawBytes[file.path];
+    // Defense-in-depth (QA2-#9): never write empty bytes over a file that
+    // loaded non-empty — that is the truncation failure mode if a future
+    // transport regression hands back nothing.
+    if (bytes.length === 0 && (original?.length ?? 0) > 0) {
+      toast(
+        `${file.path}: refusing to write an empty resolution over the loaded file — retry the load`,
+        { kind: "error" },
+      );
+      return;
+    }
     busyState = { kind: "resolve", path: file.path };
     try {
-      await conflictResolve(repoId, file.path, "both", serializeFor(file.path));
+      await conflictResolve(repoId, file.path, "both", bytes);
       marked[file.path] = true;
       delete editing[file.path];
       const next = files.find((f) => !marked[f.path]);
@@ -489,7 +518,37 @@ import type { FeatureOutcome } from "$lib/ai/features";
     return () => overlayStack.close("conflict-editor");
   });
 
-  /** First click arms (4 s), second click aborts the merge for real. */
+  /**
+   * The engine stamps every conflict file with the in-progress op that
+   * produced it ("merge" | "rebase" | "cherry-pick" | "revert"); each op
+   * has its own backend abort command (QA2-#10 — aborting a rebase via
+   * `mergeAbort` errors with "no merge in progress").
+   */
+  const abortSource = $derived(files[0]?.source ?? "merge");
+  const abortNoun = $derived(
+    abortSource === "rebase"
+      ? "rebase"
+      : abortSource === "cherry-pick" || abortSource === "revert"
+        ? "cherry-pick/revert"
+        : "merge",
+  );
+  const abortFailureLabel = $derived(
+    abortNoun === "merge"
+      ? "Merge abort"
+      : abortNoun === "rebase"
+        ? "Rebase abort"
+        : "Cherry-pick/revert abort",
+  );
+
+  function dispatchAbort(): Promise<void> {
+    if (abortSource === "rebase") return rebaseAbort(repoId);
+    if (abortSource === "cherry-pick" || abortSource === "revert") {
+      return sequencerAbort(repoId);
+    }
+    return mergeAbort(repoId);
+  }
+
+  /** First click arms (4 s), second click aborts the operation for real. */
   async function abortMerge(): Promise<void> {
     if (!abortArmed) {
       abortArmed = true;
@@ -502,10 +561,10 @@ import type { FeatureOutcome } from "$lib/ai/features";
     if (busyState !== null) return;
     busyState = { kind: "abort" };
     try {
-      await mergeAbort(repoId);
+      await dispatchAbort();
       onResolved();
     } catch (err) {
-      toast(`Merge abort failed: ${errorMessage(err)}`, { kind: "error" });
+      toast(`${abortFailureLabel} failed: ${errorMessage(err)}`, { kind: "error" });
     } finally {
       busyState = null;
     }
@@ -552,7 +611,7 @@ import type { FeatureOutcome } from "$lib/ai/features";
       disabled={busy}
       onclick={() => void abortMerge()}
     >
-      {abortArmed ? "Confirm abort?" : "Abort merge"}
+      {abortArmed ? "Confirm abort?" : `Abort ${abortNoun}`}
     </Button>
     <Button
       variant={!allResolved || busy ? "outline" : "ghost"}

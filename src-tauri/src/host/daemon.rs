@@ -2065,21 +2065,31 @@ async fn dispatch(
                 .session_id
                 .clone()
                 .or_else(|| session_for_repo(daemon, &repo_id_val));
-            if let Some(sid) = &eff_sid {
-                let _ = daemon.emit_event(
-                    sid,
-                    "op.progress",
-                    json!({
-                        "repo_id": repo_id_val,
-                        "op_id": op_id,
-                        "kind": other,
-                        "message": "running",
-                        "pct": null,
-                        "done": false,
-                        "error": null,
-                        "outcome": null,
-                    }),
-                );
+            // Progress parity with the in-process lane (QA2-#6/#15/#21):
+            // queue-dispatched READS emit no started/done events there, so
+            // a read failure surfaces only as the command error — never as
+            // an OpStore error toast the caller's own catch cannot
+            // suppress, and never as a stuck status-bar chip. Mutations
+            // keep the wrapper pair (net ops additionally stream their own
+            // intermediate progress under the same op_id).
+            let emit_progress = is_mutating_op(other);
+            if emit_progress {
+                if let Some(sid) = &eff_sid {
+                    let _ = daemon.emit_event(
+                        sid,
+                        "op.progress",
+                        json!({
+                            "repo_id": repo_id_val,
+                            "op_id": op_id,
+                            "kind": other,
+                            "message": "running",
+                            "pct": null,
+                            "done": false,
+                            "error": null,
+                            "outcome": null,
+                        }),
+                    );
+                }
             }
             let resp = dispatch_engine_op(
                 daemon,
@@ -2096,28 +2106,40 @@ async fn dispatch(
             )
             .await;
             daemon.unregister_op(&op_id);
-            if let Some(sid) = &eff_sid {
-                let (outcome, error) = if resp.ok {
-                    ("completed", None)
-                } else if token.load(std::sync::atomic::Ordering::Relaxed) {
-                    ("cancelled", resp.error.as_ref().map(|e| e.message.clone()))
-                } else {
-                    ("failed", resp.error.as_ref().map(|e| e.message.clone()))
-                };
-                let _ = daemon.emit_event(
-                    sid,
-                    "op.progress",
-                    json!({
-                        "repo_id": repo_id_val,
-                        "op_id": op_id,
-                        "kind": other,
-                        "message": "done",
-                        "pct": null,
-                        "done": true,
-                        "error": error,
-                        "outcome": outcome,
-                    }),
-                );
+            if emit_progress {
+                if let Some(sid) = &eff_sid {
+                    // Format the done-error exactly as the caller receives
+                    // it (`format_response_error`: "{code}: {message}" or
+                    // the JSON envelope) so the OpStore toast text matches
+                    // the caller's own toast byte-for-byte and the toast
+                    // coalescer merges the pair into one (QA2-#8).
+                    let format_err = |resp: &Response| {
+                        resp.error
+                            .as_ref()
+                            .map(crate::host::client::format_response_error)
+                    };
+                    let (outcome, error) = if resp.ok {
+                        ("completed", None)
+                    } else if token.load(std::sync::atomic::Ordering::Relaxed) {
+                        ("cancelled", format_err(&resp))
+                    } else {
+                        ("failed", format_err(&resp))
+                    };
+                    let _ = daemon.emit_event(
+                        sid,
+                        "op.progress",
+                        json!({
+                            "repo_id": repo_id_val,
+                            "op_id": op_id,
+                            "kind": other,
+                            "message": "done",
+                            "pct": null,
+                            "done": true,
+                            "error": error,
+                            "outcome": outcome,
+                        }),
+                    );
+                }
             }
             resp
         }
@@ -2172,6 +2194,60 @@ fn is_mutating_op(op: &str) -> bool {
             | "forge_status"
             | "forge_hosts"
             | "forge_context"
+            | "forge_snapshot"
+            | "forge_pr_files"
+            | "forge_commit_checks"
+            | "forge_pr_review_threads"
+            | "repo_log"
+            | "repo_log_stream"
+            | "repo_file_history"
+            | "repo_diff_stream"
+            | "repo_blob"
+            | "repo_health"
+            | "repo_commit_message"
+            | "sparse_info"
+            | "lfs_status"
+            | "lfs_locks"
+            | "hooks_list"
+            | "commit_signature"
+            | "commit_activity"
+            | "commit_notes"
+            | "contributor_stats"
+            | "count_objects"
+            | "describe"
+            | "signing_info"
+            | "conflicts"
+            | "reflog"
+            | "stash_list"
+            | "stash_show"
+            | "submodules"
+            | "worktrees"
+            | "bisect_state"
+            | "bisect_log"
+            | "rebase_state"
+            | "autosquash_plan"
+            | "branch_is_merged"
+            | "branch_trash_list"
+            | "checkpoints"
+            | "notifications_list"
+            | "issues_list"
+            | "issues_detail"
+            | "issues_comments"
+            | "issues_metadata"
+            | "issues_identity"
+            | "issues_activity_since"
+            | "pr_list"
+            | "pr_checks"
+            | "pr_template"
+            | "workflow_list"
+            | "workflow_runs"
+            | "workflow_run_detail"
+            | "workflow_run_logs"
+            | "gitignore_templates"
+            | "mergetool_info"
+            | "detect_editors"
+            | "diagnostics_bundle"
+            | "repo_check_transfer_conflicts"
             | "host.listSessions"
             | "host.listCheckouts"
             | "host.listDir"
@@ -6806,7 +6882,54 @@ async fn dispatch_engine_op(
                 Ok(o) => o,
                 Err(e) => return Response::err("invalid", e.to_string()),
             };
-            engine_mutation(daemon, &handle, move |engine, repo| engine.commit(repo, &opts))
+            // CLI fallback (QA2-#20): libgit2 cannot run hooks or sign, so
+            // `commit_impl` returns `Unsupported` after pre-staging any
+            // `paths`. The in-process IPC lane shells out to real git here
+            // (ipc/mutations.rs); the daemon must too — otherwise every
+            // GUI commit in a repo with hooks or gpgsign fails with
+            // "routed to CLI" and no commit is created. The repo lock is
+            // dropped before spawning git (cancel token kills hung hooks).
+            let root = handle.root.clone();
+            let sid = session_id.clone();
+            let oid = op_id.clone();
+            let rid = p["repo_id"].as_str().unwrap_or("").to_string();
+            let token_c = token.clone();
+            let daemon_c = daemon.clone();
+            let outcome = run_blocking(move || {
+                let result = {
+                    let repo_arc = handle.repo().map_err(|e| e.to_string())?;
+                    let repo = repo_arc.lock();
+                    handle.engine().commit(&repo, &opts)
+                };
+                let result = match result {
+                    Err(crate::engine::git_engine::EngineError::Unsupported(reason)) => {
+                        emit_op_log(
+                            &daemon_c,
+                            &sid,
+                            &oid,
+                            &rid,
+                            "commit",
+                            &format!("using git CLI: {reason}"),
+                        );
+                        crate::cli::commit_via_cli(
+                            &root,
+                            &opts,
+                            &mut |line| emit_op_log(&daemon_c, &sid, &oid, &rid, "commit", line),
+                            Some(&token_c),
+                        )
+                        .map_err(crate::engine::git_engine::EngineError::cli)
+                    }
+                    other => other,
+                };
+                handle
+                    .generation_shared()
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                result.map_err(|e| e.to_string())
+            });
+            match outcome {
+                Ok(sha) => Response::ok(json!(sha)),
+                Err(e) => Response::err("engine", e),
+            }
         }
         "repo_log" => {
             // One-shot page (streaming latency uses the log.pages stream).
@@ -7558,6 +7681,23 @@ fn acquire_lockfile(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(lock)
 }
 
+/// Spawns the daemon and reaps it on a side thread: dropping the `Child`
+/// handle without waiting leaves a zombie while the GUI lives, and a
+/// zombie's pid still passes liveness probes — the lockfile would then
+/// block every respawn after a daemon crash until the GUI restarts
+/// (QA2-#23 companion). The thread ends when the daemon does; if the GUI
+/// exits first, the daemon reparents to init, which reaps it there.
+fn spawn_daemon(cmd: &mut std::process::Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::Builder::new()
+            .name("mygitui-daemon-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            })
+            .ok();
+    }
+}
+
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -7667,16 +7807,76 @@ unsafe fn libc_kill(pid: u32, _sig: i32) -> i32 {
     // macOS fall back to `kill` command probe result cached by caller.
     #[cfg(target_os = "linux")]
     {
-        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
-            0
-        } else {
-            -1
+        // A zombie still has a /proc entry (and passes kill(pid, 0)) but
+        // is dead: state field 'Z' in /proc/{pid}/stat (after the comm
+        // in parens, which may itself contain spaces/parens).
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                let state = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next());
+                if state == Some("Z") {
+                    -1
+                } else {
+                    0
+                }
+            }
+            Err(_) => -1,
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod pid_alive_tests {
+    use super::pid_alive;
+
+    #[test]
+    fn self_is_alive() {
+        assert!(pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn zombie_counts_as_dead() {
+        // Spawn a child, kill it, and deliberately do NOT wait() — the
+        // parent (this test process) now holds a zombie. Its pid still
+        // has a /proc entry, so only the state check can tell it apart
+        // from a live daemon; the lockfile must treat it as dead or a
+        // crashed daemon blocks respawn forever (QA2-#23 companion).
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        child.kill().expect("kill sleep");
+        // Give the kernel a moment to transition it to Z.
+        let mut state = String::new();
+        for _ in 0..50 {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                state = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next().map(str::to_string))
+                    .unwrap_or_default();
+                if state == "Z" {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if state != "Z" {
+            // Platform/race quirk (already reaped): nothing to assert.
+            let _ = child.wait();
+            return;
+        }
+        assert!(!pid_alive(pid), "zombie pid {pid} must read as dead");
+        let _ = child.wait();
     }
 }
 
@@ -8392,7 +8592,7 @@ pub async fn ensure_daemon_running() {
             // detached daemon spawn (same exe is GUI-subsystem, but the
             // flag pair is the documented-safe combination).
             cmd.creation_flags(crate::process::CREATE_NO_WINDOW | 0x0000_0200);
-            let _ = cmd.spawn();
+            spawn_daemon(&mut cmd);
         }
         for _ in 0..50 {
             if tokio::net::windows::named_pipe::ClientOptions::new()
@@ -8436,7 +8636,7 @@ pub async fn ensure_daemon_running() {
                     });
                 }
             }
-            let _ = cmd.spawn();
+            spawn_daemon(&mut cmd);
         }
         // Wait ≤5s for the socket.
         for _ in 0..50 {
@@ -9151,16 +9351,80 @@ mod e2e_tests {
             "log page rows: {}",
             pages[0]
         );
-        // op.progress started+done pair for the dispatched op.
+        // Reads emit NO wrapper op.progress (in-process parity, QA2-#21):
+        // `repo_log_stream` is a read, so no started/done pair — and no
+        // status-bar chip can ever get stuck on it.
         let progress: Vec<&crate::mgp::Event> = c
             .events
             .iter()
             .filter(|e| e.kind == "op.progress" && e.data["kind"] == "repo_log_stream")
             .collect();
-        assert_eq!(progress.len(), 2, "op.progress events: {:?}", c.events);
-        let started_id = progress[0].data["op_id"].as_str().unwrap().to_string();
-        assert_eq!(progress[1].data["op_id"].as_str().unwrap(), started_id);
-        assert_eq!(progress[1].data["outcome"], "completed");
+        assert_eq!(
+            progress.len(),
+            0,
+            "reads must not emit wrapper op.progress: {:?}",
+            c.events
+        );
+        // Mutations still emit the started+done pair (the first commit).
+        let commit_progress: Vec<&crate::mgp::Event> = c
+            .events
+            .iter()
+            .filter(|e| e.kind == "op.progress" && e.data["kind"] == "commit")
+            .collect();
+        assert_eq!(
+            commit_progress.len(),
+            2,
+            "commit op.progress pair: {:?}",
+            c.events
+        );
+        let started_id = commit_progress[0].data["op_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            commit_progress[1].data["op_id"].as_str().unwrap(),
+            started_id
+        );
+        assert_eq!(commit_progress[1].data["outcome"], "completed");
+
+        // Hooks really run on daemon commits (QA2-#20): with a runnable
+        // pre-commit hook the engine returns `Unsupported` and the daemon
+        // must fall back to the git CLI (signing takes the same path)
+        // instead of surfacing "routed to CLI" with no commit created.
+        #[cfg(unix)]
+        {
+            let marker = repo_dir.join("hook-ran.marker");
+            let hook_path = repo_dir.join(".git").join("hooks").join("pre-commit");
+            std::fs::write(
+                &hook_path,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let r = c
+                .request(
+                    "repo_write_file",
+                    json!({"repo_id": repo_id, "path": "a.txt", "content_b64": crate::host::identity::b64(b"hooked\n"), "expected_mtime_ms": null}),
+                )
+                .await;
+            assert!(r.ok, "write hooked: {:?}", r.error);
+            let r = c
+                .request("stage_all", json!({"repo_id": repo_id, "unstage": false}))
+                .await;
+            assert!(r.ok, "stage hooked: {:?}", r.error);
+            let r = c
+                .request(
+                    "commit",
+                    json!({"repo_id": repo_id, "options": {"message": "hooked commit", "amend": false, "no_verify": false, "allow_empty": false}}),
+                )
+                .await;
+            assert!(r.ok, "hooked commit via CLI fallback: {:?}", r.error);
+            assert!(marker.exists(), "pre-commit hook must have run");
+        }
 
         // Tags + branches.
         let r = c

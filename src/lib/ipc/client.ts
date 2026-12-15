@@ -1978,18 +1978,43 @@ export async function guardCheckpoint(
  * transport hands back an `ArrayBuffer` — no JSON number array in between
  * (a 2 MB file would serialize to ~8 MB of JSON and a 2M-element array).
  */
+/**
+ * Coerce a file-bytes wire payload to bytes. Three shapes exist:
+ * `ArrayBuffer` (direct Tauri raw response), `number[]` (daemon
+ * `repo_blob` envelope / test transports), and `{ contentB64 }` (the
+ * Local-Host daemon's `repo_read_file` JSON envelope, also used by paired
+ * hosts). Anything else is a transport bug — throwing here beats
+ * `Uint8Array.from` silently coercing a non-iterable object to empty
+ * bytes, which is exactly how the conflict editor went blank and then
+ * wrote the empty buffer back as a "resolution" (QA2-#9).
+ */
+function payloadToBytes(payload: unknown): Uint8Array<ArrayBuffer> {
+  if (payload instanceof ArrayBuffer) return new Uint8Array(payload);
+  if (Array.isArray(payload)) return Uint8Array.from(payload as number[]);
+  if (
+    payload !== null &&
+    typeof payload === "object" &&
+    typeof (payload as { contentB64?: unknown }).contentB64 === "string"
+  ) {
+    const bin = atob((payload as { contentB64: string }).contentB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  throw new Error(
+    `Unexpected file-bytes payload shape from transport: ${Object.prototype.toString.call(payload)}`,
+  );
+}
+
 export async function readFile(
   repoId: string,
   path: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const payload = await invokeTauri<ArrayBuffer | number[]>("repo_read_file", {
+  const payload = await invokeTauri<unknown>("repo_read_file", {
     repo_id: repoId,
     path,
   });
-  // Production: ArrayBuffer from the raw response. Test transports (and any
-  // non-Tauri fallback) hand back the historical number[] form.
-  if (payload instanceof ArrayBuffer) return new Uint8Array(payload);
-  return Uint8Array.from(payload);
+  return payloadToBytes(payload);
 }
 
 /**
@@ -2007,13 +2032,12 @@ export async function readBlob(
   side: DiffSide,
   path: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const payload = await invokeTauri<ArrayBuffer | number[]>("repo_blob", {
+  const payload = await invokeTauri<unknown>("repo_blob", {
     repo_id: repoId,
     side,
     path,
   });
-  if (payload instanceof ArrayBuffer) return new Uint8Array(payload);
-  return Uint8Array.from(payload);
+  return payloadToBytes(payload);
 }
 
 /** Base64 (STANDARD) of `bytes` — the file-save wire format. Prefers the

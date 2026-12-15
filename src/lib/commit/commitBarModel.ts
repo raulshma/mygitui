@@ -102,8 +102,12 @@ export function stagedPaths(entries: readonly StatusEntry[]): string[] {
  * ALREADY in the index, and pre-staging its path would silently swap in the
  * newer worktree bytes. A changes row, by construction, names worktree
  * content that differs from the index — exactly what pre-staging commits.
- * Conflicted and ignored entries never qualify (a conflict must be resolved
- * through the merge flow, an ignored path must not be force-added).
+ * Entries with a real index-side change (`AM`/`MM`) never qualify either:
+ * their Changes row rides along as already-staged, because pre-staging
+ * would overwrite the partial (line/hunk) index content with the whole
+ * worktree file (QA2-#4). Conflicted and ignored entries never qualify (a
+ * conflict must be resolved through the merge flow, an ignored path must
+ * not be force-added).
  * Selection order is preserved; duplicates collapse.
  */
 export function commitSelectedPaths(
@@ -120,6 +124,9 @@ export function commitSelectedPaths(
     if (keyScope !== scopeId) continue;
     const entry = byPath.get(parsed.path);
     if (!entry) continue;
+    // Already (partially) staged: pre-staging would replace the index
+    // content with the whole worktree file (QA2-#4).
+    if (STAGED_KINDS.has(entry.index)) continue;
     if (entry.index === "conflicted" || entry.worktree === "conflicted") continue;
     if (entry.worktree === "unmodified" || entry.worktree === "ignored") continue;
     if (!out.includes(parsed.path)) out.push(parsed.path);
