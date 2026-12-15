@@ -537,8 +537,18 @@ import {
   {/if}
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- `.panel-body` and the hosts layer MUST stay `position: static`: a
+       drawer/stacked host is absolutely positioned and escapes this pane
+       (its containing block is `.layout-area`/`.main-area` — see
+       `drawerPlan`). A `relative` ancestor here would make that pane the
+       host's containing block instead — in Stacked the pane is drained to
+       zero width, so every TabGroup-hosted view (Files/Status/GitHub/…)
+       rendered at width 0 (blank). The body is therefore a grid stacking
+       two layers in one cell: the drop-indicator layer (the only
+       `relative` box, containing block for the indicators alone) and the
+       hosts layer below it. -->
   <div
-    class="panel-body relative flex min-h-0 flex-1 flex-col overflow-hidden"
+    class="panel-body grid min-h-0 flex-1 overflow-hidden"
     id={`tabpanel-${node.id}`}
     role="tabpanel"
     tabindex="0"
@@ -548,39 +558,44 @@ import {
     ondragleave={onBodyDragLeave}
     ondrop={onBodyDrop}
   >
-    {#if dropPosition === "left-split"}
-      <div
-        class="pointer-events-none absolute inset-y-0 left-0 w-1/4 z-30 bg-primary/15 border-r-2 border-primary flex items-center justify-center text-xs font-semibold text-primary select-none backdrop-blur-[1px]"
-        aria-hidden="true"
-      >
-        <span class="rounded bg-popover/90 px-2 py-1 shadow-sm border border-border">Drop to split left</span>
-      </div>
-    {:else if dropPosition === "right-split"}
-      <div
-        class="pointer-events-none absolute inset-y-0 right-0 w-1/4 z-30 bg-primary/15 border-l-2 border-primary flex items-center justify-center text-xs font-semibold text-primary select-none backdrop-blur-[1px]"
-        aria-hidden="true"
-      >
-        <span class="rounded bg-popover/90 px-2 py-1 shadow-sm border border-border">Drop to split right</span>
-      </div>
-    {/if}
-    <!-- Keep-alive hosts: one per visited panel; inactive ones are hidden,
-         not unmounted (see the script's keep-alive note). A drawerized
-         panel's host presents as a non-modal overlay drawer instead — the
-         SAME element, repositioned with CSS, so docked↔drawer mode flips
-         never remount the panel. Stacked bindings present the host as a
-         full-screen route (same element, `inset-0`). -->
-    {#each shownPanels as panel (panel)}
-      {@const drawer = groupDrawerPanels.get(panel) ?? null}
-      <div
-        class={drawer
-          ? overlayPaneClass(drawer)
-          : "panel-host flex min-h-0 flex-1 flex-col [&[hidden]]:hidden [&>aside]:min-h-0 [&>aside]:flex-1 [&>section]:min-h-0 [&>section]:flex-1"}
-        hidden={drawer ? undefined : panel !== activePanel}
-        {...(drawer ? overlayHostAttrs(drawer) : {})}
-      >
-        {@render renderPanel(panel)()}
-      </div>
-    {/each}
+    <div
+      class="drop-indicator-layer pointer-events-none relative col-start-1 row-start-1 min-h-0 min-w-0 overflow-hidden"
+      aria-hidden="true"
+    >
+      {#if dropPosition === "left-split"}
+        <div
+          class="pointer-events-none absolute inset-y-0 left-0 w-1/4 z-30 bg-primary/15 border-r-2 border-primary flex items-center justify-center text-xs font-semibold text-primary select-none backdrop-blur-[1px]"
+        >
+          <span class="rounded bg-popover/90 px-2 py-1 shadow-sm border border-border">Drop to split left</span>
+        </div>
+      {:else if dropPosition === "right-split"}
+        <div
+          class="pointer-events-none absolute inset-y-0 right-0 w-1/4 z-30 bg-primary/15 border-l-2 border-primary flex items-center justify-center text-xs font-semibold text-primary select-none backdrop-blur-[1px]"
+        >
+          <span class="rounded bg-popover/90 px-2 py-1 shadow-sm border border-border">Drop to split right</span>
+        </div>
+      {/if}
+    </div>
+    <div class="hosts-layer col-start-1 row-start-1 flex min-h-0 min-w-0 flex-col">
+      <!-- Keep-alive hosts: one per visited panel; inactive ones are hidden,
+           not unmounted (see the script's keep-alive note). A drawerized
+           panel's host presents as a non-modal overlay drawer instead — the
+           SAME element, repositioned with CSS, so docked↔drawer mode flips
+           never remount the panel. Stacked bindings present the host as a
+           full-screen route (same element, `inset-0`). -->
+      {#each shownPanels as panel (panel)}
+        {@const drawer = groupDrawerPanels.get(panel) ?? null}
+        <div
+          class={drawer
+            ? overlayPaneClass(drawer)
+            : "panel-host flex min-h-0 flex-1 flex-col [&[hidden]]:hidden [&>aside]:min-h-0 [&>aside]:flex-1 [&>section]:min-h-0 [&>section]:flex-1"}
+          hidden={drawer ? undefined : panel !== activePanel}
+          {...(drawer ? overlayHostAttrs(drawer) : {})}
+        >
+          {@render renderPanel(panel)()}
+        </div>
+      {/each}
+    </div>
   </div>
 </div>
 
