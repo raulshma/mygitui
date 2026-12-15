@@ -316,21 +316,31 @@ fn status_counter() -> Arc<AtomicUsize> {
 ///
 /// The platform store (Secret Service on Linux) needs a desktop session.
 /// The `keyring` v1 wrapper caches its platform-store initialization in a
-/// `LazyLock`: if that initialization fails (plain Docker/CI container with
-/// no secret service), `Entry::new` returns `NoDefaultStore` forever,
-/// regardless of any mock installed afterwards — so the mock can only take
-/// effect when platform initialization succeeds (in which case the real
-/// store wins anyway and works). Probe-and-skip is therefore the correct
-/// degradation here (QA2-#13): returns `false` when no usable store exists.
+/// `LazyLock` (`SET_CREDENTIAL_STORE_RESULT`):
+/// - Initialization FAILS (plain Docker with no secret service): the
+///   cached `Err` makes `Entry::new` return `NoDefaultStore` forever,
+///   regardless of any mock installed afterwards — the mock can never
+///   take effect, so probe-and-skip is the correct degradation
+///   (QA2-#13).
+/// - Initialization SUCCEEDS (host desktop, CI gnome-keyring): the
+///   platform store becomes the default during init, so the mock must be
+///   installed **after** init to win — installing it before init gets
+///   overwritten by the real store (whose `set_password` can fail in
+///   containers: "SS error: result not returned from SS API").
 ///
-/// Must run BEFORE the first `keyring::Entry::new`. Only affects this test
-/// binary — each integration test is its own process.
+/// Must run BEFORE the first `keyring::Entry::new` that stores anything.
+/// Only affects this test binary — each integration test is its own
+/// process.
 fn install_mock_keyring() -> bool {
-    if let Ok(mock) = keyring_core::mock::Store::new() {
-        keyring_core::set_default_store(mock);
-    }
+    // Trigger (and observe) the one-time platform init without creating
+    // an entry against it.
     match keyring::Entry::store_status() {
-        Ok(()) => true,
+        Ok(()) => {
+            if let Ok(mock) = keyring_core::mock::Store::new() {
+                keyring_core::set_default_store(mock);
+            }
+            true
+        }
         Err(e) => {
             eprintln!(
                 "skipping status_events_match_dials: no OS keyring backend available in this environment ({e})"
