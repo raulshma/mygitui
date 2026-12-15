@@ -2189,6 +2189,7 @@
       class:sel={node.path === selectedPath}
       class:disabled={node.kind === "submodule"}
       role="treeitem"
+      aria-label={node.name}
       aria-selected={node.path === selectedPath}
       aria-expanded={isDir && node.kind === "dir" ? node.expanded : undefined}
       aria-level={entry.depth + 1}

@@ -88,6 +88,7 @@
     templateFromBody,
   } from "$lib/commit/commitExtras.svelte";
   import { submoduleChangeCounts } from "./statusModel";
+  import { conflictSource, conflictSourceLabel } from "./panelModel";
   import { untrack } from "svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { onUiEvent } from "$lib/palette/events";
@@ -384,6 +385,12 @@
               : "Commit staged changes (Ctrl+Enter)",
   );
 
+  /** In-progress operation when the working copy has unresolved conflicts. */
+  const conflictOp = $derived(activeStatus !== null ? conflictSource(activeStatus) : null);
+  const showConflictHint = $derived(
+    conflictOp !== null && needsStaged,
+  );
+
   /**
    * Amend hint (nothing staged + exactly one commit ahead of the upstream):
    * the likely intent is patching the just-made local commit, so the plain
@@ -392,24 +399,30 @@
    * (both flip `needsStaged` off).
    */
   const showAmendHint = $derived(
-    needsStaged && activeStatus !== null && activeStatus.ahead === 1,
+    needsStaged &&
+      activeStatus !== null &&
+      activeStatus.ahead === 1 &&
+      !showConflictHint,
   );
 
   /** Only warn when there are changes to stage (a clean tree is self-evident). */
   const showStagedHint = $derived(
     !showAmendHint &&
+      !showConflictHint &&
       needsStaged &&
       activeStatus !== null &&
       activeStatus.entries.length > 0,
   );
 
-  /** The inline hint (amend suggestion or stage reminder) the buttons describe. */
+  /** The inline hint (conflict banner, amend suggestion or stage reminder). */
   const stagedHintId = $derived(
-    showAmendHint
-      ? "commit-amend-hint"
-      : showStagedHint
-        ? "commit-staged-hint"
-        : undefined,
+    showConflictHint
+      ? "commit-conflict-hint"
+      : showAmendHint
+        ? "commit-amend-hint"
+        : showStagedHint
+          ? "commit-staged-hint"
+          : undefined,
   );
 
   /**
@@ -1072,7 +1085,11 @@ ${m.body}` : m.subject;
     </div>
   </div>
 
-  {#if showAmendHint}
+  {#if showConflictHint && conflictOp !== null}
+    <p id="commit-conflict-hint" class="conflict-hint m-0 text-muted-foreground text-ui-micro leading-[1.3]" role="status">
+      {conflictSourceLabel(conflictOp)} in progress — resolve the conflicted files to continue.
+    </p>
+  {:else if showAmendHint}
     <p id="commit-amend-hint" class="amend-hint m-0 flex items-center gap-1 text-muted-foreground text-ui-micro leading-[1.3]" role="status">
       <span class="shrink-0">Nothing staged — amend the last commit instead?</span>
       <Hint label="Fold the next change into the previous commit (amend)">

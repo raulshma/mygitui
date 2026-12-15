@@ -804,7 +804,7 @@ describe("EditorEmptyOverview", () => {
     }
   });
 
-  it("integrates seamlessly into EditorPane's empty state", () => {
+  it("integrates seamlessly into EditorPane's empty state", async () => {
     render(EditorPane, {
       props: {
         repoId: "repo-1",
@@ -839,6 +839,9 @@ describe("EditorEmptyOverview", () => {
 
     expect(screen.queryByText("Git Status")).toBeNull();
     expect(screen.queryByText("GitHub")).toBeNull();
-    expect(screen.getByText("Commit detail view active")).toBeTruthy();
+    // CommitDetail is lazy-loaded on first render.
+    expect(
+      await screen.findByText("Commit detail view active", {}, { timeout: 10_000 }),
+    ).toBeTruthy();
   });
 });

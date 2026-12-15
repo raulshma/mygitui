@@ -38,6 +38,7 @@ function splitToken(line: string, offset: number): { token: string; end: number 
 /** Parses `.gitattributes` text into lines (rules + preserved raws). */
 export function parseGitAttributes(text: string): AttributesLine[] {
   const lines: AttributesLine[] = [];
+  if (text === "") return lines;
   for (const rawLine of text.split("\n")) {
     const trimmed = rawLine.trim();
     if (trimmed === "" || trimmed.startsWith("#")) {
@@ -68,13 +69,15 @@ export function parseGitAttributes(text: string): AttributesLine[] {
 
 /** Serializes lines back to file text (rules re-rendered canonically). */
 export function serializeGitAttributes(lines: readonly AttributesLine[]): string {
-  return lines
+  if (lines.length === 0) return "";
+  const body = lines
     .map((line) => {
       if (line.kind === "raw") return line.text;
       const pattern = /\s/.test(line.pattern) ? `"${line.pattern}"` : line.pattern;
       return [pattern, ...line.attrs].join(" ");
     })
     .join("\n");
+  return body.endsWith("\n") ? body : `${body}\n`;
 }
 
 /** Splits a path into its directory part and basename (forward slashes). */
@@ -203,7 +206,14 @@ export function upsertRule(
     (line) => line.kind === "rule" && line.pattern === pattern,
   );
   if (index === -1) {
-    return [...lines, { kind: "rule", pattern, attrs: [...attrs] }];
+    const rule: AttributesLine = { kind: "rule", pattern, attrs: [...attrs] };
+    const last = lines.at(-1);
+    // `split("\n")` leaves a trailing empty raw component for a
+    // newline-terminated file; that component is EOF, not a blank line.
+    if (last?.kind === "raw" && last.text === "") {
+      return [...lines.slice(0, -1), rule, last];
+    }
+    return [...lines, rule];
   }
   return lines.map((line, i) =>
     i === index && line.kind === "rule" ? { ...line, attrs: [...attrs] } : line,

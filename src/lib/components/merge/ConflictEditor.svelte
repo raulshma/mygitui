@@ -143,7 +143,9 @@ import type { FeatureOutcome } from "$lib/ai/features";
     busyState?.kind === "resolve" ? busyState.path : null,
   );
   /** Unsaved choices/custom text that a "Mark resolved" has not persisted. */
-  const dirty = $derived(selected !== null && !marked[selected.path]);
+  const dirty = $derived(
+    selected !== null && !marked[selected.path] && fileDirty(selected.path),
+  );
   /** The selected file's bytes are not valid UTF-8 (writes gated). */
   const nonUtf8Selected = $derived(selected !== null && nonUtf8[selected.path] === true);
   /** Non-UTF-8 files with conflict markers: nothing can be written from editor text. */
@@ -224,7 +226,10 @@ import type { FeatureOutcome } from "$lib/ai/features";
   }
 
   $effect(() => {
-    const path = selectedPath;
+    // `selected` falls back to the first file before the selection effect
+    // has assigned `selectedPath`; load through it so the initial mount
+    // never sits empty at 0/0 conflicts.
+    const path = selected?.path ?? "";
     if (path !== "") void ensureLoaded(path);
   });
 

@@ -87,6 +87,26 @@ afterEach(() => {
   refsCache.stop();
 });
 
+describe("WorktreePanel main-worktree dedupe", () => {
+  it("drops the backend main entry when its path has a trailing slash", async () => {
+    mocks.worktrees.mockResolvedValueOnce([
+      {
+        ...linkedWorktree(),
+        path: "/tmp/repo/",
+        name: "repo",
+        branch: "main",
+        is_main: true,
+      },
+    ]);
+    mocks.branches.mockResolvedValueOnce([]);
+
+    render(WorktreePanel, { repoId: "r1", root: "/tmp/repo" });
+    await screen.findByText("this repository");
+    expect(screen.queryByRole("button", { name: "Remove worktree repo" })).toBeNull();
+    expect(screen.getAllByText(/^\/tmp\/repo\/?$/)).toHaveLength(1);
+  });
+});
+
 describe("WorktreePanel remove flow", () => {
   it(
     "invokes worktree_remove after the confirm dialog and toasts on success",

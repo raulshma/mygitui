@@ -262,18 +262,33 @@
     return remoteDeviceTitle(deviceProfileFor(deviceId));
   }
 
-  /** Tooltip body of a tab button: device identity + status over the root. */
+  /** Tooltip body of a tab button: device identity + status over the root,
+   *  followed by any attention-badge facts (the ●N badge's own `title` is
+   *  not enough: the custom Hint tooltip replaces the native one). */
   function tabTooltip(
     tab: Pick<Tab, "root" | "deviceId" | "hostId" | "checkoutPath">,
+    extra = "",
   ): string {
     const hostLabel = hostLabelFor(tab.hostId ?? null);
-    if (hostLabel !== null) {
-      return `${hostLabel}\n${tab.checkoutPath ?? tab.root}`;
-    }
-    if (tab.deviceId === null) return tab.root;
-    const title = deviceTitleFor(tab.deviceId);
-    if (title === null) return tab.root;
-    return `${title} — ${remoteDevices.statusOf(tab.deviceId)}\n${tab.root}`;
+    const body =
+      hostLabel !== null
+        ? `${hostLabel}\n${tab.checkoutPath ?? tab.root}`
+        : tab.deviceId === null
+          ? tab.root
+          : (() => {
+              const title = deviceTitleFor(tab.deviceId);
+              return title === null
+                ? tab.root
+                : `${title} — ${remoteDevices.statusOf(tab.deviceId)}\n${tab.root}`;
+            })();
+    return extra === "" ? body : `${body}\n${extra}`;
+  }
+
+  /** Attention badge facts folded into the tab's tooltip and accessible name. */
+  function attentionSuffix(
+    attention: RepoAttentionBadge | null | undefined,
+  ): string {
+    return attention ? `, ${attention.title.replace(/\n/g, ", ")}` : "";
   }
 
   /** Accessible name of a tab button (label-in-name: device identity in). */
@@ -677,6 +692,7 @@
         item.deviceId !== null && remoteDevices.statusOf(item.deviceId) === "connected"}
       {@const badge = tabBadge(item.status)}
       {@const abAny = badge.ahead > 0 || badge.behind > 0}
+      {@const attention = attentionById[item.id] ?? null}
       <!-- Dragover/drop live on the tab cell (label + close area both accept
            a drop); dragstart only from the label — the close button stays a
            plain click target. The cell is flex-none (never shrinks): a
@@ -708,7 +724,7 @@
         <!-- font-weight stays constant across active/inactive: a
              selected-state weight bump widens the label, resizing the tab
              and shifting every sibling tab. -->
-        <Hint label={tabTooltip(item)} side="bottom">
+        <Hint label={tabTooltip(item, attention?.title ?? "")} side="bottom">
           {#snippet child({ props })}
             <button
               class="tab-main flex min-w-0 cursor-pointer select-none items-center gap-1 overflow-hidden rounded-t-lg border-0 bg-transparent py-0.5 pl-2.5 pr-1 text-sm font-medium outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring {isActive
@@ -717,7 +733,10 @@
               type="button"
               {...props}
               {...cell.triggerProps}
-              aria-label={tabAriaLabel(item, tabAriaSuffix(badge))}
+              aria-label={tabAriaLabel(
+                item,
+                tabAriaSuffix(badge) + attentionSuffix(attention),
+              )}
               draggable="true"
               onclick={() => setActive(item.id)}
               onauxclick={(event) => onAuxClick(event, item.id)}

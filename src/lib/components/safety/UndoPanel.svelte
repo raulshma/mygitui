@@ -23,6 +23,7 @@
   import type { BranchTrashEntry, CheckpointInfo } from "$lib/ipc/types";
   import { refreshStatus } from "$lib/stores/tabs.svelte";
   import { loadUndo, safetyStore } from "$lib/stores/safety.svelte";
+  import { onRepoChange } from "$lib/events/repoEvents";
   import { toast } from "$lib/toast";
   import { formatDateTime } from "$lib/git/format";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
@@ -62,6 +63,33 @@
     restoringTrash = null;
     void loadUndo(repoId);
     void loadTrash();
+  });
+
+  // Checkpoints are created as a side effect of mutations (discard, clean,
+  // guard checkpoints) that also touch the workdir/refs, so the watcher emits
+  // a repo change. Reload on any change for this repo (debounced like the
+  // other keep-alive panels) so the list reflects new checkpoints without a
+  // manual Refresh.
+  $effect(() => {
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const unregister = onRepoChange({
+      filter: (change) => change.repo_id === repoId,
+      handle: () => {
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          reloadTimer = null;
+          void loadUndo(repoId);
+          void loadTrash();
+        }, 500);
+      },
+    });
+    return () => {
+      unregister();
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
+    };
   });
 
   async function reload(): Promise<void> {

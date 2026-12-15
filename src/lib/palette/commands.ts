@@ -862,6 +862,17 @@ export const COMMANDS: Command[] = [
     when: (ctx) => ctx.repoId !== null,
     run: () => dispatch("history-jump-to-sha"),
   },
+  {
+    id: "history.interactive-rebase",
+    title: "Interactive rebase from selected commit…",
+    section: "History",
+    keywords: ["rebase", "squash", "reword", "edit history", "planner"],
+    when: (ctx) => ctx.repoId !== null,
+    run: (ctx) => {
+      if (ctx.repoId === null) return;
+      emitUiEvent("history-interactive-rebase", { repoId: ctx.repoId });
+    },
+  },
 
   // -- Diff -----------------------------------------------------------------
   {

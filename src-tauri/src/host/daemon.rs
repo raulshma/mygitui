@@ -6829,7 +6829,7 @@ async fn dispatch_engine_op(
             let root = handle.root.clone();
             match run_blocking(move || {
                 let ws = LocalWorkspaceService::new(root);
-                ws.read_file(&path, 8 * 1024 * 1024).map_err(|e| e.to_string())
+                ws.read_file_or_empty(&path, 8 * 1024 * 1024).map_err(|e| e.to_string())
             }) {
                 Ok(bytes) => Response::ok(json!({"contentB64": b64(&bytes)})),
                 Err(e) => Response::err("io", e),
@@ -7004,7 +7004,65 @@ async fn dispatch_engine_op(
                 Ok(v) => v,
                 Err(e) => return Response::err("invalid", e.to_string()),
             };
-            engine_mutation(daemon, &handle, move |engine, repo| engine.discard(repo, &targets))
+            let checkpoint = p["checkpoint"].as_bool().unwrap_or(true);
+            let whitespace: Option<crate::engine::types::WhitespaceMode> =
+                match serde_json::from_value(p["whitespace"].clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Response::err("invalid", e.to_string()),
+                };
+            let context_lines: Option<u32> = match serde_json::from_value(p["context_lines"].clone()) {
+                Ok(v) => v,
+                Err(e) => return Response::err("invalid", e.to_string()),
+            };
+            let render = crate::engine::types::DiffRenderOptions {
+                whitespace: whitespace.unwrap_or_default(),
+                context_lines,
+            };
+            let mut paths: Vec<String> = Vec::new();
+            for target in &targets {
+                let path = match target {
+                    crate::engine::types::StageTarget::File(path) => path,
+                    crate::engine::types::StageTarget::Hunk { path, .. }
+                    | crate::engine::types::StageTarget::Lines { path, .. } => path,
+                };
+                if !paths.iter().any(|seen| seen == path) {
+                    paths.push(path.clone());
+                }
+            }
+            let handle2 = handle.clone();
+            match run_blocking(move || {
+                let repo_arc = handle2.repo().map_err(|e| e.to_string())?;
+                let result = (|| -> Result<Option<String>, String> {
+                    let repo = repo_arc.lock();
+                    // The checkpoint precedes the discard and a failed
+                    // checkpoint never aborts it (parity with
+                    // ipc::mutations::discard_op): the warning travels inside
+                    // the success payload for the FE to toast.
+                    let warning = if checkpoint {
+                        match handle2
+                            .m3()
+                            .checkpoint_create_scoped(&repo, "discard changes", &paths)
+                        {
+                            Ok(_) => None,
+                            Err(err) => Some(err.to_string()),
+                        }
+                    } else {
+                        None
+                    };
+                    handle2
+                        .engine()
+                        .discard_with_options(&repo, &targets, render)
+                        .map_err(|e| e.to_string())?;
+                    Ok(warning)
+                })();
+                handle2
+                    .generation_shared()
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                result
+            }) {
+                Ok(warning) => Response::ok(json!(warning)),
+                Err(e) => Response::err("engine", e),
+            }
         }
         "stash_list" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };

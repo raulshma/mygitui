@@ -36,9 +36,10 @@
  * views + the rest behind "More").
    *
    * Overflow panels can be pinned: with `onTogglePin` set, each "More
-   * panels" entry grows a pin action and pinned panels get their own rail
-   * button (right-click unpins). Pin state lives in the `railPins` store —
-   * this component only renders what it is given.
+   * panels" entry grows a Pin/Unpin action and pinned panels get their own
+   * rail button (right-click also unpins). Pinned panels stay in the
+   * "More panels" menu so unpinning is always discoverable. Pin state lives
+   * in the `railPins` store — this component only renders what it is given.
    */
   import {
     PANEL_META,
@@ -115,15 +116,23 @@
   );
   /** Every button rendered on the rail (defaults, then pins). */
   const railPanels = $derived([...defaultRail, ...pinnedRail]);
-  /** Everything else, behind the overflow menu (order = `panels`). */
+  /** Overflow panels in menu order; pinned ones stay listed so their
+   *  "Unpin from rail" action remains discoverable. */
   const morePanels = $derived(
-    panels.filter((panel) => !railPanels.includes(panel)),
+    panels.filter((panel) => !defaultRail.includes(panel)),
   );
-  const moreActive = $derived(active !== null && morePanels.includes(active));
+  /** Pinned entries are listed in the menu only for unpinning; they do not
+   *  make the More button itself "active". */
+  const unpinnedMorePanels = $derived(
+    morePanels.filter((panel) => !pinnedRail.includes(panel)),
+  );
+  const moreActive = $derived(
+    active !== null && unpinnedMorePanels.includes(active),
+  );
 
   /** Overflow panels with counts — the More button shows a small dot. */
   const moreBadgeCount = $derived(
-    morePanels.reduce((sum, panel) => sum + (badges[panel] ?? 0), 0),
+    unpinnedMorePanels.reduce((sum, panel) => sum + (badges[panel] ?? 0), 0),
   );
 
   /** Caps runaway counts; the full number stays in the flyout label. */
@@ -152,7 +161,9 @@
           icon: panelIconData(panel),
           action: onTogglePin
             ? {
-                label: "Pin to rail",
+                label: pinned.includes(panel)
+                  ? "Unpin from rail"
+                  : "Pin to rail",
                 icon: iconPin,
                 run: () => onTogglePin(panel),
               }

@@ -30,7 +30,30 @@ async function boot(
       paths.map((path, i) => ({ path, pinned: false, lastOpened: i + 1 })),
     ),
   });
-  return installTauriMock(page);
+  const mock = await installTauriMock(page);
+  // The shared mock answers every `repo_open` with one fixed repo_id/root.
+  // Mint a distinct session per opened path here so warming a non-open row
+  // (e.g. dirty-one) does not reuse the genuine tab's id — matching the real
+  // backend, where each `repo_open` gets its own RepoManager id.
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__;
+    const real = internals.invoke.bind(internals);
+    internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "repo_open") {
+        const base = (await real(cmd, args)) as Record<string, unknown>;
+        const path = String(args?.path ?? "/tmp/repo");
+        const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "repo";
+        return {
+          ...base,
+          repo_id: path === "/tmp/repo" ? "r1" : `id:${path}`,
+          root: path,
+          name,
+        };
+      }
+      return real(cmd, args);
+    };
+  });
+  return mock;
 }
 
 test("launch lands on the Overview with the seeded recents scanned", async ({

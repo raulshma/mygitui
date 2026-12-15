@@ -45,8 +45,8 @@ describe("parseGitAttributes", () => {
     ]);
   });
 
-  it("keeps an empty text as one raw line", () => {
-    expect(parseGitAttributes("")).toEqual([{ kind: "raw", text: "" }]);
+  it("parses empty text as no lines", () => {
+    expect(parseGitAttributes("")).toEqual([]);
   });
 });
 
@@ -59,7 +59,7 @@ describe("serializeGitAttributes (round-trip)", () => {
   it("re-serializes edited rules canonically and quotes spaced patterns", () => {
     const lines = parseGitAttributes('"my docs/*.md" text');
     const serialized = serializeGitAttributes(lines);
-    expect(serialized).toBe('"my docs/*.md" text');
+    expect(serialized).toBe('"my docs/*.md" text\n');
     expect(serializeGitAttributes(parseGitAttributes(serializeGitAttributes(lines)))).toBe(
       serialized,
     );
@@ -131,32 +131,45 @@ describe("edit ops (upsert / lfs / lockable)", () => {
   it("upsertRule replaces the attrs of the same pattern and appends new ones", () => {
     const base = parseGitAttributes("*.png filter=lfs diff\n*.jpg binary");
     const updated = upsertRule(base, "*.png", ["filter=lfs"]);
-    expect(serializeGitAttributes(updated)).toBe("*.png filter=lfs\n*.jpg binary");
+    expect(serializeGitAttributes(updated)).toBe("*.png filter=lfs\n*.jpg binary\n");
     const appended = upsertRule(updated, "*.psd", ["filter=lfs"]);
-    expect(serializeGitAttributes(appended)).toBe("*.png filter=lfs\n*.jpg binary\n*.psd filter=lfs");
+    expect(serializeGitAttributes(appended)).toBe(
+      "*.png filter=lfs\n*.jpg binary\n*.psd filter=lfs\n",
+    );
     // Other rules and raws are untouched.
     const withRaw = parseGitAttributes("# note\n*.png a b");
-    expect(serializeGitAttributes(upsertRule(withRaw, "*.png", ["c"]))).toBe("# note\n*.png c");
+    expect(serializeGitAttributes(upsertRule(withRaw, "*.png", ["c"]))).toBe("# note\n*.png c\n");
+  });
+
+  it("creates a new rule without a leading blank line and with a trailing newline", () => {
+    const empty = upsertRule(parseGitAttributes(""), "*.psd", ["binary"]);
+    expect(serializeGitAttributes(empty)).toBe("*.psd binary\n");
+  });
+
+  it("appends after existing content without inserting a blank line", () => {
+    const base = parseGitAttributes("*.png binary\n");
+    const appended = upsertRule(base, "*.psd", ["binary"]);
+    expect(serializeGitAttributes(appended)).toBe("*.png binary\n*.psd binary\n");
   });
 
   it("setLfsRule adds filter=lfs / -filter=lfs preserving other attrs", () => {
     const base = parseGitAttributes("*.png diff");
     const on = serializeGitAttributes(setLfsRule(base, "*.png", true));
-    expect(on).toBe("*.png diff filter=lfs");
+    expect(on).toBe("*.png diff filter=lfs\n");
     const off = serializeGitAttributes(setLfsRule(setLfsRule(base, "*.png", true), "*.png", false));
-    expect(off).toBe("*.png diff -filter=lfs");
+    expect(off).toBe("*.png diff -filter=lfs\n");
   });
 
   it("setLfsRule replaces an existing filter mention in place", () => {
     const base = parseGitAttributes("*.png filter=lfs");
-    expect(serializeGitAttributes(setLfsRule(base, "*.png", false))).toBe("*.png -filter=lfs");
+    expect(serializeGitAttributes(setLfsRule(base, "*.png", false))).toBe("*.png -filter=lfs\n");
   });
 
   it("setLockableRule toggles lockable, keeping the rule's other attrs", () => {
     const base = parseGitAttributes("secrets/* filter=lfs");
     const locked = serializeGitAttributes(setLockableRule(base, "secrets/*", true));
-    expect(locked).toBe("secrets/* filter=lfs lockable");
+    expect(locked).toBe("secrets/* filter=lfs lockable\n");
     const unlocked = serializeGitAttributes(setLockableRule(base, "secrets/*", false));
-    expect(unlocked).toBe("secrets/* filter=lfs -lockable");
+    expect(unlocked).toBe("secrets/* filter=lfs -lockable\n");
   });
 });

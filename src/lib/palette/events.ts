@@ -26,6 +26,11 @@ export interface UiEventMap {
   /** Toggle the blame view. */
   "history-toggle-blame": undefined;
   /**
+   * Open the interactive rebase planner for the selected commit:
+   * `{ repoId }` — only the owning HistoryView handles it.
+   */
+  "history-interactive-rebase": { repoId: string };
+  /**
    * Select a commit in history: `{ sha, repoId?, toastOnMiss? }` — the
    * handler selects + scrolls once the commit reaches the loaded log
    * (parking the request while the stream may still deliver it). When

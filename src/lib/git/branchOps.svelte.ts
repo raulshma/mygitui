@@ -214,7 +214,7 @@ export class BranchOpsController {
     });
   }
 
-  /** "Proceed anyway": forced checkout (discards local modifications). */
+  /** "Discard changes & switch": forced checkout (discards local modifications). */
   async chooseForce(): Promise<void> {
     if (!this.switchChoice.open) return;
     const { name, remote } = this.switchChoice;

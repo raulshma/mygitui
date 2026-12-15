@@ -909,7 +909,7 @@ impl Libgit2Engine {
             };
             let (branch, head, detached) = worktree_head(repo, name);
             out.push(WorktreeInfo {
-                path: wt.path().to_string_lossy().into_owned(),
+                path: clean_worktree_path(wt.path()),
                 name: name.to_owned(),
                 branch,
                 head,
@@ -1237,6 +1237,20 @@ fn find_worktree_by_spec(repo: &Repository, spec: &str) -> EngineResult<Worktree
 
 /// The main worktree's listing entry: path/name from the repo workdir,
 /// branch/head/detached from the main gitdir's `HEAD` file.
+/// libgit2 exposes workdir paths with a trailing separator (`/repo/`), while
+/// repository roots elsewhere in the app have none (`/repo`). Normalize the
+/// listing so frontend path comparisons (e.g. dropping the main entry that
+/// duplicates the tab's own root) and the displayed path agree.
+fn clean_worktree_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        raw.into_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn main_worktree_info(repo: &Repository) -> WorktreeInfo {
     let path = repo.workdir().unwrap_or_else(|| repo.path());
     let name = path
@@ -1245,7 +1259,7 @@ fn main_worktree_info(repo: &Repository) -> WorktreeInfo {
         .unwrap_or_default();
     let (branch, head, detached) = head_from_file(&repo.path().join("HEAD"), repo);
     WorktreeInfo {
-        path: path.to_string_lossy().into_owned(),
+        path: clean_worktree_path(path),
         name,
         branch,
         head,

@@ -1,8 +1,8 @@
 /**
  * ActivityBar rail pins: pinned panels render as real rail buttons after
- * the defaults, leave the "More panels" overflow menu, gain a pin action
- * there (via the shared context menu), and unpin through the pinned
- * button's right-click menu.
+ * the defaults, stay in the "More panels" overflow menu with a toggle
+ * action (Pin/Unpin), and also unpin through the pinned button's
+ * right-click menu.
  */
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -63,16 +63,24 @@ describe("ActivityBar rail pins", () => {
     ]);
   });
 
-  it("pinned panels leave the overflow menu", async () => {
+  it("pinned panels keep an unpin action in the overflow menu", async () => {
     railPins.pin("stashes");
-    render(ActivityBar, baseProps());
+    const { rerender } = render(ActivityBar, baseProps());
+    render(ContextMenu);
 
     await fireEvent.click(screen.getByRole("button", { name: "More panels" }));
     const labels = contextMenu.entries.map((entry) =>
       "label" in entry ? entry.label : "",
     );
-    expect(labels).not.toContain("Stashes");
+    expect(labels).toContain("Stashes");
     expect(labels).toContain("Reflog");
+    const unpin = screen.getAllByRole("button", { name: "Unpin from rail" })[0]!;
+    await fireEvent.click(unpin);
+    expect(railPins.pins).toEqual([]);
+    expect(contextMenu.open).toBe(false);
+
+    await rerender(baseProps());
+    expect(railButtons()).not.toContain("stashes");
   });
 
   it("pins from the overflow menu's pin action", async () => {

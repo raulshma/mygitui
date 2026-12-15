@@ -338,6 +338,27 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   let diffRepoId = $state<string | null>(null);
   let diffRoot = $state<string | null>(null);
   let diffRepoName = $state<string | null>(null);
+
+  /**
+   * Repo target for the center editor. Only the working-copy diff center
+   * can point at another repo (a submodule diff); commit detail, compare,
+   * files, issues and the empty overview always belong to this tab's repo.
+   * A stale diff target (e.g. from before a repo switch) must never leak
+   * into those views.
+   */
+  const editorRepoId = $derived(
+    center.kind === "diff" ? (diffRepoId ?? repoId) : repoId,
+  );
+  const editorRoot = $derived(center.kind === "diff" ? (diffRoot ?? root) : root);
+  const editorRepoName = $derived(
+    center.kind === "diff" ? (diffRepoName ?? "") : "",
+  );
+  const editorStatus = $derived(
+    center.kind === "diff" && diffRepoId && diffRepoId !== repoId
+      ? (tabStore.tabs.find((t) => t.id === diffRepoId)?.status ?? null)
+      : status,
+  );
+
   let diffFiles: FileDiff[] = $state.raw([]);
   let diffLoading = $state(false);
   /** Failure message from the last diff load (null = none): a dropped
@@ -2012,6 +2033,18 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       onUiEvent("conflicts-recheck", () => {
         void conflictsStore.load(repoId);
       }),
+      onUiEvent("open-file-history", ({ path, repoId: target }) => {
+        if (target !== repoId) return;
+        void openPanelPopout("filehistory", repoId, `History: ${path}`, { path });
+      }),
+      onUiEvent("history-toggle-blame", () => {
+        // The sidebar HistoryView has no inline detail; the selected commit
+        // renders in the center EditorPane, so the active tab toggles blame
+        // there (inactive keep-alive tabs stay silent).
+        if (tabStore.active?.id !== repoId) return;
+        if (editorPaneRef?.toggleBlameFirstFile?.()) return;
+        toast("Select a commit with file changes to blame");
+      }),
     ];
     return () => {
       for (const unlisten of unlisteners) unlisten();
@@ -2029,9 +2062,15 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   // a cloud glyph).
   const isRemote = $derived(deviceId !== null);
 
-  /** Any mutation refreshed its repo: pull the fresh status into the tab. */
+  /** Any mutation refreshed its repo: pull the fresh status into the tab,
+   *  then re-stream the open working-copy diff against that new snapshot.
+   *  Local git2 mutations (commit, stash pop, discard, …) don't always
+   *  surface through the filesystem watcher, so the mutation callback must
+   *  refresh the diff itself instead of relying on `repo-changed`. */
   function refresh(): void {
-    void refreshStatus(repoId);
+    void refreshStatus(repoId).then(() => {
+      if (center.kind === "diff") scheduleWatcherDiffRefresh();
+    });
   }
 
   // Op-progress + auth-request subscriptions are idempotent; start them with
@@ -2099,6 +2138,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       diffFiles = [];
       diffLoading = false;
       diffError = null;
+      diffRepoId = null;
+      diffRoot = null;
+      diffRepoName = null;
       historyActions = null;
       pendingHistorySha = null;
       conflictEditorOpen = false;
@@ -2232,6 +2274,8 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   // -- repo-switch transition --------------------------------------------------
 
   let workspaceEl = $state<HTMLElement | null>(null);
+  /** Center EditorPane instance (palette blame toggle on the open commit). */
+  let editorPaneRef = $state<{ toggleBlameFirstFile?: () => boolean } | null>(null);
   /** RepoId the workspace transition was last applied to (null = mount). */
   let transitionedRepoId: string | null = null;
 
@@ -3065,6 +3109,10 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
         if (drawerPanelIds.has("status")) closeDrawer("status");
         void openDiff(e, subRepoId, subRoot, subName, scope);
       }}
+      onOpenConflict={() => {
+        if (drawerPanelIds.has("status")) closeDrawer("status");
+        conflictEditorOpen = true;
+      }}
       onAfterMutation={refresh}
       bind:selected
       bind:hasSubmodules
@@ -3097,10 +3145,11 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     {/if}
     <div class="min-h-0 flex-1">
   <EditorPane
-    repoId={diffRepoId ?? repoId}
-    root={diffRoot ?? root}
-    repoName={diffRepoName ?? ""}
-    status={diffRepoId && diffRepoId !== repoId ? (tabStore.tabs.find((t) => t.id === diffRepoId)?.status ?? null) : status}
+    bind:this={editorPaneRef}
+    repoId={editorRepoId}
+    root={editorRoot}
+    repoName={editorRepoName}
+    status={editorStatus}
     commit={selectedCommit}
     compare={compareResult}
     entry={diffEntry}

@@ -1785,8 +1785,10 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         void refreshBranches(); // the scope dropdown follows branch mutations
       }),
       onUiEvent("history-toggle-blame", () => {
-        // The file list lives in CommitDetail — delegate to its exported
-        // handler (null when the detail pane is closed).
+        // Sidebar layout: the commit detail lives in the workspace center
+        // (RepoView owns the toggle there). Only the full inline-detail
+        // layout delegates to its own CommitDetail instance.
+        if (sidebar) return;
         if (!detailRef?.toggleBlameFirstFile()) {
           toast("Select a commit with file changes to blame");
         }
@@ -1803,6 +1805,14 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         }
       }),
       onUiEvent("history-jump-to-sha", () => openJump()),
+      onUiEvent("history-interactive-rebase", ({ repoId: target }) => {
+        if (target !== repoId) return;
+        if (!selectedInfo) {
+          toast("Select a commit to rebase from");
+          return;
+        }
+        rebaseFromHere();
+      }),
       onUiEvent("graph-open-context-menu", ({ sha, clientX, clientY }) => {
         // Right-click on the graph canvas: same behavior as the DOM list's
         // row menu — select the commit, then open the commit menu at the

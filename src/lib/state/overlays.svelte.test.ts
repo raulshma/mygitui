@@ -2,6 +2,7 @@
  * Tests for the overlay stack owner (`$lib/state/overlays.svelte`):
  * layer-based "top" resolution, idempotent open, and close semantics.
  */
+import { tick } from "svelte";
 import { describe, expect, it } from "vitest";
 import { OverlayStack } from "./overlays.svelte";
 
@@ -59,5 +60,23 @@ describe("OverlayStack", () => {
     expect(stack.top).toBe("second");
     stack.close("second");
     expect(stack.top).toBe("first");
+  });
+
+  it("open/close inside a tracking $effect settles without looping", async () => {
+    const stack = new OverlayStack();
+    let runs = 0;
+    const dispose = $effect.root(() => {
+      $effect(() => {
+        runs += 1;
+        stack.open("conflict-editor", 10);
+        return () => stack.close("conflict-editor");
+      });
+    });
+    await tick();
+    expect(runs).toBe(1);
+    expect(stack.isOpen("conflict-editor")).toBe(true);
+    dispose();
+    await tick();
+    expect(stack.isOpen("conflict-editor")).toBe(false);
   });
 });

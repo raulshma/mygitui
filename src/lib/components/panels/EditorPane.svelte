@@ -84,6 +84,17 @@
     return (issuesCenterImport ??= import("$lib/components/issues/IssuesCenter.svelte"));
   }
 
+  /** CommitDetail instance in commit/compare mode (palette blame toggle). */
+  let commitDetailRef = $state<{ toggleBlameFirstFile?: () => boolean } | null>(null);
+
+  /**
+   * Palette `history-toggle-blame`: toggle blame on the open commit detail
+   * (sidebar layout renders the detail here, not inside HistoryView).
+   */
+  export function toggleBlameFirstFile(): boolean {
+    return commitDetailRef?.toggleBlameFirstFile?.() ?? false;
+  }
+
   let {
     repoId,
     root = "",
@@ -464,6 +475,7 @@
       </p>
     {:then CommitDetailModule}
       <CommitDetailModule.default
+        bind:this={commitDetailRef}
         {repoId}
         {root}
         info={commit}
@@ -489,6 +501,7 @@
       </p>
     {:then CommitDetailModule}
       <CommitDetailModule.default
+        bind:this={commitDetailRef}
         {repoId}
         {root}
         info={null}

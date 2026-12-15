@@ -107,7 +107,17 @@
    * not, it would be a duplicate row). Main entries for OTHER roots (this
    * tab is itself a linked worktree) stay — with the main chip.
    */
-  const linked = $derived(list.filter((info) => info.path !== root));
+  function sameWorktreePath(a: string, b: string): boolean {
+    const norm = (value: string) => {
+      const trimmed = value.replace(/[\\/]+$/, "");
+      return trimmed === "" ? value : trimmed;
+    };
+    return norm(a) === norm(b);
+  }
+
+  const linked = $derived(
+    list.filter((info) => !sameWorktreePath(info.path, root)),
+  );
 
   async function onPrune(): Promise<void> {
     busy = true;

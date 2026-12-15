@@ -16,7 +16,7 @@
    * expander ({@link pageRows}).
    *
    * Switching with a dirty worktree offers a real choice: "Stash changes"
-   * (stash_push → switch) or "Proceed anyway" (forced checkout) — for a
+   * (stash_push → switch) or "Discard changes & switch" (forced checkout) — for a
    * local switch AND a remote checkout ({@link branchOpsController}).
    * Deleting previews the operation first (`ops_preview`): merged branches
    * get a ConfirmDialog; unmerged ones open the PreviewDialog — type the
@@ -801,13 +801,15 @@
                   </form>
                 {:else}
                   <div class="row-main flex min-w-0 items-center gap-1.5">
-                  <Hint label="Current branch">
-                    {#snippet child({ props })}
-                      <span class="marker w-3.5 shrink-0 text-center {branch.is_head ? 'text-current' : 'text-primary-ink'}" {...props} aria-label="Current branch">
-                        {branch.is_head ? "●" : ""}
-                      </span>
-                    {/snippet}
-                  </Hint>
+                  {#if branch.is_head}
+                    <Hint label="Current branch">
+                      {#snippet child({ props })}
+                        <span class="marker w-3.5 shrink-0 text-center text-current" {...props} aria-label="Current branch">●</span>
+                      {/snippet}
+                    </Hint>
+                  {:else}
+                    <span class="marker w-3.5 shrink-0" aria-hidden="true"></span>
+                  {/if}
                   <Hint label={branch.name}>
                     {#snippet child({ props })}
                       <span class="bname min-w-0 flex-1 truncate font-mono text-xs font-semibold text-current" {...props}>{branch.name}</span>
