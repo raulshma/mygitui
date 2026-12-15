@@ -661,9 +661,17 @@ mod tests {
     fn cli_relative_paths_resolve_against_cwd() {
         let cwd = std::env::temp_dir().join("mygitui-cli-args-test");
         std::fs::create_dir_all(&cwd).unwrap();
+        // Platform-shaped absolute path: a bare "/abs/repo" is rooted but
+        // NOT absolute on Windows (no drive prefix), so it would correctly
+        // resolve against the cwd drive instead of passing through.
+        let abs_repo = if cfg!(windows) {
+            r"C:\abs\repo".to_string()
+        } else {
+            "/abs/repo".to_string()
+        };
         let args = vec![
             "fixtures/basic".to_string(),
-            "/abs/repo".to_string(),
+            abs_repo.clone(),
             "--flag".to_string(),
             "mygitui://open?path=/x".to_string(),
         ];
@@ -673,7 +681,7 @@ mod tests {
             .canonicalize()
             .unwrap_or_else(|_| cwd.join("fixtures/basic"));
         assert_eq!(out[0], expected.to_string_lossy());
-        assert_eq!(out[1], "/abs/repo");
+        assert_eq!(out[1], abs_repo);
         assert_eq!(out[2], "--flag");
         assert_eq!(out[3], "mygitui://open?path=/x");
     }
