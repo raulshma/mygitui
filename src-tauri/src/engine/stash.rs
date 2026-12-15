@@ -908,8 +908,15 @@ impl Libgit2Engine {
                 None
             };
             let (branch, head, detached) = worktree_head(repo, name);
+            let path = clean_worktree_path(wt.path());
+            // A repo opened FROM a linked worktree synthesizes its "main"
+            // entry at that same path (`repo.workdir()`), and libgit2 also
+            // enumerates it as linked — skip the duplicate (QA2-#14).
+            if path == out[0].path {
+                continue;
+            }
             out.push(WorktreeInfo {
-                path: clean_worktree_path(wt.path()),
+                path,
                 name: name.to_owned(),
                 branch,
                 head,

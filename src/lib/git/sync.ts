@@ -193,7 +193,7 @@ const VERB_LABELS: Record<SyncVerb, string> = {
  * freshest action, so the caller's own toast and this one become a
  * single toast carrying the recovery buttons.
  */
-function syncFailureMessage(verb: SyncVerb, err: unknown): string {
+export function syncFailureMessage(verb: SyncVerb, err: unknown): string {
   return `${VERB_LABELS[verb]} failed: ${describeError(err)}`;
 }
 

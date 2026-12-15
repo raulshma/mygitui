@@ -156,10 +156,15 @@ describe("stagedPaths + commitSelectedPaths (task 1.2)", () => {
     mk("gone.txt", "unmodified", "deleted"),
     mk("conflict.txt", "conflicted", "conflicted"),
     mk("ignored.txt", "unmodified", "ignored"),
+    mk("partial-new.txt", "added", "modified"),
   ];
 
   it("stagedPaths lists index-side changes only", () => {
-    expect(stagedPaths(entries)).toEqual(["staged-only.txt", "both.txt"]);
+    expect(stagedPaths(entries)).toEqual([
+      "staged-only.txt",
+      "both.txt",
+      "partial-new.txt",
+    ]);
   });
 
   it("collects main-scope changes rows in selection order, deduped", () => {
@@ -170,13 +175,21 @@ describe("stagedPaths + commitSelectedPaths (task 1.2)", () => {
           "staged:staged-only.txt", // staged rows never pre-stage
           "changes:new.txt",
           "changes:unstaged.txt", // duplicate collapses
-          "changes:both.txt",
+          "changes:both.txt", // already staged (MM): rides along, never pre-stages
           "changes:gone.txt",
         ],
         "main",
         entries,
       ),
-    ).toEqual(["unstaged.txt", "new.txt", "both.txt", "gone.txt"]);
+    ).toEqual(["unstaged.txt", "new.txt", "gone.txt"]);
+  });
+
+  it("excludes partially staged new files so the index content is committed as-is (QA2-#4)", () => {
+    // AM entry: index holds only line 2 (`beta`) from a partial line-stage;
+    // pre-staging would overwrite it with the whole worktree file.
+    expect(
+      commitSelectedPaths(["changes:partial-new.txt"], "main", entries),
+    ).toEqual([]);
   });
 
   it("matches submodule scopes by key prefix (and only that scope)", () => {

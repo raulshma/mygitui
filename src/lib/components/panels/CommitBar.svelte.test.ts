@@ -261,6 +261,42 @@ describe("CommitBar commit-checked (task 1.2)", () => {
     expect(payload).not.toHaveProperty("paths");
   });
 
+  it("commits a partially staged new file from the index only (QA2-#4)", async () => {
+    // AM entry: line-staged `beta` in the index, full file in the worktree,
+    // Changes row checked. Must stay a plain Commit with NO paths so the
+    // partial index content is what lands — never the whole worktree file.
+    render(CommitBar, {
+      repoId: "r1",
+      status: makeStatus([
+        {
+          path: "qa-new.txt",
+          old_path: null,
+          index: "added",
+          worktree: "modified",
+        },
+      ]),
+      selectedKeys: ["changes:qa-new.txt"],
+    });
+    await tick();
+
+    const textarea = screen.getByLabelText("Commit message");
+    await fireEvent.input(textarea, { target: { value: "partial new file" } });
+    await tick();
+
+    expect(
+      screen.queryByRole("button", { name: /Commit checked/ }),
+    ).toBeNull();
+    const commitButton = screen.getByRole("button", {
+      name: "Commit",
+    }) as HTMLButtonElement;
+    expect(commitButton.disabled).toBe(false);
+
+    await fireEvent.click(commitButton);
+    await waitFor(() => expect(mocks.commit).toHaveBeenCalledTimes(1));
+    const payload = mocks.commit.mock.calls[0][1] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty("paths");
+  });
+
   it("shows staged +/- totals once lazy counts land (task 1.1)", async () => {
     mocks.repoStatusCounts.mockResolvedValue([
       {

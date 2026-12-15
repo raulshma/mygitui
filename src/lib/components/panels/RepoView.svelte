@@ -3067,8 +3067,10 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       await refreshStatus(repoId);
       toast(`${label} aborted`, { kind: "success" });
     } catch (err) {
+      // `${label} abort failed:` matches the ConflictEditor + OpStore
+      // phrasing byte-for-byte so the coalescer merges the pair (QA2-#8).
       toast(
-        `Abort failed: ${err instanceof Error ? err.message : String(err)}`,
+        `${label} abort failed: ${err instanceof Error ? err.message : String(err)}`,
         { kind: "error" },
       );
     } finally {

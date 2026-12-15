@@ -200,8 +200,20 @@
 	$effect(() => {
 		if (rotationPaused || reducedMotion) return;
 		if (pill?.kind !== "running" || runningSegments.length < 2) return;
+		// `retainClock` invokes the callback synchronously on subscribe,
+		// inside this effect's tracking scope: the read-modify-write of
+		// `rotationIndex` there re-triggered the effect forever
+		// (`effect_update_depth_exceeded`, QA2-#19). Skip the immediate
+		// subscribe tick and untrack the advance so no dep is registered.
+		let first = true;
 		return retainClock(3_000, () => {
-			rotationIndex = (rotationIndex + 1) % Math.max(1, runningSegments.length);
+			if (first) {
+				first = false;
+				return;
+			}
+			untrack(() => {
+				rotationIndex = (rotationIndex + 1) % Math.max(1, runningSegments.length);
+			});
 		});
 	});
 

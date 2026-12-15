@@ -230,7 +230,8 @@ export interface ChatAgenticInput {
   sessionID?: string;
   /** The turn's already-begun ticket (signal, serving, deltas, agentic runtime). */
   ticket: AiJobTicket;
-  /** Feeds the turn's partial-text tracking alongside the ticket's stream. */
+  /** Feeds the turn's partial-text tracking. NOT a ticket feeder: AiStore
+   *  already forwards every delta to the adopted ticket (QA2-#19). */
   onDelta?: (delta: string) => void;
   /**
    * Fires synchronously at dispatch (once the run's session exists and the
@@ -618,8 +619,10 @@ export class ChatStore {
             sessionID: this.#session(opts.root) ?? undefined,
             ticket,
             onDelta: (delta) => {
+              // Partial-text tracking only: the AiStore wrapper is the
+              // sole feeder of the adopted ticket (feeding it here too
+              // doubled every streamed chunk in the live bubble, QA2-#19).
               streamed += delta;
-              ticket.delta(delta);
             },
             onController: () => {
               runStarted = true;

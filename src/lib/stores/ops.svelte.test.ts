@@ -26,7 +26,9 @@ import {
   AuthStore,
   invertStageEntry,
   isCancellationError,
+  kindLabel,
   MAX_UNDO_PER_REPO,
+  OP_STALE_MS,
   opStore,
   OpStore,
   type AuthAnswerPayload,
@@ -352,6 +354,91 @@ describe("OpStore", () => {
         (t) => t.kind === "error" && t.message.includes("Push failed: non-fast-forward"),
       ),
     ).toBe(true);
+  });
+
+  it("never toasts or chips read-kind failures (QA2-#6/#15)", () => {
+    const store = new OpStore();
+    // Started read: no status-bar entry.
+    store.applyProgress(
+      progress({ op_id: "r1", repo_id: "repo-1", kind: "repo_stat_file" }),
+    );
+    expect(store.opsFor("repo-1")).toEqual([]);
+    // Done-with-error read (the daemon used to emit these for every
+    // expected missing-file probe): no toast either.
+    store.applyProgress(
+      progress({
+        op_id: "r1",
+        repo_id: "repo-1",
+        kind: "repo_stat_file",
+        done: true,
+        error: "'.gitattributes': No such file or directory (os error 2)",
+      }),
+    );
+    expect(
+      getToasts().some((t) => t.message.includes("Repo_stat_file failed")),
+    ).toBe(false);
+    // Forge snapshot on a local/no-origin remote degrades silently too.
+    store.applyProgress(
+      progress({
+        op_id: "r2",
+        repo_id: "repo-1",
+        kind: "forge_snapshot",
+        done: true,
+        error: "NotRepo: 'origin' is not a GitHub remote",
+      }),
+    );
+    expect(getToasts().some((t) => t.message.includes("Forge_snapshot"))).toBe(
+      false,
+    );
+  });
+
+  it("labels daemon abort kinds in the caller phrasing (QA2-#8)", () => {
+    expect(kindLabel("merge_abort")).toBe("Merge abort");
+    expect(kindLabel("rebase_abort")).toBe("Rebase abort");
+    expect(kindLabel("sequencer_abort")).toBe("Sequencer abort");
+
+    const store = new OpStore();
+    store.applyProgress(
+      progress({ op_id: "a", repo_id: "repo-1", kind: "merge_abort" }),
+    );
+    store.applyProgress(
+      progress({
+        op_id: "a",
+        repo_id: "repo-1",
+        kind: "merge_abort",
+        done: true,
+        error: "engine: invalid path or ref: no merge in progress",
+      }),
+    );
+    expect(
+      getToasts().some(
+        (t) =>
+          t.kind === "error" &&
+          t.message ===
+            "Merge abort failed: engine: invalid path or ref: no merge in progress",
+      ),
+    ).toBe(true);
+  });
+
+  it("sweeps orphaned running ops past the stale horizon (QA2-#21)", () => {
+    const store = new OpStore();
+    let now = Date.now();
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      store.applyProgress(
+        progress({ op_id: "old", repo_id: "repo-1", kind: "commit" }),
+      );
+      expect(store.opsFor("repo-1").map((o) => o.op_id)).toEqual(["old"]);
+      // The daemon died before `done` could arrive; a later event on the
+      // same repo sweeps the orphan instead of stacking chips forever.
+      now += OP_STALE_MS + 1;
+      store.applyProgress(
+        progress({ op_id: "new", repo_id: "repo-1", kind: "push" }),
+      );
+      expect(store.opsFor("repo-1").map((o) => o.op_id)).toEqual(["new"]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("toasts a cancellation completion as info, not error", () => {

@@ -46,7 +46,7 @@
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { pageRows } from "$lib/git/branchListModel";
-  import { offerPushLeaseRecovery } from "$lib/git/sync";
+  import { offerPushLeaseRecovery, syncFailureMessage, type SyncVerb } from "$lib/git/sync";
   import { toast } from "$lib/toast";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { Switch } from "$lib/components/ui/switch/index.js";
@@ -98,6 +98,10 @@
 
   // Option checkboxes (shared defaults per remote card)
   let prune = $state(true);
+  // `ff-only` and `rebase` are two answers to the same diverged-pull
+  // question (refuse vs replay): mutually exclusive like the force-push
+  // pair below — enabling one clears the other, so both can never be ON
+  // with ff silently winning (Round 2 batch 3 note).
   let ffOnly = $state(true);
   let rebase = $state(false);
   /**
@@ -289,10 +293,10 @@
       ) {
         return;
       }
-      toast(
-        `${remote.name} ${action} failed: ${err instanceof Error ? err.message : String(err)}`,
-        { kind: "error" },
-      );
+      // Canonical sync-failure phrasing (QA2-#8): byte-identical to the
+      // OpStore toast ("Pull failed: …") so the coalescer merges the
+      // dual-lane pair into one toast instead of doubling it.
+      toast(syncFailureMessage(action as SyncVerb, err), { kind: "error" });
     }
   }
 
@@ -1142,7 +1146,13 @@
                         class="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-sm"
                         {...props}
                       >
-                        <Switch bind:checked={ffOnly} />
+                        <Switch
+                          checked={ffOnly}
+                          onCheckedChange={(checked) => {
+                            ffOnly = checked === true;
+                            if (ffOnly) rebase = false;
+                          }}
+                        />
                         <span class="text-muted-foreground text-xs">ff-only on pull</span>
                       </label>
                     {/snippet}
@@ -1153,7 +1163,13 @@
                         class="inline-flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-sm"
                         {...props}
                       >
-                        <Switch bind:checked={rebase} />
+                        <Switch
+                          checked={rebase}
+                          onCheckedChange={(checked) => {
+                            rebase = checked === true;
+                            if (rebase) ffOnly = false;
+                          }}
+                        />
                         <span class="text-muted-foreground text-xs">rebase on pull</span>
                       </label>
                     {/snippet}

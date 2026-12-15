@@ -255,7 +255,14 @@ pub fn secret_key(device_id: &str, kind: &str) -> String {
 
 /// Read a device secret from the OS keyring (`None` = not stored).
 pub fn get_secret(device_id: &str, kind: &str) -> Result<Option<String>, String> {
-    match keyring_entry(&secret_key(device_id, kind))?.get_password() {
+    // Headless environments without a secret service have no default store;
+    // that is a miss, not an error (mirrors `auth::keyring_get`).
+    let entry = match keyring::Entry::new(SERVICE, &secret_key(device_id, kind)) {
+        Ok(entry) => entry,
+        Err(keyring::Error::NoDefaultStore) => return Ok(None),
+        Err(e) => return Err(format!("failed to open secret store: {e}")),
+    };
+    match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("failed to read secret: {e}")),
@@ -272,7 +279,13 @@ pub fn set_secret(device_id: &str, kind: &str, value: &str) -> Result<(), String
 /// Delete both secret kinds for a device. Idempotent.
 pub fn delete_secrets(device_id: &str) -> Result<(), String> {
     for kind in ["password", "passphrase"] {
-        match keyring_entry(&secret_key(device_id, kind))?.delete_credential() {
+        // No secret service at all → nothing was ever stored; not an error.
+        let entry = match keyring::Entry::new(SERVICE, &secret_key(device_id, kind)) {
+            Ok(entry) => entry,
+            Err(keyring::Error::NoDefaultStore) => return Ok(()),
+            Err(e) => return Err(format!("failed to open secret store: {e}")),
+        };
+        match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(e) => return Err(format!("failed to delete secret: {e}")),
         }

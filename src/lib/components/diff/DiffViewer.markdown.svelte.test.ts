@@ -72,17 +72,25 @@ describe("DiffViewer markdown preview diff", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
 
-    await waitFor(() => {
-      expect(container.querySelector("del.md-diff-del")?.textContent).toBe("Old");
-      expect(container.querySelector("ins.md-diff-ins")?.textContent).toBe("New");
-    });
+    // Explicit generous timeout: the default 1s budget flakes under
+    // full-suite load / slower containers (QA2-#12).
+    await waitFor(
+      () => {
+        expect(container.querySelector("del.md-diff-del")?.textContent).toBe("Old");
+        expect(container.querySelector("ins.md-diff-ins")?.textContent).toBe("New");
+      },
+      { timeout: 10_000 },
+    );
 
     await fireEvent.click(screen.getByRole("button", { name: "Split" }));
-    await waitFor(() => {
-      expect(container.querySelector(".md-diff-split")).toBeTruthy();
-      expect(screen.getByText("Old")).toBeTruthy();
-      expect(screen.getByText("New")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector(".md-diff-split")).toBeTruthy();
+        expect(screen.getByText("Old")).toBeTruthy();
+        expect(screen.getByText("New")).toBeTruthy();
+      },
+      { timeout: 10_000 },
+    );
   });
 
   it("shows fallback with Show source diff button when loading fails", async () => {
@@ -98,13 +106,20 @@ describe("DiffViewer markdown preview diff", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
 
-    const fallbackBtn = await screen.findByRole("button", { name: "Show source diff" });
+    const fallbackBtn = await screen.findByRole(
+      "button",
+      { name: "Show source diff" },
+      { timeout: 10_000 },
+    );
     expect(fallbackBtn).toBeTruthy();
 
     await fireEvent.click(fallbackBtn);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Source" }).getAttribute("aria-pressed")).toBe("true");
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByRole("button", { name: "Source" }).getAttribute("aria-pressed")).toBe("true");
+      },
+      { timeout: 10_000 },
+    );
   });
 
   it("preserves markdown preview height and does not remount on wrap invalidation or scroll", async () => {
@@ -151,9 +166,12 @@ describe("DiffViewer markdown preview diff", () => {
 
       await fireEvent.click(screen.getByRole("button", { name: "Preview" }));
 
-      await waitFor(() => {
-        expect(container.querySelector(".md-diff-added")).toBeTruthy();
-      });
+      await waitFor(
+        () => {
+          expect(container.querySelector(".md-diff-added")).toBeTruthy();
+        },
+        { timeout: 10_000 },
+      );
 
       const mdEl = container.querySelector(".md-diff") as HTMLElement;
       Object.defineProperty(mdEl, "offsetHeight", { configurable: true, value: 1600 });

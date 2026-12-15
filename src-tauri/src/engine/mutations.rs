@@ -576,8 +576,37 @@ impl Libgit2Engine {
                     deduped.push(path);
                 }
             }
-            if let Err((failed_path, err)) = stage_files(repo, &deduped, false) {
-                return Err(stage_failure(0, deduped.len(), failed_path.as_deref(), err));
+            // Paths whose index entry already differs from HEAD are
+            // already staged (possibly partially, via line/hunk staging).
+            // Pre-staging them would overwrite the index content with the
+            // whole worktree file (QA2-#4); they ride along as-is, per the
+            // `paths` contract ("paths already staged ride along").
+            let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+            let index = repo.index()?;
+            let to_stage: Vec<&str> = deduped
+                .iter()
+                .copied()
+                .filter(|path| {
+                    let already_staged = match index.get_path(Path::new(path), 0) {
+                        Some(entry) => match &head_tree {
+                            Some(tree) => {
+                                tree.get_path(Path::new(path)).ok().map(|e| e.id())
+                                    != Some(entry.id)
+                            }
+                            None => true,
+                        },
+                        None => false,
+                    };
+                    !already_staged
+                })
+                .collect();
+            if let Err((failed_path, err)) = stage_files(repo, &to_stage, false) {
+                return Err(stage_failure(
+                    0,
+                    to_stage.len(),
+                    failed_path.as_deref(),
+                    err,
+                ));
             }
         }
 
@@ -1100,6 +1129,44 @@ mod batch_and_hook_tests {
         drop(b_blob);
 
         drop(idx);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_with_paths_does_not_restage_partially_staged_new_file() {
+        // QA2-#4: a new file partially line-staged (index = `beta` only,
+        // worktree = alpha/beta/gamma) must commit the INDEX content, not
+        // re-stage the whole worktree file.
+        let (dir, repo) = temp_repo("commit-paths-partial-new");
+        commit_files(&repo, &[("a.txt", "a1\n")], "init");
+
+        std::fs::write(dir.join("qa-new.txt"), "beta\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("qa-new.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("qa-new.txt"), "alpha\nbeta\ngamma\n").unwrap();
+
+        let engine = Libgit2Engine::new();
+        engine
+            .commit_impl(
+                &repo,
+                &checked_commit_opts("partial", Some(vec!["qa-new.txt".into()])),
+            )
+            .expect("commit partially staged new file");
+        assert_eq!(
+            head_tree_content(&repo, "qa-new.txt"),
+            Some(b"beta\n".to_vec()),
+            "HEAD must carry only the partially staged content"
+        );
+        // The unstaged remainder stays in the worktree.
+        assert_eq!(
+            std::fs::read(dir.join("qa-new.txt")).unwrap(),
+            b"alpha\nbeta\ngamma\n"
+        );
+
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);
     }

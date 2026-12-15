@@ -168,7 +168,7 @@
 </script>
 
 <div
-  class="comparebar flex items-center gap-1.5 border-b border-border bg-card px-2 py-1"
+  class="comparebar flex flex-wrap items-center gap-1.5 border-b border-border bg-card px-2 py-1"
   role="group"
   aria-label="Compare two refs"
   aria-busy={loading}
@@ -202,7 +202,7 @@
     </Button>
   </div>
   <input
-    class="ref min-w-40 flex-1 rounded-sm border border-border bg-background px-2 py-1 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring disabled:opacity-60"
+    class="ref min-w-0 basis-40 flex-1 rounded-sm border border-border bg-background px-2 py-1 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring disabled:opacity-60"
     list={listId}
     placeholder="base (e.g. main)"
     aria-label="Base ref"
@@ -234,7 +234,7 @@
     <option value="head">HEAD</option>
   </select>
   <input
-    class="ref min-w-40 flex-1 rounded-sm border border-border bg-background px-2 py-1 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring disabled:opacity-60"
+    class="ref min-w-0 basis-40 flex-1 rounded-sm border border-border bg-background px-2 py-1 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-ring disabled:opacity-60"
     list={listId}
     placeholder={targetKind === "commit" ? "target (e.g. HEAD~3)" : "HEAD"}
     aria-label="Target ref"
@@ -243,7 +243,7 @@
     disabled={loading || targetKind !== "commit"}
   />
   <Button
-    class="rounded-sm text-xs"
+    class="flex-none rounded-sm text-xs"
     size="xs"
     onclick={() => void run()}
     disabled={loading}

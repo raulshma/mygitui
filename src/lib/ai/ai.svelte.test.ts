@@ -1230,6 +1230,50 @@ describe("AiStore.runAgentic — chat orchestration (chunk 3)", () => {
     expect(store.jobs.history).toHaveLength(2);
   });
 
+  it("agentic chat streams each delta into the live job exactly once (QA2-#19)", async () => {
+    const { store, opencode } = makeHarness();
+    store.setOptIn("r1", true);
+    let midRunText: string | null = null;
+    opencode.runAgentic.mockImplementation(
+      async (req: {
+        onDelta?: (d: string) => void;
+        onController?: (c: AgenticRunController) => void;
+      }) => {
+        const controller = new AgenticRunController({
+          sessionID: "sess-1",
+          reply: async () => undefined,
+          interrupt: async () => undefined,
+        });
+        req.onController?.(controller);
+        req.onDelta?.("Hello ");
+        req.onDelta?.("world");
+        // Deltas land coalesced (rAF/40ms flush) — poll for the flushed
+        // live text before settling the run.
+        await vi.waitFor(
+          () => {
+            expect(store.jobs.activeJob("r1", "chat")?.streamedText).toBe(
+              "Hello world",
+            );
+          },
+          { timeout: 5_000, interval: 10 },
+        );
+        midRunText = store.jobs.activeJob("r1", "chat")?.streamedText ?? null;
+        return runResult("sess-1");
+      },
+    );
+
+    await store.sendChat({
+      repoId: "r1",
+      root: "/repo",
+      question: "hi?",
+      context: { staged: false, commits: false, path: null, pasted: null },
+      agentic: true,
+    });
+    // Pre-fix the chat sink fed the adopted ticket a second time, so the
+    // live bubble showed every chunk doubled ("Hello Hello worldworld").
+    expect(midRunText).toBe("Hello world");
+  });
+
   it("chat without the agentic chip rides the router (single-shot, marked)", async () => {
     const { store, opencode } = makeHarness();
     store.setOptIn("r1", true);
