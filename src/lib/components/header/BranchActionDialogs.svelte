@@ -5,7 +5,8 @@
 
   Mount it once per controller (conditional rendering is driven by the
   controller's state, so it is safe to keep it always mounted):
-    - `switchChoice` → the dirty-switch choice (stash / proceed / cancel) —
+    - `switchChoice` → the dirty-switch choice (stash / discard & switch /
+      cancel) —
       for a plain local switch or a remote-branch checkout (the dialog says
       which); the stash button takes focus when the dialog appears;
     - `confirmDelete` → ConfirmDialog for a merged (safe) delete;
@@ -84,7 +85,7 @@
       <h2 id="switch-choice-title" class="title mb-2 mt-0 font-medium">
         Uncommitted changes
       </h2>
-      <p class="text mb-4 mt-0 text-card-foreground [overflow-wrap:anywhere]">
+      <p class="text mb-2 mt-0 text-card-foreground [overflow-wrap:anywhere]">
         You have uncommitted changes. What should happen to them when
         switching to
         {#if controller.switchChoice.remote}
@@ -93,6 +94,10 @@
         {:else}
           <strong>{controller.switchChoice.name}</strong>?
         {/if}
+      </p>
+      <p class="hint mb-4 mt-0 text-xs text-muted-foreground">
+        Stash changes keeps them in the stash list. Discard changes drops
+        them permanently.
       </p>
       <div class="actions flex flex-wrap justify-end gap-2">
         <Button
@@ -109,7 +114,7 @@
           size="sm"
           onclick={() => void controller.chooseForce()}
         >
-          Proceed anyway
+          Discard changes &amp; switch
         </Button>
         <Button
           class="secondary rounded-full border-border text-ui-meta text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-1 focus-visible:ring-0"

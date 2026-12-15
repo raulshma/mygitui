@@ -24,6 +24,11 @@ use ts_rs::TS;
 #[derive(Default)]
 pub struct HostConnections {
     pub map: Mutex<HashMap<String, Arc<ProtocolConnection>>>,
+    /// Serializes connection establishment so concurrent first requests
+    /// (session restore opens tabs in parallel) share one handshake and one
+    /// stale-daemon restart instead of racing to kill the daemon another
+    /// call just spawned.
+    pub connect_lock: tokio::sync::Mutex<()>,
     pub identity: Mutex<Option<Arc<ClientIdentity>>>,
     /// Hosts whose Session-event bridge task is already running.
     pub bridged: Mutex<std::collections::HashSet<String>>,
@@ -104,6 +109,10 @@ async fn connection_for_with_emitter(
     if let Some(conn) = state.map.lock().get(host_id) {
         return Ok(conn.clone());
     }
+    let _connect_guard = state.connect_lock.lock().await;
+    if let Some(conn) = state.map.lock().get(host_id) {
+        return Ok(conn.clone());
+    }
     let identity = identity(state)?;
     let hosts = load_hosts();
     let local = local_host_stub().ok();
@@ -130,7 +139,17 @@ async fn connection_for_with_emitter(
             .iter()
             .any(|e| e.transport == TransportKind::Local);
     let mut conn = if is_local {
-        crate::host::client::connect_local(&identity, host.clone()).await?
+        match crate::host::client::connect_local(&identity, host.clone()).await {
+            Ok(conn) => conn,
+            Err(_) => {
+                // Boot-time restore can arrive before the daemon finished
+                // starting. Ensure it once and retry instead of letting the
+                // single call fall back to the in-process engine while later
+                // calls land on the daemon (which never saw those repo ids).
+                ensure_local_daemon().await.ok();
+                crate::host::client::connect_local(&identity, host.clone()).await?
+            }
+        }
     } else {
         connect_host(&identity, &host).await?
     };

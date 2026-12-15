@@ -55,6 +55,30 @@ mod workspace_tests;
 #[derive(Default)]
 pub struct CliArgs(pub parking_lot::Mutex<Vec<String>>);
 
+/// Resolves path-like CLI arguments against `cwd` so relative launches
+/// (`mygitui fixtures/basic`) work even when the repo command is handled
+/// by a daemon with a different working directory. Flags and URLs pass
+/// through untouched.
+fn resolve_cli_paths(args: &[String], cwd: &std::path::Path) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            if arg.contains("://") || arg.starts_with('-') {
+                return arg.clone();
+            }
+            let path = std::path::Path::new(arg);
+            if path.is_absolute() {
+                return arg.clone();
+            }
+            let joined = cwd.join(path);
+            joined
+                .canonicalize()
+                .unwrap_or(joined)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
 /// M0 bootstrap: single-instance with CLI arg forwarding, updater wiring.
 /// The L1 lane adds `keyring_store` (secret storage for AI provider keys).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -115,7 +139,10 @@ pub fn run() {
     }
     // M12: first-launch `mygitui <path>` — previously argv was only read on
     // the second-instance path, so the first launch silently ignored it.
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_args: Vec<String> = resolve_cli_paths(
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+        &std::env::current_dir().unwrap_or_default(),
+    );
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -147,7 +174,12 @@ pub fn run() {
             // A second launch (`mygitui <path>`) forwards its argv to the
             // running instance; the frontend opens it as a repo tab (M1).
             // argv[0] is this executable's own path — never a repo argument.
-            let args: Vec<String> = argv.iter().skip(1).cloned().collect();
+            // The plugin passes the second process's cwd, so relative paths
+            // resolve against the directory the user actually launched from.
+            let args: Vec<String> = resolve_cli_paths(
+                &argv.iter().skip(1).cloned().collect::<Vec<_>>(),
+                std::path::Path::new(&_cwd),
+            );
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.emit("cli-args", args);
                 let _ = window.set_focus();
@@ -623,5 +655,26 @@ mod tests {
             package_json_version(),
             "stale compile-time embed: this crate was not recompiled after a version bump"
         );
+    }
+
+    #[test]
+    fn cli_relative_paths_resolve_against_cwd() {
+        let cwd = std::env::temp_dir().join("mygitui-cli-args-test");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let args = vec![
+            "fixtures/basic".to_string(),
+            "/abs/repo".to_string(),
+            "--flag".to_string(),
+            "mygitui://open?path=/x".to_string(),
+        ];
+        let out = super::resolve_cli_paths(&args, &cwd);
+        let expected = cwd
+            .join("fixtures/basic")
+            .canonicalize()
+            .unwrap_or_else(|_| cwd.join("fixtures/basic"));
+        assert_eq!(out[0], expected.to_string_lossy());
+        assert_eq!(out[1], "/abs/repo");
+        assert_eq!(out[2], "--flag");
+        assert_eq!(out[3], "mygitui://open?path=/x");
     }
 }

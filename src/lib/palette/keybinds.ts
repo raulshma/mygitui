@@ -153,6 +153,8 @@ export function normalizeKey(raw: string): string {
   if (key === "return") return "enter";
   if (key === "del") return "delete";
   if (key === "plus") return "+";
+  // `event.key` reports the comma as ","; the binding token is "comma".
+  if (key === "," || key === "comma") return "comma";
   return key;
 }
 
@@ -244,6 +246,7 @@ const KEY_GLYPHS: Record<string, string> = {
   pagedown: "PgDn",
   home: "Home",
   end: "End",
+  comma: ",",
 };
 
 function displayKey(key: string): string {

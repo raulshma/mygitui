@@ -20,6 +20,8 @@
  * Visual tiers, lowest first. Keep the numbers together — "top" is the
  * highest layer of the open set.
  */
+import { untrack } from "svelte";
+
 export const OverlayLayer = {
   /** Panel-embedded surfaces (conflict editor). */
   panel: 10,
@@ -39,17 +41,21 @@ export class OverlayStack {
 
   /** Marks `id` open at `layer` (idempotent; re-opening re-layers). */
   open(id: string, layer: number): void {
-    const next = new Map(this.#open);
+    if (untrack(() => this.#open.get(id)) === layer) return;
+    const next = untrack(() => new Map(this.#open));
     next.set(id, layer);
     this.#open = next;
   }
 
   /** Marks `id` closed (no-op when it was not open). */
   close(id: string): void {
-    if (!this.#open.has(id)) return;
-    const next = new Map(this.#open);
-    next.delete(id);
-    this.#open = next;
+    const next = untrack(() => {
+      if (!this.#open.has(id)) return null;
+      const map = new Map(this.#open);
+      map.delete(id);
+      return map;
+    });
+    if (next !== null) this.#open = next;
   }
 
   /** True when `id` is open. */

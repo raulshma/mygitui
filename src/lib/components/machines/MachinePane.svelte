@@ -1030,7 +1030,7 @@
       type="button"
       variant="ghost"
       size="icon-xs"
-      title={pane.showHidden ? "Hide hidden files" : "Show hidden files"}
+      title="Show hidden files"
       aria-pressed={pane.showHidden}
       onclick={() => machineFilesStore.setShowHidden(side, !pane.showHidden)}
     >

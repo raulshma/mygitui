@@ -73,6 +73,38 @@
     }
   });
 
+  /**
+   * Enter on the roving-focused item. Bits-UI normally synthesizes a click
+   * from the item's own keydown handler, but under WebKitGTK that path only
+   * closes the menu; handling the focused item at capture time keeps Enter
+   * activation reliable in every webview (buttons inside items — the
+   * trailing action — keep their native Enter behavior).
+   */
+  function onMenuEnter(event: KeyboardEvent): void {
+    if (event.key !== "Enter" || event.defaultPrevented) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.closest("button, input, textarea, select, [contenteditable]")) return;
+    const itemEl = target.closest<HTMLElement>('[data-slot="dropdown-menu-item"]');
+    if (!itemEl) return;
+    const content = itemEl.closest('[data-slot="dropdown-menu-content"]');
+    if (!content) return;
+    const items = Array.from(
+      content.querySelectorAll<HTMLElement>('[data-slot="dropdown-menu-item"]'),
+    );
+    const entry = contextMenu.entries.filter((e) => !isSeparator(e))[items.indexOf(itemEl)];
+    if (!entry || isSeparator(entry) || entry.disabled) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    run(entry);
+  }
+
+  $effect(() => {
+    if (!contextMenu.open) return;
+    window.addEventListener("keydown", onMenuEnter, true);
+    return () => window.removeEventListener("keydown", onMenuEnter, true);
+  });
+
   /** Entry-local trailing action (e.g. pin); does not trigger the entry. */
   function runAction(entry: MenuItem, event: Event): void {
     event.preventDefault();

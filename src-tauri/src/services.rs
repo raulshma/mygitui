@@ -28,6 +28,9 @@ pub trait WorkspaceService: Send + Sync {
     fn list_dir(&self, path: &str, include_ignored: bool) -> Result<DirListing, String>;
     fn stat_file(&self, path: &str) -> Result<FileMeta, String>;
     fn read_file(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String>;
+    /// Missing file → empty bytes (mirrors `repo_read_file`'s documented
+    /// "no preview written" behavior in the in-process engine).
+    fn read_file_or_empty(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String>;
     fn write_file(
         &self,
         path: &str,
@@ -78,6 +81,13 @@ impl WorkspaceService for LocalWorkspaceService {
             ));
         }
         std::fs::read(&full).map_err(|e| format!("read `{path}`: {e}"))
+    }
+    fn read_file_or_empty(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String> {
+        let full = self.full(path)?;
+        if !full.exists() {
+            return Ok(Vec::new());
+        }
+        self.read_file(path, cap_bytes)
     }
     fn write_file(
         &self,

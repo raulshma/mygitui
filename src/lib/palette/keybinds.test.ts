@@ -82,6 +82,7 @@ describe("combo canonicalization", () => {
     expect(canonicalCombo("ctrl+space")).toBe("ctrl+space");
     expect(normalizeKey(" ")).toBe("space");
     expect(canonicalCombo("esc")).toBe("escape");
+    expect(canonicalCombo("ctrl+,")).toBe("ctrl+comma");
     expect(canonicalCombo("f5")).toBe("f5");
     expect(canonicalCombo("ctrl+ ")).toBeNull(); // bare "+" separator token
     expect(normalizeKey("Return")).toBe("enter");
@@ -131,6 +132,7 @@ describe("combo canonicalization", () => {
     expect(formatCombo("f5", "pc")).toBe("F5");
     expect(formatCombo("ctrl+1", "pc")).toBe("Ctrl+1");
     expect(formatCombo("enter", "pc")).toBe("↵");
+    expect(formatCombo("ctrl+comma", "pc")).toBe("Ctrl+,");
   });
 
   it("uses macOS symbols and modifier order on mac", () => {
@@ -197,6 +199,12 @@ describe("event matching", () => {
       "ctrl+alt+arrowright",
     );
     expect(comboFromEvent(keyEvent({ key: "A", ctrlKey: true }), "pc")).toBe("ctrl+a");
+  });
+
+  it("matches Ctrl+, from a real keyboard event to the comma binding", () => {
+    expect(
+      matchEvent(keyEvent({ key: ",", ctrlKey: true }), DEFAULT_BINDINGS, "pc"),
+    ).toBe("app.settings");
   });
 
   it("pressing ? is the shift+? combo (event.key carries the shifted glyph)", () => {
