@@ -7720,10 +7720,72 @@ fn kill_terminal(daemon: &Daemon, terminal_key: &str) {
 // Server surfaces
 // ---------------------------------------------------------------------------
 
+/// Longest path (bytes) safe for `sockaddr_un.sun_path` everywhere:
+/// macOS allows 104 bytes including the NUL (so ≤103 usable), Linux
+/// 108. 100 leaves margin on both and is OS-independent, so the
+/// daemon, the GUI client, and the SSH-spawned broker all derive the
+/// same answer. The QA-ALIGN-1 run-tag suffix pushed broker paths in
+/// long-$TMPDIR environments (macOS `/var/folders/.../T/`) past the
+/// limit — bind failed with "path must be shorter than SUN_LEN".
+#[cfg(unix)]
+const SUN_PATH_SAFE_LEN: usize = 100;
+
+#[cfg(unix)]
+fn unix_socket_path(desired: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if desired.as_os_str().as_bytes().len() <= SUN_PATH_SAFE_LEN {
+        return desired;
+    }
+    // Deterministic short fallback: every local process (daemon, GUI
+    // client, SSH broker) hashes the SAME desired path to the SAME
+    // fallback. "/tmp" rather than temp_dir(): TMPDIR differs between
+    // a launchd GUI session and an SSH login shell, /tmp does not.
+    // This never engages for XDG_RUNTIME_DIR paths (short), so a
+    // PrivateTmp service sandbox keeps its normal socket.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in desired.as_os_str().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    PathBuf::from("/tmp").join(format!(
+        "mg-{:08x}.sock",
+        ((hash ^ (hash >> 32)) & 0xffff_ffff) as u32
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod socket_path_tests {
+    use super::*;
+
+    #[test]
+    fn short_paths_pass_through_unchanged() {
+        let p = PathBuf::from("/run/user/1000/mygitui/host-deadbeef.sock");
+        assert_eq!(unix_socket_path(p.clone()), p);
+    }
+
+    #[test]
+    fn long_paths_fall_back_to_a_short_deterministic_tmp_path() {
+        // The macOS CI shape that failed (105 bytes > SUN_LEN 104).
+        let broker = PathBuf::from(
+            "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/mg-proxy-7278-615549000/run/mygitui/broker-30fdac4d.sock",
+        );
+        let host = PathBuf::from(
+            "/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/mg-proxy-7278-615549000/run/mygitui/host-30fdac4d.sock",
+        );
+        let b1 = unix_socket_path(broker.clone());
+        assert!(b1.starts_with("/tmp"), "{b1:?}");
+        assert!(b1.as_os_str().len() <= SUN_PATH_SAFE_LEN, "{b1:?}");
+        // Stable across calls (daemon/client/broker all derive it);
+        // host and broker desired paths differ -> fallbacks differ.
+        assert_eq!(unix_socket_path(broker), b1);
+        assert_ne!(unix_socket_path(host), b1);
+    }
+}
+
 pub fn local_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        super::host_run_dir().join(format!("host-{}.sock", super::host_run_tag()))
+        unix_socket_path(super::host_run_dir().join(format!("host-{}.sock", super::host_run_tag())))
     }
     #[cfg(not(unix))]
     {
@@ -7743,7 +7805,9 @@ pub fn local_socket_path() -> PathBuf {
 pub fn broker_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        super::host_run_dir().join(format!("broker-{}.sock", super::host_run_tag()))
+        unix_socket_path(
+            super::host_run_dir().join(format!("broker-{}.sock", super::host_run_tag())),
+        )
     }
     #[cfg(not(unix))]
     {
