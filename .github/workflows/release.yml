@@ -35,7 +35,8 @@ jobs:
       - name: Install Linux build dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
-          sudo apt-get update
+          # Retry once: a transient third-party-repo 403 must not abort a release.
+          sudo apt-get update || sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf lld
           sudo apt-get install -y mold || echo "mold unavailable in apt repos; lld fallback already installed"
 

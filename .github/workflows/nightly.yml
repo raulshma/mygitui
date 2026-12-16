@@ -24,7 +24,8 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          # Retry once: transient third-party-repo 403s must not gate nightly.
+          sudo apt-get update || sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
       # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
@@ -190,7 +191,7 @@ jobs:
 
       # git for the test suite's real-repo fixtures; GTK/WebKit for the Tauri build.
       - name: Install system packages
-        run: sudo apt-get update && sudo apt-get install -y git libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
+        run: (sudo apt-get update || sudo apt-get update) && sudo apt-get install -y git libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
       - name: Cache cargo (dependencies only)
         uses: swatinem/rust-cache@v2

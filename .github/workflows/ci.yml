@@ -96,7 +96,10 @@ jobs:
       # GTK/WebKit dev packages even for a check-only build.
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
+          # Retry once: a transient third-party-repo 403 (Microsoft on Ubuntu
+          # 26.04, 2026-12-16) otherwise aborts the step after the Ubuntu
+          # archives already fetched fine.
+          sudo apt-get update || sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
 
       # Pinned (matches rust-toolchain.toml): an unpinned @stable silently
@@ -149,7 +152,8 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          # Retry once (see fast-checks): transient repo 403s must not gate CI.
+          sudo apt-get update || sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf lld
           sudo apt-get install -y mold || echo "mold unavailable in apt repos; lld fallback already installed"
 
