@@ -18,7 +18,7 @@
    * `children` renders after the repo list (App.svelte's remote-devices
    * section keeps living there, like the old home's).
    */
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import type { Snippet } from "svelte";
   import { Kbd, KbdGroup } from "$lib/components/ui/kbd/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -59,6 +59,13 @@
     type BatchRunHandle,
     type BatchTarget,
   } from "./overviewBatch";
+  import AlignmentWizard from "./AlignmentWizard.svelte";
+  import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
+  import {
+    alignmentGroupsFromRows,
+    type AlignmentGroupInput,
+    type AlignmentMode,
+  } from "./checkoutAlignment";
 
   let {
     onOpenSettings,
@@ -194,6 +201,51 @@
     activeHandle?.cancel();
   }
 
+  // Multi-Checkout operations wizard (ADR 0013): explicit selection only —
+  // the batch bar guards the empty-selection case with a toast.
+  let alignmentWizardOpen = $state(false);
+  let alignmentRequest = $state<{
+    mode: AlignmentMode;
+    groups: AlignmentGroupInput[];
+    sources: Record<string, string>;
+  } | null>(null);
+  const cloneHosts = $derived([
+    { kind: "local" as const, id: "", label: "this machine" },
+    ...overviewData.hosts.map((h) => ({
+      kind: "host" as const,
+      id: h.host_id,
+      label: h.display_name || h.host_id,
+    })),
+    ...remoteDevices.devices.map((d) => ({
+      kind: "device" as const,
+      id: d.profile.id,
+      label: d.profile.name.trim() !== "" ? d.profile.name : d.profile.host,
+    })),
+  ]);
+
+  function openMultiCheckout(mode: AlignmentMode): void {
+    if (selectedVisible.length === 0) return;
+    alignmentRequest = {
+      mode,
+      groups: alignmentGroupsFromRows(selectedVisible),
+      sources: {},
+    };
+    alignmentWizardOpen = true;
+  }
+
+  function openAlignToCheckout(rowRoot: string, sourceRoot: string): void {
+    const row = overviewData.rowFor(rowRoot);
+    if (!row) return;
+    const groups = alignmentGroupsFromRows([row]);
+    const groupId = groups[0]!.groupId;
+    alignmentRequest = {
+      mode: "align-source",
+      groups,
+      sources: { [groupId]: sourceRoot },
+    };
+    alignmentWizardOpen = true;
+  }
+
   function dismissBatchRun(): void {
     if (activeRun?.running) return;
     activeRun = null;
@@ -287,6 +339,19 @@
       });
     }
   }
+
+  // Device connect/disconnect flips member `online` facts (badges and
+  // the alignment wizard's probe gating) without any repo-change event;
+  // re-sync rows when a status changes so a just-connected Device is
+  // probeable immediately (QA-ALIGN-14). Only the signature read is
+  // tracked; sync itself runs untracked to avoid effect loops.
+  $effect(() => {
+    const signature = remoteDevices.devices
+      .map((d) => `${d.profile.id}:${d.status}`)
+      .join(",");
+    void signature;
+    untrack(() => overviewData.sync());
+  });
 
   onMount(() => {
     const cleanups: Array<() => void> = [];
@@ -440,6 +505,7 @@
           onRunAction={startBatchAction}
           onCancelRun={cancelBatchAction}
           onDismissRun={dismissBatchRun}
+          onOpenMultiCheckout={openMultiCheckout}
         />
         <OverviewSortHeader
           sort={overviewStore.sort}
@@ -463,6 +529,7 @@
                 onOpen={(root) => void openRepo(root)}
                 onRemove={removeRow}
                 onSelectChange={onSelectRow}
+                onAlignToCheckout={(sourceRoot) => openAlignToCheckout(row.root, sourceRoot)}
               />
             </li>
           {/each}
@@ -476,6 +543,17 @@
       {/if}
     </div>
   </div>
+
+  {#if alignmentRequest}
+    <AlignmentWizard
+      bind:open={alignmentWizardOpen}
+      mode={alignmentRequest.mode}
+      groups={alignmentRequest.groups}
+      initialSourceByGroup={alignmentRequest.sources}
+      {cloneHosts}
+      onSettledRoot={(root) => void overviewData.refreshRow(root)}
+    />
+  {/if}
 
   {#if !tabsOpen}
     <footer

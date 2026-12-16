@@ -114,6 +114,26 @@ _Avoid_: project, environment
 One working copy of a **Repository** at a specific path on a specific **Host**.
 _Avoid_: replica, workspace
 
+**Source Checkout**:
+The **Checkout** selected for one **Repository** in a **Checkout alignment** whose selected state the **Target Checkout**s are made to match. Each **Repository** in a run has its own **Source Checkout**.
+_Avoid_: root repo, master repo, primary machine
+
+**Target Checkout**:
+A **Checkout** of the same **Repository** as a **Source Checkout** that a **Checkout alignment** may mutate to match the selected state.
+_Avoid_: replica, destination machine
+
+**Checkout alignment**:
+Making each selected **Target Checkout** match its **Repository**'s **Source Checkout** in the facets selected for the run — the checked-out branch and HEAD, and optionally working-tree, submodule, tag, local-branch, remote, ignored-file, and stash state — through operations executed on each target's **Host** or **Device**.
+_Avoid_: sync to machine, replica sync, mirroring (unqualified)
+
+**Alignment run**:
+One double-confirmed execution of a **Checkout alignment**, with its plan, per-target outcomes, safety artifacts, and audit record.
+_Avoid_: batch job, sync operation
+
+**Safety bundle**:
+A per-**Checkout** git bundle of refs taken to a user-chosen secure location before an **Alignment run** mutates that **Checkout**, so its pre-run commits remain recoverable. It does not contain the working tree.
+_Avoid_: backup (unqualified)
+
 **Session**:
 The Host-owned live working state bound to a **Checkout** — its tabs, terminals, running jobs, and chats — to which **Clients** attach and detach.
 _Avoid_: local session, tab session

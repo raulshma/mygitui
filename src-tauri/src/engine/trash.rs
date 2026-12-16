@@ -254,6 +254,10 @@ impl GitEngineM12 for Libgit2Engine {
         self.submodule_update_impl(repo, path, init, recursive)
     }
 
+    fn submodule_checkout(&self, repo: &Repository, path: &str, sha: &str) -> EngineResult<()> {
+        self.submodule_checkout_impl(repo, path, sha)
+    }
+
     fn submodule_sync(&self, repo: &Repository, path: Option<&str>) -> EngineResult<()> {
         self.submodule_sync_impl(repo, path)
     }

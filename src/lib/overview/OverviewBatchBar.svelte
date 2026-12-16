@@ -28,6 +28,10 @@
     type BatchItemResult,
     type BuiltinBatchActionId,
   } from "./overviewBatch";
+  import {
+    ALIGNMENT_MODE_LABELS,
+    type AlignmentMode,
+  } from "./checkoutAlignment";
 
   export interface ActiveBatchState {
     spec: BatchActionSpec;
@@ -44,6 +48,7 @@
     onRunAction,
     onCancelRun,
     onDismissRun,
+    onOpenMultiCheckout = undefined,
   }: {
     /** Total non-missing visible repositories that can be acted upon. */
     selectableCount: number;
@@ -56,6 +61,9 @@
     onRunAction: (spec: BatchActionSpec) => void;
     onCancelRun: () => void;
     onDismissRun: () => void;
+    /** Opens the Multi-Checkout operations wizard (ADR 0013). Unlike the
+     *  verbs above it requires an explicit selection. */
+    onOpenMultiCheckout?: (mode: AlignmentMode) => void;
   } = $props();
 
   const iconSync = $derived(appIcon("sync")!);
@@ -132,6 +140,16 @@
     customCommand = "";
     saveAsGlobal = defaultSave;
     customDialogOpen = true;
+  }
+
+  function openMultiCheckout(mode: AlignmentMode): void {
+    if (selectedCount === 0) {
+      toast("Select at least one repository first — Multi-Checkout operations never default to all visible rows", {
+        kind: "error",
+      });
+      return;
+    }
+    onOpenMultiCheckout?.(mode);
   }
 
   function runBuiltin(id: BuiltinBatchActionId): void {
@@ -301,6 +319,43 @@
           </Button>
         {/snippet}
       </Hint>
+
+      <!-- Multi-Checkout operations (ADR 0013): alignment etc. across the
+           sibling Checkouts of the selected Repositories. -->
+      {#if onOpenMultiCheckout}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="outline"
+                size="sm"
+                type="button"
+                class="h-7 gap-1.5 px-2.5 text-ui-micro font-medium"
+                disabled={running}
+                aria-label="Multi-Checkout operations"
+              >
+                <span>Multi-Checkout</span>
+                <Icon icon={iconMore} size={12} />
+              </Button>
+            {/snippet}
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Content align="end" class="w-72">
+            <DropdownMenu.Label class="text-ui-micro text-muted-foreground">
+              Multi-Checkout operations ({selectedCount} selected)
+            </DropdownMenu.Label>
+            {#each Object.entries(ALIGNMENT_MODE_LABELS) as [modeId, label] (modeId)}
+              <DropdownMenu.Item class="cursor-pointer gap-2" onclick={() => openMultiCheckout(modeId as AlignmentMode)}>
+                <span class="text-ui-meta">{label}</span>
+              </DropdownMenu.Item>
+            {/each}
+            <DropdownMenu.Separator />
+            <div class="px-2 py-1 text-ui-micro text-muted-foreground">
+              Probe → configure → confirm twice → Safety bundle → run with live progress and a persisted audit.
+            </div>
+          </DropdownMenu.Content>
+        </DropdownMenu.Root>
+      {/if}
 
       <!-- More git batch actions -->
       <DropdownMenu.Root>

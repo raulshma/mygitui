@@ -272,6 +272,22 @@ fn unix_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// Loads a PEM/OpenSSH private key on a blocking thread (key parsing is
+/// CPU work the async runtime must not absorb). `passphrase: None` suits
+/// unencrypted keys; encrypted keys fail and the caller retries with the
+/// stored/prompted passphrase.
+async fn load_key_file(
+    path: &str,
+    passphrase: Option<&str>,
+) -> Result<russh::keys::PrivateKey, String> {
+    let key_path = path.to_string();
+    let pass = passphrase.map(str::to_string);
+    tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&key_path, pass.as_deref()))
+        .await
+        .map_err(|e| format!("key load task failed: {e}"))?
+        .map_err(|e| format!("failed to load key {path}: {e}"))
+}
+
 impl DeviceSession {
     fn new(profile: &DeviceProfile, host_key_store: Arc<HostKeyStore>) -> Arc<Self> {
         let (status, _rx) = watch::channel(DeviceStatus::Disconnected);
@@ -433,40 +449,40 @@ impl DeviceSession {
                     .clone()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| "key file path is not set".to_string())?;
-                let mut passphrase = get_secret_async(&self.device_id, "passphrase").await?;
-                if passphrase.is_none() {
-                    let answer = prompts::ask_secret(DeviceAuthRequestEvent {
-                        request_id: format!("ak-{}", uuid::Uuid::new_v4()),
-                        device_id: self.device_id.clone(),
-                        kind: KIND_SSH_PASSPHRASE.to_string(),
-                        prompt: format!("Passphrase for key {path}"),
-                    })
-                    .await?;
-                    match answer {
-                        Some(answer) => {
-                            if answer.store {
-                                let _ = set_secret_async(
-                                    &self.device_id,
-                                    "passphrase",
-                                    &answer.password,
-                                )
-                                .await;
+                // Unencrypted keys load with no passphrase at all — only
+                // fall back to the stored passphrase / prompt when the key
+                // actually needs one. Prompting unconditionally made
+                // passphrase-less keys unusable (an empty submit in the
+                // dialog reads as cancel) (QA-ALIGN-3).
+                let mut key = load_key_file(&path, None).await.ok();
+                if key.is_none() {
+                    let mut passphrase = get_secret_async(&self.device_id, "passphrase").await?;
+                    if passphrase.is_none() {
+                        let answer = prompts::ask_secret(DeviceAuthRequestEvent {
+                            request_id: format!("ak-{}", uuid::Uuid::new_v4()),
+                            device_id: self.device_id.clone(),
+                            kind: KIND_SSH_PASSPHRASE.to_string(),
+                            prompt: format!("Passphrase for key {path}"),
+                        })
+                        .await?;
+                        match answer {
+                            Some(answer) => {
+                                if answer.store {
+                                    let _ = set_secret_async(
+                                        &self.device_id,
+                                        "passphrase",
+                                        &answer.password,
+                                    )
+                                    .await;
+                                }
+                                passphrase = Some(answer.password);
                             }
-                            passphrase = Some(answer.password);
+                            None => return Err("key passphrase prompt was cancelled".to_string()),
                         }
-                        None => return Err("key passphrase prompt was cancelled".to_string()),
                     }
+                    key = Some(load_key_file(&path, passphrase.as_deref()).await?);
                 }
-                let key_path = path.clone();
-                let key = {
-                    let pass = passphrase.take();
-                    tokio::task::spawn_blocking(move || {
-                        russh::keys::load_secret_key(&key_path, pass.as_deref())
-                    })
-                    .await
-                    .map_err(|e| format!("key load task failed: {e}"))?
-                    .map_err(|e| format!("failed to load key {path}: {e}"))?
-                };
+                let key = key.expect("key resolved above");
                 let result = handle
                     .authenticate_publickey(
                         &self.username,

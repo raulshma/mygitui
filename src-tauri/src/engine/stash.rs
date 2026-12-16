@@ -845,6 +845,42 @@ impl Libgit2Engine {
         Ok(())
     }
 
+    /// Store an existing commit as a new stash entry (`git stash store`):
+    /// the commit must already exist in the repository (e.g. fetched from a
+    /// bundle relaying another Checkout's stash). The entry lands on top of
+    /// the stack under `message`; it is never applied implicitly.
+    pub(crate) fn stash_store_impl(
+        &self,
+        repo: &Repository,
+        sha: &str,
+        message: &str,
+    ) -> EngineResult<()> {
+        if message.trim().is_empty() {
+            return Err(EngineError::Invalid("stash message cannot be empty".into()));
+        }
+        let oid = git2::Oid::from_str(sha)
+            .map_err(|e| EngineError::Invalid(format!("invalid stash commit `{sha}`: {e}")))?;
+        repo.find_commit(oid)
+            .map_err(|e| EngineError::Invalid(format!("stash commit `{sha}` not found: {e}")))?;
+        // git2 0.21 has no `stash_store` binding (only `stash_save`), so
+        // shell out to `git stash store` (the signing CLI lane precedent).
+        let workdir = repo.workdir().unwrap_or_else(|| repo.path());
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["stash", "store", "-m", message])
+            .arg(oid.to_string())
+            .output()
+            .map_err(|e| EngineError::Invalid(format!("failed to run git stash store: {e}")))?;
+        if !output.status.success() {
+            return Err(EngineError::Invalid(format!(
+                "git stash store failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// `git stash branch <name> <stash>`: branch from the stash's base,
     /// check it out, apply the stash there, drop it on success. (git2 0.21
     /// has no `stash_branch` binding; implemented per git's documented

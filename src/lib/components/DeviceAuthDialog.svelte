@@ -38,7 +38,11 @@
   });
 
   async function submit(): Promise<void> {
-    await remoteDevices.answerAuth(password || null, store);
+    // Send the field as-is ("" included): an empty passphrase is a real
+    // answer for an unencrypted key, and only Cancel/Esc means cancel
+    // (null). `password || null` turned every empty submit into a cancel
+    // (QA-ALIGN-3).
+    await remoteDevices.answerAuth(password, store);
   }
 
   async function cancel(): Promise<void> {

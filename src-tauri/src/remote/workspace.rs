@@ -469,15 +469,22 @@ impl RemoteWorkspace {
             // mtime guard (optimistic concurrency like the local editor save):
             // stat directly via metadata instead of stat_file (avoids reading 8 KiB).
             if let Some(expected) = expected_mtime {
-                let current = sftp
-                    .metadata(&abs)
-                    .await
-                    .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))?;
-                let current_mtime = meta_mtime_ms(&current);
-                if current_mtime != expected {
-                    return Err(SftpOpError::Protocol(format!(
-                        "file changed on the device since it was opened (expected mtime {expected}, found {current_mtime})"
-                    )));
+                match sftp.metadata(&abs).await {
+                    Ok(current) => {
+                        let current_mtime = meta_mtime_ms(&current);
+                        if current_mtime != expected {
+                            return Err(SftpOpError::Protocol(format!(
+                                "file changed on the device since it was opened (expected mtime {expected}, found {current_mtime})"
+                            )));
+                        }
+                    }
+                    // `Some(0)` is the create-new sentinel (parity with the
+                    // local impl): a missing file is the expected state,
+                    // not an error (QA-ALIGN-13).
+                    Err(e) if expected == 0 && is_sftp_protocol_error(&e) => {}
+                    Err(e) => {
+                        return Err(SftpOpError::from_sftp(&format!("stat {rel}"), e));
+                    }
                 }
             }
             let mut file = sftp

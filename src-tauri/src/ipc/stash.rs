@@ -236,6 +236,37 @@ pub async fn stash_drop(
     .await
 }
 
+/// Store an existing commit as a new stash entry (`git stash store`) —
+/// the landing half of relaying another Checkout's stash entries during
+/// Checkout alignment. Never applies the entry.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stash_store(
+    repo_id: RepoId,
+    sha: String,
+    message: String,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_mutation(
+            &handle,
+            remote,
+            "stash",
+            move |git, _ws| git.stash_store(&sha, &message),
+        ))
+        .await;
+    }
+    let engine = handle.m3();
+    let repo = handle.repo()?;
+    finish_op(enqueue_mutation(
+        &handle,
+        &repo,
+        "stash",
+        move |_ctx, repo| engine.stash_store(repo, &sha, &message),
+    ))
+    .await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn stash_branch(
     repo_id: RepoId,
