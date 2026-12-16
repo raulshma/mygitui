@@ -54,6 +54,7 @@
     onOpen,
     onRemove,
     onSelectChange = undefined,
+    onAlignToCheckout = undefined,
   }: {
     row: OverviewRowData;
     /** The row's files + diffs are mounted when expanded. */
@@ -70,6 +71,8 @@
     onOpen: (root: string) => void;
     onRemove: (root: string) => void;
     onSelectChange?: (root: string, selected: boolean) => void;
+    /** "Align siblings to this Checkout" from a sibling sub-row (ADR 0013). */
+    onAlignToCheckout?: (root: string, label: string) => void;
   } = $props();
 
   const iconChevron = $derived(appIcon("chevron-down")!);
@@ -543,6 +546,42 @@
           <Skeleton class="h-4 w-1/3 rounded-sm" />
         </div>
       {:else}
+        <!-- ADR 0013: sibling Checkout sub-rows (same Repository on other
+             machines). Collapsed rows keep the badges; expanded rows offer
+             per-Checkout alignment entry points. -->
+        {#if (row.hostBadges ?? []).length > 1}
+          <div class="flex flex-col gap-1" aria-label="Checkouts of this repository on other machines">
+            {#each row.hostBadges as badge (badge.root)}
+              <div class="flex min-w-0 items-center gap-2 rounded-md border border-border/50 bg-muted/20 px-2 py-1">
+                <Icon icon={iconDevice} size={12} />
+                <span class="flex-none font-medium">{shortHostLabel(badge.label)}</span>
+                <span class="min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground" title={badge.root}>
+                  {badge.root}
+                </span>
+                {#if badge.current}
+                  <span class="flex-none text-ui-micro text-primary-ink">representative</span>
+                {/if}
+                <span class="flex-none text-ui-micro {badge.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}">
+                  {badge.online ? "online" : "offline"}
+                </span>
+                {#if onAlignToCheckout}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    class="h-6 flex-none px-2 text-ui-micro"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onAlignToCheckout(badge.root, badge.label);
+                    }}
+                  >
+                    Align siblings to this Checkout
+                  </Button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
         <!-- File list grouped by Staged, Changed, Untracked -->
         {#if isDirty}
           <div class="files flex min-w-0 flex-col gap-0.5">

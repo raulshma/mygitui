@@ -1246,6 +1246,28 @@ async fn sftp_exists(sftp: &russh_sftp::client::SftpSession, abs: &str) -> bool 
     sftp.metadata(abs).await.is_ok()
 }
 
+/// Rename with overwrite semantics: OpenSSH's sftp-server refuses
+/// `SSH_FXP_RENAME` onto an existing destination (generic Failure),
+/// even though POSIX rename would replace it. Callers have already
+/// decided the overwrite conflict policy, so on failure remove the
+/// destination and retry once (QA-ALIGN-16).
+async fn sftp_rename_overwrite(
+    sftp: &russh_sftp::client::SftpSession,
+    tmp_abs: &str,
+    dst_abs: &str,
+) -> Result<(), russh_sftp::client::error::Error> {
+    match sftp.rename(tmp_abs, dst_abs).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = sftp.remove_file(dst_abs).await;
+            match sftp.rename(tmp_abs, dst_abs).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(e),
+            }
+        }
+    }
+}
+
 /// Read the entry names of a remote directory in 1 SFTP RTT.
 /// Returns `None` on error so callers can fall back to per-path `sftp_exists`.
 /// Broken symlinks returned by `read_dir` are included in the set so they are
@@ -1742,7 +1764,7 @@ pub(crate) async fn upload_local_to_remote(
                 return Err(msg);
             }
         }
-        if let Err(err) = sftp.rename(&tmp_abs, &file.remote_abs).await {
+        if let Err(err) = sftp_rename_overwrite(&sftp, &tmp_abs, &file.remote_abs).await {
             session.sftp_invalidate();
             let msg = format!("finishing remote `{}`: {err}", file.display_name);
             tracker.emit_failed(&msg);
@@ -2713,7 +2735,7 @@ pub(crate) async fn copy_remote_to_remote(
                 return Err(msg);
             }
         }
-        if let Err(err) = dst_sftp.rename(&tmp_abs, &file.dst_abs).await {
+        if let Err(err) = sftp_rename_overwrite(&dst_sftp, &tmp_abs, &file.dst_abs).await {
             dst_session.sftp_invalidate();
             let msg = format!("finishing remote `{}`: {err}", file.display_name);
             tracker.emit_failed(&msg);
@@ -3452,10 +3474,16 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
                 return Err(msg);
             }
         }
-        if let Err(err) = lane.rename_file(&tmp_abs, &file.remote_abs).await {
-            let msg = format!("finishing remote `{}`: {err}", file.display_name);
-            tracker.emit_failed(&msg);
-            return Err(msg);
+        if let Err(_err) = lane.rename_file(&tmp_abs, &file.remote_abs).await {
+            // Same overwrite gap as the SFTP lanes (e.g. Windows rename
+            // refuses onto existing files): remove + retry once
+            // (QA-ALIGN-16).
+            let _ = lane.remove_file(&file.remote_abs).await;
+            if let Err(err) = lane.rename_file(&tmp_abs, &file.remote_abs).await {
+                let msg = format!("finishing remote `{}`: {err}", file.display_name);
+                tracker.emit_failed(&msg);
+                return Err(msg);
+            }
         }
         tracker.record_file_done(&file.display_name);
     }

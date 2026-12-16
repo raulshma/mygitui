@@ -548,12 +548,38 @@ function remoteRouteFor(
   return remoteRoutingResolver?.(command, args) ?? null;
 }
 
-function proxyEligible(command: string): boolean {
+/**
+ * Repo ids opened on legacy Devices (via `remote_repo_open`) live in the
+ * Client process's in-process RepoManager — the Local Host daemon has
+ * never heard of them, so proxying their commands there answers
+ * "repo not open" and the op never falls back (QA-ALIGN-4).
+ * `remoteRepoOpen*` register minted ids here and `closeRepo*` drop them;
+ * `proxyEligible` then keeps device-repo commands on the in-process lane
+ * (the same lane paired-Host tabs skip via `remoteRouteFor` above).
+ */
+const deviceRepoIds = new Set<string>();
+
+/** True when `repoId` belongs to a repository opened on a legacy Device. */
+export function isDeviceRepoId(repoId: string): boolean {
+  return deviceRepoIds.has(repoId);
+}
+
+function targetsDeviceRepo(args?: Record<string, unknown>): boolean {
+  if (!args) return false;
+  return (
+    (typeof args.repo_id === "string" && deviceRepoIds.has(args.repo_id)) ||
+    (typeof args.dest_repo_id === "string" && deviceRepoIds.has(args.dest_repo_id)) ||
+    (typeof args.source_repo_id === "string" && deviceRepoIds.has(args.source_repo_id))
+  );
+}
+
+function proxyEligible(command: string, args?: Record<string, unknown>): boolean {
   return (
     transportOverride === null &&
     isTauri() &&
     localHostProxyEnabled() &&
-    !isLocalOnlyCommand(command)
+    !isLocalOnlyCommand(command) &&
+    !targetsDeviceRepo(args)
   );
 }
 
@@ -580,7 +606,7 @@ async function attemptLocalProxy<T>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<ProxyAttempt<T>> {
-  if (!proxyEligible(command)) return { proxied: false };
+  if (!proxyEligible(command, args)) return { proxied: false };
   try {
     const sessionId =
       typeof args?.session_id === "string" ? args.session_id : null;
@@ -614,6 +640,21 @@ export function callTauriCommand<T>(
   return invoke<T>(command, args).catch((err) => {
     throw toIpcError(command, err);
   });
+}
+
+/**
+ * Generic repo-command dispatch through the same routing as every typed
+ * wrapper (`call`): paired-Host tab routing by `repo_id`, Local-Host proxy,
+ * else the in-process engine. Exists for the multi-Checkout alignment
+ * engine, which addresses many pre-existing command names (status, fetch,
+ * reset, stash, …) through one lane seam instead of importing a wrapper
+ * per op. `args` must carry `repo_id` for routing to engage.
+ */
+export function repoCommand<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return call<T>(command, args);
 }
 
 /**
@@ -661,7 +702,7 @@ async function call<T>(
   // async layer adds a microtask hop to every completion, which breaks
   // consumers that sequence stream open/cancel on exact ticks
   // (PopoutDiff's cleanup-cancel guard, CommitDetail's page coalescing).
-  if (proxyEligible(command)) {
+  if (proxyEligible(command, args)) {
     const proxied = await attemptLocalProxy<T>(command, args);
     if (proxied.proxied) return proxied.value;
   }
@@ -749,7 +790,7 @@ async function runStream<T>(
       throw toIpcError(command, err);
     }
   }
-  if (proxyEligible(command)) {
+  if (proxyEligible(command, args)) {
     // Streaming via the Local Host daemon: the request returns collected
     // pages (`{pages: [...]}`) which are delivered in order. On a
     // transport failure (daemon unreachable — e.g. its local transport
@@ -808,7 +849,9 @@ export function openRepo(path: string): Promise<RepoInfo> {
 
 /** Closes a repository, stopping its watcher and dropping caches. */
 export function closeRepo(repoId: RepoId): Promise<void> {
-  return call<void>("repo_close", { repo_id: repoId });
+  return call<void>("repo_close", { repo_id: repoId }).finally(() => {
+    deviceRepoIds.delete(repoId);
+  });
 }
 
 /**
@@ -1281,6 +1324,45 @@ export function repoBundle(
     out_path: outPath,
     refs,
     all,
+  });
+}
+
+/**
+ * `git bundle verify <path>` in this repository: `true` when the bundle at
+ * `path` (on the executing machine) verifies. The legacy-Device lane
+ * reports `false` (created, not verified there) instead of rejecting.
+ */
+export function repoBundleVerify(
+  repoId: RepoId,
+  path: string,
+): Promise<boolean> {
+  return call<boolean>("repo_bundle_verify", { repo_id: repoId, path });
+}
+
+/**
+ * Verify a bundle FILE on this (Client) machine with no repository
+ * context (throwaway empty repo backend-side — exact for complete-history
+ * `--all` Safety bundles). Client-local command (never proxied/relayed):
+ * this is how Device-lane bundles, streamed to the Client, get verified.
+ */
+export function bundleVerifyFile(path: string): Promise<boolean> {
+  return callTauriCommand<boolean>("bundle_verify_file", { path });
+}
+
+/**
+ * `git fetch <bundle_path> <refspecs...>` in this repository — the
+ * receiving half of a bundle relay. On the Device lane the bundle file
+ * must already exist on the Device at `bundlePath`.
+ */
+export function repoFetchBundle(
+  repoId: RepoId,
+  bundlePath: string,
+  refspecs: string[],
+): Promise<void> {
+  return call<void>("repo_fetch_bundle", {
+    repo_id: repoId,
+    bundle_path: bundlePath,
+    refspecs,
   });
 }
 
@@ -2250,7 +2332,9 @@ export function openRepoDirect(path: string): Promise<RepoInfo> {
 }
 
 export function closeRepoDirect(repoId: string): Promise<void> {
-  return callTauriCommand<void>("repo_close", { repo_id: repoId });
+  return callTauriCommand<void>("repo_close", { repo_id: repoId }).finally(() => {
+    deviceRepoIds.delete(repoId);
+  });
 }
 
 export function remoteRepoOpenDirect(
@@ -2260,6 +2344,9 @@ export function remoteRepoOpenDirect(
   return callTauriCommand<RepoInfo>("remote_repo_open", {
     device_id: deviceId,
     path,
+  }).then((info) => {
+    deviceRepoIds.add(info.repo_id);
+    return info;
   });
 }
 
@@ -3155,7 +3242,7 @@ async function callForge<T>(
   // Eligibility checked inline first: when not proxying, the transport
   // is invoked in the same tick as before (stream tests script exact
   // tick counts); attemptLocalProxy re-checks harmlessly.
-  if (proxyEligible(command)) {
+  if (proxyEligible(command, args)) {
     try {
       const proxied = await attemptLocalProxy<T>(command, args);
       if (proxied.proxied) return proxied.value;
@@ -4213,6 +4300,11 @@ export function remoteRepoOpen(
   return call<RepoInfo>("remote_repo_open", {
     device_id: deviceId,
     path,
+  }).then((info) => {
+    // Device-backed from here on: keep its commands off the Local-Host
+    // proxy (see `deviceRepoIds` / QA-ALIGN-4).
+    deviceRepoIds.add(info.repo_id);
+    return info;
   });
 }
 

@@ -572,6 +572,35 @@ pub async fn submodule_update(
     .await
 }
 
+/// `git -C <path> checkout -q <sha>` in the submodule at `path`: detach its
+/// HEAD at `sha` (Checkout alignment's submodule-source-HEADs facet). The
+/// superproject gitlink is untouched.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn submodule_checkout(
+    repo_id: RepoId,
+    path: String,
+    sha: String,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_mutation(
+            &handle,
+            remote,
+            "submodule",
+            move |git, _ws| git.submodule_checkout(&path, &sha),
+        ))
+        .await;
+    }
+    let engine = handle.m12();
+    let git_dir = handle.git_dir.clone();
+    finish_op(enqueue_cli_mutation(&handle, "submodule", move |_ctx| {
+        let repo = git2::Repository::open(&git_dir).map_err(EngineError::from)?;
+        engine.submodule_checkout(&repo, &path, &sha)
+    }))
+    .await
+}
+
 /// `git submodule sync [path]`: rewrite the submodule URL from `.gitmodules`
 /// into the repository config. `None`/empty `path` syncs all submodules.
 #[tauri::command(rename_all = "snake_case")]

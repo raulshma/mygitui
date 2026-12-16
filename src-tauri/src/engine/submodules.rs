@@ -107,6 +107,26 @@ impl Libgit2Engine {
         Ok(())
     }
 
+    /// `git -C <path> checkout -q <sha>` inside the submodule: detach its
+    /// HEAD at the requested commit (e.g. the Source Checkout's submodule
+    /// HEAD during alignment). The superproject gitlink is untouched.
+    pub(crate) fn submodule_checkout_impl(
+        &self,
+        repo: &Repository,
+        path: &str,
+        sha: &str,
+    ) -> EngineResult<()> {
+        find_submodule(repo, path)?;
+        git2::Oid::from_str(sha)
+            .map_err(|e| EngineError::Invalid(format!("invalid submodule sha `{sha}`: {e}")))?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| EngineError::Invalid("bare repositories have no workdir".into()))?;
+        crate::maintenance::git_run(workdir, &["-C", path, "checkout", "-q", sha])
+            .map_err(EngineError::Invalid)?;
+        Ok(())
+    }
+
     /// `git submodule sync [path]`: rewrite each submodule's URL from
     /// `.gitmodules` into the repository config. `None`/empty `path` = all.
     pub(crate) fn submodule_sync_impl(

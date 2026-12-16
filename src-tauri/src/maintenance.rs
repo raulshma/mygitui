@@ -597,12 +597,111 @@ pub fn bundle_create(
             return Err(format!("invalid bundle ref `{r}`"));
         }
     }
+    // `git bundle create` cannot create missing parent directories (it
+    // fails on the `<out>.lock` sibling); callers hand us paths under
+    // not-yet-created run folders (QA-ALIGN-5).
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create bundle directory {}: {e}", parent.display()))?;
+        }
+    }
     let mut args: Vec<&str> = vec!["bundle", "create", out_path];
     if all {
         args.push("--all");
     }
     let ref_refs: Vec<&str> = refs.iter().map(String::as_str).collect();
     args.extend(ref_refs.iter().copied());
+    git_run(workdir, &args)?;
+    Ok(())
+}
+
+/// `git bundle verify <path>` — resolves `Ok(())` only when the bundle is a
+/// well-formed pack whose prerequisites this repository satisfies. The
+/// caller validates `path` with [`cli_arg_ok`].
+pub fn bundle_verify(workdir: &Path, path: &str) -> Result<(), String> {
+    if !cli_arg_ok(path) {
+        return Err(format!("invalid bundle path `{path}`"));
+    }
+    git_run(workdir, &["bundle", "verify", path])?;
+    Ok(())
+}
+
+/// `git update-ref refs/heads/<name> <new> [<old>]` — fast-forward a local
+/// branch ref without checking it out (Checkout alignment's other-branches
+/// facet). Only `refs/heads/…` refnames are accepted; both oids must parse.
+pub fn update_ref(
+    workdir: &Path,
+    refname: &str,
+    new_oid: &str,
+    old_oid: Option<&str>,
+) -> Result<(), String> {
+    if !refname.starts_with("refs/heads/") || !cli_arg_ok(refname) {
+        return Err(format!("invalid branch ref `{refname}`"));
+    }
+    if git2::Oid::from_str(new_oid).is_err() {
+        return Err(format!("invalid new oid `{new_oid}`"));
+    }
+    match old_oid {
+        Some(old) if git2::Oid::from_str(old).is_err() => {
+            return Err(format!("invalid old oid `{old}`"));
+        }
+        _ => {}
+    }
+    let mut args = vec!["update-ref", refname, new_oid];
+    if let Some(old) = old_oid {
+        args.push(old);
+    }
+    git_run(workdir, &args)?;
+    Ok(())
+}
+
+/// Verify a bundle file with NO repository context: spin up a throwaway
+/// empty repo and run `git bundle verify` there. Exact for complete-history
+/// bundles (`--all`: no prerequisites); partial bundles report `false`
+/// here even when valid against their home repository — callers use this
+/// only for Safety bundles and record the outcome honestly. Client-local
+/// (Device bundles stream to the Client, where this runs).
+pub fn bundle_verify_file(path: &str) -> Result<bool, String> {
+    if !cli_arg_ok(path) {
+        return Err(format!("invalid bundle path `{path}`"));
+    }
+    let unique = format!(
+        "mygitui-bundle-verify-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+    let result = (|| {
+        git2::Repository::init(&dir).map_err(|e| format!("init temp repo: {e}"))?;
+        match git_run(&dir, &["bundle", "verify", path]) {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// `git fetch <bundle_path> <refspecs...>` — imports commits from a bundle
+/// file into this repository (the receiving half of a bundle relay). Each
+/// refspec is caller-validated with [`cli_arg_ok`]; an empty refspec list
+/// fetches the bundle's HEAD.
+pub fn fetch_bundle(workdir: &Path, bundle_path: &str, refspecs: &[String]) -> Result<(), String> {
+    if !cli_arg_ok(bundle_path) {
+        return Err(format!("invalid bundle path `{bundle_path}`"));
+    }
+    for r in refspecs {
+        if !cli_arg_ok(r) {
+            return Err(format!("invalid fetch refspec `{r}`"));
+        }
+    }
+    let mut args: Vec<&str> = vec!["fetch", bundle_path];
+    args.extend(refspecs.iter().map(String::as_str));
     git_run(workdir, &args)?;
     Ok(())
 }
@@ -951,6 +1050,54 @@ mod tests {
         )
         .expect("bundle with refs");
         bundle_verify(dir.path(), &refs_path).expect("git bundle verify refs bundle");
+
+        // QA-ALIGN-5: missing parent directories are created, not fatal.
+        let nested_path = dir.path().join("deep/run-id/nested.bundle");
+        bundle_create(dir.path(), nested_path.to_str().unwrap(), &[], true)
+            .expect("bundle --all into missing parents");
+        assert!(nested_path.exists());
+        bundle_verify(dir.path(), &nested_path).expect("verify nested bundle");
+    }
+
+    #[test]
+    fn bundle_verify_file_accepts_all_bundle_and_rejects_garbage() {
+        let dir = TempDir::new("bundle-verify-file");
+        let repo = init_repo(dir.path());
+        commit_file(&repo, "a.txt", "one\n", "base");
+        let bundle_path = dir.path().join("all.bundle");
+        bundle_create(dir.path(), bundle_path.to_str().unwrap(), &[], true).expect("bundle --all");
+        assert!(bundle_verify_file(bundle_path.to_str().unwrap()).expect("verify runs"));
+
+        let garbage = dir.path().join("garbage.bundle");
+        std::fs::write(&garbage, b"not a bundle").expect("write garbage");
+        assert!(!bundle_verify_file(garbage.to_str().unwrap()).expect("verify runs"));
+    }
+
+    #[test]
+    fn update_ref_fast_forwards_branch_with_old_guard() {
+        let dir = TempDir::new("update-ref");
+        let repo = init_repo(dir.path());
+        let c1 = commit_file(&repo, "a.txt", "one\n", "c1");
+        let c2 = commit_file(&repo, "a.txt", "two\n", "c2");
+        repo.branch(
+            "dev",
+            &repo.find_commit(c1.parse().unwrap()).unwrap(),
+            false,
+        )
+        .expect("branch dev");
+
+        update_ref(dir.path(), "refs/heads/dev", &c2, Some(&c1)).expect("ff update");
+        let head = repo
+            .find_reference("refs/heads/dev")
+            .expect("dev ref")
+            .peel_to_commit()
+            .expect("dev commit");
+        assert_eq!(head.id().to_string(), c2);
+
+        // Stale old-oid guard refuses; non-branch refs are rejected outright.
+        assert!(update_ref(dir.path(), "refs/heads/dev", &c1, Some(&c1)).is_err());
+        assert!(update_ref(dir.path(), "refs/tags/v1", &c2, None).is_err());
+        assert!(update_ref(dir.path(), "refs/heads/dev", "nope", None).is_err());
     }
 
     #[test]

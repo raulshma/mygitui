@@ -1426,6 +1426,20 @@ impl RemoteGitEngine {
         Ok(())
     }
 
+    /// `git stash store -m <message> <sha>`: land an existing (relayed)
+    /// commit on the Device's stash stack without applying it.
+    pub fn stash_store(&self, sha: &str, message: &str) -> Result<(), String> {
+        self.git_checked(
+            &format!(
+                "stash store -m {} {}",
+                shell_quote(message),
+                shell_quote(sha)
+            ),
+            "stash store",
+        )?;
+        Ok(())
+    }
+
     pub fn stash_branch(&self, name: &str, index: u32) -> Result<(), String> {
         self.git_checked(
             &format!("stash branch {} 'stash@{{{index}}}'", shell_quote(name)),
@@ -2220,6 +2234,26 @@ impl RemoteGitEngine {
         )
     }
 
+    /// `git fetch <bundle_path> <refspecs...>` on the Device — the receiving
+    /// half of a bundle relay. `bundle_path` must already exist on the
+    /// Device (the Client uploads the bundle first).
+    pub fn fetch_bundle(&self, bundle_path: &str, refspecs: &[String]) -> Result<(), String> {
+        let mut args = format!("fetch {}", shell_quote(bundle_path));
+        for r in refspecs {
+            args.push(' ');
+            args.push_str(&shell_quote(r));
+        }
+        let out = self.git_raw(&args, LONG_EXEC_TIMEOUT)?;
+        if out.exit_code != 0 {
+            return Err(format!(
+                "git fetch from bundle failed ({}): {}",
+                out.exit_code,
+                out.stderr_str().trim()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn sparse_info(&self) -> Result<SparseInfo, String> {
         let enabled = self
             .git_raw(
@@ -2467,6 +2501,37 @@ impl RemoteGitEngine {
             args.push_str(" --recursive");
         }
         self.git_checked(&args, "submodule update")?;
+        Ok(())
+    }
+
+    /// `git -C <path> checkout -q <sha>` on the Device: detach the
+    /// submodule's HEAD without touching the superproject gitlink.
+    pub fn submodule_checkout(&self, path: &str, sha: &str) -> Result<(), String> {
+        self.git_checked(
+            &format!("-C {} checkout -q {}", shell_quote(path), shell_quote(sha)),
+            "submodule checkout",
+        )?;
+        Ok(())
+    }
+
+    /// `git update-ref refs/heads/<name> <new> [<old>]` on the Device:
+    /// fast-forward a local branch ref without checking it out.
+    pub fn update_ref(
+        &self,
+        refname: &str,
+        new_oid: &str,
+        old_oid: Option<&str>,
+    ) -> Result<(), String> {
+        let mut args = format!(
+            "update-ref {} {}",
+            shell_quote(refname),
+            shell_quote(new_oid)
+        );
+        if let Some(old) = old_oid {
+            args.push(' ');
+            args.push_str(&shell_quote(old));
+        }
+        self.git_checked(&args, "update-ref")?;
         Ok(())
     }
 
@@ -3818,6 +3883,13 @@ impl<'a> AtomicFileStream<'a> {
         write_label: &'a str,
         magic_prefixes: Option<(&'a [&'a [u8]], &'a str)>,
     ) -> Result<Self, String> {
+        // The sibling temp file needs an existing parent; destinations
+        // under not-yet-created run folders are normal (QA-ALIGN-5).
+        if let Some(parent) = destination.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{write_label}: {e}"))?;
+            }
+        }
         let max_magic = magic_prefixes
             .map(|(prefixes, _)| prefixes.iter().map(|p| p.len()).max().unwrap_or(0))
             .unwrap_or(0);

@@ -202,7 +202,22 @@ pub fn compute_identity(path: &Path) -> Option<RepositoryIdentity> {
     if let Ok(list) = repo.remotes() {
         for name in list.iter().flatten().flatten() {
             if let Ok(remote) = repo.find_remote(name) {
-                if let Ok(url) = remote.url() {
+                // Raw configured URL, NOT `remote.url()`: libgit2 applies
+                // `url.<base>.insteadOf` rewriting to the latter, so a Host
+                // with a rewrite rule would group this Checkout under the
+                // rewrite target while the Client mirror (raw config)
+                // groups it under the written URL — the same Repository
+                // splits into two Overview rows (QA-ALIGN-2).
+                let raw = repo
+                    .config()
+                    .ok()
+                    .and_then(|c| c.get_string(&format!("remote.{name}.url")).ok())
+                    .filter(|u| !u.trim().is_empty());
+                let url = match raw {
+                    Some(u) => Some(u),
+                    None => remote.url().ok().map(str::to_string),
+                };
+                if let Some(url) = url {
                     remotes.push((name.to_string(), url.trim().to_string()));
                 }
             }
@@ -353,6 +368,45 @@ mod tests {
             Some("github.com/acme/jellyplay-fork")
         );
         assert_eq!(identity.grouping_key(), "github.com/acme/jellyplay-fork");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// QA-ALIGN-2: libgit2's `remote.url()` applies
+    /// `url.<base>.insteadOf` rewriting; identity must use the raw
+    /// configured URL or this Checkout groups under the rewrite target
+    /// while the Client mirror groups it under the written URL.
+    #[test]
+    fn compute_identity_ignores_insteadof_rewriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-repo-identity-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        init_repo(
+            &dir,
+            &[("origin", "https://github.com/qa-align/align-repo.git")],
+        );
+        let repo = git2::Repository::open(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_str(
+                "url.git://gitserver/.insteadOf",
+                "https://github.com/qa-align/",
+            )
+            .unwrap();
+        // Sanity: libgit2 really does rewrite `remote.url()` here.
+        let remote = repo.find_remote("origin").unwrap();
+        assert_eq!(
+            remote.url().unwrap(),
+            "git://gitserver/align-repo.git",
+            "precondition: insteadOf is active for libgit2 remote.url()"
+        );
+        let identity = compute_identity(&dir).expect("identity");
+        assert_eq!(identity.canonical_key, "github.com/qa-align/align-repo");
+        assert_eq!(
+            identity.remote_url.as_deref(),
+            Some("https://github.com/qa-align/align-repo.git")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

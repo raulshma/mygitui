@@ -647,7 +647,11 @@ export class OverviewData {
       label: cached?.label ?? hostLabel ?? deviceFacts?.label ?? "this machine",
       identity,
       lastOpened: entry.lastOpened,
-      online: cached?.online ?? deviceFacts?.online,
+      // Live Device facts win over the cached member's online flag: the
+      // cache stamps `online` when the identity was learned, so a Device
+      // connected afterwards stayed "offline" in the wizard probe until
+      // a manual Overview refresh (QA-ALIGN-14).
+      online: deviceFacts?.online ?? cached?.online,
       pinned: entry.pinned,
       favorite: entry.favorite,
       open: entry.open,

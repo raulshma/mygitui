@@ -238,6 +238,14 @@ impl ProtocolConnection {
         Ok(resp)
     }
 
+    /// True once the writer task has exited (peer closed the connection
+    /// — e.g. the daemon restarted). `connection_for` uses this to evict
+    /// stale cached connections instead of handing callers a dead one
+    /// whose every request fails "connection closed" (QA-ALIGN-8).
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Take the live Session-event stream (once). Events are parsed
     /// `crate::mgp::Event`s in arrival order; the desktop bridge forwards
     /// them to Tauri listeners (host_commands).

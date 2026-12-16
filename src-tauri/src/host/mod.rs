@@ -59,6 +59,26 @@ pub fn host_data_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/mygitui-host")
 }
 
+/// Short stable tag (FNV-1a over the canonical data dir) suffixing the
+/// run-dir socket/lock names. Two daemons with different data dirs on
+/// one machine (portable/QA profile vs the autostart unit) previously
+/// shared `$XDG_RUNTIME_DIR/mygitui/host.sock`: the second bind unlinked
+/// the first's socket and stole the endpoint, so clients talked to the
+/// wrong Host identity (fingerprint-mismatch failures). Tagging keeps
+/// each data dir's endpoint isolated (QA-ALIGN-1). Deterministic across
+/// processes for the same resolved data dir (client, daemon, and the
+/// SSH-spawned broker all derive it identically).
+pub(crate) fn host_run_tag() -> String {
+    let dir = host_data_dir();
+    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canon.to_string_lossy().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", ((hash ^ (hash >> 32)) & 0xffff_ffff) as u32)
+}
+
 /// Machine-local run dir (socket / lockfile), spec 05.2.
 pub fn host_run_dir() -> PathBuf {
     #[cfg(unix)]

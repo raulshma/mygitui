@@ -858,6 +858,9 @@ impl GitEngineM3 for Libgit2Engine {
     fn stash_drop(&self, repo: &Repository, index: u32) -> EngineResult<()> {
         self.stash_drop_impl(repo, index)
     }
+    fn stash_store(&self, repo: &Repository, sha: &str, message: &str) -> EngineResult<()> {
+        self.stash_store_impl(repo, sha, message)
+    }
     fn stash_branch(&self, repo: &Repository, name: &str, index: u32) -> EngineResult<()> {
         self.stash_branch_impl(repo, name, index)
     }

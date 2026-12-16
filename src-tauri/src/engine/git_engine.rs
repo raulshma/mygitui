@@ -603,6 +603,12 @@ pub trait GitEngineM3: Send + Sync {
         Err(EngineError::Unsupported("stash_drop".into()))
     }
 
+    /// Store an existing commit as a new stash entry (`git stash store`) —
+    /// used by Checkout alignment to land relayed stash commits.
+    fn stash_store(&self, _repo: &Repository, _sha: &str, _message: &str) -> EngineResult<()> {
+        Err(EngineError::Unsupported("stash_store".into()))
+    }
+
     fn stash_branch(&self, _repo: &Repository, _name: &str, _index: u32) -> EngineResult<()> {
         Err(EngineError::Unsupported("stash_branch".into()))
     }
@@ -789,6 +795,13 @@ pub trait GitEngineM12: Send + Sync {
         _recursive: bool,
     ) -> EngineResult<()> {
         Err(EngineError::Unsupported("submodule_update".into()))
+    }
+
+    /// Check out `sha` inside the submodule at `path` (detached), WITHOUT
+    /// moving the superproject gitlink — Checkout alignment's
+    /// submodule-source-HEADs facet. (M4)
+    fn submodule_checkout(&self, _repo: &Repository, _path: &str, _sha: &str) -> EngineResult<()> {
+        Err(EngineError::Unsupported("submodule_checkout".into()))
     }
 
     /// `git submodule sync [path]`: rewrite submodule URLs from

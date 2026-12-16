@@ -3084,6 +3084,18 @@ async fn dispatch_engine_op2(
                 }
             ))
         }
+        "stash_store" => {
+            let sha = sp(p, "sha");
+            let message = sp(p, "message");
+            Some(engine_arm!(
+                daemon,
+                p,
+                mut_with_repo,
+                move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
+                    h.m3().stash_store(repo, &sha, &message)
+                }
+            ))
+        }
         "stash_branch" => {
             let name = sp(p, "name");
             let index = uparam(p, "index", 0) as u32;
@@ -3363,6 +3375,18 @@ async fn dispatch_engine_op2(
                 mut_with_repo,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_update(repo, &path, init, recursive)
+                }
+            ))
+        }
+        "submodule_checkout" => {
+            let path = sp(p, "path");
+            let sha = sp(p, "sha");
+            Some(engine_arm!(
+                daemon,
+                p,
+                mut_with_repo,
+                move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
+                    h.m12().submodule_checkout(repo, &path, &sha)
                 }
             ))
         }
@@ -3690,6 +3714,72 @@ async fn dispatch_engine_op2(
             Some(
                 match run_blocking(move || {
                     crate::maintenance::bundle_create(&root, &out_path, &refs, all)
+                        .map_err(|e| e.to_string())
+                }) {
+                    Ok(()) => Response::ok(json!(null)),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        "repo_bundle_verify" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let root = handle.root.clone();
+            let path = sp(p, "path");
+            if !crate::maintenance::cli_arg_ok(&path) {
+                return Some(Response::err("invalid", "invalid bundle arguments"));
+            }
+            Some(
+                match run_blocking(move || {
+                    crate::maintenance::bundle_verify(&root, &path).map_err(|e| e.to_string())
+                }) {
+                    Ok(()) => Response::ok(json!(true)),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        "repo_fetch_bundle" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let root = handle.root.clone();
+            let bundle_path = sp(p, "bundle_path");
+            let refspecs = vstr(p, "refspecs");
+            if !crate::maintenance::cli_arg_ok(&bundle_path)
+                || refspecs.iter().any(|r| !crate::maintenance::cli_arg_ok(r))
+            {
+                return Some(Response::err("invalid", "invalid bundle arguments"));
+            }
+            Some(
+                match run_blocking(move || {
+                    crate::maintenance::fetch_bundle(&root, &bundle_path, &refspecs)
+                        .map_err(|e| e.to_string())
+                }) {
+                    Ok(()) => Response::ok(json!(null)),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        "repo_update_ref" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let root = handle.root.clone();
+            let refname = sp(p, "refname");
+            let new_oid = sp(p, "new_oid");
+            let old_oid = sp_opt(p, "old_oid");
+            if !crate::maintenance::cli_arg_ok(&refname)
+                || !crate::maintenance::cli_arg_ok(&new_oid)
+            {
+                return Some(Response::err("invalid", "invalid update-ref arguments"));
+            }
+            Some(
+                match run_blocking(move || {
+                    crate::maintenance::update_ref(&root, &refname, &new_oid, old_oid.as_deref())
                         .map_err(|e| e.to_string())
                 }) {
                     Ok(()) => Response::ok(json!(null)),
@@ -7633,13 +7723,14 @@ fn kill_terminal(daemon: &Daemon, terminal_key: &str) {
 pub fn local_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        super::host_run_dir().join("host.sock")
+        super::host_run_dir().join(format!("host-{}.sock", super::host_run_tag()))
     }
     #[cfg(not(unix))]
     {
         PathBuf::from(format!(
-            r"\\.\pipe\mygitui-host-{}",
-            super::identity::user_tag()
+            r"\\.\pipe\mygitui-host-{}-{}",
+            super::identity::user_tag(),
+            super::host_run_tag()
         ))
     }
 }
@@ -7652,13 +7743,14 @@ pub fn local_socket_path() -> PathBuf {
 pub fn broker_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        super::host_run_dir().join("broker.sock")
+        super::host_run_dir().join(format!("broker-{}.sock", super::host_run_tag()))
     }
     #[cfg(not(unix))]
     {
         PathBuf::from(format!(
-            r"\\.\pipe\mygitui-host-{}-broker",
-            super::identity::user_tag()
+            r"\\.\pipe\mygitui-host-{}-broker-{}",
+            super::identity::user_tag(),
+            super::host_run_tag()
         ))
     }
 }
@@ -7666,11 +7758,11 @@ pub fn broker_socket_path() -> PathBuf {
 fn acquire_lockfile(data_dir: &Path) -> Result<PathBuf, String> {
     let run = super::host_run_dir();
     std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
-    let lock = run.join("daemon.lock");
+    let lock = run.join(format!("daemon-{}.lock", super::host_run_tag()));
     if lock.exists() {
         if let Ok(text) = std::fs::read_to_string(&lock) {
             if let Ok(pid) = text.trim().parse::<u32>() {
-                if pid_alive(pid) {
+                if pid_alive(pid) && pid_is_own_daemon(pid) {
                     return Err(format!("already-running:{pid}"));
                 }
             }
@@ -7695,6 +7787,32 @@ fn spawn_daemon(cmd: &mut std::process::Command) {
                 let _ = child.wait();
             })
             .ok();
+    }
+}
+
+/// True when `pid` is (very likely) one of our own `host daemon`
+/// processes. A bare liveness check misfires when the lockfile pid was
+/// minted in a previous pid namespace (daemon-as-PID-1 in Docker: the
+/// stored pid `1` is "alive" in every fresh container) or the pid was
+/// reused by an unrelated process — both refused the daemon forever
+/// (QA-ALIGN-9). Linux reads `/proc/<pid>/cmdline`; other platforms
+/// fall back to the historical liveness-only answer.
+fn pid_is_own_daemon(pid: u32) -> bool {
+    if pid == std::process::id() {
+        // Our own pid in a lockfile from a previous namespace/incarnation.
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&cmdline);
+        text.contains("mygitui") && text.contains("daemon")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
     }
 }
 

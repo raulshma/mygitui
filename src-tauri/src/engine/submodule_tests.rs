@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use git2::Repository;
+
 use super::git_engine::{EngineError, GitEngine};
 use super::libgit2::Libgit2Engine;
 use super::types::{ChangeKind, StageRequest, StageTarget};
@@ -296,6 +298,37 @@ fn submodule_sync_rewrites_config_url() {
         .and_then(|c| c.get_string("submodule.sub.url"))
         .expect("config url after sync one");
     assert_eq!(url, format!("{base}/child-third"));
+}
+
+#[test]
+fn submodule_checkout_detaches_at_requested_sha() {
+    let (sandbox, child_head) = setup_with_submodule("checkout");
+    let sub_dir = sandbox.parent().join("sub");
+    commit_file(&sub_dir, "lib.txt", "v3\n", "child v3");
+    let wanted = {
+        let sub_repo = Repository::open(&sub_dir).expect("open sub");
+        let head = sub_repo.head().expect("sub head");
+        let commit = head.peel_to_commit().expect("sub commit");
+        commit.id().to_string()
+    };
+
+    let parent = open(&sandbox.parent());
+    ENGINE
+        .submodule_checkout_impl(&parent, "sub", &wanted)
+        .expect("submodule_checkout_impl");
+
+    let subs = list(&ENGINE, &parent);
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].head_sha.as_deref(), Some(wanted.as_str()));
+    assert_ne!(subs[0].head_sha.as_deref(), Some(child_head.as_str()));
+
+    // Unknown sha / path error instead of silently doing nothing.
+    assert!(ENGINE
+        .submodule_checkout_impl(&parent, "sub", "0000000000000000000000000000000000000001")
+        .is_err());
+    assert!(ENGINE
+        .submodule_checkout_impl(&parent, "nope", &wanted)
+        .is_err());
 }
 
 #[test]

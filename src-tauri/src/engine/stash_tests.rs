@@ -315,6 +315,36 @@ fn stash_drop_removes_newest_and_rejects_bad_index() {
 }
 
 #[test]
+fn stash_store_lands_existing_commit_on_stack() {
+    let dir = TempDir::new("store");
+    let repo = init_repo(dir.path());
+    commit_file(&repo, "a.txt", "one\n", "base");
+
+    write_file(&repo, "a.txt", "wip\n");
+    ENGINE
+        .stash_push_impl(&repo, Some("relayed wip"), false, false, None)
+        .expect("stash 1");
+    let stashed_sha = ENGINE.stash_list_impl(&repo).expect("list")[0].sha.clone();
+    ENGINE.stash_drop_impl(&repo, 0).expect("drop original");
+    assert!(ENGINE.stash_list_impl(&repo).expect("list").is_empty());
+
+    // Storing the same commit again (as a relayed stash would arrive)
+    // recreates the entry under the new message, unapplied.
+    ENGINE
+        .stash_store_impl(&repo, &stashed_sha, "mygitui-align run1 source-stash-0")
+        .expect("store");
+    let stashes = ENGINE.stash_list_impl(&repo).expect("list");
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0].sha, stashed_sha);
+    assert_eq!(read_file(&repo, "a.txt"), "one\n");
+
+    let err = ENGINE
+        .stash_store_impl(&repo, "0000000000000000000000000000000000000001", "nope")
+        .expect_err("unknown sha");
+    assert!(expect_invalid(err).contains("not found"));
+}
+
+#[test]
 fn stash_branch_creates_branch_from_stash_base_and_applies() {
     let dir = TempDir::new("stash-branch");
     let repo = init_repo(dir.path());

@@ -199,6 +199,124 @@ pub async fn repo_bundle(
     .await
 }
 
+/// `git bundle verify <path>` in this repository: `true` when the bundle at
+/// `path` (on this machine) verifies. The legacy-Device lane streams bundle
+/// bytes to the Client, so the file never exists on the Device — it reports
+/// `false` ("not verified here") instead of erroring, and callers record the
+/// creation-only outcome.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_bundle_verify(
+    repo_id: RepoId,
+    path: String,
+    state: State<'_, RepoManager>,
+) -> Result<bool, String> {
+    if !archive_arg_ok(&path) {
+        return Err("invalid bundle arguments".into());
+    }
+    let handle = get_handle(&state, &repo_id)?;
+    if handle.remote().is_some() {
+        return Ok(false);
+    }
+    let root = handle.root.clone();
+    finish_op(enqueue_cli_mutation(
+        &handle,
+        "bundle_verify",
+        move |_ctx| {
+            crate::maintenance::bundle_verify(std::path::Path::new(&root), &path)
+                .map(|_| true)
+                .map_err(EngineError::cli)
+        },
+    ))
+    .await
+}
+
+/// `git fetch <bundle_path> <refspecs...>` in this repository — the
+/// receiving half of a bundle relay (Checkout alignment transport). On the
+/// legacy-Device lane the bundle file must already exist on the Device at
+/// `bundle_path` (the Client uploads it first).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_fetch_bundle(
+    repo_id: RepoId,
+    bundle_path: String,
+    refspecs: Vec<String>,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    if !archive_arg_ok(&bundle_path) || refspecs.iter().any(|r| !archive_arg_ok(r)) {
+        return Err("invalid bundle arguments".into());
+    }
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_mutation(
+            &handle,
+            remote,
+            "fetch_bundle",
+            move |git, _ws| git.fetch_bundle(&bundle_path, &refspecs),
+        ))
+        .await;
+    }
+    let root = handle.root.clone();
+    finish_op(enqueue_cli_mutation(&handle, "fetch_bundle", move |_ctx| {
+        crate::maintenance::fetch_bundle(std::path::Path::new(&root), &bundle_path, &refspecs)
+            .map_err(EngineError::cli)
+    }))
+    .await
+}
+
+/// Verify a bundle FILE on this (Client) machine with no repository
+/// context (throwaway empty repo — exact for complete-history `--all`
+/// Safety bundles). Client-local Tauri command (never an MGP op): the
+/// Device lane streams bundles to the Client, so this is how Device
+/// Safety bundles get verified.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn bundle_verify_file(path: String) -> Result<bool, String> {
+    if !archive_arg_ok(&path) {
+        return Err("invalid bundle arguments".into());
+    }
+    crate::maintenance::bundle_verify_file(&path)
+}
+
+/// `git update-ref refs/heads/<name> <new> [<old>]`: fast-forward a local
+/// branch ref without checking it out (Checkout alignment's
+/// other-branches facet). Only `refs/heads/…` refnames are accepted.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_update_ref(
+    repo_id: RepoId,
+    refname: String,
+    new_oid: String,
+    old_oid: Option<String>,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    if !archive_arg_ok(&refname) || !archive_arg_ok(&new_oid) {
+        return Err("invalid update-ref arguments".into());
+    }
+    if let Some(old) = &old_oid {
+        if !archive_arg_ok(old) {
+            return Err("invalid update-ref arguments".into());
+        }
+    }
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_mutation(
+            &handle,
+            remote,
+            "update_ref",
+            move |git, _ws| git.update_ref(&refname, &new_oid, old_oid.as_deref()),
+        ))
+        .await;
+    }
+    let root = handle.root.clone();
+    finish_op(enqueue_cli_mutation(&handle, "update_ref", move |_ctx| {
+        crate::maintenance::update_ref(
+            std::path::Path::new(&root),
+            &refname,
+            &new_oid,
+            old_oid.as_deref(),
+        )
+        .map_err(EngineError::cli)
+    }))
+    .await
+}
+
 /// Sparse-checkout state.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn sparse_info(

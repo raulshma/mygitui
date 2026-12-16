@@ -113,12 +113,23 @@ async fn connection_for_with_emitter(
     host_id: &str,
     emitter: Arc<dyn Fn(String, Value) + Send + Sync>,
 ) -> Result<Arc<ProtocolConnection>, String> {
-    if let Some(conn) = state.map.lock().get(host_id) {
-        return Ok(conn.clone());
+    let cached = state.map.lock().get(host_id).cloned();
+    if let Some(conn) = cached {
+        if !conn.is_closed() {
+            return Ok(conn);
+        }
+        // Writer task gone (daemon restarted): evict + redial below
+        // instead of poisoning every caller with "connection closed"
+        // (QA-ALIGN-8).
+        evict_connection(state, host_id);
     }
     let _connect_guard = state.connect_lock.lock().await;
-    if let Some(conn) = state.map.lock().get(host_id) {
-        return Ok(conn.clone());
+    let cached = state.map.lock().get(host_id).cloned();
+    if let Some(conn) = cached {
+        if !conn.is_closed() {
+            return Ok(conn);
+        }
+        evict_connection(state, host_id);
     }
     let identity = identity(state)?;
     let hosts = load_hosts();
@@ -474,8 +485,23 @@ pub async fn host_open_session(
     path: String,
 ) -> Result<Value, String> {
     let conn = connection_for(&app, &state, &host_id).await?;
-    conn.request("session.open", None, json!({"path": path}))
+    match conn
+        .request("session.open", None, json!({"path": path}))
         .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) if is_transport_failure(&e) => {
+            // Stale cached connection (daemon restarted since): evict,
+            // redial once and retry. `session.open` is idempotent for a
+            // path (re-opening attaches to the existing Session), so a
+            // retry after a lost response is safe (QA-ALIGN-8).
+            evict_connection(&state, &host_id);
+            let conn = connection_for(&app, &state, &host_id).await?;
+            conn.request("session.open", None, json!({"path": path}))
+                .await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
