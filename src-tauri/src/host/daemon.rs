@@ -2619,15 +2619,42 @@ fn conn_allows_full(daemon: &Daemon, state: &ConnState) -> bool {
 /// Repository-scope check: path must equal or sit under an allowed
 /// root (both canonicalized when they exist, so symlinks/`..` in a
 /// request cannot escape the scope).
+/// Canonicalize the longest existing ancestor of `path`, then append the
+/// remaining components with `.`/`..` resolved lexically. Plain
+/// `canonicalize().unwrap_or(path)` breaks containment checks
+/// asymmetrically: an existing root resolves symlinks and verbatim
+/// prefixes (macOS `/var` -> `/private/var`, Windows `\\?\`) while a
+/// not-yet-existing target stays raw, so `starts_with` misses. Resolving
+/// `..` in the remainder keeps an escaping suffix from slipping under
+/// the canonical ancestor.
+fn canonicalize_prefix(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut out = canonical;
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                for comp in rest.components() {
+                    match comp {
+                        std::path::Component::Normal(c) => out.push(c),
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    path.to_path_buf()
+}
+
 fn repo_scope_allows(allowed: &[String], path: &Path) -> bool {
     if allowed.is_empty() {
         return true;
     }
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let target = canonicalize_prefix(path);
     allowed.iter().any(|root| {
-        let root = Path::new(root)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(root));
+        let root = canonicalize_prefix(Path::new(root));
         target == root || target.starts_with(&root)
     })
 }
