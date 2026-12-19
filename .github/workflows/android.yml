@@ -54,7 +54,13 @@ jobs:
       # plain `android-37` package).
       - name: Install SDK platform, build-tools and NDK 27
         run: |
-          sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
+          sdkmanager_bin="$(command -v sdkmanager || find /usr/local/lib/android/sdk/cmdline-tools -path '*/bin/sdkmanager' | head -n1)"
+          # The image puts sdkmanager on PATH but exports no ANDROID_HOME
+          # (setup-android used to set it); the build steps derive
+          # NDK_HOME from it, so publish the SDK root we resolved.
+          sdk_root="$(cd "$(dirname "$sdkmanager_bin")/../../.." && pwd)"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           yes | "$sdkmanager_bin" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       # Vendored OpenSSL (android target dep in src-tauri/Cargo.toml)
@@ -133,7 +139,11 @@ jobs:
       - name: Install SDK platform, build-tools and NDK 27
         if: steps.signing.outputs.present == 'true'
         run: |
-          sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
+          sdkmanager_bin="$(command -v sdkmanager || find /usr/local/lib/android/sdk/cmdline-tools -path '*/bin/sdkmanager' | head -n1)"
+          # Publish ANDROID_HOME (see android-debug-apk for why).
+          sdk_root="$(cd "$(dirname "$sdkmanager_bin")/../../.." && pwd)"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           yes | "$sdkmanager_bin" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       - name: Install perl (vendored OpenSSL build)
