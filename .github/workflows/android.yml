@@ -49,11 +49,13 @@ jobs:
       # No android-actions/setup-android: @v3 now fails outright by
       # unconditionally installing the legacy `tools` package, which
       # Google removed from the SDK repository. The ubuntu-24.04 image
-      # preinstalls cmdline-tools, so drive sdkmanager directly.
+      # preinstalls cmdline-tools, so drive sdkmanager directly. The API
+      # 37 platform package is versioned `android-37.0` (there is no
+      # plain `android-37` package).
       - name: Install SDK platform, build-tools and NDK 27
         run: |
           sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
-          yes | "$sdkmanager_bin" "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+          yes | "$sdkmanager_bin" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       # Vendored OpenSSL (android target dep in src-tauri/Cargo.toml)
       # runs OpenSSL's perl Configure/make with the NDK clang.
@@ -130,7 +132,7 @@ jobs:
         if: steps.signing.outputs.present == 'true'
         run: |
           sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
-          yes | "$sdkmanager_bin" "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+          yes | "$sdkmanager_bin" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       - name: Install perl (vendored OpenSSL build)
         if: steps.signing.outputs.present == 'true'
