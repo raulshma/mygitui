@@ -183,6 +183,12 @@ export interface UiEventMap {
    */
   "assistant-toggle": undefined;
   /**
+   * A `mygitui://pair?…` payload arrived by deep link (Android QR
+   * scan / cold start, Milestone 5). The Hosts panel prefills its
+   * pairing payload field; validation happens on use.
+   */
+  "host-pair-payload": { url: string };
+  /**
    * Open the recent-operations popover for a repo (the status bar owns the
    * popover + its anchor; emitted by the quick-targets dialog's
    * last-operation footer, the adapted mini-mode history click-through).

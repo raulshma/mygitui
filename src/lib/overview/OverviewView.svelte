@@ -70,11 +70,18 @@
   let {
     onOpenSettings,
     onClone,
+    onPickFolder,
     children,
   }: {
     onOpenSettings?: () => void;
     /** Opens the clone dialog (App-owned); omitted hides the action. */
     onClone?: () => void;
+    /**
+     * Folder-picker seam (App-owned): the browser bundle has no
+     * native picker, so App supplies its Host-path dialog promise
+     * here. Defaults to the native Tauri picker (`pickFolder`).
+     */
+    onPickFolder?: () => Promise<string | null>;
     children?: Snippet;
   } = $props();
 
@@ -328,7 +335,7 @@
   }
 
   async function addFolder(): Promise<void> {
-    const path = await pickFolder();
+    const path = await (onPickFolder ?? pickFolder)();
     if (!path) return;
     const ok = await overviewData.addFolder(path);
     if (ok) {
@@ -406,7 +413,12 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="overview flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+<!-- Short viewports (phones): the stats header is taller than the
+     remaining space, which would squeeze the list scrollport to a
+     ~95px strip and strand everything below it (library, devices,
+     Hosts pairing) — device-verified on a POCO. Under 900px tall
+     the whole Overview scrolls as one column instead. -->
+<div class="overview flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground [@media(max-height:900px)]:overflow-y-auto">
   {#if !tabsOpen}
     <!-- Zero-tabs landing header: the old home's utilities (the tabs-open
          variant keeps them in the title bar's trailing cluster). -->
@@ -455,8 +467,8 @@
     onAddFolder={() => void addFolder()}
   />
 
-  <div class="flex min-h-0 min-w-0 flex-1">
-    <div class="overview-scroll min-h-0 min-w-0 flex-1 overflow-y-auto">
+  <div class="flex min-h-0 min-w-0 flex-1 [@media(max-height:900px)]:flex-none">
+    <div class="overview-scroll min-h-0 min-w-0 flex-1 overflow-y-auto [@media(max-height:900px)]:overflow-visible">
       {#if tabsOpen}
         <div class="flex flex-none items-center px-4 pt-2">
           <button

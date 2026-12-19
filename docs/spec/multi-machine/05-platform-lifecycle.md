@@ -51,7 +51,7 @@ Download artifact → verify checksum → place at §2 path (admin docs give per
 
 ### 4.3 Local Host (desktop app's own machine)
 
-On first launch the app offers/enables Local Host: registers §3 autostart, ensures daemon running (attach-if-running else spawn detached — app is *not* the daemon's parent; daemon survives app exit), auto-pairs local ClientId (`mode:"local"`). If registration declined, daemon runs app-lifetime-scoped and UI labels roaming-from-this-machine unavailable. Standalone service-registered daemon + later app launch ⇒ attach, never duplicate (lockfile/socket §01.2).
+On first launch the app offers/enables Local Host: registers §3 autostart, ensures daemon running (attach-if-running else spawn detached — app is *not* the daemon's parent; daemon survives app exit), auto-pairs local ClientId (`mode:"local"`). Declining autostart prevents automatic launch at login. A running Host with Remote Access enabled stays available after the desktop window closes. LAN activation is independent of autostart. Standalone service-registered daemon + later app launch ⇒ attach, never duplicate (lockfile/socket §01.2).
 
 ### 4.4 Upgrade
 

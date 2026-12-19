@@ -24,6 +24,7 @@
    */
   import { onMount } from "svelte";
   import { adbStore, adbDeviceCounts, adbLatencyLabel, androidInstallScript } from "$lib/stores/adb.svelte";
+  import { hostsList, type PairedHost } from "$lib/ipc/hosts";
   import ThemeToggle from "$lib/components/ThemeToggle.svelte";
   import { projectsStore } from "$lib/stores/projects.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
@@ -39,9 +40,24 @@
 
   // One-shot snapshot on mount so the chip badge/status is populated
   // from launch (mini's persistent header); polling remains open-only.
+  // The target-Host list (Q47) loads best-effort: Tauri paired Hosts;
+  // any failure just leaves the local lane as the only option.
+  let targetHosts = $state<PairedHost[]>([]);
   onMount(() => {
     if (adbStore.snapshot === null) void adbStore.refresh();
+    void hostsList()
+      .then((l) => {
+        targetHosts = l.hosts;
+      })
+      .catch(() => {
+        targetHosts = [];
+      });
   });
+
+  function onTargetChange(e: Event): void {
+    const v = (e.currentTarget as HTMLSelectElement).value;
+    adbStore.setTargetHost(v === "" ? null : v);
+  }
 
   const iconDevices = $derived(appIcon("devices")!);
   const iconRefresh = $derived(appIcon("refresh")!);
@@ -205,6 +221,21 @@
       aria-label="Android devices"
       use:floating={{ anchor: anchorEl ?? undefined, above: true, alignEnd: true, gap: 6 }}
     >
+      <!-- Target Host (Q47): this device's adb or a paired Host's. -->
+      <label class="flex items-center gap-2 text-ui-micro text-muted-foreground">
+        Target
+        <select
+          class="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 text-ui-base text-foreground"
+          value={adbStore.targetHostId ?? ""}
+          aria-label="ADB target Host"
+          onchange={onTargetChange}
+        >
+          <option value="">This device</option>
+          {#each targetHosts as h (h.host_id)}
+            <option value={h.host_id}>{h.display_name || h.host_id}</option>
+          {/each}
+        </select>
+      </label>
       <!-- Header: daemon health (click = history overlay) + scan/expand/close. -->
       <div class="flex items-center gap-2">
         <span

@@ -42,6 +42,11 @@ instead of staying Client-process.
 - Stream-as-request ops (`repo_log_stream` etc.) return `{"pages": [...]}` with
   graph `rows` laid out daemon-side via `graph::types::layout_page` (same
   builder as the desktop stream; verified in `extended_dispatch_ops_e2e`).
+  The browser transport instead rides the `log.pages` StreamOpen stream
+  (incremental `{"page": …}` StreamData frames, grant-checked at open and
+  re-checked between pages, 200-page budget; verified in
+  `log_pages_stream_e2e` + the 100k browser probe), and the collect path
+  serializes pages incrementally instead of retaining a Value tree.
 - `op_cancel` is preemptible where the engine cooperates: registered
   per-op tokens (`dop-*`, emitted in `op.progress` started/done pairs) abort
   log walks between/within pages (`log_for_consumer` cancel closure), the

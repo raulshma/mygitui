@@ -1375,7 +1375,18 @@ proxied:
 
 Stream commands (`repo_log_stream`, `repo_file_history`,
 `repo_diff_stream`) answer as request ops with `{"pages": [...]}` for
-non-Tauri transports. The desktop app can route its Local-Host traffic
+non-Tauri transports, except the browser transport's log walks, which
+ride the `log.pages` stream (StreamOpen `{streamKind, repo_id, filter}`
+/ `{…, path}` for file history; each StreamData carries `{"page":
+LogPage}`; StreamClose `{reason: eof|cancelled|error}` ends it —
+grant-checked at open and between pages, 200-page budget, client
+STREAM_CLOSE cancels). The collect path serializes pages into one text
+buffer incrementally (bounded by the serialized payload) rather than
+retaining per-page Value trees, ships it as a raw-JSON response (no
+Value tree on the daemon), and accepts `after` + `page_budget`
+(1..=200, default 200) so framed clients loop cursor-resumed chunks
+under the 16 MiB frame cap; a whole-walk collect that exceeds the cap
+answers `frame_too_large` instead of being dropped silently. The desktop app can route its Local-Host traffic
 through the daemon (`mgp_local_request` Tauri command, toggled in the
 Hosts panel; daemon events are bridged back as the usual Tauri events).
 The daemon serves the browser bundle embedded at build time

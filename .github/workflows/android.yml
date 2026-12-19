@@ -1,0 +1,226 @@
+name: Android
+
+# Milestone 5 (spec 11): build the Tauri Android Client in CI so the
+# APK is reproducible from a clean checkout, not just from a
+# maintainer laptop. Produces the *debug* APK as a workflow artifact.
+#
+# Signed release artifacts (universal + per-ABI APKs, AAB) need a
+# release keystore that lives OUTSIDE this repository (spec: "keep
+# signing credentials outside the repository"). The
+# `android-release-signed` job below builds them only when the
+# ANDROID_KEYSTORE_* secrets (listed in
+# docs/spec/multi-machine/12-lan-and-mobile-plan.md) are configured;
+# otherwise it skips with a notice, so an unsigned "release" can
+# never be mistaken for a signed one.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  # The debug APK is a maintainer convenience (dispatch / local QA). On a
+  # release tag it only burns a second full Android build next to the
+  # signed job, so skip it there — the signed artifacts are the release.
+  android-debug-apk:
+    if: ${{ github.ref_type != 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Pinned (matches rust-toolchain.toml / ci.yml).
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform, build-tools and NDK 27
+        run: |
+          yes | sdkmanager "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+
+      # Vendored OpenSSL (android target dep in src-tauri/Cargo.toml)
+      # runs OpenSSL's perl Configure/make with the NDK clang.
+      - name: Install perl (vendored OpenSSL build)
+        run: sudo apt-get update && sudo apt-get install -y perl
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Build debug APK (aarch64)
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          AR: llvm-ar
+          RANLIB: llvm-ranlib
+        run: |
+          export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          npm run tauri android build --debug --apk --target aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mygitui-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          if-no-files-found: error
+
+  # Signed release artifacts (spec Q75): universal release APK,
+  # per-ABI split APKs and an AAB. Runs only when the release
+  # keystore secrets are configured (see the secret list in
+  # docs/spec/multi-machine/12-lan-and-mobile-plan.md); without
+  # them the job succeeds with a notice and produces nothing — an
+  # unsigned "release" must never be mistaken for a signed one.
+  android-release-signed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check signing secrets
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set — skipping signed release build (debug APK job still runs)."
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.signing.outputs.present == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        if: steps.signing.outputs.present == 'true'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.signing.outputs.present == 'true'
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - uses: android-actions/setup-android@v3
+        if: steps.signing.outputs.present == 'true'
+
+      - name: Install SDK platform, build-tools and NDK 27
+        if: steps.signing.outputs.present == 'true'
+        run: |
+          yes | sdkmanager "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+
+      - name: Install perl (vendored OpenSSL build)
+        if: steps.signing.outputs.present == 'true'
+        run: sudo apt-get update && sudo apt-get install -y perl
+
+      - uses: swatinem/rust-cache@v2
+        if: steps.signing.outputs.present == 'true'
+        with:
+          workspaces: src-tauri
+
+      - if: steps.signing.outputs.present == 'true'
+        run: npm ci
+
+      - name: Decode release keystore + write keystore.properties
+        if: steps.signing.outputs.present == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing/release.keystore"
+          # The generated Tauri template ships NO signing config and
+          # the CLI does not wire one from TAURI_ANDROID_* env vars
+          # (verified locally: release came out unsigned). Signing is
+          # enabled by the signingConfigs block inserted below, which
+          # reads gen/android/keystore.properties when present.
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/signing/release.keystore
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+          python3 - <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          s = p.read_text()
+          if "keystoreProps" not in s:
+              loader = '''val keystoreProps = Properties().apply {
+              val propFile = rootProject.file("keystore.properties")
+              if (propFile.exists()) {
+                  propFile.inputStream().use { load(it) }
+              }
+          }
+
+          '''
+              signing = '''    signingConfigs {
+              if (keystoreProps.containsKey("storeFile")) {
+                  create("release") {
+                      storeFile = file(keystoreProps["storeFile"]!! as String)
+                      storePassword = keystoreProps["storePassword"] as String?
+                      keyAlias = keystoreProps["keyAlias"] as String?
+                      keyPassword = keystoreProps["keyPassword"] as String?
+                  }
+              }
+          }
+          '''
+              release_line = '''            if (keystoreProps.containsKey("storeFile")) {
+                  signingConfig = signingConfigs.getByName("release")
+              }
+          '''
+              edits = [
+                  ("android {\n    compileSdk", loader + "android {\n    compileSdk"),
+                  ("    buildTypes {", signing + "    buildTypes {"),
+                  ('        getByName("release") {\n            optimization {',
+                   '        getByName("release") {\n' + release_line + "            optimization {"),
+              ]
+              for anchor, repl in edits:
+                  if anchor not in s:
+                      sys.exit(f"signing insert anchor missing: {anchor[:40]!r}")
+                  s = s.replace(anchor, repl, 1)
+              p.write_text(s)
+              print("signingConfigs block inserted")
+          PY
+
+      - name: Build signed release APKs and AAB
+        if: steps.signing.outputs.present == 'true'
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          AR: llvm-ar
+          RANLIB: llvm-ranlib
+        run: |
+          export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          npm run tauri android build --apk -t aarch64 armv7 x86_64 i686
+          npm run tauri android build --apk --aab --split-per-abi -t aarch64 armv7 x86_64 i686
+
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.present == 'true'
+        with:
+          name: mygitui-android-release-signed
+          path: |
+            src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+            src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error

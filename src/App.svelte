@@ -15,9 +15,20 @@
   import { startIconSets } from "$lib/components/icons/library.svelte";
   import { isTauri, listenDragDrop } from "$lib/entry/dragdrop";
   import { initDeepLinks } from "$lib/entry/deeplink";
+  import {
+    initFollowDevice,
+    publishFocusedPath,
+  } from "$lib/presence/follow";
+  import { canAppLock, getAppLockEnabled } from "$lib/android/lock";
+  import { backAction, isAndroidWebView } from "$lib/entry/backNav";
+  import LockScreen from "$lib/android/LockScreen.svelte";
   import { pickFolder, remotePollSetPaused } from "$lib/ipc/client";
+  import { servingWsClient } from "$lib/ipc/hosts";
   import {
     openTab,
+    parseHostUri,
+    parseSshUri,
+    recentRepos,
     refreshStatus,
     restoreSession,
     retryRemoteTab,
@@ -81,10 +92,11 @@
   import { contextMenu } from "$lib/components/menu/contextMenuStore.svelte";
   import { exportDestination } from "$lib/stores/exportDestination.svelte";
   import { isShortcutsOpen } from "$lib/components/help/shortcuts.svelte";
-  import { onUiEvent } from "$lib/palette/events";
+  import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import AiHealthChip from "$lib/components/ai/AiHealthChip.svelte";
   import FloatingAssistant from "$lib/components/ai/FloatingAssistant.svelte";
   import UpdateChip from "$lib/components/UpdateChip.svelte";
+  import PwaChip from "$lib/components/PwaChip.svelte";
   import { updater } from "$lib/stores/updater.svelte";
   import { hostAssistedInstall, hostAssistedProbe, type AssistedProbe } from "$lib/ipc/hosts";
   import type { DeviceProfile } from "$lib/ipc/types";
@@ -205,6 +217,10 @@
     () => import("$lib/components/CloneDialog.svelte"),
     () => cloneOpen,
   );
+  const openFolderOverlay = lazyOverlay(
+    () => import("$lib/components/OpenFolderDialog.svelte"),
+    () => folderDialogOpen,
+  );
   const exportDestinationOverlay = lazyOverlay(
     () => import("$lib/components/header/ExportDestinationDialog.svelte"),
     () => exportDestination.request !== null,
@@ -300,6 +316,38 @@
 
   /** Clone-dialog visibility (Overview's "Clone repository…" button). */
   let cloneOpen = $state(false);
+
+  /** Browser-bundle Host folder-picker visibility ("Add folder…"). */
+  let folderDialogOpen = $state(false);
+  /** Pending promise resolver for in-flight `pickFolderViaDialog`. */
+  let folderPickResolve: ((path: string | null) => void) | null = null;
+
+  /**
+   * Browser-bundle `pickFolder` stand-in: opens the Host path dialog
+   * and resolves with the picked folder (or `null` on cancel). The
+   * modal dialog blocks competing openers, so one pending pick at a
+   * time is sufficient.
+   */
+  function pickFolderViaDialog(): Promise<string | null> {
+    return new Promise((resolve) => {
+      folderPickResolve = resolve;
+      folderDialogOpen = true;
+    });
+  }
+
+  /** Settles a pending dialog pick (dialog callbacks + Android back). */
+  function settleFolderPick(path: string | null): void {
+    folderDialogOpen = false;
+    folderPickResolve?.(path);
+    folderPickResolve = null;
+  }
+
+  /** Platform-correct folder picker for every "open folder" caller. */
+  async function pickFolderForUi(): Promise<string | null> {
+    if (isTauri()) return pickFolder();
+    if (servingWsClient()) return pickFolderViaDialog();
+    return null;
+  }
 
   /** Shared AI result dialog (M13, `ai-show-result`): headless AI runs
    * (palette commands, context-menu features without a home panel) present
@@ -528,6 +576,9 @@
   /** Tabs exist (workspace or the recents overlay above it). */
   const tabsOpen = $derived(tabStore.tabs.length > 0);
 
+  /** App-lock gate (M5, Q64): true while the lock screen covers the UI. */
+  let locked = $state(false);
+
   /**
    * Launch restore is still resolving the stored active tab: hold the launch
    * view instead of painting the Overview (or a non-active tab) first.
@@ -604,6 +655,22 @@
     });
   });
 
+  // Follow-device publish (M6, Q22): when the active remote tab
+  // changes, announce its checkout path on its Host Session so a
+  // following Client can mirror navigation. Tracked read of activeId
+  // only; tab fields are read untracked (same idiom as above).
+  $effect(() => {
+    if (popout !== null) return;
+    void tabStore.activeId;
+    untrack(() => {
+      const tab = tabStore.active;
+      const path = tab?.checkoutPath ?? tab?.root ?? null;
+      if (tab?.sessionId && path) {
+        publishFocusedPath(tab.sessionId, path, tab.hostId ?? undefined);
+      }
+    });
+  });
+
   // -- focus refresh ---------------------------------------------------------
   //
   // The backend FS watcher gives up permanently after 3 restart attempts;
@@ -635,6 +702,53 @@
     if (document.visibilityState === "visible") queueFocusRefresh();
   }
 
+  /**
+   * Imports Android share-sheet files into the active repo tab
+   * (M5): `files` are absolute paths in the app cache inbox (copied
+   * by MainActivity from the shared content URIs). Cut semantics
+   * move them into the checkout root (rename on conflict — shares
+   * never silently overwrite) and clean the cache. With no open
+   * repo the files stay cached and the toast says to share again
+   * after opening one.
+   */
+  async function importSharedFiles(files: string[]): Promise<void> {
+    const active = tabStore.active;
+    if (!active) {
+      toast("Open a repository tab first — shared files stay in the app cache meanwhile.", {
+        kind: "error",
+      });
+      return;
+    }
+    const hostDest = parseHostUri(active.root);
+    const sshDest = hostDest ? null : parseSshUri(active.root);
+    const dest = hostDest
+      ? { ref: { kind: "host" as const, hostId: hostDest.hostId }, dir: hostDest.path }
+      : sshDest
+        ? { ref: { kind: "device" as const, deviceId: sshDest.deviceId }, dir: sshDest.path }
+        : { ref: { kind: "local" as const }, dir: active.root };
+    const { machineFilesStore } = await import("$lib/stores/machineFiles.svelte");
+    const res = await machineFilesStore.executeCopy({
+      source: { kind: "local" },
+      sourcePaths: files,
+      dest: dest.ref,
+      destDir: dest.dir,
+      operation: "cut",
+    });
+    if (res.cancelled) {
+      toast("Shared-file import cancelled", { kind: "info" });
+    } else if (res.failed.length > 0) {
+      toast(
+        `Imported ${res.created.length} of ${files.length} shared files — ${res.failed.length} failed.`,
+        { kind: "error" },
+      );
+    } else {
+      toast(
+        `Imported ${res.created.length} shared file${res.created.length === 1 ? "" : "s"} into ${active.name}`,
+        { kind: "success" },
+      );
+    }
+  }
+
   function repoName(path: string): string {
     const trimmed = path.replace(/[\\/]+$/, "");
     const segments = trimmed.split(/[\\/]/).filter(Boolean);
@@ -643,7 +757,14 @@
 
   /** Tab-strip "+" / Overview "Add folder…": folder picker → open as tab. */
   async function openFromDisk(): Promise<void> {
-    const path = await pickFolder();
+    if (!isTauri() && !servingWsClient()) {
+      toast(
+        "Open a folder from the desktop app, or load this page from a mygitui Host.",
+        { kind: "error" },
+      );
+      return;
+    }
+    const path = await pickFolderForUi();
     if (path) await openRepoTab(path);
   }
 
@@ -723,12 +844,79 @@
     // stale snapshot replace — that race used to pin "disconnected" on
     // launch until a reload. Opted-in devices then auto-connect.
     startRemoteDeviceEvents();
+    // Follow-device subscribe (M6, Q22): mirror another Client's
+    // focused repo while the pref is on (no-op without a WsClient).
+    cleanups.push(
+      initFollowDevice({
+        openPath: (path) => void openRepoTab(path),
+        currentPath: () => {
+          const tab = tabStore.active;
+          return tab?.checkoutPath ?? tab?.root ?? null;
+        },
+        openFile: (repoPath, file) => {
+          const tab = tabStore.tabs.find(
+            (t) => (t.checkoutPath ?? t.root) === repoPath,
+          );
+          if (tab) tabStore.requestOpenFile(tab.id, file);
+        },
+      }),
+    );
     void remoteDevices.load().then(() => remoteDevices.autoConnectOnLaunch());
     // Rides the shared 30s clock bucket (hidden windows skip the scan;
     // PROMPT_TIMEOUT_MS / 4 = 30s cadence, unchanged).
     cleanups.push(
       retainClock(30_000, () => remoteDevices.pruneStale()),
     );
+
+    // App lock (M5, Q64): returning to the foreground after
+    // backgrounding re-gates the UI behind the biometric prompt when
+    // the opt-in pref is on (Android only; `locked` renders below).
+    if (!popout && canAppLock()) {
+      let wasHidden = false;
+      const onLockVisibility = () => {
+        if (document.visibilityState === "hidden") {
+          wasHidden = true;
+        } else if (wasHidden) {
+          wasHidden = false;
+          if (getAppLockEnabled()) locked = true;
+        }
+      };
+      document.addEventListener("visibilitychange", onLockVisibility);
+      cleanups.push(() =>
+        document.removeEventListener("visibilitychange", onLockVisibility),
+      );
+    }
+
+    // Android hardware back (Q30): a sentinel history entry keeps
+    // back presses in-app (routed by `backAction`) instead of
+    // finishing the activity mid-task. Android WebView only.
+    if (!popout && isAndroidWebView(navigator.userAgent, isTauri())) {
+      const sentinel = { mygituiBackSentinel: true };
+      history.pushState(sentinel, "");
+      const onPopState = () => {
+        history.pushState(sentinel, "");
+        const action = backAction({
+          hasOpenSurface:
+            folderDialogOpen || settingsOpen || isPaletteOpen(),
+          machineFilesVisible: showMachineFiles,
+          overviewVisible: tabStore.activeId == null,
+        });
+        if (action === "close-surface") {
+          if (folderDialogOpen) settleFolderPick(null);
+          else if (settingsOpen) settingsOpen = false;
+          // The palette owns its close affordances; consuming the
+          // press still beats falling through to the Overview.
+        } else if (action === "close-machine-files") {
+          // Mirror MachineFilesToggle-off: the tab strip (and its
+          // toggle) may not exist on this screen.
+          machineFilesPrefs.setEnabled(false);
+        } else if (action === "show-overview") {
+          tabStore.showRecentRepos();
+        }
+      };
+      window.addEventListener("popstate", onPopState);
+      cleanups.push(() => window.removeEventListener("popstate", onPopState));
+    }
 
     // Remote status polling is "paused when tab hidden": mirror the
     // document's visibility to the backend pollers (popouts render one
@@ -878,7 +1066,44 @@
 
     // M12: first-launch argv + mygitui://open deep links — same tab-open
     // path as the cli-args listener above (guarded against double-opens).
-    void initDeepLinks((path) => openRepoTab(path));
+    // M5: Android pair/shortcut/share routes ride the same listener.
+    void initDeepLinks(
+      (path) => openRepoTab(path),
+      {
+        onPair: (url) => {
+          // Stash for a not-yet-mounted Hosts panel (lazy overview
+          // chunk); the live event covers the already-mounted case.
+          try {
+            localStorage.setItem("mygitui.pending-pair-payload", url);
+          } catch {}
+          overviewStore.enable();
+          emitUiEvent("host-pair-payload", { url });
+        },
+        onShortcut: (name) => {
+          if (name === "resume") {
+            const last = recentRepos.list()[0]?.path;
+            if (last) void openRepoTab(last);
+          } else if (name === "ai") {
+            emitUiEvent("assistant-toggle");
+          } else {
+            emitUiEvent("focus-panel", { panel: "terminal", repoId: tabStore.activeId });
+          }
+        },
+        onShare: ({ text, files }) => {
+          if (text) {
+            emitUiEvent("assistant-toggle");
+            toast("Shared text received — paste it into the assistant or a file.", {
+              kind: "success",
+            });
+          }
+          if (files.length > 0) {
+            void importSharedFiles(files).catch((err) =>
+              toast(`Shared-file import failed: ${describeError(err)}`, { kind: "error" }),
+            );
+          }
+        },
+      },
+    );
 
     // M12: the AI health chip and AI configure buttons open settings in the AI section.
     cleanups.push(
@@ -924,6 +1149,9 @@
 </script>
 
 <div class="app-shell flex h-full flex-col overflow-hidden bg-background text-foreground">
+  {#if locked}
+    <LockScreen onUnlocked={() => (locked = false)} />
+  {/if}
   <!-- Custom window chrome (decorations are off on Windows/Linux; macOS
        overlays its traffic lights over this bar). First child so every
        view — popout, tab strip, launch, home — sits below it. Workstream A:
@@ -936,6 +1164,8 @@
              chip self-hides while idle and shows only when there is
              update state, so it stays a visible attention badge. -->
         <UpdateChip compact />
+        <!-- PWA install/update chip: browser-only, self-hiding. -->
+        <PwaChip compact />
         <AiHealthChip compact />
         <CommandPaletteButton />
         <OverviewToggle />
@@ -1095,6 +1325,16 @@
                 root={active?.root ?? ""}
                 status={active?.status ?? null}
                 deviceId={active?.deviceId ?? null}
+                onActiveFileChange={(file) => {
+                  const tab = tabStore.active;
+                  if (!tab?.sessionId) return;
+                  publishFocusedPath(
+                    tab.sessionId,
+                    tab.checkoutPath ?? tab.root,
+                    tab.hostId ?? undefined,
+                    file,
+                  );
+                }}
               />
             {:catch}
               <p
@@ -1145,6 +1385,7 @@
           <OverviewView
             onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }}
             onClone={() => (cloneOpen = true)}
+            onPickFolder={pickFolderForUi}
           >
           <!-- Remote devices (SSH): list + detail (browser + settings). -->
           <section
@@ -1549,6 +1790,15 @@
 {#if cloneOpen || cloneOverlay.landed}
   {#await cloneOverlay.chunk() then CloneDialogModule}
     <CloneDialogModule.default bind:open={cloneOpen} />
+  {/await}
+{/if}
+{#if folderDialogOpen || openFolderOverlay.landed}
+  {#await openFolderOverlay.chunk() then OpenFolderModule}
+    <OpenFolderModule.default
+      bind:open={folderDialogOpen}
+      onOpen={(path) => settleFolderPick(path)}
+      onCancel={() => settleFolderPick(null)}
+    />
   {/await}
 {/if}
 {#if exportDestination.request !== null || exportDestinationOverlay.landed}

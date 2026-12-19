@@ -11,6 +11,9 @@ const cancelFileTransferMock = vi.fn<
 const setPausedMock = vi.fn<
   (transferId: string, paused: boolean, repoId?: string) => Promise<boolean>
 >(async () => true);
+const setRateLimitMock = vi.fn<
+  (transferId: string, bps: number, repoId?: string) => Promise<boolean>
+>(async () => true);
 let progressHandler: ((event: FileTransferProgress) => void) | null = null;
 
 vi.mock("$lib/ipc/client", () => ({
@@ -19,6 +22,8 @@ vi.mock("$lib/ipc/client", () => ({
   cancelFileTransfer: (id: string, repoId?: string) => cancelFileTransferMock(id, repoId),
   setFileTransferPaused: (id: string, paused: boolean, repoId?: string) =>
     setPausedMock(id, paused, repoId),
+  setFileTransferRateLimit: (id: string, bps: number, repoId?: string) =>
+    setRateLimitMock(id, bps, repoId),
 }));
 
 vi.mock("$lib/events/repoEvents", () => ({
@@ -46,6 +51,8 @@ afterEach(() => {
   cancelFileTransferMock.mockResolvedValue(true);
   setPausedMock.mockReset();
   setPausedMock.mockResolvedValue(true);
+  setRateLimitMock.mockReset();
+  setRateLimitMock.mockResolvedValue(true);
   progressHandler = null;
 });
 
@@ -313,5 +320,19 @@ describe("FileTransferStore", () => {
     expect(refused).toBe(false);
     expect(store.transfersFor("machine:local")[0]?.paused).toBe(true);
     store.reset();
+  });
+
+  it("setRateLimit forwards the budget and surfaces refusal/throw (M7)", async () => {
+    const store = new FileTransferStore();
+    expect(await store.setRateLimit("machine:local", "tx-1", 5_000_000)).toBe(true);
+    expect(setRateLimitMock).toHaveBeenCalledWith("tx-1", 5_000_000, "machine:local");
+    expect(await store.setRateLimit("machine:local", "tx-1", 0)).toBe(true);
+    expect(setRateLimitMock).toHaveBeenLastCalledWith("tx-1", 0, "machine:local");
+
+    setRateLimitMock.mockResolvedValueOnce(false);
+    expect(await store.setRateLimit("machine:local", "tx-1", 1000)).toBe(false);
+
+    setRateLimitMock.mockRejectedValueOnce(new Error("boom"));
+    expect(await store.setRateLimit("machine:local", "tx-1", 1000)).toBe(false);
   });
 });

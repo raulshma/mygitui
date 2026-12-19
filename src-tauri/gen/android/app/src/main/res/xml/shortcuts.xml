@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher static shortcuts (Milestone 5, spec Q44). Each launches
+     MainActivity with a mygitui://shortcut/<name> VIEW intent (see the
+     matching intent-filter in AndroidManifest.xml). Frontend routing
+     for these URLs lands with the native-surfaces work; until then a
+     shortcut tap opens the app at its last state. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="resume_session"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_resume_label"
+        android:shortcutLongLabel="@string/shortcut_resume_label">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.raulshma.mygitui"
+            android:targetClass="com.raulshma.mygitui.MainActivity">
+            <data
+                android:scheme="mygitui"
+                android:host="shortcut"
+                android:path="/resume" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_terminal"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_terminal_label"
+        android:shortcutLongLabel="@string/shortcut_terminal_label">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.raulshma.mygitui"
+            android:targetClass="com.raulshma.mygitui.MainActivity">
+            <data
+                android:scheme="mygitui"
+                android:host="shortcut"
+                android:path="/terminal" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_ai"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_ai_label"
+        android:shortcutLongLabel="@string/shortcut_ai_label">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.raulshma.mygitui"
+            android:targetClass="com.raulshma.mygitui.MainActivity">
+            <data
+                android:scheme="mygitui"
+                android:host="shortcut"
+                android:path="/ai" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

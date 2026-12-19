@@ -51,6 +51,28 @@ pub async fn admin_main(args: &[String]) -> Result<(), String> {
             println!("logs exported to {dest}");
             Ok(())
         }
+        "grant" => {
+            // Host-owner review path for suspended legacy pairings and
+            // level changes: `host admin grant <clientId> <viewer|developer|full>`.
+            let client_id = args
+                .get(1)
+                .cloned()
+                .ok_or("usage: host admin grant <clientId> <viewer|developer|full>")?;
+            let level_s = args
+                .get(2)
+                .cloned()
+                .ok_or("usage: host admin grant <clientId> <viewer|developer|full>")?;
+            let level = super::pairing::AccessLevel::parse(&level_s)
+                .ok_or(format!("unknown level: {level_s} (viewer|developer|full)"))?;
+            let store = PairingStore::with_default_dir();
+            let grant = super::pairing::AccessGrant::new(level);
+            if store.set_grant(&client_id, grant) {
+                println!("grant {} for {client_id}", level.as_str());
+                Ok(())
+            } else {
+                Err(format!("no pairing for {client_id}"))
+            }
+        }
         "revoke" => {
             let client_id = args
                 .get(1)
@@ -65,7 +87,7 @@ pub async fn admin_main(args: &[String]) -> Result<(), String> {
             }
         }
         "--help" | "-h" | "help" => {
-            println!("Usage: mygitui host admin <status|fingerprint|pair-code|revoke <clientId>|autostart <enable|disable|status>|relay set <url>|export-logs [path]>");
+            println!("Usage: mygitui host admin <status|fingerprint|pair-code|grant <clientId> <viewer|developer|full>|revoke <clientId>|autostart <enable|disable|status>|relay set <url>|export-logs [path]>");
             Ok(())
         }
         other => Err(format!("unknown admin command: {other}")),
@@ -94,9 +116,22 @@ fn cmd_status() -> Result<(), String> {
     println!("autostart: {:?}", autostart::status());
     println!("pairedClients: {}", clients.len());
     for c in &clients {
+        let grant = match &c.grant {
+            Some(g) => format!(
+                "{}{}",
+                g.level.as_str(),
+                if g.is_restricted_to_repos() {
+                    " (repo-restricted)"
+                } else {
+                    ""
+                }
+            ),
+            None if c.mode == "local" => "full (local)".to_string(),
+            None => "SUSPENDED (no grant — assign via `host admin grant`)".to_string(),
+        };
         println!(
-            "  {} ({}) mode={} pairedAt={}",
-            c.client_id, c.name, c.mode, c.paired_at
+            "  {} ({}) mode={} grant={} pairedAt={}",
+            c.client_id, c.name, c.mode, grant, c.paired_at
         );
     }
     let sessions = super::sessions::SessionManager::with_default_dir();

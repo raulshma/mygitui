@@ -11,7 +11,47 @@ fn main() {
     // it — `CARGO_PKG_VERSION` alone is unchanged across rebuilds.
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rustc-env=MYGITUI_BUILD_ID={}", build_id());
-    tauri_build::build();
+    // Android bridge plugins live in-app (src/plugins/), so no plugin
+    // crate generates ACL permission files for them. Declaring them as
+    // inlined plugins mints per-plugin manifests (`<name>:default`
+    // allows every command) WITHOUT creating an app ACL manifest —
+    // an app manifest would flip has_app_acl on and reject every app
+    // command lacking an explicit allow (device-verified breakage).
+    // Keep command lists in sync with each plugin's generate_handler!.
+    use tauri_build::{Attributes, DefaultPermissionRule, InlinedPlugin};
+    let allow_all = || DefaultPermissionRule::AllowAllCommands;
+    let attributes = Attributes::new()
+        .plugin(
+            "qrscan",
+            InlinedPlugin::new()
+                .commands(&["scan_qr"])
+                .default_permission(allow_all()),
+        )
+        .plugin(
+            "background",
+            InlinedPlugin::new()
+                .commands(&["set_mode", "post_notification", "cancel_notification"])
+                .default_permission(allow_all()),
+        )
+        .plugin(
+            "files",
+            InlinedPlugin::new()
+                .commands(&["pick_files"])
+                .default_permission(allow_all()),
+        )
+        .plugin(
+            "lock",
+            InlinedPlugin::new()
+                .commands(&["authenticate"])
+                .default_permission(allow_all()),
+        )
+        .plugin(
+            "widgets",
+            InlinedPlugin::new()
+                .commands(&["update_state"])
+                .default_permission(allow_all()),
+        );
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
     embed_web_bundle();
 }
 

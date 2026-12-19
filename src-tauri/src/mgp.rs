@@ -214,7 +214,11 @@ pub fn negotiate_capabilities(peer_offered: &[String]) -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub op: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Wire name is `sessionId` in spec 02.1; Rust peers have always
+    // serialized `session_id`. Accept both on read (TS browser clients
+    // send the spec spelling) while keeping the established serialized
+    // form, so mixed-version Rust peers keep interworking.
+    #[serde(default, alias = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default)]
     pub params: serde_json::Value,
@@ -234,13 +238,18 @@ pub struct ResponseErr {
     pub detail: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Response {
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseErr>,
+    /// Pre-serialized result JSON (collect ops assemble one text
+    /// buffer page-by-page; parsing it into a `Value` tree just to
+    /// re-serialize at the frame layer cost ~10x the payload in RSS
+    /// on 100k-commit walks). Serialized verbatim as `result`;
+    /// deserialization always populates `result` (wire peers parse
+    /// the tree), so in-process readers only ever see `result`.
+    pub raw_result: Option<String>,
 }
 
 impl Response {
@@ -249,6 +258,17 @@ impl Response {
             ok: true,
             result: Some(result),
             error: None,
+            raw_result: None,
+        }
+    }
+    /// Ok response whose result is already-serialized JSON text
+    /// (see `raw_result`). The text must be valid JSON.
+    pub fn ok_raw(json: String) -> Self {
+        Self {
+            ok: true,
+            result: None,
+            error: None,
+            raw_result: Some(json),
         }
     }
     pub fn err(code: &str, message: impl Into<String>) -> Self {
@@ -260,6 +280,7 @@ impl Response {
                 message: message.into(),
                 detail: None,
             }),
+            raw_result: None,
         }
     }
     pub fn err_detail(code: &str, message: impl Into<String>, detail: serde_json::Value) -> Self {
@@ -271,7 +292,47 @@ impl Response {
                 message: message.into(),
                 detail: Some(detail),
             }),
+            raw_result: None,
         }
+    }
+}
+
+impl serde::Serialize for Response {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("ok", &self.ok)?;
+        if let Some(raw) = &self.raw_result {
+            let value = serde_json::value::RawValue::from_string(raw.clone())
+                .map_err(serde::ser::Error::custom)?;
+            map.serialize_entry("result", &value)?;
+        } else if let Some(result) = &self.result {
+            map.serialize_entry("result", result)?;
+        }
+        if let Some(error) = &self.error {
+            map.serialize_entry("error", error)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Response {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            ok: bool,
+            #[serde(default)]
+            result: Option<serde_json::Value>,
+            #[serde(default)]
+            error: Option<ResponseErr>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            ok: wire.ok,
+            result: wire.result,
+            error: wire.error,
+            raw_result: None,
+        })
     }
 }
 
@@ -280,7 +341,8 @@ pub struct Event {
     pub seq: u64,
     pub ts: String,
     pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // See `Request.session_id`: accept the spec spelling on read too.
+    #[serde(default, alias = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub data: serde_json::Value,
 }
@@ -386,5 +448,29 @@ mod tests {
     fn utc_format_known_epoch() {
         assert_eq!(format_unix(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn request_session_id_accepts_spec_and_legacy_spellings() {
+        // Spec 02.1 spells the frame field `sessionId` (what TS browser
+        // clients send); Rust peers serialize `session_id`. Both must
+        // land in `session_id` or Driver-gated ops fail closed for
+        // browser Clients (frame session never resolved).
+        let spec: Request =
+            serde_json::from_str(r#"{"op":"pty_create","sessionId":"s1","params":{}}"#).unwrap();
+        assert_eq!(spec.session_id.as_deref(), Some("s1"));
+        let legacy: Request =
+            serde_json::from_str(r#"{"op":"pty_create","session_id":"s2","params":{}}"#).unwrap();
+        assert_eq!(legacy.session_id.as_deref(), Some("s2"));
+        // Serialized form stays the established Rust spelling so
+        // mixed-version Rust peers keep interworking unchanged.
+        let out = serde_json::to_string(&spec).unwrap();
+        assert!(out.contains("\"session_id\":\"s1\""), "{out}");
+        // Event frames accept the spec spelling on read as well.
+        let ev: Event = serde_json::from_str(
+            r#"{"seq":1,"ts":"t","kind":"git.changed","sessionId":"s3","data":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.session_id.as_deref(), Some("s3"));
     }
 }

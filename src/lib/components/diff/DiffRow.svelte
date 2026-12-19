@@ -62,11 +62,13 @@
    * back to the widest legacy width. wrapHeights' wrap arithmetic sums
    * the same geometry, so the DOM and the estimates cannot drift.
    */
-  const signStyle = `width: ${SIGN_W}px;`;
-  const txtStyle = `padding-right: ${TEXT_PAD_R}px;`;
-
   let {
     row,
+    /**
+     * Pinch-to-text-size scale (Q30): scales code-line row heights
+     * and text sizes; chrome/media rows stay fixed. Default 1.
+     */
+    textScale = 1,
     wrap = false,
     /** Global row index (with `onMeasure`, for wrap-height correction). */
     rowIndex = undefined,
@@ -133,6 +135,8 @@
     lineNumberW = LINE_NUMBER_W,
   }: {
     row: DiffRow;
+    /** Pinch-to-text-size scale (Q30); default 1. */
+    textScale?: number;
     wrap?: boolean;
     rowIndex?: number;
     heightPx?: number;
@@ -175,8 +179,14 @@
     lineNumberW?: number;
   } = $props();
 
+  const signStyle = $derived(
+    `width: ${SIGN_W}px; font-size: ${12 * textScale}px; line-height: ${20 * textScale}px;`,
+  );
+  const txtStyle = $derived(
+    `padding-right: ${TEXT_PAD_R}px; font-size: ${12 * textScale}px; line-height: ${20 * textScale}px;`,
+  );
   const noStyle = $derived(
-    `min-width: ${lineNumberW}px; padding-right: ${LINE_NUMBER_PAD_R}px;`,
+    `min-width: ${lineNumberW}px; padding-right: ${LINE_NUMBER_PAD_R}px; font-size: ${11 * textScale}px; line-height: ${20 * textScale}px;`,
   );
 
   /**
@@ -492,7 +502,7 @@
   <div
     class="row line context flex w-full box-border"
     data-row-index={rowIndex}
-    style:height={`${heightPx ?? rowHeight(row)}px`}
+    style:height={`${heightPx ?? rowHeight(row, textScale)}px`}
     use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
@@ -545,7 +555,7 @@
   <div
     class="row line pair flex w-full box-border"
     data-row-index={rowIndex}
-    style:height={`${heightPx ?? rowHeight(row)}px`}
+    style:height={`${heightPx ?? rowHeight(row, textScale)}px`}
     use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
@@ -609,7 +619,7 @@
     class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(sel)}"
     class:selected={sel}
     data-row-index={rowIndex}
-    style:height={`${heightPx ?? rowHeight(row)}px`}
+    style:height={`${heightPx ?? rowHeight(row, textScale)}px`}
     use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >
@@ -639,7 +649,7 @@
     class="row line single{isAdd ? " add" : isDel ? " del" : ""} flex w-full box-border {isAdd || isDel ? washCls(isAdd ? "add" : "del") : ""} {selCls(sel)}"
     class:selected={sel}
     data-row-index={rowIndex}
-    style:height={`${heightPx ?? rowHeight(row)}px`}
+    style:height={`${heightPx ?? rowHeight(row, textScale)}px`}
     use:measure={measureMask}
     oncontextmenu={(e) => onRowMenu?.(e, row)}
   >

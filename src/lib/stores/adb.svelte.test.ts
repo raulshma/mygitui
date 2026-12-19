@@ -426,3 +426,56 @@ describe("deploy lane", () => {
     expect(actionRun).not.toHaveBeenCalled();
   });
 });
+
+describe("remote target Host (Q47)", () => {
+  it("routes snapshot/ops to the remote factory client and persists the target", async () => {
+    const local = fakeClient();
+    const remote = fakeClient({
+      snapshot: vi.fn(async () => snapshot([target({ serial: "remote1" })])),
+    });
+    const factory = vi.fn((_hostId: string) => remote);
+    const store = new AdbStore(local, undefined, undefined, factory);
+
+    store.setTargetHost("host-9");
+    expect(store.targetHostId).toBe("host-9");
+    expect(factory).toHaveBeenCalledWith("host-9");
+    await vi.waitFor(() => {
+      expect(store.snapshot?.devices[0]?.serial).toBe("remote1");
+    });
+    expect(local.snapshot).not.toHaveBeenCalled();
+
+    const r = await store.reboot("remote1");
+    expect(r).not.toBeNull();
+    expect(remote.reboot).toHaveBeenCalledWith("remote1");
+    expect(local.reboot).not.toHaveBeenCalled();
+
+    // Persisted: a fresh store reloads the same target envelope.
+    const reloaded = new AdbStore(local, undefined, undefined, () => remote);
+    expect(reloaded.targetHostId).toBe("host-9");
+  });
+
+  it("guards deploy/logcat while remote-targeted", async () => {
+    const store = new AdbStore(fakeClient(), undefined, undefined, () =>
+      fakeClient(),
+    );
+    store.setTargetHost("host-9");
+    expect(await store.deploy("ser1")).toBe(false);
+    await store.logcatToggle("ser1");
+    expect(actionRun).not.toHaveBeenCalled();
+  });
+
+  it("switching back to local restores the local lane", async () => {
+    const local = fakeClient();
+    const remote = fakeClient();
+    const store = new AdbStore(local, undefined, undefined, () => remote);
+    store.setTargetHost("host-9");
+    await vi.waitFor(() => {
+      expect(remote.snapshot).toHaveBeenCalled();
+    });
+    store.setTargetHost(null);
+    expect(store.targetHostId).toBeNull();
+    await vi.waitFor(() => {
+      expect(local.snapshot).toHaveBeenCalled();
+    });
+  });
+});

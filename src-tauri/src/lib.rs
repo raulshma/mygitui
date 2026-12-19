@@ -4,9 +4,12 @@ pub mod host;
 mod host_commands;
 pub mod mgp;
 pub mod mgp_ops;
+mod plugins;
 pub mod services;
 
 use tauri::{webview::PageLoadEvent, Emitter, Manager};
+// Desktop-only plugin (no window state to restore on mobile).
+#[cfg(desktop)]
 use tauri_plugin_window_state::StateFlags;
 
 mod actions;
@@ -143,7 +146,7 @@ pub fn run() {
         &std::env::args().skip(1).collect::<Vec<_>>(),
         &std::env::current_dir().unwrap_or_default(),
     );
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -152,6 +155,26 @@ pub fn run() {
         // second-instance URLs through the same scheme; the frontend routes
         // them in `src/lib/entry/deeplink.ts`.
         .plugin(tauri_plugin_deep_link::init())
+        // Milestone 5: Android background connection + notifications
+        // (Kotlin bridge in the app module; inert on desktop).
+        .plugin(crate::plugins::background::init())
+        // Milestone 5: Android QR pairing scan (CameraX + ML Kit in the
+        // app module; inert on desktop).
+        .plugin(crate::plugins::qrscan::init())
+        // Milestone 5/7: Android SAF file picker (system picker in the
+        // app module; inert on desktop).
+        .plugin(crate::plugins::files::init())
+        // Milestone 5: Android home-screen widget state (Kotlin widget
+        // provider in the app module; inert on desktop).
+        .plugin(crate::plugins::widgets::init())
+        // Milestone 5: Android app-lock biometric prompt (Kotlin bridge
+        // in the app module; inert on desktop).
+        .plugin(crate::plugins::lock::init());
+    // Desktop-only plugins (Milestone 5): window-state has no mobile
+    // surface and single-instance has no `init` on mobile — neither
+    // crate exposes its API there.
+    #[cfg(desktop)]
+    let builder = builder
         // Restores window position/size/maximized state across launches
         // (state file under the app config dir; saved on close). The
         // VISIBLE flag is excluded on purpose: the windows below are
@@ -184,7 +207,8 @@ pub fn run() {
                 let _ = window.emit("cli-args", args);
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    builder
         // M2: the auth broker emits `auth-request` events through this
         // handle; must be registered before the first net op, hence before
         // `.manage` hands out the RepoManager.
@@ -198,6 +222,13 @@ pub fn run() {
             // Lives in setup (not before the builder) because the log path
             // needs the app handle to resolve the app data dir.
             diagnostics::init_tracing(app.handle());
+            // Android: Host/Client data dirs have no HOME/XDG to
+            // resolve from; hand the shell's app-private dir to the
+            // host module before any pairing/daemon write happens.
+            #[cfg(target_os = "android")]
+            if let Ok(dir) = app.path().app_data_dir() {
+                crate::host::set_app_data_dir(dir);
+            }
             auth::init(app.handle().clone());
             // Remote (SSH) devices: host-key confirms and secret asks reach
             // the frontend as events through this emitter; must be installed
@@ -236,7 +267,7 @@ pub fn run() {
             // the window is still hidden — config windows exist by setup
             // time and nothing is on screen yet, so no flash; popouts are
             // decorated by their builder in popout.rs instead.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(not(target_os = "macos"), desktop))]
             for window in app.webview_windows().values() {
                 if let Err(err) = window.set_decorations(false) {
                     tracing::warn!("failed to drop native window chrome: {err}");
@@ -430,6 +461,7 @@ pub fn run() {
             file_transfer::repo_copy_entries,
             file_transfer::file_transfer_cancel,
             file_transfer::file_transfer_set_paused,
+            file_transfer::file_transfer_set_rate_limit,
             machine_files::machine_copy_local,
             machine_files::machine_upload_to_device,
             machine_files::machine_download_from_device,
@@ -534,10 +566,15 @@ pub fn run() {
             remote::term::rshell_resize,
             remote::term::rshell_kill,
             host_commands::hosts_list,
+            host_commands::hosts_forget,
             host_commands::host_local_status,
             host_commands::host_ensure_local,
             host_commands::host_pair_begin_tcp,
             host_commands::host_pair_confirm_tcp,
+            host_commands::host_remote_access_status,
+            host_commands::host_remote_access_set_enabled,
+            host_commands::host_remote_access_set_adb_enabled,
+            host_commands::host_discover_hosts,
             host_commands::host_sessions,
             host_commands::host_open_session,
             host_commands::host_close_session,

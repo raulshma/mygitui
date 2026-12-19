@@ -34,6 +34,22 @@
   let tick = $state(0);
   /** transferId -> last sampled counters for speed derivation. */
   const samples = new Map<string, { bytes: number; at: number }>();
+  /**
+   * Per-transfer bandwidth budget (bytes/sec; absent = unlimited),
+   * held UI-side because progress events carry no rate field. Set
+   * optimistically and reverted when the engine refuses (M7).
+   */
+  let rateByTransfer = $state<Record<string, number>>({});
+
+  async function onRateChange(transferId: string, repoId: string, bps: number): Promise<void> {
+    const prev = rateByTransfer[transferId] ?? 0;
+    rateByTransfer = { ...rateByTransfer, [transferId]: bps };
+    const ok = await machineFilesStore.setRateLimitMachineTransfer(repoId, transferId, bps);
+    if (!ok) {
+      rateByTransfer = { ...rateByTransfer, [transferId]: prev };
+      toast("Speed limit not applied to this transfer", { kind: "error" });
+    }
+  }
   let speeds = $state<Record<string, number>>({});
   const firstSeen = new Map<string, number>();
 
@@ -219,6 +235,22 @@
             <span>{t.files_completed}/{t.total_files} files</span>
             <span>{etaText(t)}</span>
             <span class="flex-1"></span>
+            <select
+              class="h-6 rounded border border-border bg-background px-1 text-ui-micro"
+              aria-label="Transfer speed limit"
+              value={rateByTransfer[t.transfer_id] ?? 0}
+              onchange={(e) =>
+                void onRateChange(
+                  t.transfer_id,
+                  t.repo_id,
+                  Number((e.target as HTMLSelectElement).value),
+                )}
+            >
+              <option value={0}>No limit</option>
+              <option value={1000000}>1 MB/s</option>
+              <option value={5000000}>5 MB/s</option>
+              <option value={25000000}>25 MB/s</option>
+            </select>
             <Button
               type="button"
               variant="ghost"

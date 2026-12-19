@@ -302,9 +302,60 @@ pub fn load_host_identity() -> Result<Ed25519Identity, String> {
     Ed25519Identity::load_or_create(&dir, &name)
 }
 
+/// Subject-alt-names for a freshly generated Host certificate:
+/// `localhost`, loopback, the Host's own name (+ its mDNS `.local`
+/// form), and its primary LAN IPv4 address when known — so browsers
+/// and Android clients connecting by friendly name or LAN IP see a
+/// certificate that matches the address they dialed (spec 11 network
+/// configuration). IP strings are parsed into IP SANs by rcgen.
+pub fn tls_sans_for(hostname: Option<&str>, lan_ip: Option<std::net::Ipv4Addr>) -> Vec<String> {
+    let mut sans: Vec<String> = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    let mut push = |s: String| {
+        if !s.is_empty() && !sans.contains(&s) {
+            sans.push(s);
+        }
+    };
+    if let Some(ip) = lan_ip {
+        push(ip.to_string());
+    }
+    if let Some(name) = hostname {
+        let name = name.trim().trim_end_matches('.').to_lowercase();
+        let bare = name.strip_suffix(".local").unwrap_or(&name).to_string();
+        let sane = !bare.is_empty()
+            && bare
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_');
+        if sane && bare != "localhost" {
+            push(bare.clone());
+            push(format!("{bare}.local"));
+        }
+    }
+    sans
+}
+
+/// Best-effort primary LAN IPv4: a UDP "connect" sends no traffic but
+/// makes the kernel pick the outbound interface address.
+pub(crate) fn primary_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.0.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+pub(crate) fn host_name_hint() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Self-signed ECDSA P-256 cert + key PEMs for the TCP/WSS listener,
 /// generated on first run into `<hostData>/identity/tls.*` (spec 02.4.2).
-/// Returns `(cert_pem, key_pem, spki_fingerprint_hex)`.
+/// An existing certificate is kept as-is: rotating it silently would
+/// invalidate every Client's pin, so renewal stays an explicit Host
+/// operation. Returns `(cert_pem, key_pem, spki_fingerprint_hex)`.
 pub fn load_or_create_tls_material() -> Result<(String, String, String), String> {
     let dir = host_data_dir().join("identity");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -316,8 +367,8 @@ pub fn load_or_create_tls_material() -> Result<(String, String, String), String>
         let pin = tls_spki_fingerprint(&cert);
         return Ok((cert, key, pin));
     }
-    let mut params =
-        rcgen::CertificateParams::new(vec!["localhost".to_string()]).map_err(|e| e.to_string())?;
+    let sans = tls_sans_for(host_name_hint().as_deref(), primary_lan_ipv4());
+    let mut params = rcgen::CertificateParams::new(sans).map_err(|e| e.to_string())?;
     let mut dn = rcgen::DistinguishedName::new();
     dn.push(rcgen::DnType::CommonName, "mygitui-host");
     params.distinguished_name = dn;
@@ -371,6 +422,33 @@ mod tests {
         assert!(!verify(id.public_key(), b"nonce-124", &sig));
         let other = Ed25519Identity::generate().unwrap();
         assert!(!verify(other.public_key(), b"nonce-123", &sig));
+    }
+
+    #[test]
+    fn tls_sans_cover_localhost_name_and_lan_ip() {
+        let sans = tls_sans_for(Some("MyPC"), Some("192.168.1.10".parse().unwrap()));
+        assert!(sans.contains(&"localhost".to_string()));
+        assert!(sans.contains(&"127.0.0.1".to_string()));
+        assert!(sans.contains(&"mypc".to_string()));
+        assert!(sans.contains(&"mypc.local".to_string()));
+        assert!(sans.contains(&"192.168.1.10".to_string()));
+        // `.local` is not doubled, and `localhost` is not duplicated.
+        let sans2 = tls_sans_for(Some("mypc.local"), None);
+        assert_eq!(
+            sans2.iter().filter(|s| *s == "mypc.local").count(),
+            1,
+            "{sans2:?}"
+        );
+        let sans3 = tls_sans_for(Some("localhost"), None);
+        assert_eq!(
+            sans3.iter().filter(|s| *s == "localhost").count(),
+            1,
+            "{sans3:?}"
+        );
+        // Pathological hostnames are dropped, loopback always present.
+        let sans4 = tls_sans_for(Some("bad name!"), None);
+        assert!(sans4.contains(&"localhost".to_string()), "{sans4:?}");
+        assert!(!sans4.iter().any(|s| s.contains(' ')), "{sans4:?}");
     }
 
     #[test]

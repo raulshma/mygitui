@@ -232,6 +232,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     root,
     status,
     deviceId = null,
+    onActiveFileChange,
   }: {
     repoId: string;
     name: string;
@@ -239,6 +240,8 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     status: RepoStatus | null;
     /** Owning device for remote repositories (`null` = local). */
     deviceId?: string | null;
+    /** Follow-device publishing: the active editor file changed. */
+    onActiveFileChange?: (path: string | null) => void;
   } = $props();
 
   // Icons for the header overflow menu; the header row's own glyphs live in
@@ -423,6 +426,26 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   let openFiles = $state<OpenFileInfo[]>([]);
   /** Active (visible) workspace tab. */
   let activeFile = $state<string | null>(null);
+
+  // Follow-device (publisher): report the focused file so a following
+  // Client can mirror it. App gates this to Host-attached tabs.
+  $effect(() => {
+    untrack(() => onActiveFileChange?.(activeFile));
+  });
+
+  // Follow-device (follower): consume a queued pending-file request
+  // (the tab store carries it; clear before opening so the publish
+  // echo of our resulting focus cannot re-queue it).
+  $effect(() => {
+    const pending = tabStore.tabs.find((t) => t.id === repoId)
+      ?.pendingFileOpen;
+    if (pending) {
+      untrack(() => {
+        tabStore.clearPendingFileOpen(repoId);
+        void openWorkdirFile(pending);
+      });
+    }
+  });
   /** Quick-open (Ctrl+P) overlay visibility. */
   let quickOpenVisible = $state(false);
 

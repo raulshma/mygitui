@@ -539,6 +539,21 @@
     height: 100%;
     overflow: hidden;
   }
+
+  /* Edge-to-edge insets (Android WebView via enableEdgeToEdge, iOS
+   * notch, installed PWA): viewport-fit=cover lets layout run under
+   * the system bars / display cutout, and the shell pads by the
+   * safe-area insets so the title bar, status bar and stacked tab
+   * bar stay clear of them. env() resolves to 0 on desktop, so this
+   * is a no-op there. Fixed layers anchored to the bottom/sides
+   * (toasts, floating assistant, runtime-error banner) add the same
+   * env() terms at their call sites. */
+  .app-shell {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
 }
 
 ::selection {

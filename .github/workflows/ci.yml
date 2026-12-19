@@ -13,20 +13,19 @@ jobs:
   frontend:
     name: Frontend (test / check / build)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
+      # setup-node's npm cache (~/.npm) is what speeds up `npm ci`. The old
+      # hand-rolled node_modules cache was pure waste: `npm ci` deletes
+      # node_modules before installing, so the restore bought nothing while
+      # the entries competed with the Rust caches for the 10 GB quota.
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      # node_modules cache keyed on the lockfile so `npm ci` is fast on re-runs.
-      - name: Cache node_modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -47,19 +46,17 @@ jobs:
   e2e:
     name: E2E (Playwright)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
+      # npm cache via setup-node (see frontend job: a node_modules cache is
+      # deleted by `npm ci` before it can help).
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Cache node_modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          cache: npm
 
       # Chromium download (~150 MB) keyed on the Playwright version; the apt
       # system libraries below still install every run (cheap, no large cache).
@@ -75,9 +72,39 @@ jobs:
       - name: Install Chromium + system deps
         run: npx playwright install --with-deps chromium
 
+      # Milestone 3 (browser/PWA exit check): the browser-daemon spec
+      # drives a REAL Host daemon, so this job builds the frontend
+      # bundle (embedded into the binary by build.rs) and the daemon
+      # binary first, then requires the spec to actually run
+      # (MYGITUI_REQUIRE_DAEMON=1 fails the job if the binary is
+      # missing instead of letting the test skip green).
+      - name: Setup Rust (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update || sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf
+
+      - name: Cache cargo (dependencies only)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build frontend bundle (embedded by the daemon)
+        run: npm run build
+
+      - name: Build Host daemon binary (browser-daemon spec)
+        working-directory: src-tauri
+        run: cargo build --bin mygitui
+
       # 4 workers match the runner's cores (fullyParallel is on; the default
       # of cores/2 leaves throughput on the table).
       - name: Playwright suite
+        env:
+          MYGITUI_REQUIRE_DAEMON: "1"
         run: npx playwright test --workers=4
 
   # Cheap, platform-independent Rust checks on one runner, so fmt/lint
@@ -86,6 +113,7 @@ jobs:
   fast-checks:
     name: Rust (fmt + clippy)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: src-tauri
@@ -133,6 +161,7 @@ jobs:
 
   rust:
     name: Rust (${{ matrix.os }})
+    timeout-minutes: 30
     # No `needs: fast-checks`: that serialized every OS leg behind the lint
     # job for no benefit — Linux clippy is covered by fast-checks running in
     # parallel, and a red fast-checks still fails the run.
@@ -157,11 +186,13 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev pkg-config patchelf lld
           sudo apt-get install -y mold || echo "mold unavailable in apt repos; lld fallback already installed"
 
+      # Linux runs neither fmt nor clippy here (fast-checks covers both), so
+      # only pay the component download on the legs that lint their own cfg.
       - name: Setup Rust (pinned + rustfmt + clippy)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
+          components: ${{ runner.os == 'Linux' && '' || 'rustfmt, clippy' }}
 
       # Linking the large debug test binary is a big slice of this leg on
       # Linux; mold/lld are several times faster than GNU ld. RUSTFLAGS is

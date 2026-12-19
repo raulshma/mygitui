@@ -345,6 +345,19 @@
   }
 
   /**
+   * Host shared-buffer lane (spec Q21/Q25): paired-Host tabs sync
+   * unsaved editor content to the Host Session buffers so it
+   * survives Client death and seeds the next opener. Local tabs
+   * have no host/session pair and stay local-only.
+   */
+  const bufferSync = $derived.by(() => {
+    const tab = tabStore.tabs.find((t) => t.id === repoId);
+    return tab?.hostId && tab?.sessionId
+      ? { hostId: tab.hostId, sessionId: tab.sessionId }
+      : undefined;
+  });
+
+  /**
    * The editor's preview prop: markdown pref mapped, "edit" = no preview.
    * Hidden/inactive tabs force "off" so background markdown panes don't
    * mount or re-highlight previews while not visible.
@@ -546,6 +559,7 @@
           <FileEditor
             bind:this={editorRefs[file.path]}
             {repoId}
+            {bufferSync}
             bufferKey={bufferKeyFor(file.path)}
             path={file.path}
             meta={file.meta}

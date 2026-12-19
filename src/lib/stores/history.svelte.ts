@@ -42,6 +42,10 @@ import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
 import type { LogPage, RepoId } from "$lib/ipc/types";
 import { loadHistoryPrefs } from "./historyPrefs";
 import {
+  createOfflineCacheFromPrefs,
+  OfflineCache,
+} from "$lib/offline/cache";
+import {
   EMPTY_FILTER,
   LogIndex,
   resolveRestoredSelection as classifyRestoredSelection,
@@ -73,6 +77,32 @@ function errorMessage(err: unknown): string {
   return describeError(err);
 }
 
+/**
+ * Offline-cache bounds for a cached history walk (M6, Q18/Q63): only a
+ * COMPLETED walk is cached, capped so a huge log cannot fill the device —
+ * at most 10 pages / 5000 commits, 7-day TTL (the cache layer also purges
+ * expired entries on read).
+ */
+const OFFLINE_LOG_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OFFLINE_LOG_MAX_PAGES = 10;
+const OFFLINE_LOG_MAX_COMMITS = 5000;
+
+/** Deterministic JSON (sorted object keys) for cache keys. */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`)
+    .join(",")}}`;
+}
+
 export class HistoryStore {
   /**
    * Released `LogPage`s — the source GraphCanvas renders from.
@@ -99,6 +129,13 @@ export class HistoryStore {
   generation = $state(0);
   /** Last stream failure message, if any. */
   error: string | null = $state(null);
+  /**
+   * Timestamp of the cached walk currently being shown because the Host
+   * was unreachable (M6 offline cache), or null when showing live data.
+   * The view badges this as stale — cached content is never presented as
+   * current.
+   */
+  offlineStaleAt: number | null = $state(null);
   /** Pages buffered but not yet released to `pages`/`flat`. */
   pendingCount = $state(0);
   /**
@@ -128,6 +165,8 @@ export class HistoryStore {
   #nextIndex: LogIndex | null = null;
   /** Rename-following walk (file-history mode). */
   readonly #follow: boolean;
+  /** Injected offline cache (tests); null = build from prefs per walk. */
+  readonly #injectedCache: OfflineCache | null;
   /**
    * Backend stream-slot id for this store's `repo_log_stream` (per-consumer
    * slots per kind: a same-consumer replacement cancels only this store's
@@ -178,9 +217,17 @@ export class HistoryStore {
    * each view of the same repo must pass a distinct one so concurrent
    * walks do not cancel each other.
    */
-  constructor(opts: { follow?: boolean; consumerId?: string } = {}) {
+  constructor(
+    opts: {
+      follow?: boolean;
+      consumerId?: string;
+      /** Offline-cache override (tests); default follows the pref. */
+      offlineCache?: OfflineCache;
+    } = {},
+  ) {
     this.#follow = opts.follow ?? false;
     this.#consumerId = opts.consumerId ?? "default";
+    this.#injectedCache = opts.offlineCache ?? null;
   }
 
   /** Repo this store is bound to, or null before `start`/after `destroy`. */
@@ -397,25 +444,43 @@ export class HistoryStore {
     this.#releasedCommits = 0;
     this.loading = true;
     this.error = null;
+    this.offlineStaleAt = null;
     this.pendingCount = 0;
 
+    // Snapshot the filter WITHOUT subscribing: `start()` runs inside a
+    // view `$effect` whose cleanup destroys this store, and `start()` also
+    // WRITES `filter` (persisted-filter restore). Reading it tracked would
+    // make the effect retrigger on its own write — cleanup destroys, the
+    // re-run restarts and writes again, forever (the view wedges and the
+    // renderer eventually OOMs). Filter edits restart through the explicit
+    // debounced `setFilter` path instead. Built before the `try` so the
+    // sync-throw catch can still resolve the offline-cache key (M6).
+    const snapshot = untrack(() => this.filter);
+    const limit = untrack(() => appSettings.historyCommitLimit);
+    const wireFilter = toLogFilter(snapshot, {
+      follow: this.#follow,
+      ...(limit > 0 ? { limit } : {}),
+    });
+    // Offline cache (M6): collect this walk's pages; a completed walk
+    // (exhaustion page) is stored encrypted, and a failed stream falls
+    // back to the cached walk, stale-marked. Collection is token-gated
+    // so a superseded walk never overwrites the cache.
+    const cacheKey = `log:${repoId}:${stableStringify(wireFilter)}`;
+    const collected: LogPage[] = [];
+
     try {
-      // Snapshot the filter WITHOUT subscribing: `start()` runs inside a
-      // view `$effect` whose cleanup destroys this store, and `start()` also
-      // WRITES `filter` (persisted-filter restore). Reading it tracked would
-      // make the effect retrigger on its own write — cleanup destroys, the
-      // re-run restarts and writes again, forever (the view wedges and the
-      // renderer eventually OOMs). Filter edits restart through the explicit
-      // debounced `setFilter` path instead.
-      const snapshot = untrack(() => this.filter);
-      const limit = untrack(() => appSettings.historyCommitLimit);
       streamLog(
         repoId,
-        toLogFilter(snapshot, {
-          follow: this.#follow,
-          ...(limit > 0 ? { limit } : {}),
-        }),
-        (page) => this.#onPage(token, page),
+        wireFilter,
+        (page) => {
+          if (token === this.#token) {
+            collected.push(page);
+            if (page.next_cursor === null) {
+              void this.#putCachedWalk(cacheKey, repoId, collected);
+            }
+          }
+          this.#onPage(token, page);
+        },
         this.#consumerId,
       )
         .then(() => {
@@ -446,16 +511,37 @@ export class HistoryStore {
           }
           this.#armGrace(token);
         })
-        .catch((err: unknown) => {
-          if (this.#token === token) {
-            this.loading = false;
-            this.error = errorMessage(err);
+        .catch(async (err: unknown) => {
+          if (this.#token !== token) return;
+          // Host unreachable: serve the cached walk if one exists
+          // (stale-marked), else surface the error as before. The
+          // disabled-pref path stays synchronous (no await) so default
+          // error timing is unchanged.
+          const cache = this.#cache();
+          if (
+            cache.enabled &&
+            (await this.#serveCachedWalk(token, cacheKey, cache))
+          ) {
+            return;
           }
+          if (this.#token !== token) return;
+          this.loading = false;
+          this.error = errorMessage(err);
         });
     } catch (err) {
-      // Synchronous throw from a (mocked) client — treat like a rejection.
-      this.loading = false;
-      this.error = errorMessage(err);
+      // Synchronous throw from a (mocked) client — treat like a rejection
+      // (including the offline-cache fallback).
+      const cache = this.#cache();
+      if (cache.enabled) {
+        void this.#serveCachedWalk(token, cacheKey, cache).then((served) => {
+          if (this.#token !== token || served) return;
+          this.loading = false;
+          this.error = errorMessage(err);
+        });
+      } else {
+        this.loading = false;
+        this.error = errorMessage(err);
+      }
     }
   }
 
@@ -598,6 +684,67 @@ export class HistoryStore {
     });
   }
 
+  /** The offline cache for this walk (injected in tests, pref-driven else). */
+  #cache(): OfflineCache {
+    return this.#injectedCache ?? createOfflineCacheFromPrefs();
+  }
+
+  /**
+   * Stores a completed walk in the offline cache (bounded; best-effort —
+   * a cache failure never disturbs the live walk).
+   */
+  async #putCachedWalk(
+    key: string,
+    repoId: RepoId,
+    pages: LogPage[],
+  ): Promise<void> {
+    if (pages.length === 0 || pages.length > OFFLINE_LOG_MAX_PAGES) return;
+    let commits = 0;
+    for (const page of pages) commits += page.commits.length;
+    if (commits > OFFLINE_LOG_MAX_COMMITS) return;
+    try {
+      await this.#cache().put(key, repoId, pages, OFFLINE_LOG_TTL_MS);
+    } catch {
+      // Best effort: offline replay is a fallback, not a requirement.
+    }
+  }
+
+  /**
+   * Replays a cached walk through the normal page pipeline after a stream
+   * failure (Host unreachable). Returns false on a miss or when the cache
+   * is disabled/expired/corrupt — the caller then surfaces the error.
+   * The final replayed page always carries `next_cursor: null` so the
+   * store settles exactly like a completed live walk.
+   */
+  async #serveCachedWalk(
+    token: number,
+    key: string,
+    cache: OfflineCache,
+  ): Promise<boolean> {
+    let hit: { value: unknown; createdAt: number } | null = null;
+    try {
+      hit = await cache.get(key);
+    } catch {
+      return false;
+    }
+    if (!hit || this.#token !== token) return false;
+    const pages = hit.value as LogPage[];
+    if (!Array.isArray(pages) || pages.length === 0) return false;
+    const replay = pages.map((page, i) =>
+      i === pages.length - 1 && page.next_cursor !== null
+        ? { ...page, next_cursor: null }
+        : page,
+    );
+    for (const page of replay) this.#onPage(token, page);
+    // `#onPage` gates on generation: a walk cached under an older backend
+    // generation replays nothing — treat that as a miss, not a silent win.
+    if (this.#acceptedCursor !== null) return false;
+    this.offlineStaleAt = hit.createdAt;
+    this.error = null;
+    this.loading = false;
+    return true;
+  }
+
   #resetState(): void {
     this.#index = new LogIndex();
     this.#nextIndex = null;
@@ -611,6 +758,7 @@ export class HistoryStore {
     this.flat = { commits: this.#index.commits, rows: this.#index.rows };
     this.loading = false;
     this.error = null;
+    this.offlineStaleAt = null;
     this.pendingCount = 0;
   }
 }

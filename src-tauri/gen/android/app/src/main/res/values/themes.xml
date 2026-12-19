@@ -1,0 +1,31 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. Edge-to-edge (MainActivity calls
+         enableEdgeToEdge()): the bars are transparent and the web app
+         pads by the safe-area insets itself (viewport-fit=cover +
+         env(safe-area-inset-*) in src/app.css), so no platform scrim
+         is enforced behind them. Light-scheme bar icons here,
+         dark-scheme in values-night. -->
+    <style name="Theme.mygitui" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+
+    <!-- QR scanner (AppCompatActivity): fullscreen black. Must stay
+         an AppCompat descendant — the platform
+         Theme.Black.NoTitleBar.Fullscreen crashed AppCompat. -->
+    <style name="QrScanTheme" parent="Theme.mygitui">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+    <!-- SAF picker trampoline (AppCompatActivity): translucent. -->
+    <style name="FilePickTheme" parent="Theme.mygitui">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

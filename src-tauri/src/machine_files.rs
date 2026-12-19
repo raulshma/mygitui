@@ -1918,6 +1918,7 @@ fn archive_copy_chunked<R: Read, W: Write>(
             .write_all(&buf[..n])
             .map_err(|e| format!("writing `{display}`: {e}"))?;
         tracker.record_bytes(display, n as u64);
+        flags.throttle_sync(n as u64);
     }
 }
 
@@ -2054,6 +2055,7 @@ fn archive_create(
                         .append_data(&mut header, &item.arcname, &mut reader)
                         .map_err(|e| format!("tar {}: {e}", item.arcname))?;
                     tracker.record_bytes(&item.arcname, item.size);
+                    flags.throttle_sync(item.size);
                     tracker.record_file_done(&item.arcname);
                 }
             }

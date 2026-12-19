@@ -2,7 +2,7 @@
 
 ## 1. Session definition (normative restatement)
 
-A Session is the Host-owned live working state bound to exactly one Checkout: open tabs/layout state, terminals, running ops/jobs, AI chat threads and bindings, editor buffers and locks, presence roster, pending approvals, and the event log. Sessions are created by the daemon on first `session.open` for a Checkout and are **not** 1:1 with Clients: many Clients attach; the Session persists across all of them and across Client disconnects. There is at most one live Session per Checkout per Host.
+A Session is the Host-owned live working state bound to exactly one Checkout: per-Client tabs and layout, terminals, running ops/jobs, AI chat threads and bindings, editor buffers and locks, presence roster, pending approvals, and the event log. Sessions are created by the daemon on first `session.open` for a Checkout and are **not** 1:1 with Clients: many Clients attach; the Session persists across all of them and across Client disconnects. There is at most one live Session per Checkout per Host.
 
 ## 2. Lifecycle
 
@@ -11,7 +11,7 @@ States: `live` (≥1 attached Client or running work) → `detached` (0 Clients,
 - `session.open{path|checkoutId}`: resolves/registers Checkout (canonical path; daemon Checkout registry §03.8) → returns existing live/detached Session or creates new → caller auto-attaches.
 - `session.attach`: adds presence entry (§5); returns full snapshot (§4) + current `seq`.
 - `session.detach` (or transport drop): removes presence; releases that Client's editor locks (§7); Session → `detached`. Running terminals/jobs/approvals continue.
-- `session.close{force}`: any Driver. Refuses with `session_busy` (blocker list: terminals, running ops, pending approvals, held edit locks by others) unless `force:true`. Close kills PTYs/jobs, cancels opencode runs for the Checkout, deletes event log and Tier-2 ephemeral state (§03.8), marks Tier-1 record closed (retained 30 days for accidental-close recovery via `session.open` on same Checkout resurrecting Tier-1 only, then purged).
+- `session.close{force}`: any authorized Driver. Refuses with `session_busy` (blocker list: terminals, running ops, pending approvals, held edit locks by others) unless `force:true`. Close kills PTYs/jobs, cancels opencode runs for the Checkout, deletes event log and Tier-2 ephemeral state (§03.8), marks Tier-1 record closed (retained 30 days for accidental-close recovery via `session.open` on same Checkout resurrecting Tier-1 only, then purged).
 - Daemon restart/reboot: live processes die; Tier-1 record persists; next `session.open` rehydrates Tier-1 into a fresh live Session (§4 durability). No auto-expiry otherwise.
 
 ## 3. Event log
@@ -32,7 +32,9 @@ Kinds: `git.changed` (watcher; mirrors today's `repo-changed` payload), `op.prog
 
 ### 3.3 Snapshot (§4) contents
 
-`session.json` Tier-1: `{sessionId, checkoutId, createdAt, tabs:[{root-ish CheckoutRef, workspace layout blob, scrolls, openFiles[], historyPrefs…}], chat:{threads…}, ai:{opencodeBindings per thread}, autofetch:{perCheckout cadence}, forgeRemoteOverride, bookmarks/layouts per Checkout}` — i.e. precisely today's per-root localStorage family (`mygitui.session`, `mygitui.workspace.<root>`, `mygitui.ai.chat(.sessions)`, `mygitui.autofetch`, …) re-homed Host-side per Session, keyed by CheckoutId instead of root strings (§06 migration maps keys).
+`session.json` Tier-1: `{sessionId, checkoutId, createdAt, tabs:[{clientId, root-ish CheckoutRef, workspace layout blob, scrolls, openFiles[], historyPrefs…}], chat:{threads…}, ai:{opencodeBindings per thread}, autofetch:{perCheckout cadence}, forgeRemoteOverride, bookmarks/layouts per Checkout}` — i.e. precisely today's per-root localStorage family (`mygitui.session`, `mygitui.workspace.<root>`, `mygitui.ai.chat(.sessions)`, `mygitui.autofetch`, …) re-homed Host-side per Session, keyed by CheckoutId instead of root strings (§06 migration maps keys).
+
+Restore tabs, navigation, layout and scroll positions independently for each Client. Only explicit Follow device mode mirrors navigation, subject to the following Client’s permissions. See [LAN and mobile continuity](11-lan-and-mobile.md#session-continuity).
 
 ### 3.4 Resume & retention
 
@@ -40,13 +42,13 @@ Client keeps `lastSeq` per Session. `session.resume{afterSeq}` ⇒ replay `seq >
 
 ### 3.5 Presence & roles
 
-Roster entry: `{clientId, clientName, role: Driver|Observer, attachedAt, focusedPath?, transport}`. Broadcast `presence.changed` on any change. Defaults: paired ⇒ Driver; `presence.set{role}` may downgrade self to Observer (upgrade requires being Driver already — i.e. cannot self-promote from Observer in same attachment; reattach to regain Driver). Observer restrictions enforced daemon-side (mutating ops ⇒ `error.code=unauthenticated`-class `forbidden_role` [add to §02.3 registry]); UI hides/disables accordingly. Approval answers accepted only from Drivers.
+Roster entry: `{clientId, clientName, role: Driver|Observer, attachedAt, focusedPath?, transport}`. Broadcast `presence.changed` on any change. Read-only grants attach as Observer. Grants permitting Session changes may attach as Driver within their scope. `presence.set{role}` may downgrade self to Observer (upgrade requires being Driver already — i.e. cannot self-promote from Observer in same attachment; reattachment remains subject to the current grant). Observer restrictions enforced daemon-side (mutating ops ⇒ `error.code=unauthenticated`-class `forbidden_role` [add to §02.3 registry]); UI hides/disables accordingly. Approval answers accepted only from authorized Drivers.
 
 ### 3.6 Work hosted in Sessions
 
 - **Terminals**: daemon PTY registry per Session (max 8/Session as today's local cap, per-Host ceiling 32). Reattach = same PTY, scrollback replay, lossless across Client switches. Kill on Session close only.
 - **Ops/jobs**: per-Checkout OpQueue (§01.2); progress/log as Events; cancel via op id (existing cancellation semantics).
-- **AI**: jobs and chat threads Session-owned. Daemon runs opencode (one server per Host, per-Checkout directory; §01.2) and OpenRouter calls (Host-configured key, §07.5). Agentic tool approvals ⇒ `approval.raised` broadcast to Drivers; first `approval.respond` wins, attributed `byClient` in event + audit log entry in Session store. Single-shot context gathering runs daemon-side via EngineService (replacing FE IPC gathering), so browser Clients get identical behaviour. Job history/activity aggregates (today `mygitui.ai.activity`, cap 200) become Session Tier-1. Tool policy (`toolPolicy.ts` rules, ADR 0001) is injected by daemon at run creation — policy definitions sync Client→Host at pairing and on change (non-secret config; secrets per §07.5).
+- **AI**: jobs and chat threads Session-owned. Daemon runs opencode (one server per Host, per-Checkout directory; §01.2) and OpenRouter calls (Host-configured key, §07.5). Agentic tool approvals ⇒ `approval.raised` broadcast to authorized Drivers; first `approval.respond` wins, attributed `byClient` in event + audit log entry in Session store. Single-shot context gathering runs daemon-side via EngineService (replacing FE IPC gathering), so browser Clients get identical behaviour. Job history/activity aggregates (today `mygitui.ai.activity`, cap 200) become Session Tier-1. Tool policy (`toolPolicy.ts` rules, ADR 0001) is injected by daemon at run creation — policy definitions sync Client→Host at pairing and on change (non-secret config; secrets per §07.5).
 - **Autofetch/forge polls**: daemon timers per Checkout (today's FE `PollScheduler` lanes move Host-side); results as Events. Closing all Clients stops nothing.
 
 ### 3.7 Editor buffers & locks

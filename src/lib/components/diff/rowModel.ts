@@ -301,7 +301,7 @@ export function hunkCounts(hunk: { lines: readonly DiffLine[] }): {
 }
 
 /** Uniform bucket height of a row (px). */
-export function rowHeight(row: DiffRow): number {
+export function rowHeight(row: DiffRow, textScale = 1): number {
   switch (row.kind) {
     case "file-header":
       return ROW_HEIGHTS.fileHeader;
@@ -311,7 +311,9 @@ export function rowHeight(row: DiffRow): number {
     case "single":
     case "context":
     case "pair":
-      return ROW_HEIGHTS.line;
+      // Pinch-to-text-size (Q30): code line rows scale their height
+      // with the text; chrome/media rows keep their fixed geometry.
+      return ROW_HEIGHTS.line * textScale;
     case "binary":
       return ROW_HEIGHTS.binary;
     case "image":
@@ -322,9 +324,12 @@ export function rowHeight(row: DiffRow): number {
 }
 
 /** Per-row heights array for `buildLayout`. */
-export function rowHeights(rows: readonly DiffRow[]): number[] {
+export function rowHeights(
+  rows: readonly DiffRow[],
+  textScale = 1,
+): number[] {
   const out = new Array<number>(rows.length);
-  for (let i = 0; i < rows.length; i++) out[i] = rowHeight(rows[i]);
+  for (let i = 0; i < rows.length; i++) out[i] = rowHeight(rows[i], textScale);
   return out;
 }
 

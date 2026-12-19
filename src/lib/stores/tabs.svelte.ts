@@ -102,6 +102,12 @@ export interface Tab {
    * on that machine.
    */
   checkoutPath?: string | null;
+  /**
+   * Transient request for the workspace view to open (focus) this
+   * repo-relative file — set by Follow-device file mirroring, consumed
+   * and cleared by RepoView. Never persisted.
+   */
+  pendingFileOpen?: string | null;
 }
 
 /** Target Checkout for {@link TabStore.switchTabHost} (ADR 0009). */
@@ -1513,6 +1519,22 @@ export class TabStore {
   }
 
   /**
+   * Asks the tab's workspace view to open (focus) a repo-relative
+   * file — Follow-device file mirroring queues the request here;
+   * RepoView consumes and clears it.
+   */
+  requestOpenFile(id: RepoId, path: string): void {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (tab) tab.pendingFileOpen = path;
+  }
+
+  /** Clears a consumed pending-file request (RepoView, after opening). */
+  clearPendingFileOpen(id: RepoId): void {
+    const tab = this.tabs.find((t) => t.id === id);
+    if (tab) tab.pendingFileOpen = null;
+  }
+
+  /**
    * Leaves the Overview overlay: both runtime flags clear (the persisted
    * overview `enabled` mirrors `recentsOpen`, so any tab activation /
    * open exits the Overview too). No-op when nothing is showing.
@@ -1722,6 +1744,16 @@ export function showRecentRepos(): void {
 /** Returns from the recents home to the active tab. */
 export function hideRecentRepos(): void {
   tabStore.hideRecentRepos();
+}
+
+/** Queues a file-open request on a tab (Follow-device file mirroring). */
+export function requestOpenFile(id: RepoId, path: string): void {
+  tabStore.requestOpenFile(id, path);
+}
+
+/** Clears a consumed pending-file request on a tab. */
+export function clearPendingFileOpen(id: RepoId): void {
+  tabStore.clearPendingFileOpen(id);
 }
 
 /** Reopens the last session's tabs (see {@link TabStore.restoreSession}). */

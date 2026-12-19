@@ -62,32 +62,33 @@ export function wrappedLineCount(
   return Math.max(1, Math.ceil(visualColumns(text) / colsPerLine));
 }
 
-/** Estimated wrapped height of one row (a multiple of the line height). */
-export function wrappedRowHeight(row: DiffRow, metrics: WrapMetrics): number {
+/**
+ * Estimated wrapped height of one row (a multiple of the line height).
+ * `textScale` (pinch-to-text-size, Q30) scales both the line height
+ * and the measured monospace advance, matching the rendered font.
+ */
+export function wrappedRowHeight(
+  row: DiffRow,
+  metrics: WrapMetrics,
+  textScale = 1,
+): number {
+  const charW = metrics.charWidth * textScale;
+  const lineH = ROW_HEIGHTS.line * textScale;
   switch (row.kind) {
     case "line":
-      return (
-        wrappedLineCount(row.line.text, metrics.unifiedTextWidth, metrics.charWidth) *
-        ROW_HEIGHTS.line
-      );
+      return wrappedLineCount(row.line.text, metrics.unifiedTextWidth, charW) * lineH;
     case "single":
-      return (
-        wrappedLineCount(row.line.text, metrics.singleTextWidth, metrics.charWidth) *
-        ROW_HEIGHTS.line
-      );
+      return wrappedLineCount(row.line.text, metrics.singleTextWidth, charW) * lineH;
     case "context":
-      return (
-        wrappedLineCount(row.line.text, metrics.splitTextWidth, metrics.charWidth) *
-        ROW_HEIGHTS.line
-      );
+      return wrappedLineCount(row.line.text, metrics.splitTextWidth, charW) * lineH;
     case "pair": {
       const left = row.left
-        ? wrappedLineCount(row.left.text, metrics.splitTextWidth, metrics.charWidth)
+        ? wrappedLineCount(row.left.text, metrics.splitTextWidth, charW)
         : 1;
       const right = row.right
-        ? wrappedLineCount(row.right.text, metrics.splitTextWidth, metrics.charWidth)
+        ? wrappedLineCount(row.right.text, metrics.splitTextWidth, charW)
         : 1;
-      return Math.max(left, right) * ROW_HEIGHTS.line;
+      return Math.max(left, right) * lineH;
     }
     default:
       // Headers / binary / image stay fixed-height.
@@ -99,8 +100,10 @@ export function wrappedRowHeight(row: DiffRow, metrics: WrapMetrics): number {
 export function wrappedHeights(
   rows: readonly DiffRow[],
   metrics: WrapMetrics,
+  textScale = 1,
 ): number[] {
   const out = new Array<number>(rows.length);
-  for (let i = 0; i < rows.length; i++) out[i] = wrappedRowHeight(rows[i], metrics);
+  for (let i = 0; i < rows.length; i++)
+    out[i] = wrappedRowHeight(rows[i], metrics, textScale);
   return out;
 }

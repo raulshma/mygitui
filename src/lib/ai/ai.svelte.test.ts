@@ -1813,6 +1813,21 @@ describe("Agentic budget controls (chunk 6)", () => {
     });
   });
 
+  it("setApprovalTimeoutSeconds round-trips through parse; undefined clears (M6)", async () => {
+    const storage = memStorage();
+    const first = new AiStore({ storage, providers: {} });
+    first.setApprovalTimeoutSeconds(600);
+    const second = new AiStore({ storage, providers: {} });
+    expect(second.config.approvalTimeoutSeconds).toBe(600);
+    // Non-positive input clears rather than persisting a wedge value.
+    second.setApprovalTimeoutSeconds(0);
+    expect(second.config.approvalTimeoutSeconds).toBeUndefined();
+    second.setApprovalTimeoutSeconds(45);
+    second.setApprovalTimeoutSeconds(undefined);
+    const third = new AiStore({ storage, providers: {} });
+    expect(third.config.approvalTimeoutSeconds).toBeUndefined();
+  });
+
   it("a single field set leaves the other on the default", async () => {
     const storage = memStorage();
     const first = new AiStore({ storage, providers: {} });

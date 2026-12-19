@@ -45,7 +45,14 @@
         "schemes": [
           "mygitui"
         ]
-      }
+      },
+      "mobile": [
+        {
+          "scheme": [
+            "mygitui"
+          ]
+        }
+      ]
     }
   },
   "bundle": {

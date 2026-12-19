@@ -28,6 +28,9 @@ function makeController() {
   const replies: Array<{ requestID: string; decision: string; message: string | null }> = [];
   const controller = new AgenticRunController({
     sessionID: "sess-1",
+    // Pin the desktop 120 s premise these tests assert; the resolver's
+    // default treats this non-Tauri test env as a remote Client (300 s).
+    askTimeoutMs: () => AGENTIC_ASK_TIMEOUT_MS,
     reply: async (requestID, decision, message) => {
       replies.push({ requestID, decision, message: message ?? null });
     },

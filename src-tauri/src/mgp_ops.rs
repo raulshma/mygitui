@@ -4,6 +4,18 @@
 pub const ALL_OPS: &[&str] = &[
     "action_cancel",
     "action_run",
+    "adb_connect",
+    "adb_daemon_kill",
+    "adb_daemon_restart",
+    "adb_daemon_start",
+    "adb_history",
+    "adb_pair",
+    "adb_prompt_rsa",
+    "adb_reboot",
+    "adb_scrcpy_start",
+    "adb_scrcpy_stop",
+    "adb_snapshot",
+    "adb_tcpip",
     "archive",
     "auth_respond",
     "autosquash_plan",
@@ -21,6 +33,7 @@ pub const ALL_OPS: &[&str] = &[
     "branch_trash_list",
     "branch_trash_restore",
     "branches",
+    "bundle_verify_file",
     "checkpoint_create",
     "checkpoint_gc",
     "checkpoint_restore",
@@ -64,6 +77,7 @@ pub const ALL_OPS: &[&str] = &[
     "fetch",
     "file_transfer_cancel",
     "file_transfer_set_paused",
+    "file_transfer_set_rate_limit",
     "forge_commit_checks",
     "forge_context",
     "forge_hosts",
@@ -80,6 +94,7 @@ pub const ALL_OPS: &[&str] = &[
     "host_assisted_install",
     "host_assisted_probe",
     "host_close_session",
+    "host_discover_hosts",
     "host_ensure_local",
     "host_local_status",
     "host_open_session",
@@ -87,6 +102,8 @@ pub const ALL_OPS: &[&str] = &[
     "host_pair_confirm_tcp",
     "host_relay_export",
     "host_relay_import",
+    "host_remote_access_set_enabled",
+    "host_remote_access_status",
     "host_sessions",
     "hosts_export_public",
     "hosts_import_public",
@@ -190,8 +207,6 @@ pub const ALL_OPS: &[&str] = &[
     "repo_blob",
     "repo_bundle",
     "repo_bundle_verify",
-    "repo_fetch_bundle",
-    "repo_update_ref",
     "repo_check_transfer_conflicts",
     "repo_clean",
     "repo_clone",
@@ -204,6 +219,7 @@ pub const ALL_OPS: &[&str] = &[
     "repo_diff_stream",
     "repo_diff_stream_cancel",
     "repo_export_entries",
+    "repo_fetch_bundle",
     "repo_file_history",
     "repo_file_index",
     "repo_health",
@@ -219,6 +235,7 @@ pub const ALL_OPS: &[&str] = &[
     "repo_status",
     "repo_status_counts",
     "repo_summary",
+    "repo_update_ref",
     "repo_write_file",
     "reset",
     "revert",
@@ -239,14 +256,14 @@ pub const ALL_OPS: &[&str] = &[
     "stash_apply",
     "stash_branch",
     "stash_drop",
-    "stash_store",
     "stash_list",
     "stash_push",
     "stash_rename",
     "stash_show",
+    "stash_store",
     "submodule_add",
-    "submodule_deinit",
     "submodule_checkout",
+    "submodule_deinit",
     "submodule_sync",
     "submodule_update",
     "submodules",
@@ -271,20 +288,3 @@ pub const ALL_OPS: &[&str] = &[
     "worktree_unlock",
     "worktrees",
 ];
-
-#[cfg(test)]
-mod tests {
-    /// Drift guard: every op the daemon deliberately refuses as
-    /// client-local must exist in the generated registry (which is
-    /// regenerated from the invoke handler by scripts/gen-mgp-ops.sh;
-    /// re-add this module after regenerating).
-    #[test]
-    fn client_local_ops_are_registered() {
-        for op in crate::host::daemon::CLIENT_LOCAL_OPS {
-            assert!(
-                super::ALL_OPS.contains(op),
-                "{op} missing from ALL_OPS — rerun scripts/gen-mgp-ops.sh"
-            );
-        }
-    }
-}

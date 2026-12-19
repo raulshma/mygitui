@@ -39,12 +39,14 @@
   // relocate top-right (below the titlebar) while the panel is open.
   // Popout windows never mount the host, so the mode stays "hidden" and
   // toasts keep their classic bottom-right home there.
+  // Screen-edge offsets add the safe-area insets so toasts clear the
+  // gesture bar / cutout on edge-to-edge Android (0 on desktop).
   const placement = $derived(
     floatingAssistant.toastMode === "open"
-      ? "right-4 top-14"
+      ? "right-[calc(1rem_+_env(safe-area-inset-right,0px))] top-[calc(3.5rem_+_env(safe-area-inset-top,0px))]"
       : floatingAssistant.toastMode === "pill"
-        ? "right-4 bottom-24"
-        : "right-4 bottom-4",
+        ? "right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(6rem_+_env(safe-area-inset-bottom,0px))]"
+        : "right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(1rem_+_env(safe-area-inset-bottom,0px))]",
   );
 </script>
 

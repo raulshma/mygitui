@@ -15,9 +15,10 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "mygitui_lib"
-# Desktop-only: `staticlib`/`cdylib` are mobile-only and double/triple full LTO
-# codegen time in release builds when unused. Re-add if mobile targets are enabled.
-crate-type = ["rlib"]
+# Mobile (Milestone 5) needs `staticlib`/`cdylib` for the Android JNI
+# artifact; desktop builds keep using the rlib/bin as before. The cost
+# is extra link output on desktop builds, not extra runtime code.
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bench]]
 name = "perf"
@@ -87,9 +88,23 @@ sysinfo = "0.33"
 gdk = "0.18"
 gtk = "0.18"
 
+# Host OS text clipboard for paired Clients (M7): daemon-side
+# sessionless ops only; headless Hosts surface a clean error.
+# arboard has no Android/iOS backend, so it is excluded there (the
+# Android Client build stubs the clipboard fns — see host/clipboard.rs).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+arboard = "3"
+
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 windows-core = "0.62.2"
+
+# Android (Milestone 5): no system OpenSSL exists to pkg-config against,
+# so git2's https/ssh chain builds openssl-sys's vendored OpenSSL with
+# the NDK clang instead (perl required on the build host). Desktop
+# builds are untouched — this edge only activates for Android targets.
+[target.'cfg(target_os = "android")'.dependencies]
+openssl-sys = { version = "0.9", features = ["vendored"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 # unwinding (not abort) is required: the op-queue contains panics via

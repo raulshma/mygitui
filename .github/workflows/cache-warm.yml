@@ -25,8 +25,11 @@ on:
       - '.github/workflows/cache-warm.yml'
       - '.github/workflows/release.yml'
   schedule:
-    # Daily 04:23 UTC backstop (rustc pin bumps, cache evictions).
-    - cron: '23 4 * * *'
+    # Twice-weekly 04:23 UTC backstop (rustc pin bumps, cache evictions).
+    # Unused caches evict after 7 days, so Mon+Thu keeps the release-deps
+    # entry alive at half the runner cost of a daily warm; dependency
+    # changes on main still trigger an immediate warm via the push paths.
+    - cron: '23 4 * * 1,4'
   workflow_dispatch:
 
 concurrency:

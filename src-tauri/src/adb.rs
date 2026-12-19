@@ -720,7 +720,7 @@ fn scrcpy_running() -> Vec<String> {
     serials
 }
 
-fn snapshot_sync() -> AdbSnapshot {
+pub(crate) fn snapshot_sync() -> AdbSnapshot {
     let adb_path = which_adb();
     let started = Instant::now();
     let version_ok = wire_query("host:version", WIRE_VERSION_TIMEOUT).is_ok();
@@ -788,7 +788,7 @@ fn record(label: String, started: Instant, output: String, failed: bool) -> AdbC
     result
 }
 
-fn history() -> Vec<AdbHistoryEntry> {
+pub(crate) fn history() -> Vec<AdbHistoryEntry> {
     state()
         .lock()
         .expect("adb state poisoned")
@@ -802,7 +802,7 @@ fn history() -> Vec<AdbHistoryEntry> {
 // Operations (each records its history entry; durations are wall-clock)
 // ---------------------------------------------------------------------------
 
-fn op_daemon_start() -> AdbCommandResult {
+pub(crate) fn op_daemon_start() -> AdbCommandResult {
     let label = "adb start-server".to_string();
     let started = Instant::now();
     match require_adb().and_then(|bin| cli_run(&bin, &["start-server"], CLI_START_TIMEOUT)) {
@@ -814,7 +814,7 @@ fn op_daemon_start() -> AdbCommandResult {
     }
 }
 
-fn op_daemon_kill() -> AdbCommandResult {
+pub(crate) fn op_daemon_kill() -> AdbCommandResult {
     let label = "adb kill-server".to_string();
     let started = Instant::now();
     match wire_kill(Duration::from_secs(3)) {
@@ -823,7 +823,7 @@ fn op_daemon_kill() -> AdbCommandResult {
     }
 }
 
-fn op_daemon_restart() -> AdbCommandResult {
+pub(crate) fn op_daemon_restart() -> AdbCommandResult {
     // Sequential on one thread: concurrent start can land before kill and
     // leave the daemon down (adb_helper's restart rule). Two history
     // entries, like the source: kill then start.
@@ -831,7 +831,7 @@ fn op_daemon_restart() -> AdbCommandResult {
     op_daemon_start()
 }
 
-fn op_connect(address: &str) -> AdbCommandResult {
+pub(crate) fn op_connect(address: &str) -> AdbCommandResult {
     let label = format!("adb connect {address}");
     let started = Instant::now();
     if !valid_address(address) {
@@ -847,7 +847,7 @@ fn op_connect(address: &str) -> AdbCommandResult {
     }
 }
 
-fn op_pair(address: &str, code: &str) -> AdbCommandResult {
+pub(crate) fn op_pair(address: &str, code: &str) -> AdbCommandResult {
     let label = format!("adb pair {address} {code}");
     let started = Instant::now();
     if !valid_address(address) {
@@ -872,7 +872,7 @@ fn op_pair(address: &str, code: &str) -> AdbCommandResult {
     }
 }
 
-fn op_tcpip(serial: &str) -> AdbCommandResult {
+pub(crate) fn op_tcpip(serial: &str) -> AdbCommandResult {
     let label = format!("adb -s {serial} tcpip {TCPIP_PORT}");
     let started = Instant::now();
     if !valid_serial(serial) {
@@ -889,7 +889,7 @@ fn op_tcpip(serial: &str) -> AdbCommandResult {
     }
 }
 
-fn op_reboot(serial: &str) -> AdbCommandResult {
+pub(crate) fn op_reboot(serial: &str) -> AdbCommandResult {
     let label = format!("adb -s {serial} reboot");
     let started = Instant::now();
     if !valid_serial(serial) {
@@ -905,7 +905,7 @@ fn op_reboot(serial: &str) -> AdbCommandResult {
     }
 }
 
-fn op_prompt_rsa(serial: &str) -> AdbCommandResult {
+pub(crate) fn op_prompt_rsa(serial: &str) -> AdbCommandResult {
     let label = format!("adb -s {serial} shell getprop ro.build.version.sdk");
     let started = Instant::now();
     if !valid_serial(serial) {
@@ -928,7 +928,7 @@ fn scrcpy_display(serial: &str) -> String {
     format!("scrcpy -s {serial} --video-bit-rate 8M --max-fps 60 --stay-awake")
 }
 
-fn op_scrcpy_start(serial: &str) -> AdbCommandResult {
+pub(crate) fn op_scrcpy_start(serial: &str) -> AdbCommandResult {
     let label = scrcpy_display(serial);
     let started = Instant::now();
     if !valid_serial(serial) {
@@ -998,7 +998,7 @@ fn op_scrcpy_start(serial: &str) -> AdbCommandResult {
     }
 }
 
-fn op_scrcpy_stop(serial: &str) -> AdbCommandResult {
+pub(crate) fn op_scrcpy_stop(serial: &str) -> AdbCommandResult {
     let label = format!("kill scrcpy (-s {serial})");
     let started = Instant::now();
     if !valid_serial(serial) {

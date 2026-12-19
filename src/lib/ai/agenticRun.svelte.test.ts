@@ -11,10 +11,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AGENTIC_ASK_TIMEOUT_MS,
   AGENTIC_ENDED_MESSAGE,
+  AGENTIC_REMOTE_ASK_TIMEOUT_MS,
   AGENTIC_TIMEOUT_MESSAGE,
+  APPROVAL_TIMEOUT_PREF_KEY,
   AgenticRunController,
   agenticStepViews,
+  agenticTimeoutMessage,
   offersAlways,
+  resolveAskTimeoutMs,
   safeDecision,
 } from "./agenticRun.svelte";
 import type { AgenticRunDeps, AgenticTimers } from "./agenticRun.svelte";
@@ -31,10 +35,15 @@ afterEach(() => {
 function makeController(overrides?: {
   budget?: { maxWallClockMs?: number; maxToolCalls?: number };
   now?: () => number;
+  askTimeoutMs?: () => number;
 }) {
   const replies: Array<{ requestID: string; decision: string; message: string | null }> = [];
   const deps: AgenticRunDeps = {
     sessionID: "sess-1",
+    // Pin the legacy desktop timeout so the pre-Milestone-6 tests keep
+    // their exact 120 s semantics in jsdom (no Tauri → the production
+    // default resolver would pick the 300 s remote timeout).
+    askTimeoutMs: overrides?.askTimeoutMs ?? (() => AGENTIC_ASK_TIMEOUT_MS),
     ...(overrides?.budget ? { budget: overrides.budget } : {}),
     ...(overrides?.now ? { now: overrides.now } : {}),
     reply: async (requestID, decision, message) => {
@@ -86,6 +95,113 @@ describe("approvals — the pending queue", () => {
     expect(controller.summary.expired).toBe(1);
   });
 
+  it("remote timeout: ask snapshots 300 s, survives 120 s, expires with a 300 s message (M6)", async () => {
+    const { controller, replies } = makeController({
+      askTimeoutMs: () => AGENTIC_REMOTE_ASK_TIMEOUT_MS,
+    });
+    controller.handlePermissionAsk({ id: "r1", action: "edit", resources: ["src/a.ts"] });
+    expect(controller.pending[0]!.timeoutMs).toBe(AGENTIC_REMOTE_ASK_TIMEOUT_MS);
+
+    // The old desktop deadline passes with no reply — remote asks live longer.
+    await vi.advanceTimersByTimeAsync(AGENTIC_ASK_TIMEOUT_MS);
+    expect(controller.pending).toHaveLength(1);
+    expect(replies).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(
+      AGENTIC_REMOTE_ASK_TIMEOUT_MS - AGENTIC_ASK_TIMEOUT_MS,
+    );
+    expect(replies).toEqual([
+      {
+        requestID: "r1",
+        decision: "reject",
+        message: agenticTimeoutMessage(AGENTIC_REMOTE_ASK_TIMEOUT_MS),
+      },
+    ]);
+    expect(replies[0]!.message).toContain("300 seconds");
+    expect(controller.summary.expired).toBe(1);
+  });
+
+  it("failed reply re-arms with a fresh deadline snapshot (M6)", async () => {
+    let nowMs = 1_000;
+    const deadlines = [100_000, 200_000];
+    let resolveCalls = 0;
+    const replies: Array<{ requestID: string; decision: string; message: string | null }> = [];
+    let replyAttempts = 0;
+    const controller = new AgenticRunController({
+      sessionID: "sess-1",
+      now: () => nowMs,
+      askTimeoutMs: () => deadlines[Math.min(resolveCalls++, deadlines.length - 1)]!,
+      reply: async (requestID, decision, message) => {
+        replyAttempts += 1;
+        if (replyAttempts === 1) throw new Error("transient server error");
+        replies.push({ requestID, decision, message: message ?? null });
+      },
+      interrupt: vi.fn(async () => undefined),
+    });
+    controller.handlePermissionAsk({ id: "r1", action: "shell", resources: ["ls"] });
+    expect(controller.pending[0]).toMatchObject({ askedAt: 1_000, timeoutMs: 100_000 });
+
+    nowMs = 50_000;
+    expect(await controller.respond("r1", "once")).toBe("reply-failed");
+    // askedAt + timeoutMs refreshed together → countdown matches timer.
+    expect(controller.pending[0]).toMatchObject({ askedAt: 50_000, timeoutMs: 200_000 });
+
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(replies).toEqual([
+      { requestID: "r1", decision: "reject", message: agenticTimeoutMessage(200_000) },
+    ]);
+    expect(controller.summary.expired).toBe(1);
+  });
+
+  it("resolveAskTimeoutMs: remote 300 s / desktop 120 s defaults (M6)", () => {
+    const empty = { getItem: () => null };
+    expect(resolveAskTimeoutMs({ storage: empty, remote: true })).toBe(300_000);
+    expect(resolveAskTimeoutMs({ storage: empty, remote: false })).toBe(120_000);
+    expect(resolveAskTimeoutMs({ storage: null, remote: true })).toBe(300_000);
+  });
+
+  it("resolveAskTimeoutMs: configuredSeconds beats pref key and defaults (M6)", () => {
+    const withPref = (value: string) => ({
+      getItem: (key: string) => (key === APPROVAL_TIMEOUT_PREF_KEY ? value : null),
+    });
+    // AiConfig value wins over both the pref key and client defaults.
+    expect(
+      resolveAskTimeoutMs({ configuredSeconds: 600, storage: withPref("30"), remote: true }),
+    ).toBe(600_000);
+    expect(
+      resolveAskTimeoutMs({ configuredSeconds: 900, storage: null, remote: false }),
+    ).toBe(900_000);
+    // Invalid configured values fall through to pref/defaults.
+    expect(
+      resolveAskTimeoutMs({ configuredSeconds: 0, storage: withPref("30"), remote: true }),
+    ).toBe(30_000);
+    expect(
+      resolveAskTimeoutMs({ configuredSeconds: undefined, storage: null, remote: true }),
+    ).toBe(300_000);
+    // Configured values clamp like the pref key.
+    expect(
+      resolveAskTimeoutMs({ configuredSeconds: 1, storage: null, remote: true }),
+    ).toBe(5_000);
+  });
+
+  it("resolveAskTimeoutMs: preference wins and clamps; junk falls back (M6)", () => {
+    const withPref = (value: string) => ({
+      getItem: (key: string) => (key === APPROVAL_TIMEOUT_PREF_KEY ? value : null),
+    });
+    expect(resolveAskTimeoutMs({ storage: withPref("600"), remote: false })).toBe(600_000);
+    expect(resolveAskTimeoutMs({ storage: withPref("600"), remote: true })).toBe(600_000);
+    expect(resolveAskTimeoutMs({ storage: withPref("2"), remote: true })).toBe(5_000);
+    expect(resolveAskTimeoutMs({ storage: withPref("99999"), remote: true })).toBe(3_600_000);
+    expect(resolveAskTimeoutMs({ storage: withPref("bogus"), remote: true })).toBe(300_000);
+    expect(resolveAskTimeoutMs({ storage: withPref("  "), remote: false })).toBe(120_000);
+    const throwing = {
+      getItem: () => {
+        throw new Error("storage unavailable");
+      },
+    };
+    expect(resolveAskTimeoutMs({ storage: throwing, remote: true })).toBe(300_000);
+  });
+
   it("reject decisions are counted separately from approvals", async () => {
     const { controller, replies } = makeController();
     controller.handlePermissionAsk({ id: "r1", action: "edit", resources: ["a"] });
@@ -125,6 +241,9 @@ describe("approvals — the pending queue", () => {
     const controller = new AgenticRunController({
       sessionID: "sess-1",
       timers,
+      // Pin the deadline this seam test asserts on (jsdom's default
+      // resolver would pick the M6 remote 300 s).
+      askTimeoutMs: () => AGENTIC_ASK_TIMEOUT_MS,
       reply: async (requestID, decision) => {
         replies.push({ requestID, decision });
       },

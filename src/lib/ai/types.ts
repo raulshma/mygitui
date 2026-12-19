@@ -89,6 +89,13 @@ export interface AiConfig {
    */
   agenticBudget?: AiAgenticBudget;
   /**
+   * Auto-reject timeout for one unanswered agentic approval ask, in
+   * seconds (Milestone 6, spec Q82). Absent = client default (300 s
+   * for Browser/Android Clients, 120 s on desktop); see
+   * `resolveAskTimeoutMs` in `agenticRun.svelte.ts`.
+   */
+  approvalTimeoutSeconds?: number;
+  /**
    * Chat runtime mode (glossary "Runtime mode"): how much the agentic
    * assistant may do without asking. Absent = `"approval-required"`.
    * Only chat turns read it; diagnose runs always use the approval

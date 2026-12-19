@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dismissToast, getToasts } from "$lib/toast";
-import { copyText } from "$lib/clipboard";
+import { copyText, readClipboardText } from "$lib/clipboard";
 
 const originalClipboard = navigator.clipboard;
 
@@ -67,5 +67,35 @@ describe("copyText", () => {
 
     expect(getToasts()[0]!.message).toBe("Copy failed: clipboard");
     expect(getToasts()[0]!.kind).toBe("error");
+  });
+});
+
+describe("readClipboardText (M7 send-to-Host path)", () => {
+  it("resolves the text, distinguishes empty from unavailable", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: async () => "device text" },
+      configurable: true,
+    });
+    await expect(readClipboardText()).resolves.toBe("device text");
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: async () => "" },
+      configurable: true,
+    });
+    await expect(readClipboardText()).resolves.toBe("");
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: async () => Promise.reject(new Error("denied")) },
+      configurable: true,
+    });
+    await expect(readClipboardText()).resolves.toBeNull();
+  });
+
+  it("resolves null when the async clipboard API is missing", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async () => {} },
+      configurable: true,
+    });
+    await expect(readClipboardText()).resolves.toBeNull();
   });
 });

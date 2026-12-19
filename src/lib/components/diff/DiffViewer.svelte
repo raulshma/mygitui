@@ -20,6 +20,8 @@
    * perf-gated in diff/virtualizer.test.ts.
    */
   import { describeError } from "$lib/errors";
+  import { pinchScale } from "$lib/gestures/pinchScale";
+  import { loadCodeTextScale, saveCodeTextScale } from "$lib/gestures/pinch";
   import type { FileDiff } from "$lib/ipc/types";
   import { onMount, untrack } from "svelte";
   import { discard, stage } from "$lib/ipc/client";
@@ -304,13 +306,18 @@
    * (a 3-digit diff gets ~29px number cells instead of the legacy 52px). */
   const gutter = $derived(gutterFor(model.maxLineNo));
 
+  /** Pinch-to-text-size scale (Q30, persisted shared with the editor). */
+  let textScale = $state(loadCodeTextScale());
+
   /** Wrap metrics for the current viewport width; null = wrap off. */
   const wrapCtx = $derived(
     effWrap ? wrapMetrics(viewportW, effMode, gutter) : null,
   );
 
   const rawBaseHeights = $derived(
-    wrapCtx ? wrappedHeights(model.rows, wrapCtx) : rowHeights(model.rows),
+    wrapCtx
+      ? wrappedHeights(model.rows, wrapCtx, textScale)
+      : rowHeights(model.rows, textScale),
   );
 
   const baseHeights = $derived.by(() => {
@@ -1799,6 +1806,20 @@
     <div
       class="viewport min-h-0 flex-1 overflow-auto outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary"
       bind:this={viewportEl}
+      use:pinchScale={{
+        getBaseScale: () => textScale,
+        // Geometry rebuilds on commit only: row heights feed the
+        // virtualizer, so live per-move relayout would thrash.
+        onScale: () => {},
+        onCommit: (next) => {
+          const prev = textScale;
+          textScale = next;
+          saveCodeTextScale(next);
+          if (viewportEl && prev > 0) {
+            viewportEl.scrollTop *= next / prev;
+          }
+        },
+      }}
       onscroll={onScroll}
       onkeydown={onViewerKeydown}
       onkeyup={onViewerKeyup}
@@ -1816,6 +1837,7 @@
             {#each model.rows.slice(slice.firstRow, slice.firstRow + slice.count) as row, i (slice.firstRow + i)}
               <DiffRow
                 {row}
+                {textScale}
                 lineNumberW={gutter.lineNumberW}
                 wrap={effWrap}
                 rowIndex={slice.firstRow + i}

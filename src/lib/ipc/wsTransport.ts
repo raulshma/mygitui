@@ -226,16 +226,48 @@ function identityFromStored(stored: StoredIdentity): BrowserIdentity {
   };
 }
 
+/** localStorage fallback key when IndexedDB is unavailable. */
+const BROWSER_CLIENT_ID_KEY = "mygitui.browser.clientId";
+
 async function getOrMintClientId(): Promise<string> {
-  const KEY = "mygitui.browser.clientId";
   try {
-    const existing = localStorage.getItem(KEY);
+    const existing = localStorage.getItem(BROWSER_CLIENT_ID_KEY);
     if (existing) return existing;
     const minted = `client_${crypto.randomUUID()}`;
-    localStorage.setItem(KEY, minted);
+    localStorage.setItem(BROWSER_CLIENT_ID_KEY, minted);
     return minted;
   } catch {
     return `client_${crypto.randomUUID()}`;
+  }
+}
+
+/**
+ * Forgets this browser's pairing identity (Milestone 6, spec Q63
+ * unpair): deletes the IndexedDB keypair record and the localStorage
+ * fallback ClientId. The next load mints a fresh identity and goes
+ * through the pairing prompt again. The Host-side pairing record
+ * survives until the owner revokes it there. Never throws — storage
+ * failures leave forget best-effort, matching the load path.
+ */
+export async function forgetBrowserIdentity(): Promise<void> {
+  try {
+    const db = await idbOpen();
+    await new Promise<void>((resolve) => {
+      const req = db
+        .transaction("keys", "readwrite")
+        .objectStore("keys")
+        .delete("identity");
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    });
+    db.close();
+  } catch {
+    // IndexedDB unavailable — the localStorage fallback below still runs.
+  }
+  try {
+    localStorage.removeItem(BROWSER_CLIENT_ID_KEY);
+  } catch {
+    // Storage unavailable; nothing persisted to forget.
   }
 }
 
@@ -244,16 +276,101 @@ type Pending = {
   reject: (e: Error) => void;
 };
 
+/** Outcome of one `log.pages`-style stream (StreamOpen/Data/Close). */
+export interface MgpStreamClose {
+  reason: "eof" | "cancelled" | "error";
+  message?: string;
+}
+
+/** Handle returned by {@link MgpWsClient.openStream}. */
+export interface MgpStreamHandle {
+  /** Frame id the stream runs under. */
+  id: number;
+  /** Ask the Host to stop the walk (STREAM_CLOSE); `done` resolves
+   * `{reason: "cancelled"}` without waiting for the Host's own close. */
+  cancel: () => void;
+  /** Resolves on eof/cancelled close; rejects on error close or when
+   * the socket drops mid-stream. */
+  done: Promise<MgpStreamClose>;
+}
+
+export interface MgpWsClientOptions {
+  /** First reconnect delay after an unexpected drop (ms); doubles per
+   * failed attempt up to `reconnectMaxDelayMs` (with jitter). */
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+}
+
 export class MgpWsClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, Pending>();
+  private streams = new Map<
+    number,
+    {
+      onData: (data: unknown) => void;
+      resolve: (v: MgpStreamClose) => void;
+      reject: (e: Error) => void;
+    }
+  >();
   private eventHandlers = new Set<(event: MgpEvent) => void>();
+  private connectionHandlers = new Set<(connected: boolean) => void>();
   ack: HelloAck | null = null;
   readonly url: string;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  /** Identity/auth mode from the last explicit `connect` — reconnects
+   * replay the same handshake (paired auth re-signs the challenge). */
+  private identity: BrowserIdentity | null = null;
+  private authMode: "paired" | "pairing" = "paired";
+  private intentionalClose = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private reconnectInFlight = false;
 
-  constructor(url: string) {
+  constructor(url: string, options: MgpWsClientOptions = {}) {
     this.url = url;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 500;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000;
+    // A regained network retries immediately instead of waiting out
+    // the backoff (the Host may be back before the timer fires).
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", this.onOnline);
+    }
+  }
+
+  private onOnline = (): void => {
+    if (this.intentionalClose || !this.identity || this.isConnected()) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    void this.tryReconnect();
+  };
+
+  /** True when a live socket + completed handshake are in hand. */
+  isConnected(): boolean {
+    return (
+      typeof WebSocket !== "undefined" &&
+      this.ws?.readyState === WebSocket.OPEN &&
+      this.ack !== null
+    );
+  }
+
+  /** Subscribe to transport up/down transitions (reconnect included). */
+  onConnectionChange(handler: (connected: boolean) => void): () => void {
+    this.connectionHandlers.add(handler);
+    return () => this.connectionHandlers.delete(handler);
+  }
+
+  private notifyConnection(connected: boolean): void {
+    for (const h of this.connectionHandlers) {
+      try {
+        h(connected);
+      } catch {
+        // A faulty listener must not break the transport.
+      }
+    }
   }
 
   hasCapability(cap: string): boolean {
@@ -266,6 +383,19 @@ export class MgpWsClient {
   }
 
   async connect(identity: BrowserIdentity, authMode: "paired" | "pairing" = "paired"): Promise<HelloAck> {
+    this.identity = identity;
+    this.authMode = authMode;
+    this.intentionalClose = false;
+    const ack = await this.openAndHandshake();
+    this.reconnectAttempt = 0;
+    this.notifyConnection(true);
+    return ack;
+  }
+
+  /** One socket + HELLO exchange (no reconnect bookkeeping): used by
+   * the initial `connect` and by every reconnect attempt. */
+  private async openAndHandshake(): Promise<HelloAck> {
+    const identity = this.identity!;
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
@@ -277,12 +407,22 @@ export class MgpWsClient {
     ws.onclose = () => {
       for (const [, p] of this.pending) p.reject(new Error("connection closed"));
       this.pending.clear();
+      for (const [, s] of this.streams) s.reject(new Error("connection closed"));
+      this.streams.clear();
+      if (this.ws === ws) {
+        this.ws = null;
+        this.ack = null;
+      }
+      if (!this.intentionalClose) {
+        this.notifyConnection(false);
+        this.scheduleReconnect();
+      }
     };
     const hello = {
       protocol: { major: 1, minor: 0 },
       client_id: identity.clientId,
       client_name: identity.clientName,
-      auth_mode: authMode,
+      auth_mode: this.authMode,
       ...(identity.pubkeyB64 ? { pubkey_ed25519: identity.pubkeyB64 } : {}),
     };
     const ack = await this.sendHello(hello);
@@ -294,6 +434,42 @@ export class MgpWsClient {
     }
     this.ack = ack;
     return ack;
+  }
+
+  /** Schedule the next reconnect attempt with capped exponential
+   * backoff (jittered). No-ops after an intentional `close()` or when
+   * no identity was ever connected (nothing to reconnect as). */
+  private scheduleReconnect(): void {
+    if (this.intentionalClose || !this.identity || this.reconnectInFlight) return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    const backoff = Math.min(
+      this.reconnectMaxDelayMs,
+      this.reconnectBaseDelayMs * 2 ** this.reconnectAttempt,
+    );
+    this.reconnectAttempt += 1;
+    const delay = backoff * (0.75 + Math.random() * 0.5);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.tryReconnect();
+    }, delay);
+  }
+
+  private async tryReconnect(): Promise<void> {
+    if (this.intentionalClose || !this.identity || this.reconnectInFlight) return;
+    if (this.isConnected()) return;
+    this.reconnectInFlight = true;
+    try {
+      await this.openAndHandshake();
+      this.reconnectAttempt = 0;
+      this.notifyConnection(true);
+    } catch {
+      // Clear the guard first: scheduleReconnect refuses to arm a
+      // timer while an attempt is in flight.
+      this.reconnectInFlight = false;
+      this.scheduleReconnect();
+    } finally {
+      this.reconnectInFlight = false;
+    }
   }
 
   private sendHello(hello: Record<string, unknown>): Promise<HelloAck> {
@@ -342,8 +518,45 @@ export class MgpWsClient {
       };
       if (body.ok) pending.resolve(body.result);
       else pending.reject(new Error(`${body.error?.code ?? "engine"}: ${body.error?.message ?? "error"}`));
+    } else if (frame.kind === FRAME.STREAM_DATA) {
+      const stream = this.streams.get(frame.id);
+      if (stream) {
+        let data: unknown;
+        try {
+          data = JSON.parse(new TextDecoder().decode(frame.payload));
+        } catch {
+          return; // malformed stream payload: skip, keep the walk alive
+        }
+        stream.onData(data);
+      }
+    } else if (frame.kind === FRAME.STREAM_CLOSE) {
+      const stream = this.streams.get(frame.id);
+      if (stream) {
+        this.streams.delete(frame.id);
+        let body: { reason?: string; message?: string } = {};
+        try {
+          body = JSON.parse(new TextDecoder().decode(frame.payload));
+        } catch {
+          // An unparseable close still ends the stream as eof below.
+        }
+        if (body.reason === "error") {
+          stream.reject(new Error(body.message ?? "stream error"));
+        } else {
+          stream.resolve({
+            reason: body.reason === "cancelled" ? "cancelled" : "eof",
+          });
+        }
+      }
     } else if (frame.kind === FRAME.EVENT) {
-      const event = JSON.parse(new TextDecoder().decode(frame.payload)) as MgpEvent;
+      const raw = JSON.parse(new TextDecoder().decode(frame.payload)) as MgpEvent & {
+        session_id?: string;
+      };
+      // Rust peers serialize the frame field as `session_id` (spec 02.1
+      // spells it `sessionId`); normalize so handlers see one name.
+      const event: MgpEvent =
+        raw.sessionId === undefined && raw.session_id !== undefined
+          ? { ...raw, sessionId: raw.session_id }
+          : raw;
       for (const h of this.eventHandlers) h(event);
     }
   }
@@ -358,8 +571,37 @@ export class MgpWsClient {
       throw new Error("mgp websocket not connected");
     }
     const p = (params ?? {}) as Record<string, unknown>;
+    let effectiveSessionId = sessionId;
+    if (
+      op === "repo_open" &&
+      effectiveSessionId === undefined &&
+      typeof p.path === "string"
+    ) {
+      // Paired connections attach as Observer until a Session exists,
+      // and repo_open is mutating-classified — attaching afterwards
+      // (the post-step below) is too late for this op. Open the
+      // Session FIRST (session.open also opens the repo daemon-side
+      // and returns its repoInfo), then repo_open rides Driver with
+      // the session injected. Best-effort: on failure fall through
+      // sessionless (local-trusted daemons accept repo_open directly).
+      try {
+        const sess = (await this.request("session.open", { path: p.path })) as {
+          sessionId?: unknown;
+          repoInfo?: { repo_id?: unknown };
+        };
+        if (typeof sess?.sessionId === "string") {
+          effectiveSessionId = sess.sessionId;
+          const rid = sess.repoInfo?.repo_id;
+          if (typeof rid === "string") {
+            this.repoSessions.set(rid, sess.sessionId);
+          }
+        }
+      } catch {
+        // Session attach is best-effort; see above.
+      }
+    }
     const injected =
-      sessionId ??
+      effectiveSessionId ??
       (typeof p.repo_id === "string" ? this.repoSessions.get(p.repo_id) : undefined);
     const id = this.nextId++;
     const payload = new TextEncoder().encode(
@@ -373,7 +615,11 @@ export class MgpWsClient {
     if (op === "repo_open" && value && typeof value === "object") {
       const repoId = (value as { repo_id?: unknown }).repo_id;
       const path = p.path;
-      if (typeof repoId === "string" && typeof path === "string") {
+      if (
+        typeof repoId === "string" &&
+        typeof path === "string" &&
+        !this.repoSessions.has(repoId)
+      ) {
         try {
           const sess = (await this.request("session.open", { path })) as {
             sessionId?: unknown;
@@ -390,6 +636,49 @@ export class MgpWsClient {
     return value;
   }
 
+  /** Open a Host stream (`log.pages`): STREAM_OPEN with
+   * `{streamKind, ...params}`, one `onData` per STREAM_DATA payload
+   * (parsed JSON), settled by `done` on STREAM_CLOSE. Throws when the
+   * socket is not open (callers fall back to the collect path). */
+  openStream(
+    streamKind: string,
+    params: Record<string, unknown>,
+    onData: (data: unknown) => void,
+  ): MgpStreamHandle {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("mgp websocket not connected");
+    }
+    const id = this.nextId++;
+    let resolveDone!: (v: MgpStreamClose) => void;
+    let rejectDone!: (e: Error) => void;
+    const done = new Promise<MgpStreamClose>((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+    // Superseded streams are cancelled without anyone awaiting `done`;
+    // keep that from surfacing as an unhandled rejection. Awaiters
+    // still observe the rejection.
+    done.catch(() => {});
+    this.streams.set(id, { onData, resolve: resolveDone, reject: rejectDone });
+    const payload = new TextEncoder().encode(
+      JSON.stringify({ streamKind, ...params }),
+    );
+    this.ws.send(encodeFrame(FRAME.STREAM_OPEN, id, payload));
+    return {
+      id,
+      done,
+      cancel: () => {
+        if (!this.streams.delete(id)) return;
+        try {
+          this.ws?.send(encodeFrame(FRAME.STREAM_CLOSE, id, new Uint8Array()));
+        } catch {
+          // Socket already gone; the local settle below is enough.
+        }
+        resolveDone({ reason: "cancelled" });
+      },
+    };
+  }
+
   /** Resume a Session event stream after `afterSeq` (spec 03.4). Resolves
    * with replayed events, or rejects with code `resume_gap` when the
    * cursor was pruned (caller then requests a fresh snapshot). */
@@ -400,9 +689,19 @@ export class MgpWsClient {
     return result.events ?? [];
   }
 
+  /** Intentional shutdown: never reconnects after this. */
   close(): void {
+    this.intentionalClose = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", this.onOnline);
+    }
     this.ws?.close();
     this.ws = null;
+    this.ack = null;
   }
 }
 

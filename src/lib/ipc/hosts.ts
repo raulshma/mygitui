@@ -8,7 +8,8 @@
 
 import { isTauri } from "$lib/entry/dragdrop";
 import { callTauriCommand } from "./client";
-import { degradationLabel } from "./wsTransport";
+import { degradationLabel, forgetBrowserIdentity } from "./wsTransport";
+import { createOfflineCacheFromPrefs } from "$lib/offline/cache";
 import type {
   PairedHost,
   Endpoint,
@@ -22,6 +23,9 @@ import type {
   PressureLevel,
   DiskResource,
   StorageResource,
+  AdbSnapshot,
+  AdbCommandResult,
+  AdbHistoryEntry,
 } from "./types";
 
 // Wire shapes are single-sourced from Rust via ts-rs (see ./types.ts);
@@ -54,6 +58,67 @@ export function hostsList(): Promise<HostsListResult> {
   return call<HostsListResult>("hosts_list");
 }
 
+/**
+ * Forgets a paired Host Client-side (M6, Q63 unpair): removes the
+ * local record and drops the live connection. Resolves `{removed}`
+ * (false when the Host was not paired locally).
+ */
+export function hostsForget(hostId: string): Promise<{ removed: boolean }> {
+  return call<{ removed: boolean }>("hosts_forget", { host_id: hostId });
+}
+
+/**
+ * Forgets the serving Host in a browser Client (M6, Q63 unpair):
+ * closes the MGP connection, deletes the browser pairing identity
+ * (next load re-pairs), and crypto-shreds the offline cache. The
+ * Host-side pairing record survives until the owner revokes it there.
+ * No-op apart from the cache shred when no browser client exists.
+ */
+/** The daemon-served browser bundle's live MGP client, if any. */
+export function servingWsClient(): BrowserMgpClient | null {
+  return (
+    globalThis as unknown as { __mygituiWsClient?: BrowserMgpClient }
+  ).__mygituiWsClient ?? null;
+}
+
+/**
+ * Lists an absolute directory on the SERVING Host over the browser
+ * bundle's own MGP connection (sessionless `host.listDir`) — the
+ * browser folder picker's backing op (desktop rides the paired-Host
+ * `protocol_request` lane via `hostListDir` instead). Throws when no
+ * serving connection exists (plain web dev / tests without a Host).
+ */
+export async function servingHostListDir(
+  path: string,
+): Promise<{ path: string; entries: HostListDirEntry[] }> {
+  const client = servingWsClient();
+  if (!client) {
+    throw new Error("No serving Host connection in this browser session");
+  }
+  const result = (await client.request("host.listDir", {
+    path,
+  })) as { path: string; entries: HostListDirEntry[] } | null;
+  return {
+    path: result?.path ?? path,
+    entries: Array.isArray(result?.entries) ? result.entries : [],
+  };
+}
+
+export async function hostForgetBrowser(): Promise<void> {
+  const client = (
+    globalThis as unknown as { __mygituiWsClient?: BrowserMgpClient }
+  ).__mygituiWsClient;
+  try {
+    client?.close?.();
+  } catch {
+    // Best effort: identity deletion below is the durable part.
+  }
+  await forgetBrowserIdentity();
+  await createOfflineCacheFromPrefs()
+    .clearAll()
+    .catch(() => {});
+}
+
 export function hostLocalStatus(): Promise<HostLocalStatus> {
   return call<HostLocalStatus>("host_local_status");
 }
@@ -66,14 +131,155 @@ export function hostEnsureLocal(autoRegister: boolean): Promise<{
   return call("host_ensure_local", { auto_register: autoRegister });
 }
 
-export function hostPairBeginTcp(address: string, port?: number): Promise<{
+export function hostPairBeginTcp(
+  address: string,
+  port?: number,
+  qrChallenge?: string,
+): Promise<{
   started: unknown;
   host_id: string;
   fingerprint: string;
   display_name: string;
   tls_pin: string | null;
 }> {
-  return call("host_pair_begin_tcp", { address, port });
+  return call("host_pair_begin_tcp", { address, port, qr_challenge: qrChallenge });
+}
+
+/** Access grant of a paired Client as served by the daemon (ADR 0015). */
+export interface RemoteAccessGrant {
+  level: "viewer" | "developer" | "full";
+  repo_paths?: string[];
+  expires_at_unix?: number;
+  unattended?: boolean;
+}
+
+export interface RemoteAccessClient {
+  clientId: string;
+  name: string;
+  mode: string;
+  pairedAt: string;
+  lastSeenAt: string | null;
+  grant: RemoteAccessGrant | null;
+  suspended: boolean;
+}
+
+/** `remoteAccess.status` reply from the Local Host daemon (Milestone 2). */
+export interface RemoteAccessStatus {
+  enabled: boolean;
+  configuredPort: number;
+  effectivePort: number;
+  announceMdns: boolean;
+  /** Remote ADB opt-in (Q47); absent from older daemons = off. */
+  adbRemoteEnabled?: boolean;
+  envPortOverride: boolean;
+  requiresRestart: boolean;
+  addresses: string[];
+  hostId: string;
+  displayName: string;
+  fingerprint: string;
+  daemonVersion: string;
+  clients: RemoteAccessClient[];
+}
+
+export function hostRemoteAccessStatus(): Promise<RemoteAccessStatus> {
+  return call<RemoteAccessStatus>("host_remote_access_status");
+}
+
+export function hostRemoteAccessSetEnabled(
+  enabled: boolean,
+  port?: number,
+): Promise<RemoteAccessStatus> {
+  return call<RemoteAccessStatus>("host_remote_access_set_enabled", { enabled, port });
+}
+
+/** Toggles the Remote ADB opt-in on the Local Host (spec Q47). */
+export function hostRemoteAccessSetAdbEnabled(
+  enabled: boolean,
+): Promise<RemoteAccessStatus> {
+  return call<RemoteAccessStatus>("host_remote_access_set_adb_enabled", {
+    enabled,
+  });
+}
+
+/** One mDNS-discovered Host candidate (never auto-paired). */
+export interface DiscoveredHost {
+  host_id: string;
+  display_name: string;
+  fingerprint: string;
+  address: string;
+  port: number;
+}
+
+export async function hostDiscoverHosts(timeoutSecs = 3): Promise<DiscoveredHost[]> {
+  const result = await call<{ hosts: DiscoveredHost[] }>("host_discover_hosts", {
+    timeout_secs: timeoutSecs,
+  });
+  return Array.isArray(result?.hosts) ? result.hosts : [];
+}
+
+/** Assign a paired Client's Access grant level on its Host (owner op). */
+export function hostSetClientGrant(
+  hostId: string,
+  clientId: string,
+  level: RemoteAccessGrant["level"],
+): Promise<unknown> {
+  return protocolRequest(hostId, "pair.setGrant", { clientId, level });
+}
+
+export function hostRevokeClient(hostId: string, clientId: string): Promise<unknown> {
+  return protocolRequest(hostId, "pair.revoke", { clientId });
+}
+
+export function hostRevokeAllClients(hostId: string): Promise<unknown> {
+  return protocolRequest(hostId, "pair.revokeAll", {});
+}
+
+/** Mint a one-time QR pairing challenge on the Local Host (owner op). */
+export async function hostMintQrChallenge(
+  hostId: string,
+): Promise<{ challenge: string; expiresInSecs: number }> {
+  const result = (await protocolRequest(hostId, "pair.mintQrChallenge", {})) as {
+    challenge: string;
+    expiresInSecs: number;
+  } | null;
+  return {
+    challenge: result?.challenge ?? "",
+    expiresInSecs: result?.expiresInSecs ?? 300,
+  };
+}
+
+/** Parsed `mygitui://pair?...` QR payload (see Rust `qr_pairing_payload`). */
+export interface QrPairingPayload {
+  address: string;
+  port: number;
+  fingerprint: string;
+  challenge: string;
+}
+
+export function parseQrPairingPayload(text: string): QrPairingPayload | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("mygitui://pair?")) return null;
+  const params = new URLSearchParams(trimmed.slice("mygitui://pair?".length));
+  const address = params.get("host") ?? "";
+  const fingerprint = params.get("fp") ?? "";
+  const challenge = params.get("challenge") ?? "";
+  if (!address || !fingerprint || !challenge) return null;
+  const port = Number(params.get("port") ?? 9410);
+  return {
+    address,
+    port: Number.isFinite(port) && port > 0 ? port : 9410,
+    fingerprint,
+    challenge,
+  };
+}
+
+export function qrPairingPayload(
+  address: string,
+  port: number,
+  fingerprint: string,
+  challenge: string,
+): string {
+  return `mygitui://pair?host=${address}&port=${port}&fp=${fingerprint}&challenge=${challenge}`;
 }
 
 export function hostPairConfirmTcp(args: {
@@ -241,6 +447,36 @@ export async function hostRemovePath(
 }
 
 /**
+ * Validates a `host.clipboardReadText` response (`{text}`); anything
+ * else (null, non-string text) reads as empty rather than throwing —
+ * the caller distinguishes "empty" from errors at the call layer.
+ */
+export function parseHostClipboardText(value: unknown): string {
+  if (value !== null && typeof value === "object" && "text" in value) {
+    const text = (value as { text?: unknown }).text;
+    return typeof text === "string" ? text : "";
+  }
+  return "";
+}
+
+/**
+ * Reads a paired Host's OS clipboard text (sessionless op, Full
+ * access; explicit action only — no sync). Rejects when the Host has
+ * no graphical clipboard (headless daemon) or the grant is short.
+ */
+export async function hostClipboardReadText(hostId: string): Promise<string> {
+  return parseHostClipboardText(
+    await protocolRequest(hostId, "host.clipboardReadText", {}),
+  );
+}
+
+/** Sends text to a paired Host's OS clipboard (sessionless, Full). */
+export async function hostClipboardWriteText(hostId: string, text: string): Promise<void> {
+  const result = await protocolRequest(hostId, "host.clipboardWriteText", { text });
+  if (result !== true) throw new Error("Host refused the clipboard write");
+}
+
+/**
  * `host.resources` shapes, single-sourced from Rust
  * (`host/resources.rs`, ts-rs; see `./types.ts`): raw Host resources
  * plus derived pressure (`PressureLevel`: `severe` is the only level
@@ -259,6 +495,7 @@ export type PressureKind = "cpu" | "memory" | "io" | "disk";
 /** Minimal shape of the browser MGP client stashed by `main.ts`. */
 interface BrowserMgpClient {
   request(op: string, params?: unknown, sessionId?: string): Promise<unknown>;
+  close?: () => void;
 }
 
 /**
@@ -300,6 +537,122 @@ export async function hostResources(
     throw new Error("Host resources require the desktop Client or a daemon-served browser bundle");
   }
   return (await client.request("host.resources", params)) as HostResources;
+}
+
+/**
+ * Remote ADB control of a paired Host (Milestone 5/7, spec Q47): the
+ * `host.adb*` sessionless daemon ops drive the Host's own adb
+ * server/devices. Privileged: Full grant required Host-side, plus
+ * the owner's explicit Remote ADB opt-in (ops refuse with
+ * `adb_remote_disabled` until enabled in Remote Access settings).
+ * Desktop rides `protocolRequest`; browser rides its WsClient.
+ */
+async function adbRequest<T>(
+  hostId: string,
+  op: string,
+  params?: Record<string, unknown>,
+): Promise<T> {
+  if (isTauri()) {
+    return (await protocolRequest(hostId, op, params ?? {})) as T;
+  }
+  const client = (
+    globalThis as unknown as { __mygituiWsClient?: BrowserMgpClient }
+  ).__mygituiWsClient;
+  if (!client) {
+    throw new Error(
+      "Remote ADB requires the desktop Client or a daemon-served browser bundle",
+    );
+  }
+  return (await client.request(op, params ?? {})) as T;
+}
+
+export function hostAdbSnapshot(hostId: string): Promise<AdbSnapshot> {
+  return adbRequest<AdbSnapshot>(hostId, "host.adbSnapshot");
+}
+
+export function hostAdbHistory(hostId: string): Promise<AdbHistoryEntry[]> {
+  return adbRequest<AdbHistoryEntry[]>(hostId, "host.adbHistory");
+}
+
+export type HostAdbDaemonAction = "start" | "restart" | "kill";
+
+export function hostAdbDaemon(
+  hostId: string,
+  action: HostAdbDaemonAction,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbDaemon", { action });
+}
+
+export function hostAdbConnect(
+  hostId: string,
+  address: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbConnect", { address });
+}
+
+export function hostAdbPair(
+  hostId: string,
+  address: string,
+  code: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbPair", { address, code });
+}
+
+export function hostAdbTcpip(
+  hostId: string,
+  serial: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbTcpip", { serial });
+}
+
+export function hostAdbReboot(
+  hostId: string,
+  serial: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbReboot", { serial });
+}
+
+export function hostAdbPromptRsa(
+  hostId: string,
+  serial: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbPromptRsa", { serial });
+}
+
+export function hostAdbScrcpyStart(
+  hostId: string,
+  serial: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbScrcpyStart", { serial });
+}
+
+export function hostAdbScrcpyStop(
+  hostId: string,
+  serial: string,
+): Promise<AdbCommandResult> {
+  return adbRequest<AdbCommandResult>(hostId, "host.adbScrcpyStop", { serial });
+}
+
+/**
+ * Builds an ADB-client-shaped surface bound to one paired Host (the
+ * `AdbStore` swaps this in when its target is remote; shape mirrors
+ * `AdbClientLike` in stores/adb.svelte.ts structurally).
+ */
+export function hostAdbClient(hostId: string) {
+  return {
+    snapshot: () => hostAdbSnapshot(hostId),
+    history: () => hostAdbHistory(hostId),
+    daemonStart: () => hostAdbDaemon(hostId, "start"),
+    daemonRestart: () => hostAdbDaemon(hostId, "restart"),
+    daemonKill: () => hostAdbDaemon(hostId, "kill"),
+    connect: (address: string) => hostAdbConnect(hostId, address),
+    pair: (address: string, code: string) => hostAdbPair(hostId, address, code),
+    tcpip: (serial: string) => hostAdbTcpip(hostId, serial),
+    reboot: (serial: string) => hostAdbReboot(hostId, serial),
+    promptRsa: (serial: string) => hostAdbPromptRsa(hostId, serial),
+    scrcpyStart: (serial: string) => hostAdbScrcpyStart(hostId, serial),
+    scrcpyStop: (serial: string) => hostAdbScrcpyStop(hostId, serial),
+  };
 }
 
 /** Parity-matrix label for a feature in the current Client (spec 04):

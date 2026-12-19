@@ -5,11 +5,13 @@ pub mod admin;
 pub mod assist;
 pub mod autostart;
 pub mod client;
+pub mod clipboard;
 pub mod daemon;
 pub mod identity;
 pub mod migration;
 pub mod pairing;
 pub mod relay;
+pub mod remote_access;
 pub mod repository_identity;
 pub mod resources;
 pub mod sessions;
@@ -30,12 +32,33 @@ use std::path::PathBuf;
 #[cfg(test)]
 pub(crate) static HOST_ENV_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// App-private data dir injected by the Tauri shell at setup
+/// (Android only). Android has no HOME/XDG, so the env-based
+/// resolution below would fall back to `./.local/share/...` under
+/// a read-only cwd and every Host/Client write would fail with
+/// EROFS (os error 30) — device-verified on a POCO during pairing.
+static APP_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Records the shell-provided app data dir (see `APP_DATA_DIR`).
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR.set(dir);
+}
+
+#[cfg(target_os = "android")]
+fn android_app_data_dir() -> Option<PathBuf> {
+    APP_DATA_DIR.get().cloned()
+}
+
 /// Per-Host-user data dir (spec 05.2).
 pub fn host_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("MYGITUI_HOST_DATA") {
         if !override_dir.is_empty() {
             return PathBuf::from(override_dir);
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(dir) = android_app_data_dir() {
+        return dir.join("mygitui-host");
     }
     #[cfg(target_os = "macos")]
     {
@@ -118,6 +141,10 @@ pub fn client_data_dir() -> PathBuf {
         if !dir.is_empty() {
             return PathBuf::from(dir);
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(dir) = android_app_data_dir() {
+        return dir.join("mygitui");
     }
     #[cfg(target_os = "macos")]
     {

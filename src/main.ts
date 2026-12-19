@@ -126,9 +126,11 @@ function showErrorBanner(message: string, details: string): void {
     bar.setAttribute("role", "alert");
     bar.style.cssText = [
       "position: fixed",
-      "left: 12px",
-      "right: 12px",
-      "bottom: 12px",
+      // Safe-area terms keep the banner clear of the gesture bar /
+      // cutout on edge-to-edge Android (0px on desktop).
+      "left: calc(12px + env(safe-area-inset-left, 0px))",
+      "right: calc(12px + env(safe-area-inset-right, 0px))",
+      "bottom: calc(12px + env(safe-area-inset-bottom, 0px))",
       "z-index: 2147483647",
       "display: flex",
       "flex-direction: column",
@@ -360,9 +362,17 @@ try {
     } catch {}
   }
   if (!isTauri() && location.protocol.startsWith("http")) {
+    // PWA (Milestone 3): register the app-shell service worker and
+    // track the install prompt. Production browser bundles only
+    // (initPwa guards) — the desktop webview and `npm run dev` are
+    // untouched.
+    try {
+      const { initPwa } = await import("$lib/pwa.svelte");
+      initPwa();
+    } catch {}
     const { connectWithPairing, defaultWsUrl, loadBrowserIdentity } =
       await import("$lib/ipc/wsTransport");
-    const { setTransport } = await import("$lib/ipc/client");
+    const { setTransport, setStreamOpener } = await import("$lib/ipc/client");
     const identity = await loadBrowserIdentity();
     const client = await connectWithPairing(
       defaultWsUrl(),
@@ -374,6 +384,11 @@ try {
         client
           .request(command, args ?? {})
           .then((v) => v as never),
+      );
+      // History walks ride the Host's `log.pages` stream (incremental
+      // pages) instead of the collected `{pages}` response.
+      setStreamOpener((kind, params, onData) =>
+        client.openStream(kind, params, onData),
       );
       (window as unknown as Record<string, unknown>).__mygituiWsClient = client;
     }

@@ -552,7 +552,7 @@
 	<div
 		bind:this={rootEl}
 		data-floating-assistant="true"
-		class="fixed right-4 bottom-9 z-[45] flex flex-col items-end {canShow ? '' : 'hidden'}"
+		class="fixed right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(2.25rem_+_env(safe-area-inset-bottom,0px))] z-[45] flex flex-col items-end {canShow ? '' : 'hidden'}"
 		inert={!canShow}
 	>
 		{#if floating.open && boundCtx}

@@ -36,5 +36,21 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
   },
-  projects: [{ name: "chromium", use: { browserName: "chromium" } }],
+  projects: [
+    {
+      name: "chromium",
+      use: {
+        browserName: "chromium",
+        // The browser-daemon spec serves the app from a Host daemon
+        // over a self-signed cert. Page loads tolerate that via
+        // `ignoreHTTPSErrors`, but Chromium refuses to FETCH a
+        // service worker script ("unknown error occurred when
+        // fetching the script") unless cert errors are ignored
+        // process-wide — without this the PWA registration test can
+        // never activate. Harmless for the http:// dev-server smoke
+        // tests sharing this project.
+        launchOptions: { args: ["--ignore-certificate-errors"] },
+      },
+    },
+  ],
 });

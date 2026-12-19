@@ -136,10 +136,44 @@ pub struct FileTransferResult {
 /// `cancel` aborts at the next chunk/file boundary (and cleans up
 /// partials); `paused` freezes the byte loops in place between
 /// chunks until cleared (partial output stays where it is).
+/// `rate_limit_bps` (Milestone 7) paces the loops to a byte budget:
+/// 0 = unlimited.
 #[derive(Debug, Clone)]
 pub struct TransferFlags {
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
+    pub rate_limit_bps: Arc<std::sync::atomic::AtomicU64>,
+    throttle: Arc<Mutex<ThrottleWindow>>,
+}
+
+/// Sliding pacing window for the bandwidth limit: bytes accounted
+/// since `start`. Reset on rate changes and after a pause so a long
+/// park cannot bank a huge burst credit.
+#[derive(Debug, Clone)]
+struct ThrottleWindow {
+    start: Option<std::time::Instant>,
+    bytes: u64,
+}
+
+impl ThrottleWindow {
+    fn reset(&mut self) {
+        self.start = Some(std::time::Instant::now());
+        self.bytes = 0;
+    }
+}
+
+/// Pure pacing core: how long to wait so `bytes_sent` over `elapsed`
+/// does not exceed `rate_bps`. Unlimited (0) or no bytes → no wait.
+fn throttle_delay(
+    elapsed: std::time::Duration,
+    bytes_sent: u64,
+    rate_bps: u64,
+) -> std::time::Duration {
+    if rate_bps == 0 || bytes_sent == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let allowed = std::time::Duration::from_secs_f64(bytes_sent as f64 / rate_bps as f64);
+    allowed.saturating_sub(elapsed)
 }
 
 impl TransferFlags {
@@ -147,6 +181,66 @@ impl TransferFlags {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
+            rate_limit_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            throttle: Arc::new(Mutex::new(ThrottleWindow {
+                start: None,
+                bytes: 0,
+            })),
+        }
+    }
+
+    /// Sets the pacing budget (bytes/sec; 0 = unlimited) and restarts
+    /// the pacing window so the new rate applies from now.
+    pub(crate) fn set_rate_limit_bps(&self, bps: u64) {
+        self.rate_limit_bps
+            .store(bps, std::sync::atomic::Ordering::Release);
+        self.throttle.lock().reset();
+    }
+
+    pub(crate) fn rate_limit_bps(&self) -> u64 {
+        self.rate_limit_bps
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Accounts `chunk_bytes` just transferred and returns how long
+    /// the loop should park before the next chunk.
+    fn throttle_account(&self, chunk_bytes: u64) -> std::time::Duration {
+        let rate = self.rate_limit_bps();
+        if rate == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let mut window = self.throttle.lock();
+        if window.start.is_none() {
+            window.reset();
+        }
+        window.bytes = window.bytes.saturating_add(chunk_bytes);
+        let elapsed = window.start.unwrap().elapsed();
+        throttle_delay(elapsed, window.bytes, rate)
+    }
+
+    fn reset_throttle(&self) {
+        self.throttle.lock().reset();
+    }
+
+    /// Sync-engine pacing wait after a chunk lands (Milestone 7):
+    /// sleeps in short slices so cancel/pause still take effect
+    /// promptly. No-op when unlimited.
+    pub(crate) fn throttle_sync(&self, chunk_bytes: u64) {
+        let mut remaining = self.throttle_account(chunk_bytes);
+        while !remaining.is_zero() && !self.is_cancelled() && !self.is_paused() {
+            let slice = remaining.min(std::time::Duration::from_millis(50));
+            std::thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+    }
+
+    /// Async-engine pacing wait (see [`Self::throttle_sync`]).
+    pub(crate) async fn throttle_async(&self, chunk_bytes: u64) {
+        let mut remaining = self.throttle_account(chunk_bytes);
+        while !remaining.is_zero() && !self.is_cancelled() && !self.is_paused() {
+            let slice = remaining.min(std::time::Duration::from_millis(50));
+            tokio::time::sleep(slice).await;
+            remaining = remaining.saturating_sub(slice);
         }
     }
 
@@ -172,15 +266,26 @@ impl TransferFlags {
     /// paused breaks out so the caller reports cancellation instead
     /// of hanging forever.
     pub(crate) fn wait_while_paused_sync(&self) {
+        let mut waited = false;
         while self.is_paused() && !self.is_cancelled() {
+            waited = true;
             std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // A park must not bank throttle credit for its whole duration.
+        if waited {
+            self.reset_throttle();
         }
     }
 
     /// Async-engine pause wait (see [`Self::wait_while_paused_sync`]).
     pub(crate) async fn wait_while_paused_async(&self) {
+        let mut waited = false;
         while self.is_paused() && !self.is_cancelled() {
+            waited = true;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if waited {
+            self.reset_throttle();
         }
     }
 }
@@ -231,6 +336,18 @@ impl FileTransferRegistry {
     pub fn set_paused(&self, transfer_id: &str, paused: bool) -> bool {
         if let Some(flag) = self.active.lock().get(transfer_id) {
             flag.set_paused(paused);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets the bandwidth budget (bytes/sec, 0 = unlimited) for an
+    /// active transfer (Milestone 7); applies from the next chunk.
+    /// Returns whether the transfer is registered.
+    pub fn set_rate_limit(&self, transfer_id: &str, rate_limit_bps: u64) -> bool {
+        if let Some(flag) = self.active.lock().get(transfer_id) {
+            flag.set_rate_limit_bps(rate_limit_bps);
             true
         } else {
             false
@@ -1105,6 +1222,7 @@ pub(crate) fn copy_local_to_local_sync(
                 return Err(msg);
             }
             tracker.record_bytes(&file.display_name, n as u64);
+            cancel.throttle_sync(n as u64);
         }
         if let Err(err) = writer.flush() {
             let msg = format!("flushing `{}`: {err}", file.display_name);
@@ -1736,6 +1854,7 @@ pub(crate) async fn upload_local_to_remote(
                 return Err(msg);
             }
             tracker.record_bytes(&file.display_name, n as u64);
+            cancel.throttle_async(n as u64).await;
         }
         if let Err(err) = writer.flush().await {
             session.sftp_invalidate();
@@ -2212,6 +2331,7 @@ pub(crate) async fn download_remote_to_local(
                 return Err(msg);
             }
             tracker.record_bytes(&file.display_name, n as u64);
+            cancel.throttle_async(n as u64).await;
         }
         if let Err(err) = writer.flush().await {
             let msg = format!("flushing `{}`: {err}", file.display_name);
@@ -2708,6 +2828,7 @@ pub(crate) async fn copy_remote_to_remote(
                 return Err(msg);
             }
             tracker.record_bytes(&file.display_name, n as u64);
+            cancel.throttle_async(n as u64).await;
         }
         if let Err(err) = writer.flush().await {
             dst_session.sftp_invalidate();
@@ -3118,6 +3239,7 @@ pub(crate) async fn export_host_to_local<L: HostByteLane + ?Sized>(
             }
             offset += data.len() as u64;
             tracker.record_bytes(&file.display_name, data.len() as u64);
+            cancel.throttle_async(data.len() as u64).await;
         }
         if let Err(err) = writer.flush().await {
             let msg = format!("flushing `{}`: {err}", file.display_name);
@@ -3443,6 +3565,7 @@ pub(crate) async fn import_local_to_host<L: HostByteLane + ?Sized>(
             }
             offset += n as u64;
             tracker.record_bytes(&file.display_name, n as u64);
+            cancel.throttle_async(n as u64).await;
         }
         if offset == 0 {
             // Empty file: the read loop never wrote a chunk, so create
@@ -3841,6 +3964,20 @@ pub fn file_transfer_set_paused(
     transfers.set_paused(&transfer_id, paused)
 }
 
+/// Sets the bandwidth budget (bytes/sec; 0 = unlimited) for an
+/// in-flight transfer (Milestone 7). Applies from the next chunk;
+/// the Client registry, daemon-owned transfers, and machine-file
+/// lanes all pace through the same `TransferFlags` throttle.
+/// Returns whether the transfer is registered in this process.
+#[tauri::command(rename_all = "snake_case")]
+pub fn file_transfer_set_rate_limit(
+    transfer_id: String,
+    rate_limit_bps: u64,
+    transfers: State<'_, FileTransferRegistry>,
+) -> bool {
+    transfers.set_rate_limit(&transfer_id, rate_limit_bps)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3857,6 +3994,66 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn throttle_delay_paces_to_rate_budget() {
+        use std::time::Duration;
+        // Unlimited / nothing sent → never wait.
+        assert_eq!(throttle_delay(Duration::ZERO, 1_000_000, 0), Duration::ZERO);
+        assert_eq!(throttle_delay(Duration::ZERO, 0, 1_000), Duration::ZERO);
+        // 1000 B at 1000 B/s from a cold window → a full second.
+        assert_eq!(
+            throttle_delay(Duration::ZERO, 1_000, 1_000),
+            Duration::from_secs(1)
+        );
+        // Elapsed time inside the window counts against the budget.
+        assert_eq!(
+            throttle_delay(Duration::from_millis(600), 1_000, 1_000),
+            Duration::from_millis(400)
+        );
+        // Window already over budget time → catch up immediately.
+        assert_eq!(
+            throttle_delay(Duration::from_secs(5), 1_000, 1_000),
+            Duration::ZERO
+        );
+        // Fractional byte budgets round through f64 seconds.
+        assert_eq!(
+            throttle_delay(Duration::ZERO, 500, 1_000),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn rate_limit_flags_and_registry_wiring() {
+        use std::time::Duration;
+        let flags = TransferFlags::new();
+        assert_eq!(flags.rate_limit_bps(), 0);
+        // Unlimited throttle is a no-op even for huge chunks.
+        let started = std::time::Instant::now();
+        flags.throttle_sync(1_000_000);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        flags.set_rate_limit_bps(50_000);
+        assert_eq!(flags.rate_limit_bps(), 50_000);
+        // 10_000 B at 50_000 B/s ≈ 200 ms pacing wait (lower bound only —
+        // loaded CI may overshoot, never undershoot by much).
+        let started = std::time::Instant::now();
+        flags.throttle_sync(10_000);
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "expected pacing delay, got {:?}",
+            started.elapsed()
+        );
+
+        // Registry: unknown ids refuse; registered ids apply.
+        let registry = FileTransferRegistry::default();
+        assert!(!registry.set_rate_limit("nope", 1024));
+        let (registered, _guard) = registry.register("t-1");
+        assert!(registry.set_rate_limit("t-1", 2048));
+        assert_eq!(registered.rate_limit_bps(), 2048);
+        assert!(registry.set_rate_limit("t-1", 0));
+        assert_eq!(registered.rate_limit_bps(), 0);
     }
 
     #[test]

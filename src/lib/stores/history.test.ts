@@ -5,7 +5,15 @@
  * handles so tests can push pages (including stale ones) on demand.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { onRepoChanged, streamLog } from "$lib/ipc/client";
 import type { RepoChangedEvent } from "$lib/ipc/types";
 import { resetRepoEvents } from "$lib/events/repoEvents";
@@ -13,6 +21,10 @@ import type { CommitInfo, GraphRow, LogFilter, LogPage } from "$lib/ipc/types";
 import { EMPTY_FILTER } from "./history-logic";
 import { HISTORY_PREFS_PREFIX } from "./historyPrefs";
 import { HistoryStore } from "$lib/stores/history.svelte";
+import {
+  createMemoryOfflineStorage,
+  OfflineCache,
+} from "$lib/offline/cache";
 
 vi.mock("$lib/ipc/client", () => ({
   streamLog: vi.fn(),
@@ -906,5 +918,102 @@ describe("pendingCount coalescing", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Offline cache (M6): a completed walk is cached encrypted; a failed
+// stream (Host unreachable) replays it stale-marked instead of erroring.
+// ---------------------------------------------------------------------------
+
+describe("HistoryStore offline cache (M6)", () => {
+  beforeAll(async () => {
+    // jsdom may not expose WebCrypto.subtle; borrow Node's (same guard as
+    // offline/cache.test.ts).
+    if (!globalThis.crypto?.subtle) {
+      const { webcrypto } = await import("node:crypto");
+      Object.defineProperty(globalThis, "crypto", {
+        value: webcrypto,
+        configurable: true,
+      });
+    }
+  });
+
+  function rejectingStream(): void {
+    mockStreamLog.mockImplementation(
+      (() =>
+        Promise.reject(new Error("host unreachable"))) as typeof streamLog,
+    );
+  }
+
+  it("caches a completed walk and replays it stale-marked when the host is unreachable", async () => {
+    const storage = createMemoryOfflineStorage();
+    const cache = new OfflineCache({ enabled: true, storage });
+    const store = new HistoryStore({ offlineCache: cache });
+    store.start("repo-1");
+
+    const first = makePage(0, 2, 0);
+    first.next_cursor = "cursor-1";
+    calls[0]!.deliver(first);
+    calls[0]!.deliver(makePage(2, 2, 0)); // exhaustion page (cursor null)
+    calls[0]!.finish();
+    expect(store.count).toBe(4);
+
+    // Exhaustion stored the walk (bounded, encrypted at rest).
+    await vi.waitFor(async () => {
+      expect(await storage.listEntries()).toHaveLength(1);
+    });
+    store.destroy();
+
+    // Fresh store, unreachable Host: cached walk replays, stale-marked,
+    // with no error surfaced.
+    rejectingStream();
+    const offline = new HistoryStore({ offlineCache: cache });
+    offline.start("repo-1");
+    await vi.waitFor(() => {
+      expect(offline.offlineStaleAt).not.toBeNull();
+    });
+    expect(offline.error).toBeNull();
+    expect(offline.loading).toBe(false);
+    expect(offline.count).toBe(4);
+    offline.destroy();
+  });
+
+  it("surfaces the stream error when no cached walk exists", async () => {
+    const cache = new OfflineCache({
+      enabled: true,
+      storage: createMemoryOfflineStorage(),
+    });
+    rejectingStream();
+    const store = new HistoryStore({ offlineCache: cache });
+    store.start("repo-1");
+    await vi.waitFor(() => {
+      expect(store.error).toContain("host unreachable");
+    });
+    expect(store.offlineStaleAt).toBeNull();
+    store.destroy();
+  });
+
+  it("stays inert while the cache is disabled (pref off): no store, error surfaces", async () => {
+    const storage = createMemoryOfflineStorage();
+    const cache = new OfflineCache({ enabled: false, storage });
+    const store = new HistoryStore({ offlineCache: cache });
+    store.start("repo-1");
+    calls[0]!.deliver(makePage(0, 2, 0));
+    calls[0]!.finish();
+    // Give any (disabled) put a chance to run, then prove nothing stored.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(await storage.listEntries()).toHaveLength(0);
+    store.destroy();
+
+    rejectingStream();
+    const offline = new HistoryStore({ offlineCache: cache });
+    offline.start("repo-1");
+    await vi.waitFor(() => {
+      expect(offline.error).toContain("host unreachable");
+    });
+    expect(offline.offlineStaleAt).toBeNull();
+    offline.destroy();
   });
 });

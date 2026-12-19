@@ -47,6 +47,7 @@ import type {
   ProjectInfo,
   ProjectScript,
 } from "$lib/ipc/types";
+import { hostAdbClient } from "$lib/ipc/hosts";
 import { actionsStore, type ActionDef } from "$lib/stores/actions.svelte";
 import { projectsStore } from "$lib/stores/projects.svelte";
 import { tabStore } from "$lib/stores/tabs.svelte";
@@ -98,6 +99,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 
 /** localStorage key for the persisted selected serial (versioned envelope). */
 export const ADB_SELECTED_KEY = "mygitui.adbSelectedSerial";
+
+/**
+ * localStorage key for the persisted ADB target Host (Milestone 5/7,
+ * spec Q47): `null` = this device's adb; a Host id = drive that
+ * paired Host's adb via `host.adb*` ops.
+ */
+export const ADB_TARGET_HOST_KEY = "mygitui.adbTargetHost";
 
 /** The backend surface the store needs (tests inject fakes). */
 export interface AdbClientLike {
@@ -239,6 +247,18 @@ function loadSelectedSerial(storage: StorageLike | null): string | null {
   });
 }
 
+/** Reads the persisted ADB target Host (`null` = this device). */
+function loadTargetHost(storage: StorageLike | null): string | null {
+  return loadVersioned<string>({
+    storage,
+    key: ADB_TARGET_HOST_KEY,
+    parse: (data) =>
+      typeof data === "string" && data.length > 0 && data.length <= 256
+        ? data
+        : null,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -254,10 +274,18 @@ export class AdbStore {
   busyOps = $state<Record<string, boolean>>({});
   /** Persisted selected target serial (`null` = dialog default). */
   selectedSerial = $state<string | null>(null);
+  /**
+   * ADB target Host (Q47): `null` = this device's adb (local lane);
+   * a paired Host id = drive that Host's adb via `host.adb*` ops.
+   * Deploy/logcat stay local-only (see their guards).
+   */
+  targetHostId = $state<string | null>(null);
   /** Logcat action-run id per serial (the stream the runner owns). */
   logcatRuns = $state<Record<string, string>>({});
 
   readonly #client: AdbClientLike;
+  readonly #remoteFactory: (hostId: string) => AdbClientLike;
+  readonly #remoteClients = new Map<string, AdbClientLike>();
   readonly #scheduler: PollScheduler;
   readonly #storage: StorageLike | null;
 
@@ -265,11 +293,42 @@ export class AdbStore {
     client: AdbClientLike = defaultClient(),
     scheduler: PollScheduler = pollScheduler,
     storage: StorageLike | null = defaultAdbStorage(),
+    remoteClientFactory: (hostId: string) => AdbClientLike = hostAdbClient,
   ) {
     this.#client = client;
+    this.#remoteFactory = remoteClientFactory;
     this.#scheduler = scheduler;
     this.#storage = storage;
     this.selectedSerial = loadSelectedSerial(storage);
+    this.targetHostId = loadTargetHost(storage);
+  }
+
+  /** The client for the current target (local lane or remote Host). */
+  #activeClient(): AdbClientLike {
+    const hostId = this.targetHostId;
+    if (hostId === null) return this.#client;
+    let client = this.#remoteClients.get(hostId);
+    if (client === undefined) {
+      client = this.#remoteFactory(hostId);
+      this.#remoteClients.set(hostId, client);
+    }
+    return client;
+  }
+
+  /**
+   * Switches the ADB target (`null` = this device). Persists the
+   * choice, drops the previous target's snapshot/history/selection,
+   * and refetches against the new target.
+   */
+  setTargetHost(hostId: string | null): void {
+    this.targetHostId = hostId;
+    writeEnvelope(this.#storage, ADB_TARGET_HOST_KEY, hostId);
+    this.snapshot = null;
+    this.history = [];
+    this.error = null;
+    this.select(null);
+    void this.refresh();
+    void this.refreshHistory();
   }
 
   // -- selection -------------------------------------------------------------
@@ -342,7 +401,7 @@ export class AdbStore {
   async #fetchSnapshot(): Promise<boolean> {
     try {
       this.snapshot = await withTimeout(
-        this.#client.snapshot(),
+        this.#activeClient().snapshot(),
         ADB_SNAPSHOT_TIMEOUT_MS,
         "adb snapshot",
       );
@@ -358,7 +417,7 @@ export class AdbStore {
   async refreshHistory(): Promise<void> {
     try {
       this.history = await withTimeout(
-        this.#client.history(),
+        this.#activeClient().history(),
         ADB_SNAPSHOT_TIMEOUT_MS,
         "adb history",
       );
@@ -412,39 +471,39 @@ export class AdbStore {
   // -- daemon lifecycle ----------------------------------------------------------
 
   daemonStart(): Promise<AdbCommandResult | null> {
-    return this.#runResult("daemon-start", () => this.#client.daemonStart());
+    return this.#runResult("daemon-start", () => this.#activeClient().daemonStart());
   }
 
   daemonRestart(): Promise<AdbCommandResult | null> {
-    return this.#runResult("daemon-restart", () => this.#client.daemonRestart());
+    return this.#runResult("daemon-restart", () => this.#activeClient().daemonRestart());
   }
 
   daemonKill(): Promise<AdbCommandResult | null> {
-    return this.#runResult("daemon-kill", () => this.#client.daemonKill());
+    return this.#runResult("daemon-kill", () => this.#activeClient().daemonKill());
   }
 
   // -- wireless --------------------------------------------------------------------
 
   connect(address: string): Promise<AdbCommandResult | null> {
-    return this.#runResult("connect", () => this.#client.connect(address));
+    return this.#runResult("connect", () => this.#activeClient().connect(address));
   }
 
   pair(address: string, code: string): Promise<AdbCommandResult | null> {
-    return this.#runResult("pair", () => this.#client.pair(address, code));
+    return this.#runResult("pair", () => this.#activeClient().pair(address, code));
   }
 
   tcpip(serial: string): Promise<AdbCommandResult | null> {
-    return this.#runResult(`tcpip:${serial}`, () => this.#client.tcpip(serial));
+    return this.#runResult(`tcpip:${serial}`, () => this.#activeClient().tcpip(serial));
   }
 
   reboot(serial: string): Promise<AdbCommandResult | null> {
-    return this.#runResult(`reboot:${serial}`, () => this.#client.reboot(serial));
+    return this.#runResult(`reboot:${serial}`, () => this.#activeClient().reboot(serial));
   }
 
   /** Re-triggers the RSA dialog; an `unauthorized` failure IS the trigger. */
   async promptRsa(serial: string): Promise<AdbCommandResult | null> {
     const result = await this.#runResult(`rsa:${serial}`, () =>
-      this.#client.promptRsa(serial),
+      this.#activeClient().promptRsa(serial),
     );
     if (result !== null && !result.failed) {
       toast("RSA prompt sent — check the device and allow debugging.", {
@@ -459,8 +518,8 @@ export class AdbStore {
   async scrcpyToggle(serial: string): Promise<void> {
     const running = this.scrcpyRunning(serial);
     const result = running
-      ? await this.#runResult(`scrcpy:${serial}`, () => this.#client.scrcpyStop(serial))
-      : await this.#runResult(`scrcpy:${serial}`, () => this.#client.scrcpyStart(serial));
+      ? await this.#runResult(`scrcpy:${serial}`, () => this.#activeClient().scrcpyStop(serial))
+      : await this.#runResult(`scrcpy:${serial}`, () => this.#activeClient().scrcpyStart(serial));
     if (result !== null && !result.failed) {
       toast(result.output || result.label, { kind: "success" });
     }
@@ -491,6 +550,13 @@ export class AdbStore {
    * cancellable like every action) or cancels the live one.
    */
   async logcatToggle(serial: string): Promise<void> {
+    if (this.targetHostId !== null) {
+      toast(
+        "Logcat streams through this device's action runner — switch the ADB target to This device.",
+        { kind: "error" },
+      );
+      return;
+    }
     const runningId = this.logcatRunId(serial);
     if (runningId !== null) {
       await actionsStore.cancel(runningId);
@@ -534,6 +600,13 @@ export class AdbStore {
    * local Android project is available.
    */
   async deploy(serial: string): Promise<boolean> {
+    if (this.targetHostId !== null) {
+      toast(
+        "Install & launch builds and installs from this device's repositories — switch the ADB target to This device.",
+        { kind: "error" },
+      );
+      return false;
+    }
     const tab = tabStore.active;
     if (tab === null || tab.deviceId || tab.hostId) {
       toast(

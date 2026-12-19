@@ -51,7 +51,7 @@ One of the two AI services features run against: opencode or OpenRouter.
 _Avoid_: provider (overloaded — means the LLM provider inside a backend)
 
 **Floating assistant**:
-The app-level, non-modal assistant surface anchored bottom-right above the footer: a button that expands into the assistant panel (Chat + Activity) over the current view, available wherever a repository context exists. It replaces the former sidebar assistant panel and Overview chat rail — there is exactly one assistant surface.
+The single assistant surface for Chat and Activity available wherever a repository context exists. It opens over the workspace on desktop, full-screen on phones and in a resizable panel on tablets.
 _Avoid_: assistant panel (as a layout panel), chat rail, sidebar chat
 
 **Status pill**:
@@ -67,6 +67,10 @@ _Avoid_: calling any AI capability "agent mode"
 **Tab**:
 A Client view onto one **Repository**, attached to one **Session** of its active **Checkout**; switching the active **Host** reattaches the tab to another **Checkout**'s **Session** without closing either.
 _Avoid_: per-host tab, repo window
+
+**Follow device**:
+An optional mode in which one **Client** follows another **Client**’s navigation within its own **Access grant**.
+_Avoid_: shared layout, remote control
 
 **Library**:
 The Client's explicit Overview membership: repositories the user opened (recents), favorited, or added via "Add folder…", plus currently open Tabs. Discovered Checkouts (Host cache, Device scans) are not Library members — they surface only as grouped siblings of a member Repository.
@@ -95,15 +99,31 @@ The mygitui process running on a **Host**, holding live **Sessions** and executi
 _Avoid_: agent, server
 
 **Client**:
-A mygitui instance — desktop app or browser — attached to a **Host**'s **Session**; disconnecting a Client detaches without ending the Session.
+A desktop app, **Android Client** or **Browser Client** that can attach to a **Host**'s **Session**. Disconnecting a **Client** leaves the **Session** running.
 _Avoid_: frontend, window
+
+**Android Client**:
+The dedicated Android app that connects to a **Host** to work with its **Sessions**.
+_Avoid_: Android mini menu, mobile Host
+
+**Browser Client**:
+A **Client** served by a **Host** and used in a browser tab or as an installed web app, including on Android.
+_Avoid_: web Host, web server
 
 **Machine files**:
 The top-level screen for browsing and managing files across **Machines**, independent of any **Checkout** or **Session**; its primary job is copying and moving files between **Machines** with full transfer visibility, while general browsing and editing are secondary. Git-aware work inside a **Checkout** stays with the Checkout Files panel.
 _Avoid_: hosts file, file explorer, Files panel
 
 **Machine**:
-One endpoint addressed by a pane in **Machine files**: the **Local Host**, a paired **Host**, or a legacy **Device**.
+One endpoint addressed by a pane in **Android Client**:
+The dedicated Android app that connects to a **Host** to work with its **Sessions**.
+_Avoid_: Android mini menu, mobile Host
+
+**Browser Client**:
+A **Client** served by a **Host** and used in a browser tab or as an installed web app, including on Android.
+_Avoid_: web Host, web server
+
+**Machine files**: the **Local Host**, a paired **Host**, or a legacy **Device**.
 _Avoid_: endpoint, environment, host (unqualified as umbrella)
 
 **Repository**:
@@ -135,7 +155,7 @@ A per-**Checkout** git bundle of refs taken to a user-chosen secure location bef
 _Avoid_: backup (unqualified)
 
 **Session**:
-The Host-owned live working state bound to a **Checkout** — its tabs, terminals, running jobs, and chats — to which **Clients** attach and detach.
+The Host-owned live working state bound to a **Checkout** — its editor buffers, terminals, running jobs, and chats — to which **Clients** attach and detach.
 _Avoid_: local session, tab session
 
 **Host resources**:
@@ -174,12 +194,20 @@ _Avoid_: using "device" for a paired Host
 The ceremony by which a **Client** and a **Host** exchange and pin each other's public keys, approved on the Host, granting that Client access to the Host's **Sessions**.
 _Avoid_: login, account linking
 
+**Access grant**:
+The permissions a **Host** assigns to a paired **Client**, including the accessible repositories, allowed operations and any expiry. A **Driver** or **Observer** role can further limit this access.
+_Avoid_: session role, login
+
+**Unattended access**:
+Permission for a previously paired **Client** to use its **Access grant** while the **Host** computer is locked.
+_Avoid_: always-on mode
+
 **Relay**:
 A self-hostable rendezvous component that forwards end-to-end encrypted traffic between a paired **Client** and **Host**; it sees routing metadata only, never **Session** content.
 _Avoid_: proxy, cloud account
 
 **Driver**:
-An attached **Client** in the role permitted to mutate a **Session** — run operations, answer approvals, and hold editor locks.
+An attached **Client** whose role permits changes to a **Session** within its **Access grant**.
 _Avoid_: owner, primary client
 
 **Observer**:

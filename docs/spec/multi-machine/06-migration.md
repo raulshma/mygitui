@@ -52,3 +52,7 @@ Legacy Device surface stays functional indefinitely (§04.7), labelled legacy, g
 ## 6. Rollback
 
 Per-device rollback = tombstone reversal (Device row active again, `ssh://` tabs restored from backup key in localStorage written at step 6, daemon left installed harmlessly). Local Host rollback = §3 fallback path next launch. Daemon-side migrated state is inert if never attached again.
+
+## Upgrading paired Clients to Access grants
+
+Preserve existing Client identities and keys. Suspend remote authorization for legacy pairings without a grant until the Host owner reviews and assigns permissions. A missing grant must never imply Viewer or Full access. Preserve trusted same-user local desktop access automatically.

@@ -117,6 +117,12 @@
       ? String(ai.config.agenticBudget.maxToolCalls)
       : "",
   );
+  // Approval auto-reject timeout in seconds (M6); empty = client default.
+  let approvalTimeoutSeconds = $state(
+    ai.config.approvalTimeoutSeconds !== undefined
+      ? String(ai.config.approvalTimeoutSeconds)
+      : "",
+  );
 
   // --- Floating assistant status pill (ADR 0012) ---
   const PILL_SEGMENTS: { key: keyof AssistantPillConfig; label: string; hint: string }[] = [
@@ -197,10 +203,16 @@
     );
   }
 
+  function commitApprovalTimeout(): void {
+    ai.setApprovalTimeoutSeconds(parseBudgetCap(approvalTimeoutSeconds));
+  }
+
   function resetAgenticBudget(): void {
     budgetWallMinutes = "";
     budgetToolCalls = "";
+    approvalTimeoutSeconds = "";
     ai.setAgenticBudget(undefined);
+    ai.setApprovalTimeoutSeconds(undefined);
     toast("Agentic budget reset to defaults (5 min / 40 tool calls)", { kind: "success" });
   }
 
@@ -1150,7 +1162,27 @@
             onchange={commitAgenticBudget}
           />
         </label>
+
+        <label class="flex items-center gap-2">
+          <span class="text-ui-meta text-muted-foreground">Approval timeout:</span>
+          <div class="flex items-center gap-1">
+            <Input
+              class="h-8 w-20 rounded text-center text-ui-meta"
+              type="number"
+              min="1"
+              placeholder="auto"
+              bind:value={approvalTimeoutSeconds}
+              onchange={commitApprovalTimeout}
+            />
+            <span class="text-ui-micro text-muted-foreground">sec</span>
+          </div>
+        </label>
       </div>
+      <span class="text-ui-micro text-muted-foreground">
+        Unanswered approval asks are auto-rejected after this long — never silently approved
+        (empty = default: 5 min for Browser/Android Clients, 2 min on desktop). Resetting above
+        clears it too.
+      </span>
     </div>
 
     <!-- Standard AI Capabilities (Clean toggle list) -->

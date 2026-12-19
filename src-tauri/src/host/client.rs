@@ -127,6 +127,21 @@ pub fn upsert_host(host: PairedHost) {
     let _ = save_hosts(&hosts);
 }
 
+/// Forgets a paired Host Client-side (spec Q63 unpair): removes its
+/// record from `hosts.json`. Returns false when no such record existed.
+/// The Host-side pairing record is untouched — the owner revokes that
+/// Host-side (`pair.revoke` / Remote Access) independently.
+pub fn remove_host(host_id: &str) -> bool {
+    let mut hosts = load_hosts();
+    let before = hosts.len();
+    hosts.retain(|h| h.host_id != host_id);
+    if hosts.len() == before {
+        return false;
+    }
+    let _ = save_hosts(&hosts);
+    true
+}
+
 /// Client identity (spec 07.2.2): Ed25519 keypair per desktop install,
 /// stored `0600` under the client data dir; the SSH password (if any) stays
 /// in the OS keyring via the existing secrets store, never here.
@@ -196,14 +211,24 @@ impl ProtocolConnection {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.pending.lock().insert(id, resp_tx);
         let req = Request {
             op: op.to_string(),
             session_id: session_id.map(str::to_string),
             params,
         };
         let frame = frame_json(crate::mgp::kind::REQUEST, id, &req).map_err(|e| e.to_string())?;
+        // Connection writers skip frames that fail the size-capped
+        // encode; sending an oversized request would hang the pending
+        // id forever. Refuse up front instead.
+        if frame.payload.len() + 9 > crate::mgp::MAX_FRAME_BYTES {
+            return Err(format!(
+                "frame_too_large: request `{op}` is {} bytes (max {})",
+                frame.payload.len() + 9,
+                crate::mgp::MAX_FRAME_BYTES
+            ));
+        }
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.pending.lock().insert(id, resp_tx);
         self.tx
             .send(frame)
             .await
@@ -1314,6 +1339,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovered_from_parts_requires_host_id() {
+        let mut props: HashMap<String, String> = HashMap::new();
+        assert!(discovered_from_parts(&props, 9410, Some("192.168.1.10".into())).is_none());
+        props.insert("hostId".into(), "host_abc".into());
+        props.insert("fp".into(), "AB12CD34".into());
+        props.insert("name".into(), "Studio PC".into());
+        let found = discovered_from_parts(&props, 9410, Some("192.168.1.10".into())).unwrap();
+        assert_eq!(found.host_id, "host_abc");
+        assert_eq!(found.display_name, "Studio PC");
+        assert_eq!(found.fingerprint, "AB12CD34");
+        assert_eq!(found.address, "192.168.1.10");
+        assert_eq!(found.port, 9410);
+    }
+
+    #[test]
     fn endpoint_order_local_tcp_ssh_relay() {
         let host = PairedHost {
             host_id: "h1".into(),
@@ -1390,6 +1430,86 @@ mod tests {
             vec![TransportKind::Tcp, TransportKind::Ssh, TransportKind::Relay]
         );
     }
+}
+
+/// A Host found via LAN mDNS discovery (`_mygitui._tcp`). Discovery
+/// never pairs anything: it yields connect candidates whose identity
+/// the pairing ceremony still verifies (fingerprint + pin).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub host_id: String,
+    pub display_name: String,
+    /// Fingerprint with dashes removed, as announced in TXT (`fp`).
+    pub fingerprint: String,
+    pub address: String,
+    pub port: u16,
+}
+
+/// Build a discovery candidate from resolved TXT properties + first
+/// address (pure; unit-tested). Returns `None` without a hostId.
+fn discovered_from_parts(
+    properties: &HashMap<String, String>,
+    port: u16,
+    address: Option<String>,
+) -> Option<DiscoveredHost> {
+    let host_id = properties.get("hostId")?.clone();
+    if host_id.is_empty() {
+        return None;
+    }
+    Some(DiscoveredHost {
+        host_id,
+        display_name: properties
+            .get("name")
+            .cloned()
+            .unwrap_or_else(|| "mygitui-host".to_string()),
+        fingerprint: properties.get("fp").cloned().unwrap_or_default(),
+        address: address.unwrap_or_default(),
+        port,
+    })
+}
+
+/// Browse `_mygitui._tcp` for `timeout` and return resolved Hosts
+/// (deduplicated by host_id, first address wins). Best-effort: any
+/// mDNS failure yields whatever was collected (possibly empty) —
+/// manual address entry remains the fallback (spec Q9).
+pub async fn discover_hosts(timeout: Duration) -> Vec<DiscoveredHost> {
+    let daemon = match mdns_sd::ServiceDaemon::new() {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let receiver = match daemon.browse(super::daemon::MDNS_SERVICE_TYPE) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut found: Vec<DiscoveredHost> = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Poll with per-event timeout until the deadline passes.
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, receiver.recv_async()).await {
+            Ok(Ok(event)) => {
+                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                    let mut props: HashMap<String, String> = HashMap::new();
+                    for key in ["hostId", "fp", "name", "v"] {
+                        if let Some(v) = info.get_property_val_str(key) {
+                            props.insert(key.to_string(), v.to_string());
+                        }
+                    }
+                    let address = info.get_addresses_v4().iter().next().map(|a| a.to_string());
+                    if let Some(host) = discovered_from_parts(&props, info.get_port(), address) {
+                        if !found.iter().any(|h| h.host_id == host.host_id) {
+                            found.push(host);
+                        }
+                    }
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    found
 }
 
 #[cfg(test)]

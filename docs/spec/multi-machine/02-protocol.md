@@ -51,9 +51,9 @@ All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values wit
 | `host.info` | — | `{hostId, displayName, fingerprint, daemonVersion, protocol, endpoints[], capabilities[]}` |
 | `host.listSessions` | `{includeDetached:true}` | live Sessions w/ presence summary (§03.5) |
 | `host.listCheckouts` | — | registered Checkouts `{checkoutId, path, displayName, lastOpened}` |
-| `pair.begin` | `{clientId, clientName, pubkeyEd25519, transport}` | starts code ceremony (§07.3); Host displays code |
-| `pair.confirm` | `{code}` | `{paired:true}` + Host signs pairing record |
-| `pair.revoke` | `{clientId}` | paired driver only; self-revocation allowed |
+| `pair.begin` | `{clientId, clientName, pubkeyEd25519, transport}` | starts code or QR ceremony (§07.3) |
+| `pair.confirm` | code or QR proof | Host approval required before signing the pairing record |
+| `pair.revoke` | `{clientId}` | Host administrator approval to revoke others; self-revocation allowed |
 | `host.rename` | `{displayName}` | driver only |
 | `session.open` | `{path}` or `{checkoutId}` | creates-or-attaches Session; `{sessionId, checkoutId, snapshot}` (§03.2) |
 | `session.attach` | `{sessionId, rolePreference}` | joins presence; `{role, snapshot, afterSeq}` |
@@ -87,7 +87,7 @@ Unix socket `$XDG_RUNTIME_DIR/mygitui/host.sock` fallback `<dataDir>/run/host.so
 
 ### 4.2 Direct TCP/WSS
 
-Daemon binds configured interface (default: all interfaces; recommended LAN/VPN) port 9410, TLS 1.3 via rustls, self-signed ECDSA cert generated first run (SPKI fingerprint = pairing fingerprint companion, §07.2). HTTP upgrade to WebSocket at `/mgp`; `/` serves the web bundle (§01.5); all other paths 404. Desktop Client: tokio WebSocket client verifying pinned SPKI (TOFU at pairing, hard-fail on change until re-pair). Browser: OS trust store + user-accepted exception on first load; fingerprint compared out-of-band during pairing (§07.3 step note). Heartbeat Ping/Pong 30 s.
+Direct LAN access starts disabled. Once enabled, the daemon binds selected private interfaces on configurable port 9410 with TLS 1.3 via rustls. Use a generated certificate covering configured addresses or a supplied trusted certificate. See [network configuration and trust](11-lan-and-mobile.md#network-configuration-and-trust). HTTP upgrade to WebSocket at `/mgp`; `/` serves the web bundle (§01.5); the signed Android APK is available for LAN installation when provided, and unknown paths return 404. Desktop Client: tokio WebSocket client verifying pinned SPKI (TOFU at pairing, hard-fail on change until re-pair). Browser: guided certificate trust setup with out-of-band fingerprint comparison (§07.3). Heartbeat Ping/Pong 30 s.
 
 ### 4.3 SSH-carried (Broker)
 
@@ -116,7 +116,7 @@ Daemon announces `_mygitui._tcp` TXT `{hostId, fp=<fingerprint16>, v=<major.mino
 
 ## 5. Pairing flows (summary; normative crypto §07.3)
 
-1. **Direct TCP**: Client connects WSS (accepts/cert-pins TLS on first use after fingerprint check), `pair.begin` → Host displays 6-digit code (GUI if host has mygitui app, else `mygitui host admin pair-code` CLI / daemon log) → user enters code in Client → `pair.confirm` → exchange+pin keys, sign pairing records both sides. Browser variant: code also shown in browser cert-exception guidance; the fingerprint the user must compare is printed by Host admin commands.
+1. **Direct TCP**: verify Host identity and connect over WSS. Use a Host-displayed six-digit code or the Android Pairing QR challenge. Require explicit Host approval before exchanging and pinning keys (§07.3).
 2. **SSH**: over Broker channel as above; code display identical. (SSH credentials alone never pair — §07.3.)
 3. **Relay**: Host already online at Relay with rendezvousId (§07.4); Client enters Relay URL + Host fingerprint (from Host admin output or prior knowledge) + pair code obtained from Host; `pair.begin/confirm` ride the Noise tunnel once the Client has the fingerprint to validate the Host's static key in-handshake.
 4. **Local Host**: automatic — same-user socket trust; ClientId registered without code (recorded `mode:"local"`), revocable like any pairing.

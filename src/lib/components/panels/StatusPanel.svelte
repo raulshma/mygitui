@@ -68,6 +68,7 @@
     submodules as listSubmodules,
   } from "$lib/ipc/client";
   import { onRepoChange } from "$lib/events/repoEvents";
+  import { pullRefresh, swipeRow } from "$lib/gestures/swipeRow";
   import { describeError } from "$lib/errors";
   import { copyText } from "$lib/clipboard";
   import { appSettings } from "$lib/state/appSettings.svelte";
@@ -3141,6 +3142,13 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
             data-row-key={row.key}
             data-kind={row.kind}
             use:trackRowEl={row.key}
+            use:swipeRow={{
+              onSwipeRight: () => stageAction(row),
+              onSwipeLeft: (x, y) =>
+                rowMenu(new MouseEvent("contextmenu", { clientX: x, clientY: y }), row),
+              onLongPress: (x, y) =>
+                rowMenu(new MouseEvent("contextmenu", { clientX: x, clientY: y }), row),
+            }}
             draggable="true"
             ondragstart={(event) => onRowDragStart(event, row)}
             ondragend={onRowDragEnd}
@@ -3443,6 +3451,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         class="tree multi-repo-tree flex-1 min-h-0 overflow-y-auto no-scrollbar pb-3 outline-none"
         role="tree"
         aria-label="Repositories and submodules"
+        use:pullRefresh={{ onRefresh: () => { if (repoId) void refreshStatus(repoId); } }}
         tabindex="-1"
         bind:this={treeElement}
         use:trackTreeViewport
@@ -3899,6 +3908,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         class="tree flex-1 min-h-0 overflow-y-auto no-scrollbar pb-3 outline-none"
         role="tree"
         aria-label="Changed files"
+        use:pullRefresh={{ onRefresh: () => { if (repoId) void refreshStatus(repoId); } }}
         tabindex="-1"
         bind:this={treeElement}
         use:trackTreeViewport
@@ -4011,6 +4021,18 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       tabindex={-1}
                       aria-label={`${info.path}, submodule, ${display.detail}`}
                       oncontextmenu={(event) => submoduleMenu(event, info)}
+                      use:swipeRow={{
+                        onSwipeLeft: (x, y) =>
+                          submoduleMenu(
+                            new MouseEvent("contextmenu", { clientX: x, clientY: y }),
+                            info,
+                          ),
+                        onLongPress: (x, y) =>
+                          submoduleMenu(
+                            new MouseEvent("contextmenu", { clientX: x, clientY: y }),
+                            info,
+                          ),
+                      }}
                     >
                       <Icon icon={iconModule} size={14} />
                       <Hint label={moduleTitle(info)}>

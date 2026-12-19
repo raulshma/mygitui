@@ -167,6 +167,7 @@ vi.mock("$lib/events/repoEvents", () => ({
 }));
 
 import { MachineFilesStore } from "./machineFiles.svelte";
+import { fileTransferStore } from "./fileTransfer.svelte";
 import { machineFilesPrefs } from "./machineFilesPrefs.svelte";
 
 beforeEach(() => {
@@ -375,5 +376,49 @@ describe("MachineFilesStore transfers", () => {
     releaseFirst!();
     await Promise.all([first, second]);
     expect(callCount).toBe(2);
+  });
+
+  it("browser lane: setRateLimitMachineTransfer writes the row budget the pacer reads (M7)", async () => {
+    const store = new MachineFilesStore();
+    const repoKey = "machine:local";
+    fileTransferStore.beginTransfer("tx-rate", repoKey, "within_repo", "Copying", {});
+    try {
+      // Unknown transfer refuses (no silent no-op success).
+      expect(await store.setRateLimitMachineTransfer(repoKey, "tx-missing", 1000)).toBe(false);
+      expect(await store.setRateLimitMachineTransfer(repoKey, "tx-rate", 5_000_000)).toBe(true);
+      expect(
+        fileTransferStore.transfersFor(repoKey).find((t) => t.transfer_id === "tx-rate")
+          ?.rateLimitBps,
+      ).toBe(5_000_000);
+      // Progress events preserve the row budget (like paused).
+      fileTransferStore.applyProgress({
+        transfer_id: "tx-rate",
+        repo_id: repoKey,
+        direction: "within_repo",
+        phase: "transferring",
+        current_file: "a.txt",
+        bytes_transferred: 1,
+        total_bytes: 2,
+        files_completed: 0,
+        total_files: 1,
+        pct: 50,
+        done: false,
+        error: null,
+        dest_dir: "",
+        created_paths: [],
+      });
+      expect(
+        fileTransferStore.transfersFor(repoKey).find((t) => t.transfer_id === "tx-rate")
+          ?.rateLimitBps,
+      ).toBe(5_000_000);
+      // Clearing back to unlimited is a normal write, not a refusal.
+      expect(await store.setRateLimitMachineTransfer(repoKey, "tx-rate", 0)).toBe(true);
+      expect(
+        fileTransferStore.transfersFor(repoKey).find((t) => t.transfer_id === "tx-rate")
+          ?.rateLimitBps,
+      ).toBe(0);
+    } finally {
+      fileTransferStore.reset();
+    }
   });
 });

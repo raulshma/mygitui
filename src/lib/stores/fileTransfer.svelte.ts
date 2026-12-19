@@ -17,6 +17,7 @@ import {
   clipboardReadFiles,
   clipboardWriteFiles,
   setFileTransferPaused,
+  setFileTransferRateLimit,
 } from "$lib/ipc/client";
 import { onFileTransferProgress } from "$lib/events/repoEvents";
 import type {
@@ -96,6 +97,12 @@ export interface ActiveFileTransfer extends FileTransferProgress {
   cancelling?: boolean;
   /** Parked via pause (ADR 0011); progress events pause with it. */
   paused?: boolean;
+  /**
+   * Bandwidth budget in bytes/sec (M7; 0/absent = unlimited). Set
+   * UI-side for the browser streaming lane (progress events carry
+   * no rate field; the Tauri lanes pace in the Rust registry).
+   */
+  rateLimitBps?: number;
   /** Human source machine label (global transfers panel). */
   sourceLabel?: string;
   /** Human destination machine label (global transfers panel). */
@@ -363,6 +370,7 @@ export class FileTransferStore {
       ...normalized,
       cancelling: idx !== -1 ? list[idx]!.cancelling : false,
       paused: idx !== -1 ? list[idx]!.paused : false,
+      rateLimitBps: idx !== -1 ? list[idx]!.rateLimitBps : undefined,
       sourceLabel: previous?.sourceLabel,
       destLabel: previous?.destLabel,
     };
@@ -438,6 +446,20 @@ export class FileTransferStore {
           ),
         };
       }
+      return false;
+    }
+  }
+
+  /**
+   * Sets the bandwidth budget (bytes/sec; 0 = unlimited) for an
+   * active transfer (Milestone 7). Not optimistic: the rate is not
+   * carried by progress events, so callers hold the UI selection and
+   * revert it when this resolves false.
+   */
+  async setRateLimit(repoId: string, transferId: string, bps: number): Promise<boolean> {
+    try {
+      return await setFileTransferRateLimit(transferId, bps, repoId);
+    } catch {
       return false;
     }
   }

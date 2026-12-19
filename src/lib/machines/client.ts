@@ -570,6 +570,12 @@ export interface MachineCopyRequest {
   shouldCancel?: () => boolean;
   /** Browser-lane pause wait (checked between chunks). */
   waitWhilePaused?: () => Promise<void>;
+  /**
+   * Browser-lane bandwidth pacing (M7): awaited after each landed
+   * chunk with its byte count; the caller parks to the configured
+   * budget (see TransferPacer). Absent = unlimited.
+   */
+  waitForBandwidth?: (chunkBytes: number) => Promise<void>;
 }
 
 async function stagingDir(transferId: string): Promise<string> {
@@ -733,6 +739,7 @@ async function copyHostToHostBrowser(req: MachineCopyRequest): Promise<FileTrans
         offset += bytes.length;
         bytesDone += bytes.length;
         emit(entry.path);
+        await req.waitForBandwidth?.(bytes.length);
       }
       // Verify-before-land (browser lane has no engine to do it).
       const srcHash = await machineHash(src, entry.path);

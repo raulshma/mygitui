@@ -29,6 +29,7 @@
  * Timers and the clock are injectable; tests run with fake timers.
  */
 
+import { isTauri } from "$lib/entry/dragdrop";
 import { AGENTIC_TOOL_CALLS_MAX, AGENTIC_WALL_CLOCK_MS } from "./types";
 import type { AgenticBudget, AiUsage } from "./types";
 
@@ -45,6 +46,12 @@ export interface AgenticApproval {
   resources: string[];
   /** Epoch ms when the ask arrived. */
   askedAt: number;
+  /**
+   * Auto-reject deadline length for THIS ask (Milestone 6, spec Q82),
+   * snapshotted when the timer armed so the card countdown and the
+   * timer always agree even if the preference changes mid-run.
+   */
+  timeoutMs: number;
   /** Human ask copy from the server (`permission.asked` data `message`), when present. */
   message: string | null;
 }
@@ -170,8 +177,71 @@ const defaultTimers: AgenticTimers = {
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-/** Auto-reject timeout for one pending approval (120 s). */
+/** Legacy desktop auto-reject timeout for one pending approval (120 s). */
 export const AGENTIC_ASK_TIMEOUT_MS = 120_000;
+
+/**
+ * Remote-client (Browser/Android) auto-reject timeout (Milestone 6,
+ * spec Q82): five minutes by default — a phone user may reach the
+ * approval several minutes after the ask. Expired asks are rejected,
+ * never silently approved; the user can be asked again.
+ */
+export const AGENTIC_REMOTE_ASK_TIMEOUT_MS = 300_000;
+
+/** localStorage key for the user-configured approval timeout (seconds). */
+export const APPROVAL_TIMEOUT_PREF_KEY = "mygitui.ai.approvalTimeoutSeconds";
+
+/** Clamp bounds for a user-configured approval timeout. */
+const APPROVAL_TIMEOUT_MIN_MS = 5_000;
+const APPROVAL_TIMEOUT_MAX_MS = 3_600_000;
+
+/**
+ * Resolves the auto-reject timeout for a new ask: the user's
+ * configured preference (seconds, clamped) wins; otherwise remote
+ * Clients (Browser/Android — anything not a Tauri webview) get five
+ * minutes and the desktop webview keeps the legacy 120 s. Storage is
+ * injectable for tests; a throwing/absent storage or a non-numeric
+ * preference falls through to the defaults rather than wedging asks.
+ */
+export function resolveAskTimeoutMs(opts?: {
+  storage?: Pick<Storage, "getItem"> | null;
+  remote?: boolean;
+  /** User-configured seconds (AiConfig); wins over the pref key. */
+  configuredSeconds?: number | null;
+}): number {
+  const configured = opts?.configuredSeconds;
+  if (
+    configured !== undefined &&
+    configured !== null &&
+    Number.isFinite(configured) &&
+    configured > 0
+  ) {
+    return Math.min(
+      APPROVAL_TIMEOUT_MAX_MS,
+      Math.max(APPROVAL_TIMEOUT_MIN_MS, Math.round(configured) * 1000),
+    );
+  }
+  const storage =
+    opts?.storage ??
+    (typeof localStorage === "undefined" ? null : localStorage);
+  let raw: string | null = null;
+  try {
+    raw = storage?.getItem(APPROVAL_TIMEOUT_PREF_KEY) ?? null;
+  } catch {
+    raw = null;
+  }
+  if (raw !== null && raw.trim() !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(
+        APPROVAL_TIMEOUT_MAX_MS,
+        Math.max(APPROVAL_TIMEOUT_MIN_MS, Math.round(seconds) * 1000),
+      );
+    }
+  }
+  const remote = opts?.remote ?? !isTauri();
+  return remote ? AGENTIC_REMOTE_ASK_TIMEOUT_MS : AGENTIC_ASK_TIMEOUT_MS;
+}
 
 /** Per-part cap for streamed text/reasoning display accumulation. */
 export const AGENTIC_PART_TEXT_CAP = 8_000;
@@ -186,8 +256,12 @@ export const AGENTIC_PART_WINDOW = 12;
 export const AGENTIC_SHELL_WINDOW = 20;
 
 /** Reply message used when an approval times out unanswered. */
-export const AGENTIC_TIMEOUT_MESSAGE =
-  "Approval timed out after 120 seconds; the ask was rejected.";
+export function agenticTimeoutMessage(timeoutMs: number): string {
+  return `Approval timed out after ${Math.round(timeoutMs / 1000)} seconds; the ask was rejected.`;
+}
+
+/** The legacy (120 s) timeout message; kept for existing callers/tests. */
+export const AGENTIC_TIMEOUT_MESSAGE = agenticTimeoutMessage(AGENTIC_ASK_TIMEOUT_MS);
 
 /** Reply message used when the run ended with an ask still undecided. */
 export const AGENTIC_ENDED_MESSAGE =
@@ -207,6 +281,12 @@ export interface AgenticRunDeps {
   now?: () => number;
   /** Injectable timers (tests); defaults to `setTimeout`/`clearTimeout`. */
   timers?: AgenticTimers;
+  /**
+   * Resolves the auto-reject timeout for each new ask (Milestone 6);
+   * defaults to {@link resolveAskTimeoutMs} (preference, else remote
+   * 300 s / desktop 120 s). Injected in tests to pin timers.
+   */
+  askTimeoutMs?: () => number;
   /** Notified when a budget cap fires and the interrupt is issued. */
   onBudgetStop?: (reason: AgenticBudgetReason) => void;
 }
@@ -266,6 +346,7 @@ export class AgenticRunController {
   readonly #reply: AgenticRunDeps["reply"];
   readonly #interrupt: AgenticRunDeps["interrupt"];
   readonly #onBudgetStop: AgenticRunDeps["onBudgetStop"];
+  readonly #askTimeoutMs: () => number;
   /** Per-ask auto-reject timer handles, keyed by request id. */
   readonly #askTimers = new Map<string, unknown>();
   /** Every ask id seen (duplicate deliveries are ignored, not re-queued). */
@@ -289,6 +370,7 @@ export class AgenticRunController {
           : AGENTIC_TOOL_CALLS_MAX,
     };
     this.#now = deps.now ?? Date.now;
+    this.#askTimeoutMs = deps.askTimeoutMs ?? (() => resolveAskTimeoutMs());
     this.#timers = deps.timers ?? defaultTimers;
     this.#reply = deps.reply;
     this.#interrupt = deps.interrupt;
@@ -337,7 +419,8 @@ export class AgenticRunController {
 
   /**
    * Entry point for `permission.asked` events. Every ask joins
-   * `pending` with its own 120 s auto-reject timer — the session rules
+   * `pending` with its own auto-reject timer (preference, else remote
+   * 300 s / desktop 120 s — see {@link resolveAskTimeoutMs}) — the session rules
    * already gated what may auto-run, and there is no app-side deny
    * list: the approval card is the gate. Once budget-stopped, late
    * asks are rejected immediately — the run is over and nothing new
@@ -360,22 +443,24 @@ export class AgenticRunController {
       void this.#reply(data.id, "reject", AGENTIC_ENDED_MESSAGE).catch(() => {});
       return;
     }
+    const timeoutMs = this.#askTimeoutMs();
     const approval: AgenticApproval = {
       requestID: data.id,
       action: data.action,
       resources: data.resources,
       askedAt: this.#now(),
+      timeoutMs,
       message: data.message ?? null,
     };
     this.pending.push(approval);
-    this.#armAskTimer(data.id);
+    this.#armAskTimer(data.id, timeoutMs);
   }
 
   /**
    * Applies the user's decision to one pending ask. The reply POST is
    * awaited BEFORE the ask leaves `pending`: a failed reply (transient
    * server error) keeps the ask queued — the server is still awaiting a
-   * decision — re-arms its 120 s timer and returns `"reply-failed"` so
+   * decision — re-arms its timer fresh and returns `"reply-failed"` so
    * the card offers a retry; the tally counts only on success. Returns
    * `"stale"` for unknown/expired requests (the UI only renders pending
    * cards, so this is a stale-click guard) — no reply is sent then.
@@ -401,7 +486,17 @@ export class AgenticRunController {
       replyOk = false;
     }
     if (!replyOk) {
-      this.#armAskTimer(requestID);
+      // Fresh deadline from NOW (askedAt/timeoutMs refreshed together
+      // so the card countdown matches the re-armed timer).
+      const timeoutMs = this.#askTimeoutMs();
+      const stillPending = this.pending.find(
+        (approval) => approval.requestID === requestID,
+      );
+      if (stillPending) {
+        stillPending.askedAt = this.#now();
+        stillPending.timeoutMs = timeoutMs;
+      }
+      this.#armAskTimer(requestID, timeoutMs);
       return "reply-failed";
     }
     // Re-find by id: the queue may have shifted during the await (another
@@ -749,24 +844,25 @@ export class AgenticRunController {
     return part;
   }
 
-  /** Arms (or re-arms) one ask's 120 s auto-reject timer. */
-  #armAskTimer(requestID: string): void {
+  /** Arms (or re-arms) one ask's auto-reject timer for `timeoutMs`. */
+  #armAskTimer(requestID: string, timeoutMs: number): void {
     this.#askTimers.set(
       requestID,
       this.#timers.set(() => {
         void this.#expire(requestID);
-      }, AGENTIC_ASK_TIMEOUT_MS),
+      }, timeoutMs),
     );
   }
 
-  /** Auto-rejects one ask whose 120 s timer fired. */
+  /** Auto-rejects one ask whose timer fired (never approves silently). */
   async #expire(requestID: string): Promise<void> {
     const index = this.pending.findIndex((approval) => approval.requestID === requestID);
     if (index === -1) return;
+    const timeoutMs = this.pending[index]!.timeoutMs;
     this.#askTimers.delete(requestID);
     this.pending.splice(index, 1);
     this.summary.expired += 1;
-    await this.#reply(requestID, "reject", AGENTIC_TIMEOUT_MESSAGE).catch(() => {});
+    await this.#reply(requestID, "reject", agenticTimeoutMessage(timeoutMs)).catch(() => {});
   }
 
   /**

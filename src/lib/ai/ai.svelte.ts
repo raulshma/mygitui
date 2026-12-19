@@ -313,6 +313,13 @@ export function parseAiConfig(raw: string | null): AiConfig {
     }
   }
   if (
+    typeof obj.approvalTimeoutSeconds === "number" &&
+    Number.isFinite(obj.approvalTimeoutSeconds) &&
+    obj.approvalTimeoutSeconds > 0
+  ) {
+    config.approvalTimeoutSeconds = obj.approvalTimeoutSeconds;
+  }
+  if (
     obj.chatRuntimeMode === "approval-required" ||
     obj.chatRuntimeMode === "auto-accept-edits" ||
     obj.chatRuntimeMode === "full-access"
@@ -393,6 +400,8 @@ export class AiStore {
       // Agentic-run budget caps (M13), read live per run so settings
       // changes apply without rebuilding the provider.
       agenticBudget: () => resolveAgenticBudget(this.config),
+      // Approval auto-reject timeout (M6), read live per ask.
+      approvalTimeoutSeconds: () => this.config.approvalTimeoutSeconds,
       managed: () => (live() ? managedServeBridge : null),
       directory: opencodeDirectory,
       password: () => secretsGet(SECRET_KEYS.opencodeServerPassword),
@@ -685,6 +694,20 @@ export class AiStore {
   setAgenticBudget(budget: AiAgenticBudget | undefined): void {
     if (budget === undefined) delete this.config.agenticBudget;
     else this.config.agenticBudget = budget;
+    this.#persist();
+  }
+
+  /**
+   * Sets the approval auto-reject timeout in seconds (Milestone 6);
+   * `undefined`/non-positive restores the client default. Read live
+   * per ask by the opencode provider — see `resolveAskTimeoutMs`.
+   */
+  setApprovalTimeoutSeconds(seconds: number | undefined): void {
+    if (seconds !== undefined && Number.isFinite(seconds) && seconds > 0) {
+      this.config.approvalTimeoutSeconds = Math.round(seconds);
+    } else {
+      delete this.config.approvalTimeoutSeconds;
+    }
     this.#persist();
   }
 

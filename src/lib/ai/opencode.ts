@@ -66,7 +66,7 @@ import type {
   Unsubscribe,
 } from "./provider";
 import { subscribeOpencodeEvents, type OpencodeEventSession } from "./opencodeEvents";
-import { AgenticRunController } from "./agenticRun.svelte";
+import { AgenticRunController, resolveAskTimeoutMs } from "./agenticRun.svelte";
 import type {
   AgenticApprovalSummary,
   AgenticBudgetReason,
@@ -345,6 +345,12 @@ export interface OpenCodeOptions {
    * run. Absent → the `types.ts` constants apply.
    */
   agenticBudget?: () => AgenticBudget | undefined;
+  /**
+   * Resolves the configured approval auto-reject timeout (seconds)
+   * from config (M6), read live per ask. Absent → client defaults
+   * (remote 300 s / desktop 120 s).
+   */
+  approvalTimeoutSeconds?: () => number | undefined;
   /** Injectable fetch (tests); defaults to `globalThis.fetch`. */
   fetchImpl?: FetchLike;
 }
@@ -1296,6 +1302,12 @@ export class OpenCodeProvider implements AiProvider {
       // re-create mutates it (and this field) before any reply can flow.
       sessionID: sessionID as string,
       budget,
+      // Approval deadline (M6): configured seconds win; else remote
+      // 300 s / desktop 120 s. Read live per ask via the resolver.
+      askTimeoutMs: () =>
+        resolveAskTimeoutMs({
+          configuredSeconds: this.#options.approvalTimeoutSeconds?.(),
+        }),
       // The closures read the MUTABLE id: a session-lost re-create late-
       // binds replies/interrupts to the replacement session.
       reply: (requestID, decision, message) =>

@@ -71,6 +71,9 @@
     return cmPromise;
   }
 
+  /** Designed editor font size at pinch scale 1 (rem). */
+  const EDITOR_BASE_FONT_REM = 0.8125;
+
   /** Cached app-themed editor + syntax Extension per loaded CM instance. */
   const themeCache = new WeakMap<Cm, import("@codemirror/state").Extension[]>();
 
@@ -82,7 +85,9 @@
       "&": {
         color: "var(--foreground)",
         backgroundColor: "var(--card)",
-        fontSize: "0.8125rem",
+        // Pinch-to-text-size (Q30) scales via this CSS variable on
+        // the host element; fallback is the designed base size.
+        fontSize: `var(--editor-font-size, ${EDITOR_BASE_FONT_REM}rem)`,
       },
       ".cm-content": {
         caretColor: "var(--primary-ink)",
@@ -193,10 +198,18 @@
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { toast } from "$lib/toast";
   import { editorPrefs } from "./editorPrefs.svelte";
+  import { pinchScale } from "$lib/gestures/pinchScale";
+  import { loadCodeTextScale, saveCodeTextScale } from "$lib/gestures/pinch";
   import {
     getEditorBuffer,
     setEditorBuffer,
   } from "./editorBufferRegistry";
+  import {
+    acquireEditorBuffer,
+    pickSeedDoc,
+    writeEditorBuffer,
+    type BufferSyncTarget,
+  } from "./editorBufferSync";
 
   let {
     repoId,
@@ -210,6 +223,7 @@
     onScroll = undefined,
     io = undefined,
     bufferKey = undefined,
+    bufferSync = undefined,
   }: {
     repoId: string;
     /** Workdir-relative path (forward slashes). */
@@ -259,11 +273,30 @@
      * captured back (debounced) on change.
      */
     bufferKey?: string;
+    /**
+     * Host shared-buffer sync (spec Q21/Q25): paired-Host repo
+     * editors pass their {hostId, sessionId}; the Host persists
+     * unsaved content per Session so it survives Client death and
+     * seeds the next opener. Absent (local tabs, machine-files IO)
+     * keeps the local-only behavior.
+     */
+    bufferSync?: BufferSyncTarget;
   } = $props();
 
   let status = $state<"loading" | "ready" | "error">("loading");
   let errorText = $state("");
   let host: HTMLDivElement | undefined = $state();
+
+  // Apply the persisted pinch scale (shared with the diff viewer)
+  // as soon as the host element exists.
+  $effect(() => {
+    if (host) {
+      host.style.setProperty(
+        "--editor-font-size",
+        `${EDITOR_BASE_FONT_REM * loadCodeTextScale()}rem`,
+      );
+    }
+  });
 
   /** Bumped on every doc change; drives the (debounced) markdown preview. */
   let docVersion = $state(0);
@@ -295,6 +328,12 @@
   let checkpointed = false;
   /** Debounce timer for cross-surface buffer captures. */
   let bufferWriteTimer = 0;
+  /** Host buffer record id once acquired (editorBufferSync lane). */
+  let hostBufferId: string | null = null;
+  /** Debounce timer for Host buffer write-backs. */
+  let hostSyncTimer = 0;
+  /** Set after a Host buffer refusal until the next save/open. */
+  let hostSyncBroken = false;
   /** Guards the async load against rapid path changes. */
   let loadToken = 0;
   /** Live markdown preview instance (split/preview modes). */
@@ -346,6 +385,16 @@
             mount(hostEl, seed);
             dirty = true;
             status = "ready";
+            // Still join the Host buffer lane (lock + write-back) so
+            // this mount's further edits keep syncing for handoff.
+            if (bufferSync && !io) {
+              void acquireEditorBuffer(bufferSync, path).then((buf) => {
+                if (buf && token === loadToken) {
+                  hostBufferId = buf.buffer_id;
+                  hostSyncBroken = false;
+                }
+              });
+            }
             return;
           }
           const [loaded, bytes] = await Promise.all([
@@ -355,7 +404,29 @@
           if (token !== loadToken) return;
           cm = loaded;
           currentMeta = meta;
-          mount(hostEl, decoder.decode(bytes));
+          const diskText = decoder.decode(bytes);
+          let docText = diskText;
+          // Host shared buffer (paired-Host tabs): acquire the lock
+          // and seed an unsaved buffer whose base still matches disk.
+          if (bufferSync && !io) {
+            const buf = await acquireEditorBuffer(bufferSync, path);
+            if (token !== loadToken) return;
+            if (buf) {
+              hostBufferId = buf.buffer_id;
+              hostSyncBroken = false;
+              const seed = await pickSeedDoc(
+                bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+                diskText,
+                buf,
+              );
+              if (token !== loadToken) return;
+              if (seed !== null) {
+                docText = seed;
+              }
+            }
+          }
+          mount(hostEl, docText);
+          if (docText !== diskText) dirty = true;
           status = "ready";
         } catch (err) {
           if (token !== loadToken) return;
@@ -374,6 +445,10 @@
     if (bufferWriteTimer !== 0) {
       clearTimeout(bufferWriteTimer);
       bufferWriteTimer = 0;
+    }
+    if (hostSyncTimer !== 0) {
+      clearTimeout(hostSyncTimer);
+      hostSyncTimer = 0;
     }
     if (view) {
       const v = view as {
@@ -518,6 +593,27 @@
               }
             }, 300);
           }
+          if (bufferSync && hostBufferId && !hostSyncBroken) {
+            // Host shared-buffer write-back (debounced): persists
+            // the unsaved doc on the Host Session so it survives
+            // this Client's death and seeds the next opener.
+            if (hostSyncTimer !== 0) clearTimeout(hostSyncTimer);
+            hostSyncTimer = window.setTimeout(() => {
+              hostSyncTimer = 0;
+              const v = view as { state: { doc: { toString(): string } } } | null;
+              if (v && bufferSync && hostBufferId && !hostSyncBroken) {
+                void writeEditorBuffer(
+                  bufferSync,
+                  hostBufferId,
+                  path,
+                  v.state.doc.toString(),
+                  false,
+                ).then((ok) => {
+                  if (!ok) hostSyncBroken = true;
+                });
+              }
+            }, 600);
+          }
         }
       }),
       // In-editor fallback for contexts without the global keybinds.
@@ -581,6 +677,25 @@
   // --- Save / reload -----------------------------------------------------------
 
   /** Serialize + write. Returns false when a conflict dialog is pending. */
+  /**
+   * After a successful disk save, force-write the saved text to the
+   * Host buffer so the next opener seeds current content (the
+   * buffer's base version predates this save, hence force). Best
+   * effort — a refusal just stops syncing until the next open.
+   */
+  function resyncHostBufferAfterSave(text: string): void {
+    if (!bufferSync || !hostBufferId) return;
+    if (hostSyncTimer !== 0) {
+      clearTimeout(hostSyncTimer);
+      hostSyncTimer = 0;
+    }
+    void writeEditorBuffer(bufferSync, hostBufferId, path, text, true).then(
+      (ok) => {
+        if (!ok) hostSyncBroken = true;
+      },
+    );
+  }
+
   export async function save(): Promise<boolean> {
     if (!view || !cm || status !== "ready") return false;
     if (io?.readonly) {
@@ -611,6 +726,7 @@
         });
       }
       dirty = false;
+      resyncHostBufferAfterSave(text);
       onSaved?.();
       return true;
     } catch (err) {
@@ -679,6 +795,7 @@
           });
         }
         dirty = false;
+        resyncHostBufferAfterSave(text);
         onSaved?.();
       } catch (err) {
         toast(String(err), { kind: "error" });
@@ -700,6 +817,16 @@
   <div
     class="cm-host flex-1 min-h-0 overflow-hidden {showPreview ? 'min-w-0' : ''} {status !== "ready" || editorHidden ? 'hidden' : ''}"
     bind:this={host}
+    use:pinchScale={{
+      getBaseScale: () => loadCodeTextScale(),
+      onScale: (s) => {
+        host?.style.setProperty(
+          "--editor-font-size",
+          `${EDITOR_BASE_FONT_REM * s}rem`,
+        );
+      },
+      onCommit: (s) => saveCodeTextScale(s),
+    }}
   ></div>
   {#if showPreview}
     <div class="preview-host flex-[1_1_50%] min-w-0 min-h-0 border-l border-border {editorHidden ? 'border-l-0' : ''}">

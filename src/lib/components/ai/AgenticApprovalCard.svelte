@@ -1,8 +1,9 @@
 <script lang="ts">
   /**
    * One pending tool-approval ask (agentic runs, M13 chunk 2): renders the
-   * ask's action + resources readably, the decision buttons, and the 120 s
-   * auto-reject countdown from {@link AGENTIC_ASK_TIMEOUT_MS}.
+   * ask's action + resources readably, the decision buttons, and the
+   * auto-reject countdown from the ask's own `timeoutMs` (Milestone 6:
+   * preference, else remote 300 s / desktop 120 s).
    *
    * Buttons by action (see `offersAlways`):
    *   - shell / external_directory / subagent / skill / execute / MCP
@@ -20,11 +21,7 @@
    * drops the card once the ask leaves `controller.pending`.
    */
   import { Button } from "$lib/components/ui/button/index.js";
-  import {
-    AGENTIC_ASK_TIMEOUT_MS,
-    offersAlways,
-    safeDecision,
-  } from "$lib/ai/agenticRun.svelte";
+  import { offersAlways, safeDecision } from "$lib/ai/agenticRun.svelte";
   import type {
     AgenticApproval,
     AgenticDecision,
@@ -63,7 +60,7 @@
   };
 
   const title = $derived(approval.message ?? ACTION_LABELS[approval.action] ?? approval.action);
-  const remainingMs = $derived(Math.max(0, approval.askedAt + AGENTIC_ASK_TIMEOUT_MS - now));
+  const remainingMs = $derived(Math.max(0, approval.askedAt + approval.timeoutMs - now));
   const expired = $derived(remainingMs <= 0);
   const always = $derived(offersAlways(approval.action));
   const isQuestion = $derived(approval.action === "question");
@@ -111,7 +108,7 @@
     <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{title}</span>
     <span
       class="flex-none text-ui-micro font-normal tabular-nums text-muted-foreground"
-      title="Unanswered asks are auto-rejected after 120 seconds"
+      title={`Unanswered asks are auto-rejected after ${Math.round(approval.timeoutMs / 1000)} seconds`}
     >
       {#if expired}timed out{:else}auto-rejects in {aiResultSeconds(remainingMs)}{/if}
     </span>

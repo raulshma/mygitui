@@ -15,6 +15,21 @@ import { toast } from "./toast";
  * (non-secure context, test environment), so callers never need a
  * `?.writeText` guard of their own.
  */
+/**
+ * Reads this device's clipboard text, or `null` when unavailable /
+ * denied (non-secure context, missing async-clipboard API, OS-level
+ * refusal). An empty clipboard resolves `""` — callers distinguish
+ * "empty" from "couldn't read" instead of guessing.
+ */
+export async function readClipboardText(): Promise<string | null> {
+  try {
+    if (typeof navigator.clipboard?.readText !== "function") return null;
+    return await navigator.clipboard.readText();
+  } catch {
+    return null;
+  }
+}
+
 export async function copyText(text: string, label?: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

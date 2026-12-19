@@ -39,6 +39,7 @@ import {
   verifyCopiedTree,
   type MachineArchiveFormat,
 } from "$lib/machines/client";
+import { TransferPacer } from "$lib/machines/pacer";
 import { fileTransferStore } from "./fileTransfer.svelte";
 import { machineFilesPrefs, type MachinePaneSide } from "./machineFilesPrefs.svelte";
 import { clipboardReadFiles, clipboardWriteFiles, deleteEntry } from "$lib/ipc/client";
@@ -631,6 +632,9 @@ export class MachineFilesStore {
             pctScale: 1 / total,
             suppressTerminal: i < work.length - 1,
           });
+          // One pacing window per entry copy (browser lane reads the
+          // live row budget; Tauri lanes pace in the Rust registry).
+          const pacer = new TransferPacer();
           const res = await machineCopyEntries({
             source: args.source,
             sourcePaths: [entry.path],
@@ -672,15 +676,33 @@ export class MachineFilesStore {
             },
             shouldCancel: () => this.#cancelled.has(transferId),
             waitWhilePaused: async () => {
+              let waited = false;
               while (
                 !this.#cancelled.has(transferId) &&
                 fileTransferStore
                   .transfersFor(repoKey)
                   .find((t) => t.transfer_id === transferId)?.paused
               ) {
+                waited = true;
                 await new Promise((r) => setTimeout(r, 100));
               }
+              // A park banks no pacing credit (mirrors the Rust throttle).
+              if (waited) pacer.reset();
             },
+            // Browser-lane bandwidth pacing (M7): budget read live
+            // from the transfer row the tray select writes.
+            waitForBandwidth: (chunkBytes) =>
+              pacer.throttle(
+                chunkBytes,
+                fileTransferStore
+                  .transfersFor(repoKey)
+                  .find((t) => t.transfer_id === transferId)?.rateLimitBps ?? 0,
+                () =>
+                  !this.#cancelled.has(transferId) &&
+                  !fileTransferStore
+                    .transfersFor(repoKey)
+                    .find((t) => t.transfer_id === transferId)?.paused,
+              ),
           });
           if (res.cancelled || this.#cancelled.has(transferId)) {
             result.cancelled = true;
@@ -1164,6 +1186,31 @@ export class MachineFilesStore {
       return true;
     }
     return fileTransferStore.setPaused(repoKey, transferId, paused);
+  }
+
+  /**
+   * Sets the bandwidth budget (bytes/sec; 0 = unlimited) for an
+   * active machine transfer (Milestone 7). Tauri Clients forward to
+   * the Rust registry; the browser host→host streaming lane paces
+   * in TS from the row flag this writes (see TransferPacer).
+   */
+  async setRateLimitMachineTransfer(
+    repoKey: string,
+    transferId: string,
+    bps: number,
+  ): Promise<boolean> {
+    if (!isTauri()) {
+      const list = fileTransferStore.transfers[repoKey];
+      if (!list?.some((item) => item.transfer_id === transferId)) return false;
+      fileTransferStore.transfers = {
+        ...fileTransferStore.transfers,
+        [repoKey]: list.map((item) =>
+          item.transfer_id === transferId ? { ...item, rateLimitBps: bps } : item,
+        ),
+      };
+      return true;
+    }
+    return fileTransferStore.setRateLimit(repoKey, transferId, bps);
   }
 
   machineLabel(ref: MachineRef): string {

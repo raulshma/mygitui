@@ -47,11 +47,11 @@ Payloads: every existing operation in `docs/contracts.md` (M1–M13 command list
 | Surface | Audience | Auth |
 |---|---|---|
 | Machine-local socket (Unix socket / Windows named pipe) | Broker; Local Host desktop shim on same machine | OS perms (`0600` / user ACL) |
-| TCP listener :9410, TLS 1.3, WebSocket upgrade | Desktop + browser Clients (direct) | pinned-cert TLS + Pairing keys (§07) |
-| mDNS announcement `_mygitui._tcp` | LAN Clients discovering unpaired Hosts | unauthenticated metadata only (hostname, fingerprint, protocol version; disable-able) |
+| TCP listener :9410, TLS 1.3, WebSocket upgrade | Desktop, Android and browser Clients (direct, opt-in listener) | pinned-cert TLS + Pairing keys (§07) |
+| mDNS announcement `_mygitui._tcp` | LAN Clients when Remote Access and discovery are enabled | unauthenticated metadata only (hostname, fingerprint, protocol version; disable-able) |
 | Outbound Relay connection | Desktop Clients via Relay | pinned keys, Noise E2E (§02.6) |
 
-No other listeners. The daemon never accepts unauthenticated non-pairing requests on any surface (§02.2).
+No other listeners. The Host serves the web application and installation assets before Pairing. Require authentication and authorization for Host data and operations beyond the handshake and Pairing flow (§02.2).
 
 ### 1.4 Client-side architecture (desktop)
 

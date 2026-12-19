@@ -18,6 +18,98 @@ pub const PAIR_CODE_TTL_SECS: u64 = 300;
 pub const PAIR_LOCKOUT_SECS: u64 = 15 * 60;
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 
+/// Host-enforced permission preset for a paired Client (ADR 0015).
+/// Serializes kebab-case: `viewer` | `developer` | `full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessLevel {
+    /// Read repository files, history and diffs only.
+    Viewer,
+    /// Viewer plus editing, Git mutations and AI conversations.
+    Developer,
+    /// Developer plus terminal execution, arbitrary Host files and
+    /// machine administration (within the Host user's privileges).
+    Full,
+}
+
+impl AccessLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "viewer" => Some(Self::Viewer),
+            "developer" => Some(Self::Developer),
+            "full" | "full-access" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Developer => "developer",
+            Self::Full => "full",
+        }
+    }
+
+    /// Mutating ops (editing, Git, actions, AI runs) need Developer+.
+    pub fn allows_mutate(&self) -> bool {
+        matches!(self, Self::Developer | Self::Full)
+    }
+
+    /// Terminal execution, arbitrary Host files and administration
+    /// need Full.
+    pub fn allows_full(&self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+/// Persistent Access grant for one paired Client (ADR 0015). A missing
+/// grant on a `pinned` record means a legacy pairing from before grants
+/// existed: remote authorization is suspended until the Host owner
+/// assigns one (spec 06 migration). Same-machine `local` records are
+/// exempt — trusted local desktop access is preserved automatically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessGrant {
+    pub level: AccessLevel,
+    /// Checkout roots this Client may access; empty = whole Host.
+    /// A repository-restricted grant (non-empty) can never receive
+    /// terminal/sessionless arbitrary-path access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_paths: Vec<String>,
+    /// Unix-seconds expiry; the grant is void once passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    /// May this Client connect while the Host computer is locked?
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+}
+
+impl AccessGrant {
+    pub fn new(level: AccessLevel) -> Self {
+        Self {
+            level,
+            repo_paths: Vec::new(),
+            expires_at_unix: None,
+            unattended: false,
+        }
+    }
+
+    pub fn viewer() -> Self {
+        Self::new(AccessLevel::Viewer)
+    }
+
+    pub fn full() -> Self {
+        Self::new(AccessLevel::Full)
+    }
+
+    pub fn is_restricted_to_repos(&self) -> bool {
+        !self.repo_paths.is_empty()
+    }
+
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_some_and(|t| t <= now_unix)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedClient {
     pub client_id: String,
@@ -30,6 +122,10 @@ pub struct PairedClient {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_alias: Option<String>,
+    /// Persistent Access grant. `None` on a `pinned` record = legacy
+    /// pairing, suspended until the Host owner assigns a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<AccessGrant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,10 +145,31 @@ pub struct PairingStore {
     inner: Mutex<PairingInner>,
 }
 
+/// One-time QR pairing challenge (spec 11, Q52): minted Host-side
+/// (Remote Access screen / admin), carried in the Pairing QR payload,
+/// consumed by the first `pair.begin` that presents it. Memory-only:
+/// a daemon restart voids outstanding QR payloads, by design.
+#[derive(Debug, Clone)]
+struct QrChallenge {
+    hash: String,
+    expires_at: u64,
+}
+
 struct PairingInner {
     clients: HashMap<String, PairedClient>,
     pending: Option<PendingPair>,
     locked_until: u64,
+    qr_challenge: Option<QrChallenge>,
+    /// (len, mtime) of `clients.json` as last loaded/written by this
+    /// store — the live-reload fingerprint (see `reload_clients`).
+    clients_stamp: Option<(u64, SystemTime)>,
+}
+
+/// Fingerprint of the clients file for live-reload change detection:
+/// `None` when the file is absent/unreadable.
+fn clients_stamp(path: &PathBuf) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 fn now_secs() -> u64 {
@@ -79,6 +196,7 @@ impl PairingStore {
             .ok()
             .and_then(|v| serde_json::from_value::<PendingPair>(v).ok())
             .filter(|p| p.expires_at > now_secs());
+        let clients_stamp = clients_stamp(&clients_path);
         Self {
             clients_path,
             pending_path,
@@ -86,6 +204,8 @@ impl PairingStore {
                 clients,
                 pending,
                 locked_until: 0,
+                qr_challenge: None,
+                clients_stamp,
             }),
         }
     }
@@ -94,11 +214,14 @@ impl PairingStore {
         Self::new(&host_data_dir())
     }
 
-    fn persist(&self, inner: &PairingInner) {
+    fn persist(&self, inner: &mut PairingInner) {
         let list: Vec<&PairedClient> = inner.clients.values().collect();
         if let Ok(v) = serde_json::to_value(list) {
             let _ = write_json_atomic(&self.clients_path, &v, true);
         }
+        // Our own write must not look like an external change on the
+        // next read (live-reload fingerprint stays current).
+        inner.clients_stamp = clients_stamp(&self.clients_path);
         match &inner.pending {
             Some(p) => {
                 if let Ok(v) = serde_json::to_value(p) {
@@ -111,20 +234,111 @@ impl PairingStore {
         }
     }
 
+    /// Locks the store after folding in any external `clients.json`
+    /// change (see `reload_clients`). Every public entry point goes
+    /// through here so owner actions taken outside this process —
+    /// `host admin grant|revoke` — apply live instead of at restart.
+    fn lock_inner(&self) -> parking_lot::MutexGuard<'_, PairingInner> {
+        let mut inner = self.inner.lock();
+        self.reload_clients(&mut inner);
+        inner
+    }
+
+    /// Re-reads `clients.json` when its fingerprint changed under us
+    /// (external writer: admin CLI, or a second daemon process).
+    /// Parse failures keep the in-memory map (atomic writes make torn
+    /// reads impossible in practice); a deleted file mirrors as an
+    /// empty map so a wiped pairing store revokes everywhere.
+    /// `pending`/in-flight ceremony state is never touched.
+    fn reload_clients(&self, inner: &mut PairingInner) {
+        let stamp = clients_stamp(&self.clients_path);
+        if stamp == inner.clients_stamp {
+            return;
+        }
+        if stamp.is_none() {
+            if inner.clients_stamp.is_some() {
+                inner.clients.clear();
+                inner.clients_stamp = None;
+            }
+            return;
+        }
+        let Ok(v) = read_json(&self.clients_path) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_value::<Vec<PairedClient>>(v) else {
+            return;
+        };
+        inner.clients = list.into_iter().map(|c| (c.client_id.clone(), c)).collect();
+        inner.clients_stamp = stamp;
+    }
+
     pub fn is_paired(&self, client_id: &str) -> bool {
-        self.inner.lock().clients.contains_key(client_id)
+        self.lock_inner().clients.contains_key(client_id)
+    }
+
+    /// The effective Access grant for a Client, or `None` when remote
+    /// authorization is not granted: unknown client, legacy `pinned`
+    /// record without a grant (suspended pending owner review), or an
+    /// expired grant. Same-machine `local` records without a stored
+    /// grant keep trusted local access (Full) automatically.
+    pub fn grant_for(&self, client_id: &str) -> Option<AccessGrant> {
+        let inner = self.lock_inner();
+        let rec = inner.clients.get(client_id)?;
+        if rec.mode == "local" && rec.grant.is_none() {
+            // Pre-grant local record: trusted same-machine access.
+            return Some(AccessGrant::full());
+        }
+        let grant = rec.grant.as_ref()?;
+        if grant.is_expired(now_secs()) {
+            return None;
+        }
+        Some(grant.clone())
+    }
+
+    /// True when the Client may use remote (non-`local`) transports now.
+    pub fn is_authorized_remote(&self, client_id: &str) -> bool {
+        self.grant_for(client_id).is_some()
+    }
+
+    /// Assign/replace the Access grant (Host-owner action: local
+    /// desktop Client or `host admin grant`). Returns false for an
+    /// unknown Client.
+    pub fn set_grant(&self, client_id: &str, grant: AccessGrant) -> bool {
+        let mut inner = self.lock_inner();
+        match inner.clients.get_mut(client_id) {
+            Some(rec) => {
+                rec.grant = Some(grant);
+                self.persist(&mut inner);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Revoke every remote (`pinned`) pairing, keeping same-machine
+    /// `local` records. Live connections lose authorization on their
+    /// next frame (the daemon re-checks `grant_for` per request).
+    pub fn revoke_all_remote(&self) -> usize {
+        let mut inner = self.lock_inner();
+        let before = inner.clients.len();
+        inner.clients.retain(|_, c| c.mode == "local");
+        let removed = before - inner.clients.len();
+        if removed > 0 {
+            self.persist(&mut inner);
+        }
+        removed
     }
 
     pub fn get(&self, client_id: &str) -> Option<PairedClient> {
-        self.inner.lock().clients.get(client_id).cloned()
+        self.lock_inner().clients.get(client_id).cloned()
     }
 
     pub fn list(&self) -> Vec<PairedClient> {
-        self.inner.lock().clients.values().cloned().collect()
+        self.lock_inner().clients.values().cloned().collect()
     }
 
     pub fn touch_seen(&self, client_id: &str) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_inner();
         if let Some(c) = inner.clients.get_mut(client_id) {
             c.last_seen_at = Some(crate::mgp::utc_now_iso());
         }
@@ -133,7 +347,7 @@ impl PairingStore {
     /// Auto-pair the Local Host desktop Client (spec 07.3 note c): same-user
     /// socket trust, no code.
     pub fn ensure_local(&self, client_id: &str, name: &str, pubkey_b64: &str) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_inner();
         inner
             .clients
             .entry(client_id.to_string())
@@ -145,8 +359,11 @@ impl PairingStore {
                 last_seen_at: Some(crate::mgp::utc_now_iso()),
                 mode: "local".to_string(),
                 ssh_alias: None,
+                // Trusted same-machine desktop: full access, preserved
+                // automatically across upgrades (ADR 0015).
+                grant: Some(AccessGrant::full()),
             });
-        self.persist(&inner);
+        self.persist(&mut inner);
     }
 
     /// `pair.begin`: mint a code bound to this ClientId. Returns the code
@@ -158,7 +375,7 @@ impl PairingStore {
         client_name: &str,
         pubkey_b64: &str,
     ) -> Result<String, PairError> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_inner();
         if inner.locked_until > now_secs() {
             return Err(PairError::Locked(inner.locked_until - now_secs()));
         }
@@ -172,8 +389,66 @@ impl PairingStore {
             attempts: 0,
         });
         let code_out = code;
-        self.persist(&inner);
+        self.persist(&mut inner);
         Ok(code_out)
+    }
+
+    /// Mint a one-time QR pairing challenge (Host-owner action only:
+    /// the daemon's local `pair.mintQrChallenge` op or admin CLI).
+    /// Returns the plaintext token for the QR payload; only its hash
+    /// is kept, for `PAIR_CODE_TTL_SECS`. Minting replaces any
+    /// outstanding challenge.
+    pub fn mint_qr_challenge(&self) -> String {
+        let mut buf = [0u8; 16];
+        use ring::rand::SecureRandom;
+        let _ = ring::rand::SystemRandom::new().fill(&mut buf);
+        let token = super::identity::hex(&buf);
+        let mut inner = self.lock_inner();
+        inner.qr_challenge = Some(QrChallenge {
+            hash: sha256_hex(token.as_bytes()),
+            expires_at: now_secs() + PAIR_CODE_TTL_SECS,
+        });
+        token
+    }
+
+    /// `pair.begin` with a QR challenge: validates + consumes the
+    /// challenge (single-use), then binds a pending pairing to this
+    /// Client whose confirm code IS the challenge token — so the
+    /// existing `pair.confirm` ceremony completes QR pairing with no
+    /// second secret. The Host owner minted the QR in their presence,
+    /// which is the approval act; the grant still defaults to Viewer.
+    pub fn begin_with_challenge(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        pubkey_b64: &str,
+        challenge: &str,
+    ) -> Result<(), PairError> {
+        let mut inner = self.lock_inner();
+        if inner.locked_until > now_secs() {
+            return Err(PairError::Locked(inner.locked_until - now_secs()));
+        }
+        let presented_hash = sha256_hex(challenge.as_bytes());
+        let valid = inner
+            .qr_challenge
+            .as_ref()
+            .is_some_and(|c| c.expires_at > now_secs() && c.hash == presented_hash);
+        // Consume on any presentation: a wrong guess burns the
+        // outstanding QR too (fail closed; the owner mints a fresh one).
+        inner.qr_challenge = None;
+        if !valid {
+            return Err(PairError::Expired);
+        }
+        inner.pending = Some(PendingPair {
+            client_id: client_id.to_string(),
+            client_name: client_name.to_string(),
+            pubkey_b64: pubkey_b64.to_string(),
+            code_hash: sha256_hex(format!("{challenge}:{client_id}").as_bytes()),
+            expires_at: now_secs() + PAIR_CODE_TTL_SECS,
+            attempts: 0,
+        });
+        self.persist(&mut inner);
+        Ok(())
     }
 
     /// The pending code for Host-side display (`host admin pair-code`).
@@ -212,14 +487,14 @@ impl PairingStore {
 
     /// `pair.confirm`: verify hash/expiry/attempts, write the record.
     pub fn confirm(&self, client_id: &str, code: &str) -> Result<PairedClient, PairError> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_inner();
         if inner.locked_until > now_secs() {
             return Err(PairError::Locked(inner.locked_until - now_secs()));
         }
         let pending = inner.pending.clone().ok_or(PairError::Expired)?;
         if pending.expires_at <= now_secs() {
             inner.pending = None;
-            self.persist(&inner);
+            self.persist(&mut inner);
             return Err(PairError::Expired);
         }
         if pending.client_id != client_id {
@@ -233,10 +508,10 @@ impl PairingStore {
             if attempts >= MAX_FAILED_ATTEMPTS {
                 inner.locked_until = now_secs() + PAIR_LOCKOUT_SECS;
                 inner.pending = None;
-                self.persist(&inner);
+                self.persist(&mut inner);
                 return Err(PairError::Locked(PAIR_LOCKOUT_SECS));
             }
-            self.persist(&inner);
+            self.persist(&mut inner);
             return Err(PairError::InvalidCode {
                 attempts_left: MAX_FAILED_ATTEMPTS - attempts,
             });
@@ -249,22 +524,25 @@ impl PairingStore {
             last_seen_at: Some(crate::mgp::utc_now_iso()),
             mode: "pinned".to_string(),
             ssh_alias: None,
+            // New remote approvals default to Viewer; the Host owner
+            // explicitly raises the level (ADR 0015).
+            grant: Some(AccessGrant::viewer()),
         };
         inner
             .clients
             .insert(record.client_id.clone(), record.clone());
         inner.pending = None;
-        self.persist(&inner);
+        self.persist(&mut inner);
         drop(inner);
         self.clear_display();
         Ok(record)
     }
 
     pub fn revoke(&self, client_id: &str) -> bool {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_inner();
         let removed = inner.clients.remove(client_id).is_some();
         if removed {
-            self.persist(&inner);
+            self.persist(&mut inner);
         }
         removed
     }
@@ -315,6 +593,76 @@ fn mint_code() -> String {
     let _ = rng.fill(&mut buf);
     let n = u32::from_le_bytes(buf) % 1_000_000;
     format!("{n:06}")
+}
+
+/// Parsed contents of a Pairing QR payload (`mygitui://pair?...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QrPairingPayload {
+    pub address: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub challenge: String,
+}
+
+/// Encode the Pairing QR payload (spec Q52): Host address, identity
+/// fingerprint and the single-use challenge — never any credential
+/// beyond the short-lived challenge itself. Opening/scanning this QR
+/// grants nothing by itself; the grant defaults to Viewer.
+pub fn qr_pairing_payload(address: &str, port: u16, fingerprint: &str, challenge: &str) -> String {
+    format!("mygitui://pair?host={address}&port={port}&fp={fingerprint}&challenge={challenge}")
+}
+
+/// Parse a payload produced by [`qr_pairing_payload`]; returns `None`
+/// for anything malformed (wrong scheme, missing/blank fields, bad
+/// port) so Clients can reject foreign QR codes safely.
+pub fn parse_qr_pairing_payload(text: &str) -> Option<QrPairingPayload> {
+    let rest = text.trim().strip_prefix("mygitui://pair?")?;
+    let mut address = None;
+    let mut port = None;
+    let mut fingerprint = None;
+    let mut challenge = None;
+    for pair in rest.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        match k {
+            "host" => address = Some(percent_decode(v)),
+            "port" => port = v.parse::<u16>().ok(),
+            "fp" => fingerprint = Some(v.to_string()),
+            "challenge" => challenge = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    let address = address?;
+    let fingerprint = fingerprint?;
+    let challenge = challenge?;
+    if address.is_empty() || fingerprint.is_empty() || challenge.is_empty() {
+        return None;
+    }
+    Some(QrPairingPayload {
+        address,
+        port: port.unwrap_or(crate::host::remote_access::DEFAULT_REMOTE_PORT),
+        fingerprint,
+        challenge,
+    })
+}
+
+/// Minimal percent-decoding for the `host=` field (addresses are
+/// hostnames/IPs; this only needs to undo curl-style escaping).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn pubkey_is_valid_b64(s: &str) -> bool {
@@ -395,12 +743,181 @@ mod tests {
     }
 
     #[test]
+    fn new_pairing_defaults_to_viewer_and_authorizes_reads() {
+        let (store, dir) = test_store("grant-viewer");
+        let client = Ed25519Identity::generate().unwrap();
+        let code = store
+            .begin("phone-1", "Phone", &client.public_key_b64())
+            .unwrap();
+        let rec = store.confirm("phone-1", &code).unwrap();
+        assert_eq!(rec.grant, Some(AccessGrant::viewer()));
+        assert!(store.is_authorized_remote("phone-1"));
+        assert_eq!(
+            store.grant_for("phone-1").unwrap().level,
+            AccessLevel::Viewer
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_pairing_without_grant_is_suspended_until_reviewed() {
+        // Simulate a pre-grant clients.json record.
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-pair-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pairing_dir = dir.join("pairing");
+        std::fs::create_dir_all(&pairing_dir).unwrap();
+        std::fs::write(
+            pairing_dir.join("clients.json"),
+            r#"[{"client_id":"old-phone","name":"Old Phone","pubkey_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","paired_at":"2024-01-01T00:00:00Z","last_seen_at":null,"mode":"pinned"}]"#,
+        )
+        .unwrap();
+        let store = PairingStore::new(&dir);
+        assert!(store.is_paired("old-phone"));
+        assert!(
+            !store.is_authorized_remote("old-phone"),
+            "legacy pairing must be suspended, not silently trusted"
+        );
+        assert!(store.grant_for("old-phone").is_none());
+        // Owner assigns a grant -> authorized.
+        assert!(store.set_grant("old-phone", AccessGrant::new(AccessLevel::Developer)));
+        assert!(store.is_authorized_remote("old-phone"));
+        assert!(!store.set_grant("nobody", AccessGrant::viewer()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_grant_and_local_trust() {
+        let (store, dir) = test_store("grant-expiry");
+        store.ensure_local("local-1", "This machine", &b64(&[3u8; 32]));
+        // Local desktop keeps trusted access automatically.
+        assert_eq!(store.grant_for("local-1").unwrap().level, AccessLevel::Full);
+        let mut expired = AccessGrant::viewer();
+        expired.expires_at_unix = Some(1);
+        assert!(store.set_grant("local-1", expired));
+        assert!(
+            store.grant_for("local-1").is_none(),
+            "an explicitly stored expired grant is void for any mode"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_pinned_grant_is_not_authorized() {
+        let (store, dir) = test_store("grant-expired-pinned");
+        store.ensure_local("tmp-local", "tmp", &b64(&[4u8; 32]));
+        // Turn the record pinned via a fresh confirm, then expire it.
+        let code = store.begin("phone-2", "P2", &b64(&[5u8; 32])).unwrap();
+        store.confirm("phone-2", &code).unwrap();
+        let mut grant = AccessGrant::new(AccessLevel::Full);
+        grant.expires_at_unix = Some(now_secs().saturating_sub(1));
+        assert!(store.set_grant("phone-2", grant));
+        assert!(!store.is_authorized_remote("phone-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_all_remote_keeps_local() {
+        let (store, dir) = test_store("revoke-all");
+        store.ensure_local("local-1", "This machine", &b64(&[6u8; 32]));
+        let code = store.begin("phone-3", "P3", &b64(&[7u8; 32])).unwrap();
+        store.confirm("phone-3", &code).unwrap();
+        assert_eq!(store.revoke_all_remote(), 1);
+        assert!(store.is_paired("local-1"));
+        assert!(!store.is_paired("phone-3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_challenge_pairs_via_confirm_and_is_single_use() {
+        let (store, dir) = test_store("qr");
+        let client = Ed25519Identity::generate().unwrap();
+        let token = store.mint_qr_challenge();
+        assert_eq!(token.len(), 32);
+        // Wrong challenge is refused and burns the outstanding QR.
+        assert_eq!(
+            store.begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), "wrong"),
+            Err(PairError::Expired)
+        );
+        assert_eq!(
+            store.begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &token),
+            Err(PairError::Expired),
+            "burned challenge must not pair on second use"
+        );
+        // Fresh challenge: begin binds pending to this Client; the
+        // token itself is the confirm code.
+        let token2 = store.mint_qr_challenge();
+        store
+            .begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &token2)
+            .unwrap();
+        // Another client cannot confirm this Client's QR pending.
+        assert_eq!(
+            store.confirm("phone-2", &token2),
+            Err(PairError::WrongClient)
+        );
+        let rec = store.confirm("phone-1", &token2).unwrap();
+        assert_eq!(rec.mode, "pinned");
+        assert_eq!(rec.grant, Some(AccessGrant::viewer()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_payload_roundtrip_and_rejects_foreign_text() {
+        let payload = qr_pairing_payload("192.168.1.10", 9410, "AB12-CD34", "tok123");
+        let parsed = parse_qr_pairing_payload(&payload).unwrap();
+        assert_eq!(parsed.address, "192.168.1.10");
+        assert_eq!(parsed.port, 9410);
+        assert_eq!(parsed.fingerprint, "AB12-CD34");
+        assert_eq!(parsed.challenge, "tok123");
+        assert!(parse_qr_pairing_payload("https://example.com/?host=x").is_none());
+        assert!(parse_qr_pairing_payload("mygitui://pair?host=x").is_none());
+        assert!(
+            parse_qr_pairing_payload("mygitui://pair?host=&port=9410&fp=AB&challenge=t").is_none()
+        );
+    }
+
+    #[test]
     fn revoke_removes_record() {
         let (store, dir) = test_store("revoke");
         store.ensure_local("local-1", "This machine", &b64(&[3u8; 32]));
         assert!(store.is_paired("local-1"));
         assert!(store.revoke("local-1"));
         assert!(!store.is_paired("local-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_grant_and_revoke_visible_without_restart() {
+        // Live reload: a second store instance on the same directory
+        // stands in for the `host admin` CLI process. Its grant/revoke
+        // writes apply to the first (daemon) store on next read.
+        let (store, dir) = test_store("live-reload");
+        let client = Ed25519Identity::generate().unwrap();
+        let code = store
+            .begin("phone-1", "Phone", &client.public_key_b64())
+            .unwrap();
+        store.confirm("phone-1", &code).unwrap();
+        assert_eq!(
+            store.grant_for("phone-1").unwrap().level,
+            AccessLevel::Viewer
+        );
+
+        let admin = PairingStore::new(&dir);
+        assert!(admin.set_grant("phone-1", AccessGrant::full()));
+        assert_eq!(
+            store.grant_for("phone-1").unwrap().level,
+            AccessLevel::Full,
+            "external grant must apply live, no restart"
+        );
+
+        assert!(admin.revoke("phone-1"));
+        assert!(!store.is_paired("phone-1"));
+        assert!(store.grant_for("phone-1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

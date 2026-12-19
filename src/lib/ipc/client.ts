@@ -750,6 +750,58 @@ export function resetChannelFactory(): void {
   channelFactoryOverride = null;
 }
 
+/** Handle for one opened Host stream (mirrors the MGP transport's). */
+export interface StreamOpenerHandle {
+  cancel: () => void;
+  done: Promise<{ reason: string; message?: string }>;
+}
+
+/** Opens a Host stream by kind (`log.pages`); registered by the
+ * browser bootstrap next to the transport override. Throws when the
+ * underlying socket is not open. */
+export type StreamOpener = (
+  kind: string,
+  params: Record<string, unknown>,
+  onData: (data: unknown) => void,
+) => StreamOpenerHandle;
+
+let streamOpener: StreamOpener | null = null;
+
+/** Live log walks by `${command}:${consumer}` (supersede key): cancel
+ * fns for both Host streams (`log.pages`) and chunked collects. */
+const activeStreamCancels = new Map<string, () => void>();
+
+function streamKey(command: string, args: Record<string, unknown>): string {
+  const consumer =
+    typeof args.consumer_id === "string" && args.consumer_id !== ""
+      ? args.consumer_id
+      : "default";
+  return `${command}:${consumer}`;
+}
+
+function clearActiveStreamCancels(): void {
+  for (const cancel of activeStreamCancels.values()) cancel();
+  activeStreamCancels.clear();
+}
+
+/** Pages per collect chunk: the daemon's `{pages}` response must stay
+ * under the 16 MiB MGP frame cap on framed transports (100k commits =
+ * 200 pages ≈ 50 MB in one response, undeliverable whole). Clients
+ * loop chunks by cursor until the final `next_cursor: null` page. */
+const COLLECT_PAGE_BUDGET = 20;
+
+/** Registers the Host-stream opener (browser bootstrap). */
+export function setStreamOpener(opener: StreamOpener | null): void {
+  streamOpener = opener;
+  if (opener === null) clearActiveStreamCancels();
+}
+
+/** Restores the no-stream-opener default (collect path). */
+export function resetStreamOpener(): void {
+  streamOpener = null;
+  clearActiveStreamCancels();
+}
+
 /**
  * Shared body of every streaming command: builds a channel wired to
  * `onPage`, sends it as the `channel` argument, and awaits completion.
@@ -770,20 +822,36 @@ async function runStream<T>(
   // Remote paired-Host tab (ADR 0009): the daemon collects stream pages
   // and returns them in one envelope, mirroring the Local-Host proxy
   // path below. No in-process fallback — the repo lives on that Host.
+  const isLogCommand =
+    command === "repo_log_stream" || command === "repo_file_history";
   const remote = remoteRouteFor(command, args);
   if (remote) {
     try {
-      const result = (await invoke("protocol_request", {
-        host_id: remote.hostId,
-        op: command,
-        session_id: remote.sessionId,
-        params: args,
-      })) as { pages?: T[] } | T;
-      const pages = (result as { pages?: T[] })?.pages;
-      if (Array.isArray(pages)) {
-        for (const page of pages) onPage(page);
+      if (isLogCommand) {
+        // Chunked collect: framed responses cap at 16 MiB, so a huge
+        // history walks in cursor-resumed chunks instead of one
+        // undeliverable envelope.
+        await runCollectChunks(command, args, onPage, (params) =>
+          invoke("protocol_request", {
+            host_id: remote.hostId,
+            op: command,
+            session_id: remote.sessionId,
+            params,
+          }),
+        );
       } else {
-        onPage(result as T);
+        const result = (await invoke("protocol_request", {
+          host_id: remote.hostId,
+          op: command,
+          session_id: remote.sessionId,
+          params: args,
+        })) as { pages?: T[] } | T;
+        const pages = (result as { pages?: T[] })?.pages;
+        if (Array.isArray(pages)) {
+          for (const page of pages) onPage(page);
+        } else {
+          onPage(result as T);
+        }
       }
       return;
     } catch (err) {
@@ -800,20 +868,39 @@ async function runStream<T>(
     // outright whenever daemon routing is on but the daemon is down.
     // A daemon op error (no `mgp-transport:` prefix) is never re-executed
     // locally — it propagates normalized, mirroring `attemptLocalProxy`.
+    let delivered = 0;
+    const countedOnPage = (page: T): void => {
+      delivered += 1;
+      onPage(page);
+    };
     try {
-      const result = (await invoke("mgp_local_request", {
-        op: command,
-        params: args,
-        session_id: null,
-      })) as { pages?: T[] } | T;
-      const pages = (result as { pages?: T[] })?.pages;
-      if (Array.isArray(pages)) {
-        for (const page of pages) onPage(page);
+      if (isLogCommand) {
+        await runCollectChunks(command, args, countedOnPage, (params) =>
+          invoke("mgp_local_request", {
+            op: command,
+            params,
+            session_id: null,
+          }),
+        );
       } else {
-        onPage(result as T);
+        const result = (await invoke("mgp_local_request", {
+          op: command,
+          params: args,
+          session_id: null,
+        })) as { pages?: T[] } | T;
+        const pages = (result as { pages?: T[] })?.pages;
+        if (Array.isArray(pages)) {
+          for (const page of pages) countedOnPage(page);
+        } else {
+          countedOnPage(result as T);
+        }
       }
       return;
     } catch (err) {
+      // Mid-walk transport failure after pages already flowed cannot
+      // fall back without duplicating them; surface it like a stream
+      // error. Only a failure before any page replays locally.
+      if (delivered > 0) throw toIpcError(command, err);
       if (!isMgpTransportError(err)) throw toIpcError(command, err);
       const text = err instanceof Error ? err.message : String(err);
       console.warn(
@@ -825,10 +912,133 @@ async function runStream<T>(
       return;
     }
   }
+  // Browser transport with a Host-stream opener: `log.pages` streams
+  // pages incrementally (StreamOpen/Data/Close) instead of one
+  // collected `{pages}` response, so a huge walk neither buffers the
+  // whole history on the Host nor hides page 1 behind the full walk.
+  if (streamOpener !== null && isLogCommand) {
+    if (await runLogStreamViaOpener(command, args, onPage)) return;
+    // Opener refused at open (socket down): collect path below.
+  }
+  if (isLogCommand && transportOverride !== null) {
+    // Chunked collect over the request transport (browser fallback
+    // when no stream opener is registered / the socket was down).
+    // The in-process Tauri path below keeps the Channel stream: its
+    // backend command ignores chunk params and walks incrementally.
+    // A channel is still passed: transports that can push over it
+    // (mocked Tauri lanes) deliver directly and return no `{pages}`,
+    // while JSON transports drop the channel arg and answer collects.
+    const factory = channelFactoryOverride ?? defaultChannelFactory;
+    const channel = factory<T>((page) => onPage(page));
+    await runCollectChunks(command, { ...args, on_page: channel }, onPage, (params) =>
+      call<unknown>(command, params),
+    );
+    return;
+  }
   const factory = channelFactoryOverride ?? defaultChannelFactory;
   const channel = factory<T>((page) => onPage(page));
   // Backend stream commands declare the channel arg as `on_page`.
-  await call<void>(command, { ...args, on_page: channel });
+  const result = await call<unknown>(command, { ...args, on_page: channel });
+  // Collect transports (browser without a stream opener, mocked
+  // transports) answer `{pages: [...]}` in the result instead of
+  // pushing over the channel, which JSON transport cannot carry;
+  // replay them in order so the consumer still sees every page.
+  const pages = (result as { pages?: T[] } | null)?.pages;
+  if (Array.isArray(pages)) {
+    for (const page of pages) onPage(page);
+  }
+}
+
+/**
+ * Chunked collect walk for log commands: request `page_budget`-page
+ * `{pages}` envelopes, deliver pages incrementally, and resume by
+ * cursor until the final `next_cursor: null` page. Superseding the
+ * same consumer (history-store restart) stops the loop between
+ * chunks, mirroring stream cancellation. A non-`pages` result
+ * (single-page shaped replies from older transports) is delivered
+ * once as-is.
+ */
+async function runCollectChunks<T>(
+  command: string,
+  args: Record<string, unknown>,
+  onPage: (page: T) => void,
+  invokeChunk: (params: Record<string, unknown>) => Promise<unknown>,
+): Promise<void> {
+  const key = streamKey(command, args);
+  const registration = { cancelled: false };
+  const cancelSelf = (): void => {
+    registration.cancelled = true;
+  };
+  activeStreamCancels.get(key)?.();
+  activeStreamCancels.set(key, cancelSelf);
+  try {
+    let after: string | undefined;
+    for (;;) {
+      const result = await invokeChunk({
+        ...args,
+        after,
+        page_budget: COLLECT_PAGE_BUDGET,
+      });
+      const pages = (result as { pages?: T[] } | null)?.pages;
+      if (!Array.isArray(pages)) {
+        if (result != null) onPage(result as T);
+        return;
+      }
+      for (const page of pages) onPage(page);
+      if (registration.cancelled) return;
+      const last = pages[pages.length - 1] as
+        | { next_cursor?: string | null }
+        | undefined;
+      const cursor = last?.next_cursor;
+      if (!cursor) return;
+      after = cursor;
+    }
+  } finally {
+    if (activeStreamCancels.get(key) === cancelSelf) {
+      activeStreamCancels.delete(key);
+    }
+  }
+}
+
+/**
+ * One `log.pages` Host stream for `runStream`: pages flow via the
+ * opener's `onData` (`{"page": LogPage}` payloads); superseding the
+ * same consumer cancels the previous walk (the local per-consumer
+ * slot contract). Resolves `false` only when the stream could not be
+ * opened at all (caller falls back to the collect path); an error
+ * close after opening rejects, like a local engine error.
+ */
+async function runLogStreamViaOpener<T>(
+  command: string,
+  args: Record<string, unknown>,
+  onPage: (page: T) => void,
+): Promise<boolean> {
+  const opener = streamOpener!;
+  const params: Record<string, unknown> =
+    command === "repo_file_history"
+      ? { repo_id: args.repo_id, path: args.path }
+      : { repo_id: args.repo_id, filter: args.filter ?? {} };
+  const key = streamKey(command, args);
+  activeStreamCancels.get(key)?.();
+  let handle: StreamOpenerHandle;
+  try {
+    handle = opener("log.pages", params, (data) => {
+      const page = (data as { page?: T })?.page;
+      if (page) onPage(page);
+    });
+  } catch {
+    return false;
+  }
+  const cancelSelf = (): void => handle.cancel();
+  activeStreamCancels.set(key, cancelSelf);
+  try {
+    await handle.done;
+  } finally {
+    if (activeStreamCancels.get(key) === cancelSelf) {
+      activeStreamCancels.delete(key);
+    }
+  }
+  return true;
 }
 
 const EMPTY_LOG_PAGE: LogPage = {
@@ -2544,6 +2754,50 @@ export async function setFileTransferPaused(
   return call<boolean>("file_transfer_set_paused", {
     transfer_id: transferId,
     paused,
+  });
+}
+
+/**
+ * Sets the bandwidth budget (bytes/sec; 0 = unlimited) for an
+ * in-flight transfer (Milestone 7). Routing mirrors
+ * {@link setFileTransferPaused}: Client-process registry first
+ * (Tauri command), then the daemon op for Host-owned transfers.
+ */
+export async function setFileTransferRateLimit(
+  transferId: string,
+  rateLimitBps: number,
+  repoId?: string,
+): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      const value = await callTauriCommand<boolean>("file_transfer_set_rate_limit", {
+        transfer_id: transferId,
+        rate_limit_bps: rateLimitBps,
+      });
+      if (value) return true;
+    } catch {
+      // Fall through to the standard path.
+    }
+    if (repoId && transportOverride === null) {
+      const remote = remoteRouteFor("file_transfer_set_rate_limit", { repo_id: repoId });
+      if (remote) {
+        try {
+          const value = await invoke("protocol_request", {
+            host_id: remote.hostId,
+            op: "file_transfer_set_rate_limit",
+            session_id: remote.sessionId,
+            params: { transfer_id: transferId, rate_limit_bps: rateLimitBps },
+          });
+          if (value === true) return true;
+        } catch {
+          // Fall through.
+        }
+      }
+    }
+  }
+  return call<boolean>("file_transfer_set_rate_limit", {
+    transfer_id: transferId,
+    rate_limit_bps: rateLimitBps,
   });
 }
 

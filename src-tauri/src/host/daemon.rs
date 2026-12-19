@@ -66,7 +66,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixStream<S>
 }
 
 use super::identity::{b64, sha256_hex, Ed25519Identity};
-use super::pairing::PairingStore;
+use super::pairing::{AccessGrant, AccessLevel, PairingStore};
 use super::sessions::{file_sha256, Role, SessionError, SessionManager};
 use crate::mgp::{
     accepts_peer_major, decode_body, encode_body, format_unix, frame_json, parse_json, utc_now_iso,
@@ -430,6 +430,26 @@ const SESSIONLESS_HOST_OPS: &[&str] = &[
     "host.readFileChunk",
     "host.writeFileChunk",
     "host.removePath",
+    // Text clipboard transfer (Milestone 7, spec Q43): explicit
+    // Client-initiated read/write of the Host OS clipboard. Host-
+    // global state like the machine ops below → Full access via the
+    // sessionless class; never synced in the background.
+    "host.clipboardReadText",
+    "host.clipboardWriteText",
+    // Remote ADB control (Milestone 5/7, spec Q47): a paired Client
+    // drives THIS Host's adb server/devices. Privileged (install/
+    // pair/reboot class) → sessionless Full ops, plus the explicit
+    // `adb_remote_enabled` Remote Access opt-in checked per arm.
+    "host.adbSnapshot",
+    "host.adbHistory",
+    "host.adbDaemon",
+    "host.adbConnect",
+    "host.adbPair",
+    "host.adbTcpip",
+    "host.adbReboot",
+    "host.adbPromptRsa",
+    "host.adbScrcpyStart",
+    "host.adbScrcpyStop",
     // Machine files screen (ADR 0011, host.machineFiles.v1):
     // arbitrary-path filesystem ops for the dual-pane screen, which
     // has no Checkout Session to attach to. Same paired trust class
@@ -534,6 +554,28 @@ pub async fn handle_connection(
                     .await;
                     continue;
                 }
+                // Live revocation: a grant revoked/expired after Hello
+                // loses authorization on the next frame; closing here
+                // runs the detach cleanup below (ADR 0015). Only the
+                // repair handshake ops stay reachable on a dead grant.
+                if state.authenticated
+                    && state.auth_mode != "local"
+                    && !matches!(
+                        req.op.as_str(),
+                        "pair.begin" | "pair.confirm" | "pair.status"
+                    )
+                    && !daemon
+                        .pairing
+                        .is_authorized_remote(state.client_id.as_deref().unwrap_or(""))
+                {
+                    let _ = send_response(
+                        &tx,
+                        frame.id,
+                        Response::err("unauthenticated", "access revoked or expired"),
+                    )
+                    .await;
+                    break;
+                }
                 let resp = dispatch(&daemon, &state, &req, &tx).await;
                 let _ = send_response(&tx, frame.id, resp).await;
             }
@@ -545,6 +587,11 @@ pub async fn handle_connection(
             }
             k if k == crate::mgp::kind::STREAM_DATA => {
                 if !state.authenticated {
+                    continue;
+                }
+                // Terminal input is Full-access execution (ADR 0015);
+                // repository-restricted grants never reach it.
+                if state.auth_mode != "local" && !conn_allows_full(&daemon, &state) {
                     continue;
                 }
                 // Terminal input: payload is (terminalId is the stream id).
@@ -618,8 +665,33 @@ pub async fn handle_connection(
 }
 
 async fn send_response(tx: &mpsc::Sender<Frame>, id: u64, resp: Response) {
-    if let Ok(f) = frame_json(crate::mgp::kind::RESPONSE, id, &resp) {
-        let _ = tx.send(f).await;
+    // Never drop a response silently: the connection writers skip
+    // frames that fail the size-capped encode, so an oversized collect
+    // (e.g. a 100k-commit `{pages}` payload) would leave the client
+    // hanging on an id that never arrives. Check the serialized size
+    // here and answer with a small `frame_too_large` error instead
+    // (the fallback frame always fits).
+    let failure: Option<String> = match frame_json(crate::mgp::kind::RESPONSE, id, &resp) {
+        Ok(f) => {
+            if f.payload.len() + 9 > crate::mgp::MAX_FRAME_BYTES {
+                Some(format!(
+                    "response of {} bytes exceeds the maximum frame size {}",
+                    f.payload.len() + 9,
+                    crate::mgp::MAX_FRAME_BYTES
+                ))
+            } else {
+                let _ = tx.send(f).await;
+                None
+            }
+        }
+        Err(e) => Some(format!("response encode failed: {e}")),
+    };
+    if let Some(message) = failure {
+        tracing::warn!(id, message, "sending frame_too_large fallback");
+        let fallback = Response::err("frame_too_large", message);
+        if let Ok(f) = frame_json(crate::mgp::kind::RESPONSE, id, &fallback) {
+            let _ = tx.send(f).await;
+        }
     }
 }
 
@@ -712,8 +784,11 @@ async fn handle_hello(
             Ok(())
         }
         "paired" => {
-            if !daemon.pairing.is_paired(&hello.client_id) {
-                // Unknown client: downgrade to pairing flow guidance.
+            // Unknown client, legacy pairing without an Access grant, or
+            // an expired/revoked grant: no remote authorization (ADR
+            // 0015). Re-checking per Hello also makes revocation live.
+            if !daemon.pairing.is_authorized_remote(&hello.client_id) {
+                // Unknown/unauthorized client: pairing flow guidance.
                 let ack = daemon.hello_ack(None);
                 let _ = tx
                     .send(
@@ -1253,12 +1328,56 @@ async fn dispatch(
     // (SESSIONLESS_HOST_OPS, like the relay), so refuse them here
     // when this Client is Observer-only across every attached
     // Session. Local-socket Clients are trusted without presence.
+    // ADR 0015 grants are the authority for paired Clients: a Full
+    // unrestricted grant already permits arbitrary-path ops in the
+    // ladder below, so the pre-check must not also refuse the relay
+    // lane (which dials sessionless) merely because the Client holds
+    // an Observer repo Session — device-verified: SAF share-import
+    // chunk writes landed but `host.machineCommitWrite` finish was
+    // refused `forbidden_role`. Viewer/Developer grants still fail
+    // the ladder with `forbidden_access`.
     if state.auth_mode != "local"
         && req.op.starts_with("host.machine")
         && is_mutating_op(&req.op)
         && client_is_observer_only(daemon, &client_id)
+        && !conn_allows_full(daemon, state)
     {
         return err_response(&super::sessions::SessionError::ForbiddenRole);
+    }
+    // Access-grant ladder (ADR 0015): Host-enforced per paired Client,
+    // independent of Session presence — a Viewer grant cannot mutate
+    // even as an attached Driver, Developer cannot run terminals or
+    // arbitrary-path ops, and a repository-restricted grant is confined
+    // to its Checkout roots. Same-machine `local` Clients are trusted.
+    // PREAUTH ops are exempt (pairing handshake itself).
+    if state.auth_mode != "local" && state.authenticated && !PREAUTH_OPS.contains(&req.op.as_str())
+    {
+        let Some(grant) = conn_grant(daemon, state) else {
+            return Response::err(
+                "access_suspended",
+                "remote access grant missing, expired or revoked",
+            );
+        };
+        if !grant_allows_op(&grant, &req.op) {
+            return Response::err(
+                "forbidden_access",
+                "access grant does not permit this operation",
+            );
+        }
+        if grant.is_restricted_to_repos() {
+            // Resolve the Checkout this op targets, when it has one.
+            let (has_target, target) = target_checkout_path(daemon, req, p);
+            if has_target
+                && !target
+                    .as_ref()
+                    .is_some_and(|t| repo_scope_allows(&grant.repo_paths, t))
+            {
+                return Response::err(
+                    "forbidden_access",
+                    "repository is outside this client's access grant",
+                );
+            }
+        }
     }
     // Observer gate (spec 03.5), fail closed: mutating Session ops from
     // non-local connections require an attached Driver. The Session is
@@ -1298,6 +1417,8 @@ async fn dispatch(
         "host.info" => Response::ok(daemon.host_info()),
         "pair.status" => Response::ok(json!({
             "paired": daemon.pairing.is_paired(&client_id),
+            "authorized": daemon.pairing.is_authorized_remote(&client_id),
+            "grant": daemon.pairing.grant_for(&client_id),
             "fingerprint": daemon.identity.fingerprint(),
         })),
         "pair.begin" => {
@@ -1321,6 +1442,22 @@ async fn dispatch(
                         )
                     }
                 }
+            }
+            // QR pairing: a scanned challenge replaces the 6-digit
+            // code — begin validates+consumes it (single-use, 5 min)
+            // and binds the pending pairing to this Client's key; the
+            // Client then confirms with the challenge as its code.
+            // The challenge is never echoed back or displayed Host-side.
+            if let Some(challenge) = p["qrChallenge"].as_str().filter(|s| !s.is_empty()) {
+                return match daemon
+                    .pairing
+                    .begin_with_challenge(&cid, &name, &pubkey, challenge)
+                {
+                    Ok(()) => {
+                        Response::ok(json!({"started": true, "expiresInSecs": 300, "viaQr": true}))
+                    }
+                    Err(e) => Response::err(e.code(), e.to_string()),
+                };
             }
             match daemon.pairing.begin(&cid, &name, &pubkey) {
                 Ok(code) => {
@@ -1346,6 +1483,9 @@ async fn dispatch(
                         "pubkeyB64": daemon.identity.public_key_b64(),
                         "signature": sig,
                         "clientId": rec.client_id,
+                        // New approvals default to Viewer (ADR 0015);
+                        // the Host owner raises it explicitly.
+                        "grant": rec.grant,
                     }))
                 }
                 Err(e) => Response::err(e.code(), e.to_string()),
@@ -1364,6 +1504,108 @@ async fn dispatch(
             }
             let removed = daemon.pairing.revoke(target);
             Response::ok(json!({"revoked": removed}))
+        }
+        // Host-owner grant administration (ADR 0015): same-machine
+        // `local` Clients only — a remote Client can never raise its
+        // own grant. Also the review path for suspended legacy
+        // pairings. Params: {clientId, level, repoPaths?, expiresAtUnix?,
+        // unattended?}.
+        "pair.setGrant" => {
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            let target = p["clientId"].as_str().unwrap_or("").to_string();
+            let level = p["level"].as_str().and_then(AccessLevel::parse);
+            let Some(level) = level else {
+                return Response::err("invalid", "level must be viewer, developer or full");
+            };
+            let repo_paths: Vec<String> = p["repoPaths"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let grant = AccessGrant {
+                level,
+                repo_paths,
+                expires_at_unix: p["expiresAtUnix"].as_u64(),
+                unattended: p["unattended"].as_bool().unwrap_or(false),
+            };
+            if daemon.pairing.set_grant(&target, grant.clone()) {
+                Response::ok(json!({"clientId": target, "grant": grant}))
+            } else {
+                Response::err("not_found", "unknown clientId")
+            }
+        }
+        // Emergency: revoke every remote pairing at once. Live remote
+        // connections re-check their grant on the next frame and are
+        // disconnected; same-machine local access is preserved.
+        "pair.revokeAll" => {
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            let removed = daemon.pairing.revoke_all_remote();
+            Response::ok(json!({"revoked": removed}))
+        }
+        // Mint a one-time QR pairing challenge (Milestone 2): Host
+        // owner only (same-machine local Client). The token is
+        // returned once, for the Remote Access screen to render into
+        // the Pairing QR payload; scanning it grants Viewer only.
+        "pair.mintQrChallenge" => {
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            let challenge = daemon.pairing.mint_qr_challenge();
+            Response::ok(json!({
+                "challenge": challenge,
+                "expiresInSecs": super::pairing::PAIR_CODE_TTL_SECS,
+            }))
+        }
+        // Remote Access diagnostics + configuration (Milestone 2):
+        // local-owner only — the client list and network config are
+        // Host administration. setEnabled persists remote-access.json;
+        // listeners rebind on daemon restart (`requiresRestart`).
+        "remoteAccess.status" => {
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            Response::ok(remote_access_status(daemon))
+        }
+        "remoteAccess.setEnabled" => {
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            let enabled = p["enabled"].as_bool().unwrap_or(false);
+            let mut cfg = super::remote_access::load(&daemon.data_dir);
+            cfg.enabled = enabled;
+            if let Some(port) = p["port"].as_u64().and_then(|v| u16::try_from(v).ok()) {
+                if port != 0 {
+                    cfg.port = port;
+                }
+            }
+            if let Some(announce) = p["announceMdns"].as_bool() {
+                cfg.announce_mdns = announce;
+            }
+            match super::remote_access::save(&daemon.data_dir, &cfg) {
+                Ok(()) => Response::ok(remote_access_status(daemon)),
+                Err(e) => Response::err("engine", e),
+            }
+        }
+        "remoteAccess.setAdbEnabled" => {
+            // Local-owner only (same gate as setEnabled): flipping the
+            // remote-ADB opt-in is a Host-owner security setting.
+            if state.auth_mode != "local" || !state.authenticated {
+                return err_response(&super::sessions::SessionError::ForbiddenRole);
+            }
+            let enabled = p["enabled"].as_bool().unwrap_or(false);
+            let mut cfg = super::remote_access::load(&daemon.data_dir);
+            cfg.adb_remote_enabled = enabled;
+            match super::remote_access::save(&daemon.data_dir, &cfg) {
+                Ok(()) => Response::ok(remote_access_status(daemon)),
+                Err(e) => Response::err("engine", e),
+            }
         }
         "host.listSessions" => Response::ok(json!({"sessions": daemon.sessions.list_sessions()})),
         "host.listCheckouts" => {
@@ -1481,6 +1723,9 @@ async fn dispatch(
                         json!({
                             "clientId": client_id,
                             "focusedPath": p["focusedPath"],
+                            // Per-file Follow granularity (Q22): passthrough
+                            // so followers can mirror the active file.
+                            "focusedFile": p["focusedFile"],
                         }),
                     );
                     return Response::ok(json!({"ok": true}));
@@ -1879,6 +2124,157 @@ async fn dispatch(
                 Err(e) => Response::err("io", e),
             }
         }
+        // ---- Text clipboard (Milestone 7, spec Q43) ----
+        // Explicit actions only (no sync): a paired Full Client reads
+        // the Host clipboard into its own, or sends its clipboard
+        // text to the Host. Headless daemons error cleanly.
+        "host.clipboardReadText" => match super::clipboard::read_text() {
+            Ok(text) => Response::ok(json!({"text": text})),
+            Err(e) => Response::err("internal", e),
+        },
+        "host.clipboardWriteText" => {
+            let text = sp(p, "text");
+            match super::clipboard::write_text(&text) {
+                Ok(()) => Response::ok(json!(true)),
+                Err(e) => Response::err("internal", e),
+            }
+        }
+        // ---- Remote ADB (Milestone 5/7, spec Q47) ----
+        // A paired Full Client drives this Host's adb server. Every arm
+        // first checks the explicit `adb_remote_enabled` opt-in; the
+        // work itself is the same `crate::adb` core the local Tauri
+        // commands wrap, run blocking like the machine-file arms.
+        "host.adbSnapshot" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                match run_blocking(|| Ok(crate::adb::snapshot_sync())) {
+                    Ok(snap) => Response::ok(json!(snap)),
+                    Err(e) => Response::err("engine", e),
+                }
+            }
+        }
+        "host.adbHistory" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                Response::ok(json!(crate::adb::history()))
+            }
+        }
+        "host.adbDaemon" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                match p["action"].as_str() {
+                    Some("start") => {
+                        adb_op_response(run_blocking(|| Ok(crate::adb::op_daemon_start())))
+                    }
+                    Some("restart") => {
+                        adb_op_response(run_blocking(|| Ok(crate::adb::op_daemon_restart())))
+                    }
+                    Some("kill") => {
+                        adb_op_response(run_blocking(|| Ok(crate::adb::op_daemon_kill())))
+                    }
+                    _ => Response::err(
+                        "invalid",
+                        "host.adbDaemon action must be start|restart|kill",
+                    ),
+                }
+            }
+        }
+        "host.adbConnect" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let address = sp(p, "address");
+                adb_op_response(run_blocking(move || Ok(crate::adb::op_connect(&address))))
+            }
+        }
+        "host.adbPair" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let address = sp(p, "address");
+                let code = sp(p, "code");
+                adb_op_response(run_blocking(move || {
+                    Ok(crate::adb::op_pair(&address, &code))
+                }))
+            }
+        }
+        "host.adbTcpip" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let serial = sp(p, "serial");
+                adb_op_response(run_blocking(move || Ok(crate::adb::op_tcpip(&serial))))
+            }
+        }
+        "host.adbReboot" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let serial = sp(p, "serial");
+                adb_op_response(run_blocking(move || Ok(crate::adb::op_reboot(&serial))))
+            }
+        }
+        "host.adbPromptRsa" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let serial = sp(p, "serial");
+                adb_op_response(run_blocking(move || Ok(crate::adb::op_prompt_rsa(&serial))))
+            }
+        }
+        "host.adbScrcpyStart" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let serial = sp(p, "serial");
+                adb_op_response(run_blocking(move || {
+                    Ok(crate::adb::op_scrcpy_start(&serial))
+                }))
+            }
+        }
+        "host.adbScrcpyStop" => {
+            if !adb_remote_enabled(daemon) {
+                Response::err(
+                    "adb_remote_disabled",
+                    "Remote ADB is disabled on this Host — enable it in Remote Access settings",
+                )
+            } else {
+                let serial = sp(p, "serial");
+                adb_op_response(run_blocking(move || {
+                    Ok(crate::adb::op_scrcpy_stop(&serial))
+                }))
+            }
+        }
         // ---- Machine files (host.machineFiles.v1, ADR 0011) ----
         // Arbitrary-path filesystem ops backing the dual-pane screen.
         // Implementations reuse the Client-process local lane
@@ -2163,6 +2559,190 @@ fn client_is_observer_only(daemon: &Daemon, client_id: &str) -> bool {
     seen_observer
 }
 
+/// Ops that execute on the Host outside any single Checkout's Session
+/// trust, touch arbitrary Host paths, run terminals, or administer the
+/// machine. ADR 0015: Full access only, and never for a
+/// repository-restricted grant (unrestricted shell cannot be confined
+/// to one repository). `host.resources` stays read-level (sampled,
+/// read-only) so Viewer dashboards keep working.
+fn op_requires_full(op: &str) -> bool {
+    SESSIONLESS_HOST_OPS.contains(&op) && op != "host.resources"
+        || op.starts_with("host.machine")
+        || matches!(
+            op,
+            "host.cloneCheckout"
+                | "host.cloneCancel"
+                | "host.rename"
+                | "pair.setGrant"
+                | "pair.revokeAll"
+                | "pair.mintQrChallenge"
+                | "remoteAccess.status"
+                | "remoteAccess.setEnabled"
+                | "remoteAccess.setAdbEnabled"
+                | "pty_create"
+                | "pty_write"
+                | "pty_resize"
+                | "pty_kill"
+                | "opencode_serve_start"
+                | "opencode_serve_stop"
+        )
+}
+
+/// Pure grant ladder for one op (ADR 0015 presets): reads need any
+/// grant, mutating ops need Developer+, `op_requires_full` ops need
+/// Full and an unrestricted (whole-Host) grant.
+fn grant_allows_op(grant: &AccessGrant, op: &str) -> bool {
+    if op_requires_full(op) {
+        return grant.level.allows_full() && !grant.is_restricted_to_repos();
+    }
+    if is_mutating_op(op) {
+        return grant.level.allows_mutate();
+    }
+    true
+}
+
+/// Effective grant for a connection: same-machine `local` is trusted
+/// (Full, no ladder); remote connections must hold a live grant.
+fn conn_grant(daemon: &Daemon, state: &ConnState) -> Option<AccessGrant> {
+    if state.auth_mode == "local" {
+        return Some(AccessGrant::full());
+    }
+    daemon
+        .pairing
+        .grant_for(state.client_id.as_deref().unwrap_or(""))
+}
+
+fn conn_allows_full(daemon: &Daemon, state: &ConnState) -> bool {
+    conn_grant(daemon, state).is_some_and(|g| g.level.allows_full() && !g.is_restricted_to_repos())
+}
+
+/// Repository-scope check: path must equal or sit under an allowed
+/// root (both canonicalized when they exist, so symlinks/`..` in a
+/// request cannot escape the scope).
+fn repo_scope_allows(allowed: &[String], path: &Path) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    allowed.iter().any(|root| {
+        let root = Path::new(root)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(root));
+        target == root || target.starts_with(&root)
+    })
+}
+
+/// Session roles can only narrow a grant: a Viewer grant attaches as
+/// Observer no matter what role the Client asks for, so the existing
+/// Observer gate in `assert_can_mutate` refuses its mutations.
+fn cap_role_by_grant(daemon: &Daemon, state: &ConnState, role: Role) -> Role {
+    if state.auth_mode == "local" {
+        return role;
+    }
+    match conn_grant(daemon, state) {
+        Some(g) if g.level.allows_mutate() => role,
+        _ => Role::Observer,
+    }
+}
+
+/// Resolve the Checkout an op targets for repository-scope checks.
+/// `(true, Some(path))` when resolvable, `(true, None)` when the op
+/// names a Session/Checkout that does not resolve (fail closed for
+/// restricted grants), `(false, None)` when the op carries no target.
+fn target_checkout_path(daemon: &Daemon, req: &Request, p: &Value) -> (bool, Option<PathBuf>) {
+    if req.op == "session.open" {
+        if let Some(cid) = p["checkoutId"].as_str() {
+            return (
+                true,
+                daemon
+                    .sessions
+                    .checkout_by_id(cid)
+                    .map(|r| PathBuf::from(r.path)),
+            );
+        }
+        if let Some(path) = p["path"].as_str() {
+            return (true, Some(canonicalize_checkout_path(path)));
+        }
+        return (true, None);
+    }
+    let sid = req.session_id.clone().or_else(|| {
+        p["sessionId"]
+            .as_str()
+            .or_else(|| p["session_id"].as_str())
+            .map(str::to_string)
+    });
+    match sid {
+        Some(sid) => (true, checkout_root_for_session(daemon, &sid)),
+        None => (false, None),
+    }
+}
+
+/// `remoteAccess.status` payload (Milestone 2 diagnostics): persisted
+/// config, advertised addresses, daemon identity, and the paired
+/// Client list with effective grants (legacy `pinned` records without
+/// a grant report `suspended: true`).
+/// Whether the Host owner enabled remote ADB control (Q47 opt-in,
+/// Remote Access settings). Read from the persisted config per op —
+/// adb ops are user-paced, so a file read per call is fine and owner
+/// toggles apply without a daemon restart.
+fn adb_remote_enabled(daemon: &Daemon) -> bool {
+    super::remote_access::load(&daemon.data_dir).adb_remote_enabled
+}
+
+/// Shapes an adb core result into a dispatch response.
+fn adb_op_response(r: Result<crate::adb::AdbCommandResult, String>) -> Response {
+    match r {
+        Ok(result) => Response::ok(json!(result)),
+        Err(e) => Response::err("engine", e),
+    }
+}
+
+fn remote_access_status(daemon: &Daemon) -> Value {
+    let cfg = super::remote_access::load(&daemon.data_dir);
+    let env_port = std::env::var("MYGITUI_HOST_TCP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let effective_port = super::remote_access::effective_tcp_port(&cfg, env_port);
+    let sans = super::identity::tls_sans_for(
+        super::identity::host_name_hint().as_deref(),
+        super::identity::primary_lan_ipv4(),
+    );
+    let clients: Vec<Value> = daemon
+        .pairing
+        .list()
+        .into_iter()
+        .map(|c| {
+            let grant = daemon.pairing.grant_for(&c.client_id);
+            json!({
+                "clientId": c.client_id,
+                "name": c.name,
+                "mode": c.mode,
+                "pairedAt": c.paired_at,
+                "lastSeenAt": c.last_seen_at,
+                "grant": grant,
+                "suspended": grant.is_none() && c.mode != "local",
+            })
+        })
+        .collect();
+    json!({
+        "enabled": cfg.enabled,
+        "configuredPort": cfg.port,
+        "effectivePort": effective_port,
+        "announceMdns": cfg.announce_mdns,
+        "adbRemoteEnabled": cfg.adb_remote_enabled,
+        "envPortOverride": env_port.is_some(),
+        // Listener changes apply on daemon restart (listeners are
+        // bound at startup); the local socket serves status now.
+        "requiresRestart": true,
+        "addresses": super::remote_access::advertised_addresses(&sans, cfg.port),
+        "hostId": daemon.identity.host_id(),
+        "displayName": daemon.display_name,
+        "fingerprint": daemon.identity.fingerprint(),
+        "daemonVersion": DAEMON_VERSION,
+        "clients": clients,
+    })
+}
+
 fn is_mutating_op(op: &str) -> bool {
     // Conservative: everything except pure reads and presence/session
     // attach-style ops requires Driver when attached as Observer.
@@ -2416,6 +2996,8 @@ async fn session_open(
     } else {
         Role::Driver
     };
+    // Session roles only narrow the Access grant (ADR 0015).
+    let role = cap_role_by_grant(daemon, state, role);
     let entry = super::sessions::PresenceEntry {
         client_id: client_id.clone(),
         client_name: state
@@ -2464,6 +3046,8 @@ async fn session_attach(
     } else {
         Role::Driver
     };
+    // Session roles only narrow the Access grant (ADR 0015).
+    let role = cap_role_by_grant(daemon, state, role);
     let entry = super::sessions::PresenceEntry {
         client_id: client_id.clone(),
         client_name: state
@@ -4850,6 +5434,23 @@ async fn dispatch_engine_op2(
                 .unwrap_or(false);
             Some(Response::ok(json!(applied)))
         }
+        // Bandwidth budget (Milestone 7): same Host-owned flags the
+        // engine loops pace through; Developer+ via the mutation
+        // ladder like pause/cancel.
+        "file_transfer_set_rate_limit" => {
+            let transfer_id = sp(p, "transfer_id");
+            let bps = p["rate_limit_bps"].as_u64().unwrap_or(0);
+            let applied = daemon
+                .transfers
+                .lock()
+                .get(&transfer_id)
+                .map(|flag| {
+                    flag.set_rate_limit_bps(bps);
+                    true
+                })
+                .unwrap_or(false);
+            Some(Response::ok(json!(applied)))
+        }
         // ---- Actions / PTY / project / opencode / editors ----
         "action_run" => {
             let handle = match repo_handle(daemon, p) {
@@ -5166,14 +5767,30 @@ fn log_stream_op(
     if op == "repo_file_history" {
         filter.path = Some(sp(p, "path"));
     }
+    // Chunked collect: `after` resumes a previous chunk's cursor and
+    // `page_budget` (1..=200, default 200) caps pages per response, so
+    // framed transports stay under the 16 MiB frame cap and the client
+    // loops chunks until the final `next_cursor: null` page.
+    let page_budget = p["page_budget"]
+        .as_u64()
+        .map(|n| (n as usize).clamp(1, 200))
+        .unwrap_or(200);
+    let initial_after = p["after"].as_str().map(str::to_string);
     match run_blocking(move || {
         let repo_arc = handle.repo().map_err(|e| e.to_string())?;
         let repo = repo_arc.lock();
         let start_generation = handle.generation();
         let mut lanes = crate::graph::types::LaneState::default();
-        let mut pages = Vec::new();
-        let mut after: Option<String> = None;
-        for _ in 0..200 {
+        // Serialize each page to JSON text as it is walked instead of
+        // accumulating a `Vec<Value>` tree: a 100k-commit walk retained
+        // ~1 GiB of per-page Value nodes (plus allocator retention)
+        // before the response was ever sent. The text buffer is bounded
+        // by the serialized payload itself; the single `Value` parse at
+        // the end is transient.
+        let mut buf = String::from("{\"pages\":[");
+        let mut first = true;
+        let mut after: Option<String> = initial_after;
+        for _ in 0..page_budget {
             if token.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
@@ -5193,20 +5810,29 @@ fn log_stream_op(
             };
             let rows = crate::graph::types::layout_page(&commits, &mut lanes);
             let done = next.is_none();
-            pages.push(json!(crate::ipc::log::LogPage {
+            let page = crate::ipc::log::LogPage {
                 commits,
                 rows,
                 next_cursor: next.clone(),
                 generation: start_generation,
-            }));
+            };
+            let text = serde_json::to_string(&page).map_err(|e| e.to_string())?;
+            if !first {
+                buf.push(',');
+            }
+            first = false;
+            buf.push_str(&text);
             if done {
                 break;
             }
             after = next;
         }
-        Ok::<_, String>(pages)
+        buf.push_str("]}");
+        Ok::<_, String>(buf)
     }) {
-        Ok(pages) => Response::ok(json!({"pages": pages})),
+        // Raw text straight into the frame: parsing it into a Value
+        // tree first cost ~10x the payload in RSS on 100k walks.
+        Ok(buf) => Response::ok_raw(buf),
         Err(e) => Response::err("engine", e),
     }
 }
@@ -5239,8 +5865,21 @@ fn diff_stream_op(daemon: &Daemon, p: &Value) -> Response {
             .map_err(|e| e.to_string())
     }) {
         Ok(files) => {
-            let pages: Vec<Value> = files.chunks(50).map(|chunk| json!(chunk)).collect();
-            Response::ok(json!({"pages": pages}))
+            // Same incremental assembly as `log_stream_op`: serialize
+            // chunks into one text buffer instead of retaining a
+            // `Vec<Value>` tree of every chunk.
+            let mut buf = String::from("{\"pages\":[");
+            for (i, chunk) in files.chunks(50).enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                match serde_json::to_string(chunk) {
+                    Ok(text) => buf.push_str(&text),
+                    Err(e) => return Response::err("engine", e.to_string()),
+                }
+            }
+            buf.push_str("]}");
+            Response::ok_raw(buf)
         }
         Err(e) => Response::err("engine", e),
     }
@@ -7418,6 +8057,19 @@ async fn handle_stream_open(
     let stream_id = frame.id;
     match stream_kind.as_str() {
         "terminal" => {
+            // Terminal execution is Full-access only (ADR 0015) and
+            // never for repository-restricted grants.
+            if state.auth_mode != "local" && !conn_allows_full(&daemon, &state) {
+                let close = Frame {
+                    kind: crate::mgp::kind::STREAM_CLOSE,
+                    id: stream_id,
+                    payload:
+                        br#"{"reason":"error","message":"terminal requires full access grant"}"#
+                            .to_vec(),
+                };
+                let _ = tx.send(close).await;
+                return;
+            }
             let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
             let root = checkout_root_for_session(&daemon, &session_id)
                 .unwrap_or_else(|| PathBuf::from("/"));
@@ -7446,11 +8098,53 @@ async fn handle_stream_open(
             // Page stream with graph rows (same layout as the desktop
             // log stream): each StreamData carries one LogPage JSON;
             // StreamClose from the client sets the cancel token checked
-            // between pages and inside the engine walk.
+            // between pages and inside the engine walk. Optional
+            // `path` param mirrors `repo_file_history` (follow renames).
+            // Grant enforcement mirrors dispatch (ADR 0015): streams
+            // bypass the request ladder, so a live grant allowing the
+            // read op AND the repo scope is required at open, and the
+            // grant is re-checked between pages (a mid-stream revoke
+            // closes the walk instead of leaking the remaining history).
             let repo_id_str = params["repo_id"].as_str().unwrap_or("").to_string();
-            let filter: crate::engine::types::LogFilter =
+            let mut filter: crate::engine::types::LogFilter =
                 serde_json::from_value(params["filter"].clone()).unwrap_or_default();
+            if let Some(path) = params["path"].as_str().filter(|p| !p.is_empty()) {
+                filter.path = Some(path.to_string());
+                filter.follow = true;
+            }
             let repos = daemon.repos.clone();
+            let repo_id = crate::engine::types::RepoId(repo_id_str);
+            if state.auth_mode != "local" {
+                let denial: Option<String> = match conn_grant(&daemon, state) {
+                    None => Some("remote access grant missing, expired or revoked".into()),
+                    Some(grant) if !grant_allows_op(&grant, "repo_log_stream") => {
+                        Some("access grant does not permit this operation".into())
+                    }
+                    Some(grant) if grant.is_restricted_to_repos() => {
+                        let in_scope = repos.get(&repo_id).is_some_and(|h| {
+                            repo_scope_allows(&grant.repo_paths, Path::new(&h.root))
+                        });
+                        if in_scope {
+                            None
+                        } else {
+                            Some("repository is outside this client's access grant".into())
+                        }
+                    }
+                    Some(_) => None,
+                };
+                if let Some(message) = denial {
+                    let close = Frame {
+                        kind: crate::mgp::kind::STREAM_CLOSE,
+                        id: stream_id,
+                        payload: serde_json::to_vec(
+                            &json!({"reason": "error", "message": message}),
+                        )
+                        .unwrap_or_default(),
+                    };
+                    let _ = tx.send(close).await;
+                    return;
+                }
+            }
             let tx2 = tx.clone();
             let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
             daemon
@@ -7458,17 +8152,37 @@ async fn handle_stream_open(
                 .lock()
                 .insert(stream_id, cancel_token.clone());
             let daemon_c = daemon.clone();
+            let client_id_c = state.client_id.clone().unwrap_or_default();
+            let auth_local = state.auth_mode == "local";
             tokio::task::spawn_blocking(move || {
                 let mut cancelled = false;
-                let id = crate::engine::types::RepoId(repo_id_str);
-                if let Some(handle) = repos.get(&id) {
+                let mut error: Option<String> = None;
+                if let Some(handle) = repos.get(&repo_id) {
+                    let root_path = PathBuf::from(&handle.root);
                     let start_generation = handle.generation();
                     let mut lanes = crate::graph::types::LaneState::default();
                     let mut after: Option<String> = None;
+                    // Same 200-page budget as the collect path
+                    // (`log_stream_op`): the cap page ships with
+                    // `next_cursor: null` and the stream closes `eof`
+                    // (the SSH remote walk's hard-stop semantics).
+                    let mut pages_sent = 0usize;
                     loop {
                         if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
                             cancelled = true;
                             break;
+                        }
+                        if !auth_local {
+                            let allowed =
+                                daemon_c.pairing.grant_for(&client_id_c).is_some_and(|g| {
+                                    grant_allows_op(&g, "repo_log_stream")
+                                        && (!g.is_restricted_to_repos()
+                                            || repo_scope_allows(&g.repo_paths, &root_path))
+                                });
+                            if !allowed {
+                                error = Some("access revoked".into());
+                                break;
+                            }
                         }
                         let cancel = || cancel_token.load(std::sync::atomic::Ordering::Relaxed);
                         let page_result = (|| -> Result<(Vec<crate::engine::types::CommitInfo>, Option<String>), String> {
@@ -7482,11 +8196,12 @@ async fn handle_stream_open(
                         match page_result {
                             Ok((commits, next)) => {
                                 let rows = crate::graph::types::layout_page(&commits, &mut lanes);
-                                let done = next.is_none();
+                                pages_sent += 1;
+                                let done = next.is_none() || pages_sent >= 200;
                                 let page = crate::ipc::log::LogPage {
                                     commits,
                                     rows,
-                                    next_cursor: next.clone(),
+                                    next_cursor: if done { None } else { next.clone() },
                                     generation: start_generation,
                                 };
                                 let payload =
@@ -7506,19 +8221,31 @@ async fn handle_stream_open(
                                 }
                                 after = next;
                             }
-                            Err(_) => {
-                                cancelled = cancel_token.load(std::sync::atomic::Ordering::Relaxed);
+                            Err(e) => {
+                                if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                                    cancelled = true;
+                                } else {
+                                    error = Some(e);
+                                }
                                 break;
                             }
                         }
                     }
                 }
                 daemon_c.stream_cancels.lock().remove(&stream_id);
-                let reason = if cancelled { "cancelled" } else { "eof" };
                 let close = Frame {
                     kind: crate::mgp::kind::STREAM_CLOSE,
                     id: stream_id,
-                    payload: format!(r#"{{"reason":"{reason}"}}"#).into_bytes(),
+                    payload: match error {
+                        Some(message) => {
+                            serde_json::to_vec(&json!({"reason": "error", "message": message}))
+                                .unwrap_or_default()
+                        }
+                        None => {
+                            let reason = if cancelled { "cancelled" } else { "eof" };
+                            format!(r#"{{"reason":"{reason}"}}"#).into_bytes()
+                        }
+                    },
                 };
                 let txc = tx2.clone();
                 let _ = send_blocking(&txc, close, None);
@@ -8211,19 +8938,29 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
         }));
         tracing::info!("broker pipe listening at {}", bpipe_path.display());
     }
-    // Direct TCP/WSS surface.
-    if config.tcp_port != 0 {
+    // Direct TCP/WSS surface + mDNS: gated by the persisted Remote
+    // Access config (LAN off until the owner enables it, spec 11).
+    // An explicit MYGITUI_HOST_TCP_PORT env override wins; the local
+    // socket surface above is unaffected either way.
+    let ra_cfg = super::remote_access::load(&config.data_dir);
+    let env_port = std::env::var("MYGITUI_HOST_TCP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let tcp_port = super::remote_access::effective_tcp_port(&ra_cfg, env_port);
+    if tcp_port != 0 {
         let d = daemon.clone();
-        let port = config.tcp_port;
         handles.push(tokio::spawn(async move {
-            if let Err(e) = serve_tcp_ws(d, port).await {
+            if let Err(e) = serve_tcp_ws(d, tcp_port).await {
                 tracing::error!("tcp ws listener failed: {e}");
             }
         }));
+        tracing::info!("remote access enabled on port {tcp_port} (remote-access.json)");
+    } else {
+        tracing::info!("remote access disabled; LAN listeners off (remote-access.json)");
     }
-    // mDNS announcement.
-    if config.announce_mdns {
-        let _mdns = announce_mdns(&daemon, config.tcp_port);
+    // mDNS announcement (only when a LAN listener exists).
+    if tcp_port != 0 && config.announce_mdns && ra_cfg.announce_mdns {
+        let _mdns = announce_mdns(&daemon, tcp_port);
     }
     // Outbound Relay connection (persistent, backoff inside).
     if let Some(url) = &config.relay_url {
@@ -8242,9 +8979,19 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn announce_mdns(daemon: &Daemon, port: u16) -> Option<()> {
-    // Best-effort LAN discovery (spec 02.4.6): TXT metadata only, never
-    // auto-pairs. Failure to announce is non-fatal.
+/// mDNS service type for LAN discovery (spec 02.4.6). mdns-sd 0.13
+/// requires the trailing-dot `.local.` suffix on BOTH announce and
+/// browse — `"_mygitui._tcp"` is rejected by `check_domain_suffix`,
+/// which silently disabled discovery in both directions.
+pub(crate) const MDNS_SERVICE_TYPE: &str = "_mygitui._tcp.local.";
+
+/// Build the `_mygitui._tcp.local.` service announcement (spec 02.4.6):
+/// TXT identity metadata only, never auto-pairs. Addresses start
+/// from the primary LAN IPv4 (when present) and auto-update as
+/// interfaces change (`enable_addr_auto`) — with an empty address
+/// set and addr-auto off, mdns-sd announces no A records at all, so
+/// browses resolve a service they cannot connect to.
+fn mdns_service_info(daemon: &Daemon, port: u16) -> Result<mdns_sd::ServiceInfo, mdns_sd::Error> {
     let daemon_info = daemon.host_info();
     let host_id = daemon.identity.host_id();
     let fp: String = daemon
@@ -8276,17 +9023,52 @@ fn announce_mdns(daemon: &Daemon, port: u16) -> Option<()> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    let ips: Vec<std::net::IpAddr> = super::identity::primary_lan_ipv4()
+        .map(std::net::IpAddr::V4)
+        .into_iter()
+        .collect();
     let service = mdns_sd::ServiceInfo::new(
-        "_mygitui._tcp",
+        MDNS_SERVICE_TYPE,
         &name,
         &format!("{name}.local."),
-        "",
+        ips.as_slice(),
         port,
         props,
-    )
-    .ok()?;
-    let mdns = mdns_sd::ServiceDaemon::new().ok()?;
-    mdns.register(service).ok()?;
+    )?;
+    Ok(service.enable_addr_auto())
+}
+
+fn announce_mdns(daemon: &Daemon, port: u16) -> Option<()> {
+    // Best-effort LAN discovery: failure to announce is non-fatal,
+    // but it is LOGGED per stage — silent `.ok()?` here masked a
+    // never-announcing daemon behind environmental guesses.
+    let service = match mdns_service_info(daemon, port) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "mDNS service info failed; LAN discovery unavailable");
+            return None;
+        }
+    };
+    let fullname = service.get_fullname().to_string();
+    let mdns = match mdns_sd::ServiceDaemon::new() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "mDNS daemon failed to start (UDP 5353 unavailable?); LAN discovery unavailable"
+            );
+            return None;
+        }
+    };
+    match mdns.register(service) {
+        Ok(()) => {
+            tracing::info!(service = %fullname, port, "mDNS announcing _mygitui._tcp");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, service = %fullname, "mDNS register failed; LAN discovery unavailable");
+            return None;
+        }
+    }
     // Leak the MdnsSd handle intentionally: the daemon process lifetime is
     // the announcement lifetime; unregister happens at process exit.
     Box::leak(Box::new(mdns));
@@ -8314,9 +9096,14 @@ where
     let writer = tokio::spawn(async move {
         let mut rx = rx;
         while let Some(frame) = rx.recv().await {
-            if let Ok(bytes) = crate::mgp::encode_frame(&frame) {
-                if wr.write_all(&bytes).await.is_err() {
-                    break;
+            match crate::mgp::encode_frame(&frame) {
+                Ok(bytes) => {
+                    if wr.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, kind = frame.kind, id = frame.id, "dropping unencodable frame");
                 }
             }
         }
@@ -8476,9 +9263,14 @@ async fn serve_browser_or_ws(
         let writer = tokio::spawn(async move {
             let mut rx = rx;
             while let Some(frame) = rx.recv().await {
-                if let Ok(body) = encode_body(&frame) {
-                    if sink.send(Message::Binary(body.into())).await.is_err() {
-                        break;
+                match encode_body(&frame) {
+                    Ok(body) => {
+                        if sink.send(Message::Binary(body.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, kind = frame.kind, id = frame.id, "dropping unencodable frame");
                     }
                 }
             }
@@ -8530,16 +9322,7 @@ where
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         if let Some(bytes) = embedded_web_file(rel) {
-            let cache = if path == "/" {
-                "no-cache"
-            } else {
-                "public, max-age=31536000, immutable"
-            };
-            let header = format!(
-                "HTTP/1.1 200 X\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
-                content_type_for(rel),
-                bytes.len()
-            );
+            let header = static_response_header(200, content_type_for(rel), bytes.len(), rel);
             stream
                 .write_all(header.as_bytes())
                 .await
@@ -8576,15 +9359,7 @@ where
             br#"{"error":"web bundle not installed on this Host (see spec 05.5)"}"#.to_vec(),
         ),
     };
-    let cache = if path == "/" {
-        "no-cache"
-    } else {
-        "public, max-age=31536000, immutable"
-    };
-    let header = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let header = static_response_header(status, content_type, body.len(), rel);
     stream
         .write_all(header.as_bytes())
         .await
@@ -8594,9 +9369,49 @@ where
     Ok(())
 }
 
+/// Cache policy for served bundle files (Milestone 3 PWA): the shell
+/// document, the service worker and the web app manifest must
+/// revalidate on every load (`no-cache`) so Host updates propagate
+/// immediately and browser SW update checks always see fresh bytes;
+/// content-hashed bundle assets are immutable.
+fn static_cache_control(rel: &str) -> &'static str {
+    if rel == "index.html" || rel == "sw.js" || rel == "manifest.webmanifest" {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    }
+}
+
+/// `Service-Worker-Allowed: /` line (CRLF-terminated) for the
+/// service worker script (its scope is the origin root it is served
+/// from); empty otherwise. Carrying its own CRLF keeps the header
+/// block free of a stray blank line when absent — an empty line
+/// would end the headers early and put `Connection: close` in the
+/// body (the Milestone 3 browser-daemon E2E caught exactly that).
+fn service_worker_header(rel: &str) -> &'static str {
+    if rel == "sw.js" {
+        "Service-Worker-Allowed: /\r\n"
+    } else {
+        ""
+    }
+}
+
+/// Full response header block for a served bundle file. The blank
+/// line terminating the headers appears exactly once, at the very
+/// end, for every file kind (shell, worker, hashed asset, errors).
+fn static_response_header(status: u16, content_type: &str, len: usize, rel: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: {}\r\n{}Connection: close\r\n\r\n",
+        static_cache_control(rel),
+        service_worker_header(rel),
+    )
+}
+
 fn content_type_for(path: &str) -> &'static str {
     if path.ends_with(".html") {
         "text/html; charset=utf-8"
+    } else if path.ends_with(".webmanifest") {
+        "application/manifest+json"
     } else if path.ends_with(".js") || path.ends_with(".mjs") {
         "text/javascript; charset=utf-8"
     } else if path.ends_with(".css") {
@@ -8642,6 +9457,82 @@ pub fn web_bundle_dir() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|d| d.join("index.html").exists())
+}
+
+#[cfg(test)]
+mod static_serving_tests {
+    use super::*;
+
+    #[test]
+    fn pwa_files_revalidate_and_hashed_assets_are_immutable() {
+        assert_eq!(static_cache_control("index.html"), "no-cache");
+        assert_eq!(static_cache_control("sw.js"), "no-cache");
+        assert_eq!(static_cache_control("manifest.webmanifest"), "no-cache");
+        assert_eq!(
+            static_cache_control("assets/index-abc123.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_cache_control("icon-512.png"),
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    #[test]
+    fn service_worker_header_only_for_sw_js() {
+        assert_eq!(
+            service_worker_header("sw.js"),
+            "Service-Worker-Allowed: /\r\n"
+        );
+        assert_eq!(service_worker_header("index.html"), "");
+        assert_eq!(service_worker_header("assets/app.js"), "");
+    }
+
+    #[test]
+    fn response_header_blank_line_only_terminates_headers() {
+        // Regression: an absent service-worker line must not leave a
+        // stray CRLF that ends the headers before `Connection: close`
+        // (browsers then read the remaining header text as the body).
+        for (rel, expect_sw) in [
+            ("index.html", false),
+            ("manifest.webmanifest", false),
+            ("assets/index-abc123.js", false),
+            ("sw.js", true),
+        ] {
+            let header = static_response_header(200, "text/plain", 42, rel);
+            assert_eq!(
+                header.matches("\r\n\r\n").count(),
+                1,
+                "{rel}: exactly one header terminator in {header:?}"
+            );
+            assert!(
+                header.ends_with("Connection: close\r\n\r\n"),
+                "{rel}: {header:?}"
+            );
+            assert_eq!(
+                header.contains("Service-Worker-Allowed: /"),
+                expect_sw,
+                "{rel}: {header:?}"
+            );
+            assert!(
+                header.contains("Content-Length: 42\r\n"),
+                "{rel}: {header:?}"
+            );
+        }
+        // Error responses frame identically.
+        let header = static_response_header(404, "text/plain", 9, "index.html");
+        assert!(header.starts_with("HTTP/1.1 404 X\r\n"), "{header:?}");
+        assert_eq!(header.matches("\r\n\r\n").count(), 1, "{header:?}");
+    }
+
+    #[test]
+    fn webmanifest_content_type_is_manifest_json() {
+        assert_eq!(
+            content_type_for("manifest.webmanifest"),
+            "application/manifest+json"
+        );
+        assert_eq!(content_type_for("data.json"), "application/json");
+    }
 }
 
 #[allow(dead_code)]
@@ -9019,6 +9910,20 @@ mod e2e_tests {
             .await;
         assert!(resp.ok, "repo_status failed: {:?}", resp.error);
 
+        // Per-file Follow: presence.set carries the focused file
+        // through to the broadcast (asserted in the resume replay below).
+        let resp = client
+            .request(
+                "presence.set",
+                json!({
+                    "sessionId": session_id,
+                    "focusedPath": repo_dir.to_string_lossy(),
+                    "focusedFile": "README.md",
+                }),
+            )
+            .await;
+        assert!(resp.ok, "presence.set failed: {:?}", resp.error);
+
         // Editor lock (driver) + held-lock refusal semantics are unit-tested
         // in sessions; here we verify the wire op grants and reports.
         let resp = client
@@ -9049,6 +9954,11 @@ mod e2e_tests {
         let events = resp.result.unwrap()["events"].as_array().unwrap().clone();
         assert!(!events.is_empty(), "expected replayable events");
         assert!(events.iter().any(|e| e["kind"] == "presence.changed"));
+        assert!(
+            events.iter().any(|e| e["kind"] == "presence.changed"
+                && e["data"]["focusedFile"] == "README.md"),
+            "focusedFile passthrough missing from replay: {events:?}"
+        );
 
         // Unauthenticated op refusal is covered by pairing-mode hello:
         // (second connection, pairing mode, repo_status must be refused).
@@ -9290,6 +10200,99 @@ mod e2e_tests {
         let info4 = conn4.request("host.info", None, json!({})).await.unwrap();
         assert_eq!(info4["hostId"], daemon.identity.host_id());
 
+        // 3d) Access-grant ladder (ADR 0015): the freshly paired Client
+        // holds the default Viewer grant — terminal execution and
+        // arbitrary-Host-path ops are refused Host-side, even though
+        // the connection is fully authenticated.
+        let denied = conn4
+            .request("pty_create", None, json!({}))
+            .await
+            .unwrap_err();
+        assert!(denied.contains("forbidden_access"), "pty_create: {denied}");
+        let denied = conn4
+            .request("host.machineListDir", None, json!({"path": "/"}))
+            .await
+            .unwrap_err();
+        assert!(
+            denied.contains("forbidden_access"),
+            "machineListDir: {denied}"
+        );
+        // Raising the grant to Developer (owner approval) still does
+        // not unlock Full-only operations.
+        assert!(daemon.pairing.set_grant(
+            &identity.client_id,
+            AccessGrant::new(AccessLevel::Developer)
+        ));
+        let denied = conn4
+            .request("pty_create", None, json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            denied.contains("forbidden_access"),
+            "developer pty_create: {denied}"
+        );
+        // Mutating machine ops stay Full-only under Developer, and a
+        // Full grant must pass the Observer-only pre-check when the
+        // Client holds only an Observer repo Session (the relay lane
+        // dials sessionless; device-verified SAF share-import finish
+        // was refused `forbidden_role` before the exemption).
+        let denied = conn4
+            .request(
+                "host.machineCommitWrite",
+                None,
+                json!({"tempPath": "/tmp/nope", "destPath": "/tmp/nope2", "expectedMtimeMs": 0}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            denied.contains("forbidden_access"),
+            "developer machineCommitWrite: {denied}"
+        );
+        assert!(daemon
+            .pairing
+            .set_grant(&identity.client_id, AccessGrant::new(AccessLevel::Full)));
+        let relay_repo = temp_repo("relayfinish");
+        let opened = conn4
+            .request(
+                "session.open",
+                None,
+                json!({"path": relay_repo.to_string_lossy(), "rolePreference": "observer"}),
+            )
+            .await
+            .unwrap();
+        let opened_sid = opened["sessionId"].as_str().unwrap();
+        assert_eq!(
+            daemon.sessions.role_of(opened_sid, &identity.client_id),
+            Some(Role::Observer)
+        );
+        let tmp = relay_repo.join(".relay-tmp");
+        std::fs::write(&tmp, b"data").unwrap();
+        let landed = relay_repo.join("landed.txt");
+        let resp = conn4
+            .request(
+                "host.machineCommitWrite",
+                None,
+                json!({
+                    "tempPath": tmp.to_string_lossy(),
+                    "destPath": landed.to_string_lossy(),
+                    // 0 = create-new guard (dest must not exist), as
+                    // the relay lane sends for fresh destinations.
+                    "expectedMtimeMs": 0,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&landed).unwrap(), b"data");
+        let _ = resp;
+        // Live revocation: revoke-all cuts the already-authenticated
+        // connection on its next frame.
+        assert_eq!(daemon.pairing.revoke_all_remote(), 1);
+        let revoked = conn4.request("host.info", None, json!({})).await;
+        assert!(
+            revoked.is_err(),
+            "revoked connection must not serve further ops: {revoked:?}"
+        );
+
         // 4) Static bundle route answers (404 JSON until a bundle is
         // installed on the Host — spec 05.5 — but the TLS HTTP surface
         // must respond correctly, never hang).
@@ -9402,6 +10405,333 @@ mod e2e_tests {
         drop(client_tx);
         let _ = server.await;
 
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// `log.pages` StreamOpen walk: pages arrive as STREAM_DATA
+    /// frames (`{"page": LogPage}`) and the stream closes `eof` after
+    /// the final `next_cursor: null` page — the framing the browser
+    /// transport's `openStream` consumes.
+    #[tokio::test]
+    async fn log_pages_stream_e2e() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-e2e-logstream-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        let daemon = Daemon::new(&config).unwrap();
+        let repo_dir = temp_repo("logstream");
+        {
+            let repo = git2::Repository::open(&repo_dir).unwrap();
+            let mut cfg = repo.config().unwrap();
+            cfg.set_str("user.name", "E2E").unwrap();
+            cfg.set_str("user.email", "e2e@example.com").unwrap();
+        }
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (srv_rd, srv_wr) = tokio::io::split(server_io);
+        let (tx, rx) = mpsc::channel::<Frame>(256);
+        let (ctx, crx) = mpsc::channel::<Frame>(256);
+        let d2 = daemon.clone();
+        let server = tokio::spawn(async move {
+            let mut rd = srv_rd;
+            let mut wr = srv_wr;
+            let writer = tokio::spawn(async move {
+                let mut rx = rx;
+                while let Some(frame) = rx.recv().await {
+                    let bytes = crate::mgp::encode_frame(&frame).unwrap();
+                    if wr.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let reader = tokio::spawn(async move {
+                let mut dec = FrameDecoder::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            dec.feed(&buf[..n]);
+                            loop {
+                                match dec.next_frame() {
+                                    Ok(Some(f)) => {
+                                        if ctx.send(f).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            handle_connection(d2, crx, tx, "local", None).await;
+            reader.abort();
+            writer.abort();
+        });
+        let mut c = TestClient {
+            io: client_io,
+            dec: FrameDecoder::new(),
+            next_id: 0,
+            events: Vec::new(),
+        };
+        let _ack = c.hello("driver-logstream", "local").await;
+        let resp = c
+            .request("session.open", json!({"path": repo_dir.to_string_lossy()}))
+            .await;
+        assert!(resp.ok, "session.open: {:?}", resp.error);
+        let repo_id = resp.result.unwrap()["repoInfo"]["repo_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (op, params) in [
+            (
+                "repo_create_entry",
+                json!({"repo_id": repo_id, "path": "a.txt", "kind": "file"}),
+            ),
+            (
+                "repo_write_file",
+                json!({"repo_id": repo_id, "path": "a.txt", "content_b64": crate::host::identity::b64(b"hello\n"), "expected_mtime_ms": null}),
+            ),
+            ("stage_all", json!({"repo_id": repo_id, "unstage": false})),
+            (
+                "commit",
+                json!({"repo_id": repo_id, "options": {"message": "init", "amend": false, "no_verify": false, "allow_empty": false}}),
+            ),
+        ] {
+            let r = c.request(op, params).await;
+            assert!(r.ok, "{op}: {:?}", r.error);
+        }
+
+        // Open the log.pages stream and collect frames until close.
+        let stream_id = 9001u64;
+        c.send(
+            frame_json(
+                crate::mgp::kind::STREAM_OPEN,
+                stream_id,
+                &json!({"streamKind": "log.pages", "repo_id": repo_id, "filter": {}}),
+            )
+            .unwrap(),
+        )
+        .await;
+        let mut pages = Vec::new();
+        let close_reason: Option<String> = loop {
+            let f = c.recv().await;
+            if f.id != stream_id {
+                continue; // events / progress noise
+            }
+            match f.kind {
+                k if k == crate::mgp::kind::STREAM_DATA => {
+                    let body: Value = serde_json::from_slice(&f.payload).unwrap();
+                    pages.push(body["page"].clone());
+                }
+                k if k == crate::mgp::kind::STREAM_CLOSE => {
+                    let body: Value = serde_json::from_slice(&f.payload).unwrap();
+                    break body["reason"].as_str().map(str::to_string);
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(close_reason.as_deref(), Some("eof"));
+        assert_eq!(pages.len(), 1, "one-commit repo streams one page");
+        assert_eq!(pages[0]["commits"].as_array().unwrap().len(), 1);
+        assert!(pages[0]["next_cursor"].is_null());
+
+        drop(c);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    /// An oversized response must never be dropped silently (the
+    /// client would hang on that frame id forever): `send_response`
+    /// falls back to a small `frame_too_large` error frame.
+    #[tokio::test]
+    async fn send_response_oversized_falls_back_to_frame_too_large() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let big = "x".repeat(crate::mgp::MAX_FRAME_BYTES + 1024);
+        send_response(&tx, 42, Response::ok(json!({"blob": big}))).await;
+        let f = rx.recv().await.expect("fallback frame sent");
+        assert_eq!(f.id, 42);
+        let resp: Response = serde_json::from_slice(&f.payload).unwrap();
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "frame_too_large");
+    }
+
+    /// mDNS announcement construction (discovery target): the service
+    /// must carry the `_mygitui._tcp` type, `mygitui-*` name and
+    /// auto-updating addresses — an empty static address set with
+    /// addr-auto off announces no A records for clients to dial.
+    #[test]
+    fn mdns_service_info_carries_identity_and_auto_addresses() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-mdns-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        let daemon = Daemon::new(&config).unwrap();
+        let info = mdns_service_info(&daemon, 19441).unwrap();
+        assert!(info.is_addr_auto(), "addresses must auto-update");
+        assert!(
+            info.get_type().starts_with("_mygitui._tcp"),
+            "{}",
+            info.get_type()
+        );
+        assert!(
+            info.get_fullname().starts_with("mygitui-")
+                && info.get_fullname().ends_with("._tcp.local."),
+            "{}",
+            info.get_fullname()
+        );
+        assert!(
+            info.get_hostname().ends_with(".local."),
+            "{}",
+            info.get_hostname()
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Protocol version-skew drill (Q59): a peer major outside the
+    /// accepted window is refused at Hello with `protocol_version`
+    /// (and the connection closes); the previous major and any minor
+    /// are accepted and answered with the daemon's own version.
+    #[tokio::test]
+    async fn protocol_version_skew_e2e() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-e2e-skew-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        let daemon = Daemon::new(&config).unwrap();
+
+        async fn connect(
+            daemon: Arc<Daemon>,
+            major: u32,
+            minor: u32,
+        ) -> (TestClient, tokio::task::JoinHandle<()>) {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (srv_rd, srv_wr) = tokio::io::split(server_io);
+            let (tx, rx) = mpsc::channel::<Frame>(256);
+            let (ctx, crx) = mpsc::channel::<Frame>(256);
+            let server = tokio::spawn(async move {
+                let mut rd = srv_rd;
+                let mut wr = srv_wr;
+                let writer = tokio::spawn(async move {
+                    let mut rx = rx;
+                    while let Some(frame) = rx.recv().await {
+                        let bytes = crate::mgp::encode_frame(&frame).unwrap();
+                        if wr.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let reader = tokio::spawn(async move {
+                    let mut dec = FrameDecoder::new();
+                    let mut buf = [0u8; 16384];
+                    loop {
+                        match rd.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                dec.feed(&buf[..n]);
+                                loop {
+                                    match dec.next_frame() {
+                                        Ok(Some(f)) => {
+                                            if ctx.send(f).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => return,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                handle_connection(daemon, crx, tx, "local", None).await;
+                // Let the writer drain queued frames (the Hello-refusal
+                // response races task teardown otherwise), then stop
+                // the reader.
+                let _ = writer.await;
+                reader.abort();
+            });
+            let mut c = TestClient {
+                io: client_io,
+                dec: FrameDecoder::new(),
+                next_id: 0,
+                events: Vec::new(),
+            };
+            let hello = Hello {
+                protocol: crate::mgp::ProtocolVersion { major, minor },
+                client_id: format!("skew-{major}-{minor}"),
+                client_name: "skew".into(),
+                auth_mode: "local".into(),
+                signature: None,
+                pubkey_ed25519: Some(crate::host::identity::b64(&[7u8; 32])),
+            };
+            c.next_id += 1;
+            c.send(frame_json(crate::mgp::kind::HELLO, c.next_id, &hello).unwrap())
+                .await;
+            (c, server)
+        }
+
+        // Future major: refused at Hello, connection closed by daemon.
+        {
+            let (mut c, server) = connect(daemon.clone(), 99, 0).await;
+            let f = c.recv().await;
+            assert_eq!(f.kind, crate::mgp::kind::RESPONSE);
+            let resp: Response = serde_json::from_slice(&f.payload).unwrap();
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, "protocol_version");
+            drop(c);
+            let _ = server.await;
+        }
+        // Previous major + arbitrary minor: accepted (window is
+        // `MIN_ACCEPTED_MAJOR..=PROTOCOL_MAJOR`, minor ignored).
+        for (major, minor) in [(0u32, 0u32), (1u32, 99u32)] {
+            let (mut c, server) = connect(daemon.clone(), major, minor).await;
+            let f = c.recv().await;
+            assert_eq!(
+                f.kind,
+                crate::mgp::kind::HELLO,
+                "major={major} minor={minor}"
+            );
+            let ack: HelloAck = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(ack.protocol.major, PROTOCOL_MAJOR);
+            assert!(!ack.host_id.is_empty());
+            drop(c);
+            let _ = server.await;
+        }
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
@@ -9737,7 +11067,10 @@ mod e2e_tests {
             "cancelled log stream should still answer: {:?}",
             resp.error
         );
-        let pages = resp.result.unwrap()["pages"].as_array().unwrap().clone();
+        // Raw-result responses carry pre-serialized JSON; round-trip
+        // through serde to read the pages (wire peers always parse).
+        let wire = serde_json::to_value(&resp).unwrap();
+        let pages = wire["result"]["pages"].as_array().unwrap().clone();
         assert!(
             pages.is_empty(),
             "cancelled walk yields no pages: {pages:?}"
@@ -10484,6 +11817,85 @@ mod e2e_tests {
         assert!(dest_b.join("big.bin").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grant_ladder_by_preset() {
+        let viewer = AccessGrant::viewer();
+        let developer = AccessGrant::new(AccessLevel::Developer);
+        let full = AccessGrant::full();
+        // Reads: any grant.
+        for g in [&viewer, &developer, &full] {
+            assert!(grant_allows_op(g, "repo_status"), "{g:?}");
+            assert!(grant_allows_op(g, "host.resources"), "{g:?}");
+            assert!(grant_allows_op(g, "host.info"), "{g:?}");
+        }
+        // Mutations (edit/commit/AI): Developer+.
+        for op in ["repo_stage", "ai.job.start", "editor.writeBuffer"] {
+            assert!(!grant_allows_op(&viewer, op), "viewer must not {op}");
+            assert!(grant_allows_op(&developer, op), "developer {op}");
+            assert!(grant_allows_op(&full, op), "full {op}");
+        }
+        // Terminals, arbitrary Host files, administration: Full only.
+        for op in [
+            "pty_create",
+            "pty_write",
+            "host.machineListDir",
+            "host.machineDelete",
+            "host.readFileChunk",
+            "host.cloneCheckout",
+            "pair.setGrant",
+            "pair.revokeAll",
+            // Remote ADB (Q47): sessionless Full class, on top of the
+            // per-arm adb_remote_enabled opt-in gate.
+            "host.adbSnapshot",
+            "host.adbHistory",
+            "host.adbDaemon",
+            "host.adbConnect",
+            "host.adbPair",
+            "host.adbTcpip",
+            "host.adbReboot",
+            "host.adbPromptRsa",
+            "host.adbScrcpyStart",
+            "host.adbScrcpyStop",
+        ] {
+            assert!(!grant_allows_op(&viewer, op), "viewer must not {op}");
+            assert!(!grant_allows_op(&developer, op), "developer must not {op}");
+            assert!(grant_allows_op(&full, op), "full {op}");
+        }
+    }
+
+    #[test]
+    fn restricted_grant_never_allows_full_ops() {
+        let mut grant = AccessGrant::full();
+        grant.repo_paths = vec!["/work/only-this".to_string()];
+        assert!(!grant_allows_op(&grant, "pty_create"));
+        assert!(!grant_allows_op(&grant, "host.machineDelete"));
+        assert!(!grant_allows_op(&grant, "host.cloneCheckout"));
+        // Reads/mutations inside the ladder still work (scope is
+        // enforced separately against the target Checkout).
+        assert!(grant_allows_op(&grant, "repo_status"));
+        assert!(grant_allows_op(&grant, "repo_stage"));
+    }
+
+    #[test]
+    fn repo_scope_contains_paths_and_rejects_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "mygitui-scope-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let inside = root.join("repo");
+        let sibling = root.join("repo-other");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let allowed = vec![inside.to_string_lossy().into_owned()];
+        assert!(repo_scope_allows(&allowed, &inside));
+        assert!(repo_scope_allows(&allowed, &inside.join("src/main.rs")));
+        assert!(!repo_scope_allows(&allowed, &sibling));
+        assert!(!repo_scope_allows(&allowed, &inside.join("../repo-other")));
+        assert!(repo_scope_allows(&[], &sibling), "empty scope = whole host");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

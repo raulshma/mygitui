@@ -43,6 +43,7 @@
    * tracks the primary selection.
    */
   import { onDestroy, untrack } from "svelte";
+  import { pullRefresh } from "$lib/gestures/swipeRow";
   import {
     archiveSpec,
     branchCreate,
@@ -2233,6 +2234,11 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       role="status"
       aria-live="polite"
     >
+      {#if store.offlineStaleAt}
+        <span class="offline-stale text-muted-foreground" role="status">
+          Offline copy · cached {new Date(store.offlineStaleAt).toLocaleString()}
+        </span>
+      {/if}
       {#if store.error}
         <span class="err text-destructive" role="alert">{store.error}</span>
         <Hint label="Retry loading history">
@@ -2297,6 +2303,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         ? ''
         : 'no-scrollbar'}"
       bind:this={scrollerEl}
+      use:pullRefresh={{ onRefresh: () => store.restart() }}
       onscroll={onScroll}
       onpointerleave={() => (hoveredSha = null)}
       onmouseleave={() => (hoveredSha = null)}

@@ -65,9 +65,11 @@ import {
   repoRefs,
   repoStatus,
   resetChannelFactory,
+  resetStreamOpener,
   resetTransport,
   rebaseSkip,
   setChannelFactory,
+  setStreamOpener,
   setTransport,
   SECRET_KEYS,
   secretsDelete,
@@ -228,6 +230,7 @@ function channelOf<T>(call: RecordedCall): ChannelLike<T> {
 
 afterEach(() => {
   resetTransport();
+  resetStreamOpener();
   resetChannelFactory();
   appSettings.update({
     githubEnabled: true,
@@ -430,12 +433,14 @@ describe("ipc client command wrappers", () => {
 // ---------------------------------------------------------------------------
 
 describe("ipc client streaming wrappers", () => {
-  it("streamLog delivers pages through the channel in order", async () => {
-    const { transport, calls } = mockTransport((call) => {
-      const channel = channelOf<LogPage>(call);
-      channel.onmessage(LOG_PAGE);
-      channel.onmessage(EMPTY_LOG_PAGE);
-    });
+  it("streamLog delivers collected pages in order (chunked collect)", async () => {
+    // Request transport (override): log walks chunk by cursor —
+    // chunk 1 ends at LOG_PAGE's cursor, chunk 2 exhausts.
+    const { transport, calls } = mockTransport((call) =>
+      call.args.after === undefined
+        ? { pages: [LOG_PAGE] }
+        : { pages: [EMPTY_LOG_PAGE] },
+    );
     setTransport(transport);
 
     const pages: LogPage[] = [];
@@ -444,12 +449,180 @@ describe("ipc client streaming wrappers", () => {
     );
 
     expect(pages).toEqual([LOG_PAGE, EMPTY_LOG_PAGE]);
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.command).toBe("repo_log_stream");
     expect(calls[0]?.args.repo_id).toBe("repo-1");
     expect(calls[0]?.args.filter).toEqual({ regex: false, refs: [], follow: false });
-    expect(typeof (calls[0]?.args.on_page as ChannelLike<LogPage>).onmessage).toBe(
-      "function",
+    expect(calls[0]?.args.page_budget).toBe(20);
+    expect(calls[0]?.args.after).toBeUndefined();
+    expect(calls[1]?.args.after).toBe("cursor-1");
+    expect(calls[1]?.args.page_budget).toBe(20);
+  });
+
+  it("a superseding streamLog stops the previous collect loop between chunks", async () => {
+    const chunk2 = { resolve: null as ((v: unknown) => void) | null };
+    const chunk2Page: LogPage = { ...LOG_PAGE, next_cursor: "cursor-2" };
+    const { transport, calls } = mockTransport((call) => {
+      if (call.args.after === "cursor-1") {
+        return new Promise<unknown>((resolve) => {
+          chunk2.resolve = resolve;
+        });
+      }
+      if (call.args.after === undefined && calls.length === 1) {
+        return { pages: [LOG_PAGE] };
+      }
+      return { pages: [EMPTY_LOG_PAGE] };
+    });
+    setTransport(transport);
+
+    const firstPages: LogPage[] = [];
+    const first = streamLog(
+      "repo-1",
+      { regex: false, refs: [], follow: false },
+      (page) => firstPages.push(page),
+      "consumer-x",
     );
+    // Chunk 1 landed; chunk 2 is in flight.
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+    const secondPages: LogPage[] = [];
+    const second = streamLog(
+      "repo-1",
+      { regex: false, refs: [], follow: false },
+      (page) => secondPages.push(page),
+      "consumer-x",
+    );
+    await second;
+    expect(secondPages).toEqual([EMPTY_LOG_PAGE]);
+
+    chunk2.resolve?.({ pages: [chunk2Page] });
+    await first;
+    // The superseded loop delivered its in-flight chunk, then stopped:
+    // no third request for cursor-2.
+    expect(firstPages).toEqual([LOG_PAGE, chunk2Page]);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("streamLog rides the log.pages opener when one is registered", async () => {
+    const { transport, calls } = mockTransport();
+    setTransport(transport);
+    const opened: Array<{ kind: string; params: Record<string, unknown> }> = [];
+    setStreamOpener((kind, params, onData) => {
+      opened.push({ kind, params });
+      onData({ page: LOG_PAGE });
+      onData({ page: EMPTY_LOG_PAGE });
+      return {
+        cancel: () => {},
+        done: Promise.resolve({ reason: "eof" }),
+      };
+    });
+
+    const pages: LogPage[] = [];
+    await streamLog("repo-1", { regex: false, refs: [], follow: false }, (page) =>
+      pages.push(page),
+    );
+
+    expect(pages).toEqual([LOG_PAGE, EMPTY_LOG_PAGE]);
+    expect(opened).toEqual([
+      {
+        kind: "log.pages",
+        params: {
+          repo_id: "repo-1",
+          filter: { regex: false, refs: [], follow: false },
+        },
+      },
+    ]);
+    // The collect request never ran.
+    expect(calls).toEqual([]);
+  });
+
+  it("streamFileHistory maps repo+path params onto log.pages", async () => {
+    const { transport, calls } = mockTransport();
+    setTransport(transport);
+    const opened: Array<Record<string, unknown>> = [];
+    setStreamOpener((_kind, params, onData) => {
+      opened.push(params);
+      onData({ page: EMPTY_LOG_PAGE });
+      return { cancel: () => {}, done: Promise.resolve({ reason: "eof" }) };
+    });
+
+    const pages: LogPage[] = [];
+    await streamFileHistory("repo-1", "src/a.ts", (page) => pages.push(page));
+
+    expect(pages).toEqual([EMPTY_LOG_PAGE]);
+    expect(opened).toEqual([{ repo_id: "repo-1", path: "src/a.ts" }]);
+    expect(calls).toEqual([]);
+  });
+
+  it("a superseding streamLog cancels the previous consumer walk", async () => {
+    const { transport } = mockTransport();
+    setTransport(transport);
+    const cancels: Array<ReturnType<typeof vi.fn>> = [];
+    let resolveFirst: ((v: { reason: string }) => void) | null = null;
+    setStreamOpener((_kind, _params, onData) => {
+      const cancel = vi.fn(() => {
+        resolveFirst?.({ reason: "cancelled" });
+      });
+      cancels.push(cancel);
+      onData({ page: LOG_PAGE });
+      const done =
+        cancels.length === 1
+          ? new Promise<{ reason: string }>((resolve) => {
+              resolveFirst = resolve;
+            })
+          : Promise.resolve({ reason: "eof" });
+      return { cancel, done };
+    });
+
+    const firstPages: LogPage[] = [];
+    const first = streamLog(
+      "repo-1",
+      { regex: false, refs: [], follow: false },
+      (page) => firstPages.push(page),
+      "consumer-1",
+    );
+    const secondPages: LogPage[] = [];
+    const second = streamLog(
+      "repo-1",
+      { regex: false, refs: [], follow: false },
+      (page) => secondPages.push(page),
+      "consumer-1",
+    );
+
+    expect(cancels[0]).toHaveBeenCalledTimes(1);
+    expect(cancels[1]).not.toHaveBeenCalled();
+    await first;
+    await second;
+    expect(firstPages).toEqual([LOG_PAGE]);
+    expect(secondPages).toEqual([LOG_PAGE]);
+  });
+
+  it("an opener that refuses at open falls back to the collect path", async () => {
+    const { transport, calls } = mockTransport(() => ({
+      pages: [LOG_PAGE, EMPTY_LOG_PAGE],
+    }));
+    setTransport(transport);
+    setStreamOpener(() => {
+      throw new Error("mgp websocket not connected");
+    });
+
+    const pages: LogPage[] = [];
+    await streamLog("repo-1", { regex: false, refs: [], follow: false }, (page) =>
+      pages.push(page),
+    );
+
+    expect(pages).toEqual([LOG_PAGE, EMPTY_LOG_PAGE]);
+    expect(calls[0]?.command).toBe("repo_log_stream");
+  });
+
+  it("collect fallthrough replays a {pages} result (browser diff stream)", async () => {
+    const { transport } = mockTransport(() => ({ pages: [[FILE_DIFF]] }));
+    setTransport(transport);
+
+    const pages: FileDiff[][] = [];
+    await streamDiff("repo-1", "head", "worktree", (files) => pages.push(files));
+
+    expect(pages).toEqual([[FILE_DIFF]]);
   });
 
   it("streamDiff delivers file pages and forwards options inside the query", async () => {
@@ -515,15 +688,17 @@ describe("ipc client streaming wrappers", () => {
   });
 
   it("streamFileHistory sends the path and forwards log pages", async () => {
-    const { transport, calls } = mockTransport((call) => {
-      channelOf<LogPage>(call).onmessage(LOG_PAGE);
-    });
+    const { transport, calls } = mockTransport((call) =>
+      call.args.after === undefined
+        ? { pages: [LOG_PAGE] }
+        : { pages: [EMPTY_LOG_PAGE] },
+    );
     setTransport(transport);
 
     const pages: LogPage[] = [];
     await streamFileHistory("repo-1", "src/a.ts", (page) => pages.push(page));
 
-    expect(pages).toEqual([LOG_PAGE]);
+    expect(pages).toEqual([LOG_PAGE, EMPTY_LOG_PAGE]);
     expect(calls[0]?.command).toBe("repo_file_history");
     expect(calls[0]?.args).toMatchObject({ repo_id: "repo-1", path: "src/a.ts" });
   });
@@ -532,9 +707,9 @@ describe("ipc client streaming wrappers", () => {
     const { transport, calls } = mockTransport((call) => {
       if (call.command === "repo_diff_stream") {
         channelOf<FileDiff[]>(call).onmessage([FILE_DIFF]);
-      } else {
-        channelOf<LogPage>(call).onmessage(EMPTY_LOG_PAGE);
+        return undefined;
       }
+      return { pages: [EMPTY_LOG_PAGE] };
     });
     setTransport(transport);
 
@@ -567,24 +742,26 @@ describe("ipc client streaming wrappers", () => {
   });
 
   it("streaming uses an injected channel factory when provided", async () => {
-    const created: Array<ChannelLike<LogPage>> = [];
+    // Diff streams still ride the channel; the factory seam is
+    // exercised through streamDiff (log walks use collect/stream).
+    const created: Array<ChannelLike<FileDiff[]>> = [];
     setChannelFactory(<T,>(onMessage: (m: T) => void): ChannelLike<T> => {
       const ch: ChannelLike<T> = { onmessage: onMessage };
-      created.push(ch as unknown as ChannelLike<LogPage>);
+      created.push(ch as unknown as ChannelLike<FileDiff[]>);
       return ch;
     });
     const { transport } = mockTransport((call) => {
-      channelOf<LogPage>(call).onmessage(LOG_PAGE);
+      channelOf<FileDiff[]>(call).onmessage([FILE_DIFF]);
     });
     setTransport(transport);
 
-    const pages: LogPage[] = [];
-    await streamLog("repo-1", { regex: false, refs: [], follow: false }, (p) =>
-      pages.push(p),
+    const pages: FileDiff[][] = [];
+    await streamDiff("repo-1", "head", "worktree", (files) =>
+      pages.push(files),
     );
 
     expect(created).toHaveLength(1);
-    expect(pages).toEqual([LOG_PAGE]);
+    expect(pages).toEqual([[FILE_DIFF]]);
   });
 });
 

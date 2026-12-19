@@ -462,7 +462,13 @@ impl SessionManager {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 if let Ok(v) = read_json(&entry.path()) {
-                    if let Ok(rec) = serde_json::from_value::<BufferRecord>(v) {
+                    if let Ok(mut rec) = serde_json::from_value::<BufferRecord>(v) {
+                        // A reloaded buffer comes from a previous daemon
+                        // run: its persisted lock holder is a stale live
+                        // connection, so the restart releases the lock
+                        // (the reconnecting owner re-acquires explicitly).
+                        rec.lock_holder = None;
+                        rec.lock_holder_name = None;
                         inner
                             .buffer_by_path
                             .insert(rec.path.clone(), rec.buffer_id.clone());
@@ -1172,6 +1178,58 @@ mod tests {
         let a = m.open_session(&co.checkout_id).unwrap();
         let b = m.open_session(&co.checkout_id).unwrap();
         assert_eq!(a.session_id, b.session_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restart recovery (spec Q25): a fresh SessionManager over the
+    /// same data dir (a daemon restart) resurrects the persisted
+    /// Session AND its unsaved editor buffers, with stale edit locks
+    /// released (holders were live connections of the old run).
+    #[test]
+    fn restart_restores_unsaved_buffers() {
+        let (m1, dir) = manager("restart");
+        let co = m1.register_checkout(Path::new("/tmp/repo-restart"));
+        let s = m1.open_session(&co.checkout_id).unwrap();
+        let buf = m1
+            .acquire_lock(
+                &s.session_id,
+                "src/main.rs",
+                "client-a",
+                "Tester",
+                "disksha",
+                "b2xk",
+            )
+            .unwrap();
+        m1.write_buffer(
+            &s.session_id,
+            &buf.buffer_id,
+            "client-a",
+            "bmV3IGNvbnRlbnQ=",
+            "disksha",
+            false,
+        )
+        .unwrap();
+        // The daemon dispatch persists on every write (editor.writeBuffer).
+        m1.persist_buffer(&s.session_id, &buf.buffer_id);
+        drop(m1);
+
+        // Daemon restart: fresh manager over the same data dir. The
+        // checkout registry persisted, so re-registering resolves the
+        // same checkout_id and open_session rehydrates Tier-1.
+        let m2 = SessionManager::new(&dir);
+        let co2 = m2.register_checkout(Path::new("/tmp/repo-restart"));
+        assert_eq!(co2.checkout_id, co.checkout_id);
+        let s2 = m2.open_session(&co2.checkout_id).unwrap();
+        assert_eq!(s2.session_id, s.session_id);
+        let restored = m2
+            .buffer_for_path(&s.session_id, "src/main.rs")
+            .expect("unsaved buffer restored after restart");
+        assert_eq!(restored.content_b64, "bmV3IGNvbnRlbnQ=");
+        assert_eq!(restored.base_sha256, "disksha");
+        assert_eq!(
+            restored.lock_holder, None,
+            "restart must release the stale edit lock"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

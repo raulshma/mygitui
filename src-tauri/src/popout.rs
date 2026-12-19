@@ -72,7 +72,9 @@ pub async fn open_popout(
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
     }
-    #[cfg(not(target_os = "macos"))]
+    // `decorations` is a desktop window-chrome API; mobile webviews
+    // have no title bar to drop (Milestone 5).
+    #[cfg(all(not(target_os = "macos"), desktop))]
     {
         builder = builder.decorations(false);
     }

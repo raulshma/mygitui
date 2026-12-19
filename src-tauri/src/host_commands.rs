@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use tauri::{Manager, State};
 
 use crate::host::client::{
-    connect_host, connect_tcp_ws_pinned, load_hosts, save_hosts, upsert_host, ClientIdentity,
-    Endpoint, PairedHost, ProtocolConnection, TransportKind,
+    connect_host, connect_tcp_ws_pinned, load_hosts, remove_host, save_hosts, upsert_host,
+    ClientIdentity, Endpoint, PairedHost, ProtocolConnection, TransportKind,
 };
 use crate::host::daemon::{ensure_local_daemon, DEFAULT_TCP_PORT};
 use crate::host::identity::load_host_identity;
@@ -315,6 +315,31 @@ pub async fn hosts_list(state: State<'_, HostConnections>) -> Result<Value, Stri
     Ok(json!({"hosts": hosts}))
 }
 
+/// Forgets a paired Host Client-side (Milestone 6, spec Q63): removes
+/// its `hosts.json` record and drops the live connection + session
+/// bookkeeping so nothing reconnects implicitly. Refuses the Local
+/// Host itself. The Host-side pairing record survives (owner revokes
+/// it Host-side); re-pairing mints a fresh one.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hosts_forget(
+    state: State<'_, HostConnections>,
+    host_id: String,
+) -> Result<Value, String> {
+    let _ = identity(&state)?;
+    if let Ok(local) = load_host_identity() {
+        if local.host_id() == host_id {
+            return Err("cannot forget the Local Host".to_string());
+        }
+    }
+    let removed = remove_host(&host_id);
+    if removed {
+        state.map.lock().remove(&host_id);
+        state.host_sessions.lock().remove(&host_id);
+        state.bridged.lock().remove(&host_id);
+    }
+    Ok(json!({"removed": removed}))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn host_local_status() -> Result<HostStatusInfo, String> {
     let id = load_host_identity()?;
@@ -348,13 +373,85 @@ pub async fn host_ensure_local(auto_register: bool) -> Result<Value, String> {
     }))
 }
 
+/// Shared local-daemon connection for Remote Access administration:
+/// ensures the daemon runs, then dials its local-socket endpoint
+/// (mode=local) via the normal connection pool.
+async fn local_daemon_conn(
+    app: &tauri::AppHandle,
+    state: &State<'_, HostConnections>,
+) -> Result<Arc<ProtocolConnection>, String> {
+    ensure_local_daemon().await?;
+    let local = local_host_stub()?;
+    connection_for(app, state, &local.host_id).await
+}
+
+/// Remote Access status (Milestone 2): persisted network config,
+/// advertised addresses, daemon identity and paired Clients with
+/// their effective Access grants — served by the Local Host daemon
+/// over its local socket.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_remote_access_status(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+) -> Result<Value, String> {
+    let conn = local_daemon_conn(&app, &state).await?;
+    conn.request("remoteAccess.status", None, json!({})).await
+}
+
+/// Enable/disable LAN Remote Access (persisted daemon-side in
+/// `remote-access.json`; listeners rebind on daemon restart).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_remote_access_set_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<Value, String> {
+    let conn = local_daemon_conn(&app, &state).await?;
+    let mut params = json!({ "enabled": enabled });
+    if let Some(port) = port.filter(|p| *p != 0) {
+        params["port"] = json!(port);
+    }
+    conn.request("remoteAccess.setEnabled", None, params).await
+}
+
+/// Enable/disable remote ADB control by paired Clients (Milestone
+/// 5/7, spec Q47): persisted daemon-side; `host.adb*` ops refuse
+/// while off even for Full grants.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_remote_access_set_adb_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+    enabled: bool,
+) -> Result<Value, String> {
+    let conn = local_daemon_conn(&app, &state).await?;
+    conn.request(
+        "remoteAccess.setAdbEnabled",
+        None,
+        json!({ "enabled": enabled }),
+    )
+    .await
+}
+
+/// LAN discovery (Milestone 2): browse `_mygitui._tcp` briefly and
+/// return resolved Host candidates (never auto-pairs).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_discover_hosts(timeout_secs: Option<u64>) -> Result<Value, String> {
+    let secs = timeout_secs.unwrap_or(3).clamp(1, 10);
+    let hosts = crate::host::client::discover_hosts(std::time::Duration::from_secs(secs)).await;
+    Ok(json!({ "hosts": hosts }))
+}
+
 /// Begin pairing over direct TCP (spec 02.5.1): first-contact cert pin is
 /// captured and returned for out-of-band fingerprint comparison.
+/// With `qr_challenge` (scanned Pairing QR), the Host validates and
+/// consumes the one-time challenge instead of minting a 6-digit code.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn host_pair_begin_tcp(
     state: State<'_, HostConnections>,
     address: String,
     port: Option<u16>,
+    qr_challenge: Option<String>,
 ) -> Result<Value, String> {
     let identity = identity(&state)?;
     let stub = PairedHost {
@@ -377,18 +474,16 @@ pub async fn host_pair_begin_tcp(
     )
     .await?;
     let ack = &conn.hello_ack;
-    let started = conn
-        .request(
-            "pair.begin",
-            None,
-            json!({
-                "clientId": identity.client_id,
-                "clientName": identity.name(),
-                "pubkeyEd25519": identity.public_key_b64(),
-                "transport": "tcp",
-            }),
-        )
-        .await?;
+    let mut begin_params = json!({
+        "clientId": identity.client_id,
+        "clientName": identity.name(),
+        "pubkeyEd25519": identity.public_key_b64(),
+        "transport": "tcp",
+    });
+    if let Some(challenge) = qr_challenge.filter(|s| !s.is_empty()) {
+        begin_params["qrChallenge"] = json!(challenge);
+    }
+    let started = conn.request("pair.begin", None, begin_params).await?;
     // Keep the connection out of the pool (pairing-mode); confirm reuses
     // the pending slot over a fresh paired-mode connection below.
     Ok(json!({
@@ -489,7 +584,10 @@ pub async fn host_open_session(
         .request("session.open", None, json!({"path": path}))
         .await
     {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            record_opened_repo(&state, &host_id, &path, &v);
+            Ok(v)
+        }
         Err(e) if is_transport_failure(&e) => {
             // Stale cached connection (daemon restarted since): evict,
             // redial once and retry. `session.open` is idempotent for a
@@ -497,10 +595,42 @@ pub async fn host_open_session(
             // retry after a lost response is safe (QA-ALIGN-8).
             evict_connection(&state, &host_id);
             let conn = connection_for(&app, &state, &host_id).await?;
-            conn.request("session.open", None, json!({"path": path}))
-                .await
+            let v = conn
+                .request("session.open", None, json!({"path": path}))
+                .await?;
+            record_opened_repo(&state, &host_id, &path, &v);
+            Ok(v)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Extracts `(repo_id, session_id)` from a `session.open` response
+/// (`repoInfo.repo_id` + `sessionId`).
+fn opened_repo_ids(resp: &Value) -> (Option<String>, Option<String>) {
+    let repo_id = resp["repoInfo"]["repo_id"]
+        .as_str()
+        .or_else(|| resp["repo_id"].as_str())
+        .map(str::to_string);
+    let sid = resp["sessionId"].as_str().map(str::to_string);
+    (repo_id, sid)
+}
+
+/// Records a remotely opened repo in the alias/heal maps so a later
+/// daemon restart can reopen it by path (see `reopen_repo`). Remote
+/// opens previously skipped this, stranding tabs on
+/// "repo not open: <stale id>" after a Host restart.
+fn record_opened_repo(state: &HostConnections, host_id: &str, path: &str, resp: &Value) {
+    let (repo_id, sid) = opened_repo_ids(resp);
+    if let Some(repo_id) = repo_id {
+        state
+            .repo_roots
+            .lock()
+            .insert(repo_id.clone(), path.to_string());
+        if let Some(sid) = sid {
+            state.repo_sessions.lock().insert(repo_id, sid.clone());
+            note_host_session(state, host_id, &sid);
+        }
     }
 }
 
@@ -532,12 +662,49 @@ pub async fn protocol_request(
     session_id: Option<String>,
     params: Value,
 ) -> Result<Value, String> {
+    // Daemon-restart aliasing for remote tabs (mirrors
+    // `local_proxy_core`): repo ids are minted per daemon process,
+    // so after a Host restart the tab's id is stale — rewrite
+    // through the alias map, and heal once via reopen-by-path when
+    // the daemon rejects the stale id.
+    let mut params = params;
+    if let Some(rid) = params["repo_id"].as_str().map(str::to_string) {
+        let resolved = resolve_repo_alias(&state, &rid);
+        if resolved != rid {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("repo_id".into(), json!(resolved));
+            }
+        }
+    }
     let conn = connection_for(&app, &state, &host_id).await?;
     if let Some(sid) = &session_id {
         note_host_session(&state, &host_id, sid);
     }
-    match conn.request(&op, session_id.as_deref(), params).await {
+    match conn
+        .request(&op, session_id.as_deref(), params.clone())
+        .await
+    {
         Ok(v) => Ok(v),
+        Err(e)
+            if is_repo_not_open(&e)
+                && op != "repo_close"
+                && op != "repo_open"
+                && op != "session.open" =>
+        {
+            let stale_id = params["repo_id"].as_str().map(str::to_string);
+            let emitter = app_emitter(&app);
+            match reopen_repo(&state, &host_id, &emitter, stale_id.as_deref()).await {
+                Ok((conn2, new_id, new_sid)) => {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("repo_id".into(), json!(new_id));
+                    }
+                    conn2.request(&op, new_sid.as_deref(), params).await
+                }
+                // Heal unavailable (unknown root / reopen failed):
+                // surface the original error unchanged.
+                Err(_) => Err(e),
+            }
+        }
         Err(e) => {
             // Transport failures redial next call; a `capability_missing`
             // (stale daemon build) also evicts so the redial re-runs the
@@ -1253,6 +1420,10 @@ pub fn map_daemon_event(event: &crate::mgp::Event) -> Option<(String, Value)> {
             event.data.clone(),
         )),
         "editor.externalOpen" => Some(("mgp-editor-external-open".into(), event.data.clone())),
+        // Follow-device (M6, Q22): presence focus changes reach the
+        // frontend as `mgp-presence-changed` (hostId/sessionId injected
+        // by the bridge, like editor.externalOpen).
+        "presence.changed" => Some(("mgp-presence-changed".into(), event.data.clone())),
         "approval.raised" => Some(("ai-approval-raised".into(), event.data.clone())),
         "approval.resolved" => Some(("ai-approval-resolved".into(), event.data.clone())),
         "error.raised" => Some(("mgp-error".into(), event.data.clone())),
@@ -1286,7 +1457,7 @@ fn start_event_bridge(
                 }
             }
             if let Some((name, mut payload)) = map_daemon_event(&event) {
-                if name == "mgp-editor-external-open" {
+                if name == "mgp-editor-external-open" || name == "mgp-presence-changed" {
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("hostId".into(), json!(host_id_owned));
                         obj.insert("sessionId".into(), json!(event.session_id));
@@ -1690,8 +1861,19 @@ mod bridge_tests {
     }
 
     #[test]
+    fn presence_changed_maps_for_follow_device() {
+        let (name, payload) = map_daemon_event(&ev(
+            "presence.changed",
+            json!({"clientId": "c2", "focusedPath": "/repo-b", "role": "driver"}),
+        ))
+        .unwrap();
+        assert_eq!(name, "mgp-presence-changed");
+        assert_eq!(payload["focusedPath"], "/repo-b");
+        assert_eq!(payload["clientId"], "c2");
+    }
+
+    #[test]
     fn unmapped_kinds_drop() {
-        assert!(map_daemon_event(&ev("presence.changed", json!({}))).is_none());
         assert!(map_daemon_event(&ev("buffer.updated", json!({}))).is_none());
     }
 }
@@ -2192,5 +2374,26 @@ mod invoke_e2e_tests {
         }
         let resolved = resolve_repo_alias(&state, "a");
         assert!(matches!(resolved.as_str(), "a" | "b" | "c"));
+    }
+
+    #[test]
+    fn record_opened_repo_populates_heal_maps() {
+        let state = HostConnections::default();
+        let resp = json!({
+            "sessionId": "sess-1",
+            "repoInfo": {"repo_id": "repo-9"}
+        });
+        record_opened_repo(&state, "host-1", "/tmp/repo", &resp);
+        assert_eq!(
+            state.repo_roots.lock().get("repo-9").map(String::as_str),
+            Some("/tmp/repo")
+        );
+        assert_eq!(
+            state.repo_sessions.lock().get("repo-9").map(String::as_str),
+            Some("sess-1")
+        );
+        // Missing ids record nothing rather than panicking.
+        record_opened_repo(&state, "host-1", "/tmp/other", &json!({}));
+        assert_eq!(state.repo_roots.lock().len(), 1);
     }
 }

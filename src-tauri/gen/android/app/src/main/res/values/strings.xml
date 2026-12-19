@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">"mygitui"</string>
+    <string name="main_activity_title">"mygitui"</string>
+    <string name="shortcut_resume_label">"Resume session"</string>
+    <string name="shortcut_terminal_label">"Open terminal"</string>
+    <string name="shortcut_ai_label">"AI assistant"</string>
+    <string name="widget_description">"Host connection status and pending approvals"</string>
+</resources>
