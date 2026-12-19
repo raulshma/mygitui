@@ -3131,6 +3131,10 @@ fn ensure_repo_open(daemon: &Arc<Daemon>, root: &str, session_id: &str) -> Value
 // Engine op dispatch (existing contracts.md payloads, spec 02.5/01.1)
 // ---------------------------------------------------------------------------
 
+// The Err payload is the dispatch layer's return type (every handler
+// answers with a Response by value), so boxing it would only churn ~90
+// call sites for a cold error path.
+#[allow(clippy::result_large_err)]
 fn repo_handle(daemon: &Daemon, p: &Value) -> Result<Arc<crate::repo::RepoHandle>, Response> {
     let repo_id_str = p["repo_id"]
         .as_str()
@@ -8059,7 +8063,7 @@ async fn handle_stream_open(
         "terminal" => {
             // Terminal execution is Full-access only (ADR 0015) and
             // never for repository-restricted grants.
-            if state.auth_mode != "local" && !conn_allows_full(&daemon, &state) {
+            if state.auth_mode != "local" && !conn_allows_full(&daemon, state) {
                 let close = Frame {
                     kind: crate::mgp::kind::STREAM_CLOSE,
                     id: stream_id,
