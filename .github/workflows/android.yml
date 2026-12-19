@@ -101,6 +101,8 @@ jobs:
   android-release-signed:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -242,3 +244,20 @@ jobs:
             src-tauri/gen/android/app/build/outputs/apk/**/*.apk
             src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
           if-no-files-found: error
+
+      # On a tag run the Release workflow owns the (draft) GitHub release;
+      # attach the signed Android binaries to it once it exists. The two
+      # workflows run in parallel and this job is usually the long pole,
+      # but a warm cache can finish first — wait briefly for the draft.
+      - name: Attach signed APKs/AAB to the GitHub release
+        if: ${{ steps.signing.outputs.present == 'true' && github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in $(seq 1 20); do
+            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            sleep 15
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk \
+            src-tauri/gen/android/app/build/outputs/bundle/*/app-*.aab
