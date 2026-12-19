@@ -46,11 +46,14 @@ jobs:
           toolchain: "1.100.1"
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
-      - uses: android-actions/setup-android@v3
-
+      # No android-actions/setup-android: @v3 now fails outright by
+      # unconditionally installing the legacy `tools` package, which
+      # Google removed from the SDK repository. The ubuntu-24.04 image
+      # preinstalls cmdline-tools, so drive sdkmanager directly.
       - name: Install SDK platform, build-tools and NDK 27
         run: |
-          yes | sdkmanager "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+          sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
+          yes | "$sdkmanager_bin" "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       # Vendored OpenSSL (android target dep in src-tauri/Cargo.toml)
       # runs OpenSSL's perl Configure/make with the NDK clang.
@@ -121,13 +124,13 @@ jobs:
           toolchain: "1.100.1"
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
-      - uses: android-actions/setup-android@v3
-        if: steps.signing.outputs.present == 'true'
-
+      # sdkmanager directly (see android-debug-apk for why setup-android
+      # was dropped).
       - name: Install SDK platform, build-tools and NDK 27
         if: steps.signing.outputs.present == 'true'
         run: |
-          yes | sdkmanager "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
+          sdkmanager_bin="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' | head -n1)"
+          yes | "$sdkmanager_bin" "platforms;android-37" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
 
       - name: Install perl (vendored OpenSSL build)
         if: steps.signing.outputs.present == 'true'
