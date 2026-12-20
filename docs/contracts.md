@@ -1090,6 +1090,9 @@ host keys are TOFU-pinned (`<app-data>/remote/known-hosts.json`) and a
 changed key blocks the connection until explicitly re-confirmed. Every
 interpolated path/ref passes the unit-tested POSIX quoting helper
 (`remote/quoting.rs`). Auth: password or key file (+passphrase).
+Every SSH exec lane errors when the channel ends without an exit
+status or by signal — a server that never reports one fails the
+command instead of passing as exit 0.
 
 | Command | Args | Returns | Notes |
 |---|---|---|---|
@@ -1340,7 +1343,7 @@ fallback surface, which remains supported and labelled legacy (spec 04.7,
 06.4).
 
 **Registry (generated):** `src-tauri/src/mgp_ops.rs` lists every op name
-(291 today), regenerated from the Tauri invoke_handler by
+(290 today), regenerated from the Tauri invoke_handler by
 `scripts/gen-mgp-ops.sh`. The daemon dispatcher
 (`src-tauri/src/host/daemon.rs::dispatch_engine_op` +
 `dispatch_engine_op2`) serves every D-class op in the registry — repo
@@ -1402,14 +1405,20 @@ StreamOpen/StreamData/StreamClose frames (spec 02.4); any other
 
 ## Phone shell, Host discovery, remote Host setup, AI on a chosen Host (2026-12)
 
-Under ADRs 0017–0019. Everything here is additive except four changes
-to what is documented above: `opencode_serve_status` answers a remote
+Under ADRs 0017–0019. Everything here is additive except five changes
+to what is documented above: `opencode_serve_status` (and
+`opencode_serve_start`/`opencode_serve_stop`) answers a remote
 Client with `password: null`; the `transfer` stream kind is refused
 (`terminal`, `log.pages` and `ai.http` are the kinds served); `ai.job.run`
 takes an unrestricted Full grant, like the `ai.http` stream (it runs a
-Client-written prompt on the Host with the Host user's privileges); and
+Client-written prompt on the Host with the Host user's privileges);
 `host_pair_begin_tcp` takes two optional arguments, described under
-*Pairing identity* below.
+*Pairing identity* below; and two commands are renamed —
+`host_discover_hosts` is replaced by `host_discovery_start` /
+`host_discovery_stop` (a live browse, not one-shot), and
+`host_assisted_install` by `host_setup_remote` (which also pairs;
+`host_assisted_probe` is unchanged) — so a peer that still sends an
+old name gets `capability_missing` and must upgrade.
 
 **Commands** (`host_commands.rs`; every name is an MGP op too, the
 client-local ones answering `capability_missing` on the daemon):
@@ -1512,7 +1521,8 @@ plugin as a *plugin-listener* event: the frontend registers with
 `onBackButtonPress` (`plugin:app\|register_listener`), not with the
 global event API, and `routeBack` (`src/lib/entry/backNav.ts`) decides
 what it does, topmost first: a surface that owns Back, whatever floats
-over the content, the open repository, a pushed screen, then the root —
+over the content, the open repository, the Machine files screen, a
+pushed screen, then the root —
 `move_to_back`. The always-mounted toaster is not an overlay.
 
 **Typed UI bus events** (`src/lib/palette/events.ts`, App-owned):

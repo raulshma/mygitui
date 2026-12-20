@@ -1630,6 +1630,56 @@ pub async fn host_pair_confirm_tcp(
     .await
 }
 
+/// `host-setup-progress` event payload: one phase of
+/// [`host_setup_remote`] for one SSH Device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct HostSetupProgress {
+    pub device_id: String,
+    pub step: crate::host::assist::SetupStep,
+    pub detail: Option<String>,
+}
+
+/// `host_setup_remote` result: the setup outcome with the pairing
+/// outcome folded in. The one-time pairing challenge the setup
+/// minted is deliberately absent — it is a credential while it
+/// lives and never leaves this backend (the internal
+/// `assist::SetupResult` also never serializes it).
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct HostSetupOutcome {
+    pub install_path: String,
+    pub sha256: String,
+    pub fingerprint: String,
+    pub host_id: String,
+    pub display_name: String,
+    /// `installed` | `upgraded` | `up-to-date`.
+    pub action: &'static str,
+    /// A running daemon was stopped and started again on the new
+    /// binary or listener config (its Sessions ended).
+    pub restarted: bool,
+    pub autostart: String,
+    pub port: u16,
+    pub announce_mdns: bool,
+    pub version: String,
+    /// The Host's public key and TLS certificate pin, read over SSH
+    /// and verified during pairing.
+    pub pubkey_b64: String,
+    pub tls_spki_pin: String,
+    /// The address the pairing dialed (the SSH Device's host).
+    pub address: String,
+    /// This device is paired with the Host; the record is saved.
+    pub paired: bool,
+    pub host: Option<PairedHost>,
+    /// Access this device was granted on the Host (`full`), or null
+    /// when pairing or the grant raise did not complete.
+    pub grant: Option<String>,
+    /// What did not go as planned (pairing unreachable, grant not
+    /// raised). The Host can be fully installed with warnings
+    /// non-empty — that is reported, not failed.
+    pub warnings: Vec<String>,
+}
+
 /// Set a machine up as a Host over its SSH Device session and pair this
 /// device with it (the setup wizard). Installs or upgrades the binary the
 /// user approved by checksum, switches on Remote Access, brings the
@@ -1649,7 +1699,7 @@ pub async fn host_setup_remote(
     expected_sha256: String,
     port: Option<u16>,
     announce_mdns: Option<bool>,
-) -> Result<Value, String> {
+) -> Result<HostSetupOutcome, String> {
     use crate::host::assist::SetupOptions;
     let session = device_session(&app, &state, &registry, &device_id).await?;
     let emitter = app_emitter(&app);
@@ -1657,7 +1707,12 @@ pub async fn host_setup_remote(
     let progress: crate::host::assist::Progress = Arc::new(move |step, detail| {
         emitter(
             "host-setup-progress".into(),
-            json!({ "device_id": progress_device, "step": step, "detail": detail }),
+            serde_json::to_value(HostSetupProgress {
+                device_id: progress_device.clone(),
+                step,
+                detail,
+            })
+            .unwrap_or(Value::Null),
         );
     });
     let port = port.unwrap_or(DEFAULT_TCP_PORT);
@@ -1688,17 +1743,30 @@ pub async fn host_setup_remote(
         Err(e) => warnings.push(e),
     }
 
-    // The pairing challenge is a credential while it lives; it stays here.
-    let mut out = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
-    if let Some(obj) = out.as_object_mut() {
-        obj.remove("challenge");
-        obj.insert("address".into(), json!(address));
-        obj.insert("paired".into(), json!(host.is_some()));
-        obj.insert("host".into(), json!(host));
-        obj.insert("grant".into(), json!(grant));
-        obj.insert("warnings".into(), json!(warnings));
-    }
-    Ok(out)
+    // The pairing challenge is a credential while it lives; it stays
+    // here. The outcome type has no field for it (and the internal
+    // setup result never serializes it), so nothing below can leak it.
+    let paired = host.is_some();
+    Ok(HostSetupOutcome {
+        install_path: setup.install_path,
+        sha256: setup.sha256,
+        fingerprint: setup.fingerprint,
+        host_id: setup.host_id,
+        display_name: setup.display_name,
+        action: setup.action,
+        restarted: setup.restarted,
+        autostart: setup.autostart,
+        port: setup.port,
+        announce_mdns: setup.announce_mdns,
+        version: setup.version,
+        pubkey_b64: setup.pubkey_b64,
+        tls_spki_pin: setup.tls_spki_pin,
+        address,
+        paired,
+        host,
+        grant,
+        warnings,
+    })
 }
 
 /// Pair with a Host using a challenge its owner minted, bound to the

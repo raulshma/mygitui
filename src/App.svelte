@@ -411,6 +411,10 @@
   function openSettings(section: SectionId = "general"): void {
     settingsSection = section;
     if (device.phone && popout === null) {
+      // The phone shell only mounts outside a repository, so leaving
+      // the repo (or Machine files) first is what puts Settings on
+      // screen now — deferred would show nothing until Back.
+      if (inRepo || showMachineFiles) tabStore.showRecentRepos();
       settingsNonce += 1;
       phoneNav.setTab("settings");
       return;

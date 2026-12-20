@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use ts_rs::TS;
 
 use super::daemon::RunningDaemon;
 use crate::remote::quoting::shell_quote;
@@ -30,7 +31,8 @@ const AUTOSTART_UNIT: &str = "mygitui-host.service";
 
 /// `mygitui host admin status --json` on the Host (see
 /// `admin::StatusJson`; camelCase on the wire).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct HostStatus {
     pub version: String,
@@ -64,7 +66,8 @@ pub struct HostStatus {
     pub running_daemon: Option<RunningDaemon>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessState {
     pub enabled: bool,
@@ -87,7 +90,8 @@ impl HostStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
 pub struct ProbeResult {
     pub os: String,
     pub arch: String,
@@ -121,7 +125,8 @@ pub struct SetupOptions {
     pub announce_mdns: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupStep {
     Probing,
@@ -157,7 +162,12 @@ pub struct SetupResult {
     /// pairing is refused for a machine that does not present them.
     pub pubkey_b64: String,
     pub tls_spki_pin: String,
-    /// One-time pairing challenge (single use, five minutes).
+    /// One-time pairing challenge (single use, five minutes). A
+    /// credential while it lives: never serialized, so no
+    /// serialization of this struct can hand it to a Client — the
+    /// command returns the credential-free `HostSetupOutcome`
+    /// (`host_commands.rs`) instead.
+    #[serde(skip_serializing)]
     pub challenge: String,
 }
 

@@ -70,9 +70,10 @@ instead of staying Client-process.
   files by path through a stream — closes with `unknown stream kind`
   (`the_transfer_stream_is_not_served`). `ai.http` is open to an
   unrestricted Full grant only (`ai_http_needs_an_unrestricted_full_grant`).
-- Assisted install is implemented backend-side (probe/push/verify/autostart);
-  the GUI wizard is the Device-row “Upgrade to Host…” confirm flow, not a
-  multi-step wizard screen.
+- Assisted install is implemented backend-side (probe/push/verify/autostart)
+  behind the multi-step `HostSetupWizard` screen (probe → confirm →
+  install → pair; the Device-row entry opens that wizard, it is not a
+  single-confirm flow).
 - Desktop proxy is default-on with transport-failure fallback to the
   in-process engine; the Tauri GUI itself was not click-tested headlessly
   (command-level E2E covers the exact `mgp_local_request` core).

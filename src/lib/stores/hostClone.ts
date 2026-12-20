@@ -9,7 +9,7 @@
  * are read here (after the user confirms in the dialog) and travel to
  * the target daemon as base64; they are never displayed or logged.
  */
-import { pickFolder, pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
+import { bytesToBase64, pickFolder, pickSaveFile, readFile, repoStatus } from "$lib/ipc/client";
 import { hostRemovePath, protocolRequest, type CloneRelayFile } from "$lib/ipc/hosts";
 
 export { hostRemovePath };
@@ -67,18 +67,6 @@ export function relayCandidatesFromStatus(entries: readonly StatusEntry[]): stri
 export async function detectRelayCandidates(repoId: string): Promise<string[]> {
   const status = await repoStatus(repoId, undefined, { includeIgnored: true });
   return relayCandidatesFromStatus(status.entries);
-}
-
-/** Base64 (STANDARD) of bytes — chunked btoa (mirrors client.ts). */
-function bytesToBase64(bytes: Uint8Array): string {
-  const fast = bytes as Uint8Array & { toBase64?: () => string };
-  if (typeof fast.toBase64 === "function") return fast.toBase64();
-  let binary = "";
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
 }
 
 /** Decoded byte length of a base64 string (padding-aware estimate is exact for well-formed input). */

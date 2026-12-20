@@ -62,6 +62,11 @@ import type {
   DeviceStatusEvent,
   DiffSide,
   DirListing,
+  DiscoveredHost,
+  DiscoveryLost,
+  DiscoverySnapshot,
+  DiscoveryStopped,
+  EndpointRefreshed,
   EditorApp,
   FetchOptions,
   FileDiff,
@@ -78,6 +83,7 @@ import type {
   GitignoreTemplate,
   HookInfo,
   HostKeyRequestEvent,
+  HostSetupProgress,
   IpcErrorEnvelope,
   IssueActivityBatch,
   IssueActivityComment,
@@ -130,6 +136,7 @@ import type {
   RepoSummary,
   RepoWatchStateEvent,
   ResetKind,
+  SetupStep,
   SigningInfo,
   UpdateInfo,
   UpdateProgress,
@@ -2343,8 +2350,10 @@ export async function readBlob(
 }
 
 /** Base64 (STANDARD) of `bytes` — the file-save wire format. Prefers the
- * built-in `toBase64` (evergreen webviews), falls back to chunked btoa. */
-function bytesToBase64(bytes: Uint8Array): string {
+ * built-in `toBase64` (evergreen webviews), falls back to chunked btoa.
+ * Shared by every lane that puts bytes on the wire (file save here,
+ * Host relay in `stores/hostClone`, the AI tunnel in `ai/hostTunnel`). */
+export function bytesToBase64(bytes: Uint8Array): string {
   const fast = bytes as Uint8Array & { toBase64?: () => string };
   if (typeof fast.toBase64 === "function") return fast.toBase64();
   let binary = "";
@@ -4648,65 +4657,28 @@ export function onDeviceStatus(
 // ---------------------------------------------------------------------------
 
 /**
- * One mDNS-discovered Host candidate (never auto-paired: the pairing
- * ceremony still verifies its fingerprint and pins its certificate).
+ * LAN discovery wire shapes — single-sourced from Rust
+ * (`host/discovery.rs`, `host_commands.rs`) via ts-rs (see `./types`).
+ * Discovery never pairs anything: candidates still go through the
+ * pairing ceremony, which verifies fingerprint and pin.
  */
-export interface DiscoveredHost {
-  host_id: string;
-  display_name: string;
-  /** Fingerprint without dashes, as announced. */
-  fingerprint: string;
-  /** Preferred connect address (the reachable one, when several announced). */
-  address: string;
-  port: number;
-  /** Every announced address, preferred first. */
-  addresses?: string[];
-  /** mDNS instance fullname the Host was resolved under. */
-  fullname?: string;
-}
+export type {
+  DiscoveredHost,
+  DiscoveryLost,
+  DiscoverySnapshot,
+  DiscoveryStopped,
+  HostSetupProgress,
+};
 
 /** Payload of `host-endpoint-refreshed`: a paired Host's TCP endpoint moved. */
-export interface HostEndpointRefreshedEvent {
-  host_id: string;
-  address: string;
-  port: number;
-}
-
-/** Payload of `host-lost` / `host-discovery-stopped`. */
-export interface HostDiscoveryEvent {
-  host_id?: string;
-  /** Set on `host-discovery-stopped` when the browse ended on its own. */
-  error?: string | null;
-}
-
-/** State of the long-lived LAN browse at one moment. */
-export interface DiscoverySnapshot {
-  watching: boolean;
-  hosts: DiscoveredHost[];
-  error: string | null;
-}
+export type HostEndpointRefreshedEvent = EndpointRefreshed;
 
 /**
  * Phases of the remote Host setup (`host_setup_remote`), in the order
  * they are reported. One is skipped when it does not apply (nothing to
  * install, no daemon to restart).
  */
-export type HostSetupStep =
-  | "probing"
-  | "installing"
-  | "upgrading"
-  | "remote_access"
-  | "autostart"
-  | "restarting"
-  | "starting"
-  | "pairing";
-
-/** `host-setup-progress` payload. */
-export interface HostSetupProgress {
-  device_id: string;
-  step: HostSetupStep;
-  detail: string | null;
-}
+export type HostSetupStep = SetupStep;
 
 /**
  * Subscribes to `host-discovered` (a Host appeared on the LAN or its
@@ -4721,7 +4693,7 @@ export function onHostDiscovered(
 
 /** Subscribes to `host-lost` (a discovered Host stopped announcing). */
 export function onHostLost(
-  cb: (event: { host_id: string }) => void,
+  cb: (event: DiscoveryLost) => void,
 ): Promise<() => void> {
   return subscribe("host-lost", cb);
 }
@@ -4735,7 +4707,7 @@ export function onHostEndpointRefreshed(
 
 /** Subscribes to `host-discovery-stopped` (the browse ended). */
 export function onDiscoveryStopped(
-  cb: (event: HostDiscoveryEvent) => void,
+  cb: (event: DiscoveryStopped) => void,
 ): Promise<() => void> {
   return subscribe("host-discovery-stopped", cb);
 }

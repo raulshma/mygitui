@@ -36,8 +36,9 @@ import {
   onHostEndpointRefreshed,
   onHostLost,
   type DiscoveredHost,
+  type DiscoveryLost,
   type DiscoverySnapshot,
-  type HostDiscoveryEvent,
+  type DiscoveryStopped,
   type HostEndpointRefreshedEvent,
 } from "$lib/ipc/client";
 import { hostDiscoveryStart, hostDiscoveryStop } from "$lib/ipc/hosts";
@@ -59,9 +60,9 @@ export interface HostDiscoveryDeps {
   start(): Promise<DiscoverySnapshot>;
   stop(): Promise<void>;
   onDiscovered(cb: (host: DiscoveredHost) => void): Promise<() => void>;
-  onLost(cb: (event: { host_id: string }) => void): Promise<() => void>;
+  onLost(cb: (event: DiscoveryLost) => void): Promise<() => void>;
   onEndpointRefreshed(cb: (event: HostEndpointRefreshedEvent) => void): Promise<() => void>;
-  onStopped(cb: (event: HostDiscoveryEvent) => void): Promise<() => void>;
+  onStopped(cb: (event: DiscoveryStopped) => void): Promise<() => void>;
   lanAccess(): Promise<LanAccess>;
   requestLanAccess(): Promise<LanAccess>;
   openAppSettings(): Promise<boolean>;

@@ -31,6 +31,17 @@ describe("QR pairing payload", () => {
     expect(
       parseQrPairingPayload("mygitui://pair?host=my-pc.local&fp=AB&challenge=t"),
     ).toMatchObject({ port: 9410 });
+    // An unusable port (out of u16 range, zero, fractional) defaults,
+    // matching the Rust twin — never dialled as-is.
+    expect(
+      parseQrPairingPayload("mygitui://pair?host=h&port=99999&fp=AB&challenge=t"),
+    ).toMatchObject({ port: 9410 });
+    expect(
+      parseQrPairingPayload("mygitui://pair?host=h&port=0&fp=AB&challenge=t"),
+    ).toMatchObject({ port: 9410 });
+    expect(
+      parseQrPairingPayload("mygitui://pair?host=h&port=9410.5&fp=AB&challenge=t"),
+    ).toMatchObject({ port: 9410 });
     expect(parseQrPairingPayload("https://example.com/?host=x")).toBeNull();
     expect(parseQrPairingPayload("mygitui://pair?host=x")).toBeNull();
     expect(parseQrPairingPayload("")).toBeNull();

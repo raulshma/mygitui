@@ -38,6 +38,15 @@ vi.mock("$lib/ipc/client", () => ({
   readFile: vi.fn(),
   pickSaveFile: vi.fn(),
   pickFolder: vi.fn(),
+  // The real shared helper (chunked btoa), inlined for the mock factory.
+  bytesToBase64: (bytes: Uint8Array): string => {
+    let binary = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  },
 }));
 
 vi.mock("$lib/stores/tabs.svelte", () => ({

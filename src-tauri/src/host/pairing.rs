@@ -105,6 +105,13 @@ impl AccessGrant {
         !self.repo_paths.is_empty()
     }
 
+    /// An unrestricted Full grant: Full level and no repository
+    /// restriction — the gate for work that runs with the Host user's
+    /// privileges beyond any one repository (ADR 0015/0019).
+    pub fn is_unrestricted_full(&self) -> bool {
+        self.level.allows_full() && !self.is_restricted_to_repos()
+    }
+
     pub fn is_expired(&self, now_unix: u64) -> bool {
         self.expires_at_unix.is_some_and(|t| t <= now_unix)
     }
@@ -691,7 +698,7 @@ pub fn parse_qr_pairing_payload(text: &str) -> Option<QrPairingPayload> {
         let (k, v) = pair.split_once('=')?;
         match k {
             "host" => address = Some(percent_decode(v)),
-            "port" => port = v.parse::<u16>().ok(),
+            "port" => port = v.parse::<u16>().ok().filter(|p| *p > 0),
             "fp" => fingerprint = Some(v.to_string()),
             "challenge" => challenge = Some(v.to_string()),
             "pin" => tls_pin = Some(v.to_string()),
@@ -958,6 +965,14 @@ mod tests {
         assert!(
             parse_qr_pairing_payload("mygitui://pair?host=&port=9410&fp=AB&challenge=t").is_none()
         );
+        // An unusable port falls back to the default instead of being kept.
+        for bad in ["99999", "0", "9410.5", "junk"] {
+            let parsed = parse_qr_pairing_payload(&format!(
+                "mygitui://pair?host=h&port={bad}&fp=AB&challenge=t"
+            ))
+            .unwrap();
+            assert_eq!(parsed.port, crate::host::remote_access::DEFAULT_REMOTE_PORT);
+        }
     }
 
     #[test]

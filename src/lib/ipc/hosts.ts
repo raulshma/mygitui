@@ -15,6 +15,9 @@ import type {
   PairedHost,
   Endpoint,
   HostStatusInfo,
+  HostStatus,
+  HostSetupOutcome,
+  ProbeResult,
   RepoInfo,
   SessionSummary,
   CheckoutRecord,
@@ -313,7 +316,10 @@ export function parseQrPairingPayload(text: string): QrPairingPayload | null {
   const port = Number(params.get("port") ?? 9410);
   return {
     address,
-    port: Number.isFinite(port) && port > 0 ? port : 9410,
+    // A usable port is a u16 the dial can take; anything else (out of
+    // range, fractional, junk) falls back to the default, as Rust does.
+    port:
+      Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9410,
     fingerprint,
     challenge,
     ...(tlsPin ? { tlsPin } : {}),
@@ -852,43 +858,13 @@ export function parityLabel(feature: string): string | null {
 
 /** What a machine reachable over SSH has on it, read before the setup
  * wizard changes anything (spec 05.4.1): OS/arch, this app's binary
- * checksum for confirmation, and the state of the copy already there. */
-export interface HostProbe {
-  os: string;
-  arch: string;
-  local_binary: string;
-  local_sha256: string;
-  /** Where the wizard installs. */
-  install_path: string;
-  /** Some `mygitui` is on the machine (on its PATH, or the wizard's copy). */
-  already_installed: boolean;
-  installed_path: string | null;
-  installed_sha256: string | null;
-  /** Byte-identical to this app's binary. */
-  up_to_date: boolean;
-  /** Present but a different build — the setup replaces it. */
-  needs_upgrade: boolean;
-  /** Outdated, but installed somewhere the wizard does not own. */
-  unmanaged_copy: boolean;
-  /** `host admin status --json` from the installed binary; null when
-   * nothing is installed or it predates that command. */
-  status: HostRemoteStatus | null;
-}
+ * checksum for confirmation, and the state of the copy already there.
+ * Wire shape single-sourced from Rust `host/assist.rs` (`ProbeResult`). */
+export type HostProbe = ProbeResult;
 
-/** `mygitui host admin status --json` on a Host, as the wizard reads it. */
-export interface HostRemoteStatus {
-  version: string;
-  build: string;
-  fingerprint: string;
-  hostId: string;
-  displayName: string;
-  /** A daemon process is registered and alive. */
-  running: boolean;
-  autostart: string;
-  remoteAccess: { enabled: boolean; port: number; announceMdns: boolean };
-  /** Port the daemon binds with this config (0 = off). */
-  effectivePort: number;
-}
+/** `mygitui host admin status --json` on a Host, as the wizard reads it
+ * (Rust `HostStatus`, `host/assist.rs`). */
+export type HostRemoteStatus = HostStatus;
 
 /** Phases of {@link hostSetupRemote}, in the order they are reported. */
 export const HOST_SETUP_STEPS = [
@@ -902,30 +878,10 @@ export const HOST_SETUP_STEPS = [
   "pairing",
 ] as const satisfies readonly HostSetupStep[];
 
-export interface HostSetupResult {
-  install_path: string;
-  sha256: string;
-  fingerprint: string;
-  host_id: string;
-  display_name: string;
-  /** `installed` | `upgraded` | `up-to-date`. */
-  action: "installed" | "upgraded" | "up-to-date";
-  /** A running daemon was replaced (its Sessions ended). */
-  restarted: boolean;
-  autostart: string;
-  port: number;
-  announce_mdns: boolean;
-  version: string;
-  /** The address the pairing dialed (the SSH Device's host). */
-  address: string;
-  /** This device is paired with the Host; the record is saved. */
-  paired: boolean;
-  host: PairedHost | null;
-  /** Access this device was granted on the Host (`full`), or null. */
-  grant: "full" | null;
-  /** What did not go as planned (pairing unreachable, grant not raised). */
-  warnings: string[];
-}
+/** `host_setup_remote` result. Wire shape single-sourced from Rust
+ * (`HostSetupOutcome`, `host_commands.rs`) — credential-free by
+ * construction: the setup's pairing challenge has no field here. */
+export type HostSetupResult = HostSetupOutcome;
 
 export function hostAssistedProbe(deviceId: string): Promise<HostProbe> {
   return call("host_assisted_probe", { device_id: deviceId });

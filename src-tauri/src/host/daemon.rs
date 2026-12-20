@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+use ts_rs::TS;
 
 /// Replay-buffered stream: bytes already read from the TLS stream are
 /// served first, then the live stream — so request routing can peek the
@@ -511,6 +512,14 @@ const SESSIONLESS_HOST_OPS: &[&str] = &[
     "host.machineAclList",
     "host.machineAclApply",
     "host.machineAclRemove",
+    // Daemon-managed opencode serve lifecycle (`ai.hostManagedServe`
+    // dials these sessionless): Host-global state with no Checkout
+    // Session to attach to. Mutating, so without this entry the
+    // observer gate refused every remote start/stop; the grant
+    // ladder still limits them to an unrestricted Full grant
+    // (`op_requires_full`).
+    "opencode_serve_start",
+    "opencode_serve_stop",
 ];
 
 pub async fn handle_connection(
@@ -2124,8 +2133,12 @@ async fn dispatch(
             // user's home (the phone folder picker's machine-home
             // step) — and the response carries the resolved path.
             let requested = p["path"].as_str().unwrap_or("");
-            let abs = if requested.is_empty() {
-                std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+            // The sibling `host.machineListDir` lane resolves home via
+            // `local_home()` (HOME, else USERPROFILE on Windows) —
+            // reading HOME alone opened a Windows Host without it at
+            // the drive root instead of the user profile.
+            let abs = if requested.trim().is_empty() || requested == "~" {
+                crate::machine_files::local_home()
             } else {
                 requested.to_string()
             };
@@ -2685,7 +2698,7 @@ fn op_requires_full(op: &str) -> bool {
 /// Full and an unrestricted (whole-Host) grant.
 fn grant_allows_op(grant: &AccessGrant, op: &str) -> bool {
     if op_requires_full(op) {
-        return grant.level.allows_full() && !grant.is_restricted_to_repos();
+        return grant.is_unrestricted_full();
     }
     if is_mutating_op(op) {
         return grant.level.allows_mutate();
@@ -2705,7 +2718,7 @@ fn conn_grant(daemon: &Daemon, state: &ConnState) -> Option<AccessGrant> {
 }
 
 fn conn_allows_full(daemon: &Daemon, state: &ConnState) -> bool {
-    conn_grant(daemon, state).is_some_and(|g| g.level.allows_full() && !g.is_restricted_to_repos())
+    conn_grant(daemon, state).is_some_and(|g| g.is_unrestricted_full())
 }
 
 /// Repository-scope check: path must equal or sit under an allowed
@@ -5684,19 +5697,34 @@ async fn dispatch_engine_op2(
         "opencode_serve_start" => {
             // Older Clients still send `cwd`/`force_cwd`; the server runs
             // from a neutral cwd and addresses workspaces per request.
+            // Like `opencode_serve_status` above, the password never
+            // leaves this machine for a remote Client (`ai.http` adds
+            // it daemon-side) — start/stop must not hand it back.
             let registry = daemon.opencode.clone();
+            let remote = caller.auth_mode != "local";
             Some(
                 match run_blocking(move || Ok::<_, String>(registry.start())) {
-                    Ok(v) => Response::ok(json!(v)),
+                    Ok(mut v) => {
+                        if remote {
+                            v.password = None;
+                        }
+                        Response::ok(json!(v))
+                    }
                     Err(e) => Response::err("engine", e),
                 },
             )
         }
         "opencode_serve_stop" => {
             let registry = daemon.opencode.clone();
+            let remote = caller.auth_mode != "local";
             Some(
                 match run_blocking(move || Ok::<_, String>(registry.stop())) {
-                    Ok(v) => Response::ok(json!(v)),
+                    Ok(mut v) => {
+                        if remote {
+                            v.password = None;
+                        }
+                        Response::ok(json!(v))
+                    }
                     Err(e) => Response::err("engine", e),
                 },
             )
@@ -8436,7 +8464,7 @@ async fn handle_stream_open(
                         || daemon_c
                             .pairing
                             .grant_for(&client_id_c)
-                            .is_some_and(|g| g.level.allows_full() && !g.is_restricted_to_repos())
+                            .is_some_and(|g| g.is_unrestricted_full())
                 };
                 let mut connected = true;
                 let result = crate::host::ai_proxy::serve(
@@ -8770,7 +8798,8 @@ fn daemon_lock_path() -> PathBuf {
 /// can tell a daemon from the binary on disk — one still running what
 /// an interrupted setup replaced — and from the listener config (which
 /// may have changed since it started).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningDaemon {
     pub build: String,
@@ -8811,13 +8840,19 @@ fn forget_registered_daemon(pid: u32) {
 }
 
 /// Registers this process as the daemon (refusing when one runs) and
-/// records what it was started as.
+/// records what it was started as. Both lockfile names refuse: a
+/// daemon from a build that wrote only the untagged `daemon.lock`
+/// (accepted by [`local_daemon_pid`]) must block a second start just
+/// like one on the tagged name this build writes.
 fn acquire_lockfile(state: &RunningDaemon) -> Result<PathBuf, String> {
     let run = super::host_run_dir();
     std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
     let lock = daemon_lock_path();
-    if lock.exists() {
-        if let Ok(text) = std::fs::read_to_string(&lock) {
+    for name in [
+        "daemon.lock".to_string(),
+        format!("daemon-{}.lock", super::host_run_tag()),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(run.join(&name)) {
             if let Ok(pid) = text.trim().parse::<u32>() {
                 if pid_alive(pid) && pid_is_own_daemon(pid) {
                     return Err(format!("already-running:{pid}"));
@@ -8854,8 +8889,12 @@ fn spawn_daemon(cmd: &mut std::process::Command) {
 /// minted in a previous pid namespace (daemon-as-PID-1 in Docker: the
 /// stored pid `1` is "alive" in every fresh container) or the pid was
 /// reused by an unrelated process — both refused the daemon forever
-/// (QA-ALIGN-9). Linux reads `/proc/<pid>/cmdline`; other platforms
-/// fall back to the historical liveness-only answer.
+/// (QA-ALIGN-9), and on the stop path a reused pid would be signalled
+/// by mistake. Each platform reads the process's own argv: Linux
+/// `/proc/<pid>/cmdline`, macOS `ps -o args=`, Windows the CIM
+/// `CommandLine` (the image name alone cannot tell our daemon from
+/// the GUI — same `mygitui.exe`). Where the argv cannot be read, the
+/// answer is false: an unverifiable pid is never signalled.
 fn pid_is_own_daemon(pid: u32) -> bool {
     if pid == std::process::id() {
         // Our own pid in a lockfile from a previous namespace/incarnation.
@@ -8869,9 +8908,37 @@ fn pid_is_own_daemon(pid: u32) -> bool {
         let text = String::from_utf8_lossy(&cmdline);
         text.contains("mygitui") && text.contains("daemon")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        true
+        let Ok(out) = crate::process::command("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains("mygitui") && text.contains("daemon")
+    }
+    #[cfg(windows)]
+    {
+        let filter =
+            format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine");
+        let Ok(out) = crate::process::command("powershell")
+            .args(["-NoProfile", "-Command", &filter])
+            .output()
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains("mygitui") && text.contains("daemon")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -12354,7 +12421,9 @@ mod netop_cancel_tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -12364,6 +12433,10 @@ mod stream_tests {
         to_server: Option<mpsc::Sender<Frame>>,
         from_server: mpsc::Receiver<Frame>,
         next_id: u64,
+        // Held so `disconnect` can await the connection's end. Off
+        // Unix nothing awaits it (the handle keeps the task alive by
+        // existing), which `-D warnings` would flag as never read.
+        #[cfg_attr(not(unix), allow(dead_code))]
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -12420,6 +12493,7 @@ mod stream_tests {
             self.send(frame).await;
             assert_eq!(self.recv().await.kind, crate::mgp::kind::HELLO);
         }
+        #[cfg(unix)]
         async fn request(&mut self, op: &str, params: Value) -> Response {
             self.next_id += 1;
             let id = self.next_id;
@@ -12448,6 +12522,7 @@ mod stream_tests {
             id
         }
 
+        #[cfg(unix)]
         async fn stream_close(&mut self, id: u64) {
             self.send(Frame {
                 kind: crate::mgp::kind::STREAM_CLOSE,
@@ -12474,6 +12549,7 @@ mod stream_tests {
         }
 
         /// `(payloads, reason, message)` of stream `id` up to its close.
+        #[cfg(unix)]
         async fn stream_to_close(&mut self, id: u64) -> (Vec<Value>, String, Option<String>) {
             let mut payloads = Vec::new();
             loop {
@@ -12491,8 +12567,9 @@ mod stream_tests {
         }
 
         /// Blocks until the daemon has handled everything sent so far
-        /// (frames are handled in order).
-        async fn settle(&mut self) {
+        /// (frames are handled in order): a PING round-trip.
+        #[cfg(unix)]
+        async fn ping_round_trip(&mut self) {
             self.next_id += 1;
             let id = self.next_id;
             self.send(Frame {
@@ -12510,6 +12587,7 @@ mod stream_tests {
         }
 
         /// True when no stream frame for `id` arrives within `ms`.
+        #[cfg(unix)]
         async fn stream_quiet(&mut self, id: u64, ms: u64) -> bool {
             match tokio::time::timeout(Duration::from_millis(ms), self.from_server.recv()).await {
                 Err(_) => true,
@@ -12520,6 +12598,7 @@ mod stream_tests {
 
         /// The client goes away; the connection's cleanup has run once
         /// this returns.
+        #[cfg(unix)]
         async fn disconnect(mut self) {
             drop(self.to_server.take());
             tokio::time::timeout(Duration::from_secs(10), self.task)
@@ -12530,6 +12609,7 @@ mod stream_tests {
     }
 
     /// Waits for `condition`, failing with `what` after 10 s.
+    #[cfg(unix)]
     async fn settles(what: &str, mut condition: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !condition() {
@@ -12560,6 +12640,7 @@ mod stream_tests {
 
     /// Pairs `key` with the daemon out of band, then opens an
     /// authenticated remote connection carrying `grant`.
+    #[cfg(unix)]
     async fn paired(
         daemon: &Arc<Daemon>,
         key: &Ed25519Identity,
@@ -12589,6 +12670,7 @@ mod stream_tests {
         conn
     }
 
+    #[cfg(unix)]
     type Seen = Arc<Mutex<Vec<String>>>;
 
     /// A stand-in for the Host's opencode serve: accepts one proxied
@@ -12596,6 +12678,7 @@ mod stream_tests {
     /// and sets `hung_up` once the proxy hangs up. With `hold` the
     /// connection stays open until then; otherwise the serve closes
     /// first. Returns the base URL.
+    #[cfg(unix)]
     fn fake_serve(
         respond: &[u8],
         hold: bool,
@@ -12680,9 +12763,11 @@ mod stream_tests {
         }
     }
 
+    #[cfg(unix)]
     const HELD_SSE: &[u8] =
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
 
+    #[cfg(unix)]
     fn ai_event_params() -> Value {
         json!({"method": "GET", "path": "/api/event"})
     }
@@ -12820,17 +12905,34 @@ mod stream_tests {
             );
             assert!(request.ends_with("\r\n\r\n{}"), "{request:?}");
 
-            // The serve password itself stays on the Host.
+            // The serve password itself stays on the Host — on every
+            // op that reports serve state, not just status.
             let status = conn.request("opencode_serve_status", json!({})).await;
             assert!(status.ok, "{:?}", status.error);
             assert_eq!(status.result.unwrap()["password"], Value::Null);
+            let started = conn.request("opencode_serve_start", json!({})).await;
+            assert!(started.ok, "{:?}", started.error);
+            assert_eq!(started.result.unwrap()["password"], Value::Null);
 
             drop(conn);
             let mut owner = Conn::open(daemon.clone(), "local");
             owner.hello_local("owner").await;
             let status = owner.request("opencode_serve_status", json!({})).await;
             assert_eq!(status.result.unwrap()["password"], "serve-secret");
+            let started = owner.request("opencode_serve_start", json!({})).await;
+            assert_eq!(started.result.unwrap()["password"], "serve-secret");
             drop(owner);
+
+            // Stop is sessionless too: a remote Full Client must be
+            // able to stop the serve (it was refused `forbidden_role`
+            // alongside start before both joined SESSIONLESS_HOST_OPS).
+            let mut conn = paired(&daemon, &key, "client-full", AccessGrant::full()).await;
+            let stopped = conn.request("opencode_serve_stop", json!({})).await;
+            assert!(stopped.ok, "{:?}", stopped.error);
+            let stopped = stopped.result.unwrap();
+            assert_eq!(stopped["running"], false);
+            assert_eq!(stopped["password"], Value::Null);
+            drop(conn);
             let _ = std::fs::remove_dir_all(&data_dir);
         })
     }
@@ -12931,7 +13033,7 @@ mod stream_tests {
             // A's id — whether closing it or by going away — touches
             // nothing of A's.
             b.stream_close(a_stream).await;
-            b.settle().await;
+            b.ping_round_trip().await;
             assert!(not_cancelled());
             assert!(
                 a.stream_quiet(a_stream, 300).await,

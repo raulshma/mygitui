@@ -721,8 +721,11 @@ fn server_working_dirs() -> Vec<PathBuf> {
 impl OpenCodeServerRegistry {
     /// Reports a server already running at `url` in place of the
     /// OpenCode child this would spawn: tests stand in their own
-    /// upstream. `child` is what `stop` and drop reap.
-    #[cfg(test)]
+    /// upstream. `child` is what `stop` and drop reap. Unix only:
+    /// every caller stands in a `sleep` child (see `sleeper()` in
+    /// the daemon stream tests), so on Windows the helper is dead
+    /// code under `-D warnings`.
+    #[cfg(all(test, unix))]
     pub(crate) fn attach_for_tests(
         &self,
         child: std::process::Child,

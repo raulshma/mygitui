@@ -627,6 +627,7 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     /// Feeds `raw` to the decoder in one piece and returns the decoded
@@ -832,6 +833,7 @@ mod tests {
     /// One connection of a stand-in opencode serve on a thread: sends
     /// `first`, then `rest` once the test signals on `go`, then closes.
     /// Returns the base URL.
+    #[cfg(unix)]
     fn serve_in_two_parts(
         first: &'static [u8],
         rest: &'static [u8],

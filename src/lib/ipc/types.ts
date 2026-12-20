@@ -361,6 +361,30 @@ export type { Endpoint } from "./gen/Endpoint";
 export type { TransportKind } from "./gen/TransportKind";
 /** Local Host identity/status for the Hosts panel. */
 export type { HostStatusInfo } from "./gen/HostStatusInfo";
+/** One mDNS-discovered Host candidate (Rust: `host/discovery.rs`). */
+export type { DiscoveredHost } from "./gen/DiscoveredHost";
+/** LAN browse state and list at one moment. */
+export type { DiscoverySnapshot } from "./gen/DiscoverySnapshot";
+/** `host-endpoint-refreshed` payload: a paired Host's TCP endpoint moved. */
+export type { EndpointRefreshed } from "./gen/EndpointRefreshed";
+/** `host-lost` payload. */
+export type { DiscoveryLost } from "./gen/DiscoveryLost";
+/** `host-discovery-stopped` payload. */
+export type { DiscoveryStopped } from "./gen/DiscoveryStopped";
+/** Remote Host setup probe result (`host_assisted_probe`; Rust: `host/assist.rs`). */
+export type { ProbeResult } from "./gen/ProbeResult";
+/** `host admin status --json` on a Host, as setup reads it over SSH. */
+export type { HostStatus } from "./gen/HostStatus";
+/** Remote Access state inside a setup `HostStatus`. */
+export type { RemoteAccessState } from "./gen/RemoteAccessState";
+/** What a running daemon was started as (recorded beside its lockfile). */
+export type { RunningDaemon } from "./gen/RunningDaemon";
+/** One phase of the remote Host setup wizard. */
+export type { SetupStep } from "./gen/SetupStep";
+/** `host-setup-progress` payload (Rust: `host_commands.rs`). */
+export type { HostSetupProgress } from "./gen/HostSetupProgress";
+/** `host_setup_remote` result — credential-free (Rust: `host_commands.rs`). */
+export type { HostSetupOutcome } from "./gen/HostSetupOutcome";
 /** Wire summary of one Host Session (`host.listSessions`). */
 export type { SessionSummary } from "./gen/SessionSummary";
 /** One registered Checkout on a Host. */

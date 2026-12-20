@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use ts_rs::TS;
 
 use super::client::{PairedHost, TransportKind};
 use super::daemon::MDNS_SERVICE_TYPE;
@@ -58,7 +59,8 @@ pub const EVENT_STOPPED: &str = "host-discovery-stopped";
 /// A Host found via LAN mDNS discovery (`_mygitui._tcp`). Discovery
 /// never pairs anything: it yields connect candidates whose identity
 /// the pairing ceremony still verifies (fingerprint + pin).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct DiscoveredHost {
     pub host_id: String,
     pub display_name: String,
@@ -399,7 +401,20 @@ pub(crate) fn apply_discovered_address(
 /// or re-paired while the handshake ran is left as that left it. The
 /// connection cache re-reads `hosts.json` on every (re)connect, so the
 /// new address is used by the next dial.
+#[cfg(test)]
 pub(crate) async fn refresh_paired_endpoint(found: &DiscoveredHost) -> RefreshOutcome {
+    refresh_paired_endpoint_if(found, &|| true).await
+}
+
+/// [`refresh_paired_endpoint`] with a liveness check for the browse
+/// session that asked for the refresh: a session superseded (stopped
+/// or replaced) while the TLS handshake ran must not land its
+/// re-point after all — the check runs again after the handshake,
+/// immediately before `hosts.json` is edited.
+async fn refresh_paired_endpoint_if(
+    found: &DiscoveredHost,
+    still_current: &(dyn Fn() -> bool + Send + Sync),
+) -> RefreshOutcome {
     // Decided on a copy: no handshake, and no write, unless it would move.
     let (would_move, pin) = super::client::with_hosts(|hosts| {
         let mut record = hosts.iter().find(|h| h.host_id == found.host_id).cloned();
@@ -428,6 +443,11 @@ pub(crate) async fn refresh_paired_endpoint(found: &DiscoveredHost) -> RefreshOu
         );
         return RefreshOutcome::Unverified;
     }
+    if !still_current() {
+        // The browse that asked for this refresh ended (or was
+        // replaced) during the handshake: its re-point does not land.
+        return RefreshOutcome::Unchanged;
+    }
     match super::client::edit_hosts(|hosts| re_point(hosts, found, &pin)) {
         Ok(true) => RefreshOutcome::Updated,
         // Un-paired, re-paired, or moved on meanwhile: not this change to make.
@@ -453,13 +473,40 @@ fn re_point(hosts: &mut [PairedHost], found: &DiscoveredHost, pin: &str) -> bool
 }
 
 /// Browse state and list at one moment.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
 pub struct DiscoverySnapshot {
     /// A browse is running.
     pub watching: bool,
     pub hosts: Vec<DiscoveredHost>,
     /// Why the browse is not running after a `start` or an unexpected
     /// end (mDNS socket unavailable).
+    pub error: Option<String>,
+}
+
+/// Payload of [`EVENT_ENDPOINT_REFRESHED`]: a paired Host's TCP
+/// endpoint was re-pointed at its announced address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct EndpointRefreshed {
+    pub host_id: String,
+    pub address: String,
+    pub port: u16,
+}
+
+/// Payload of [`EVENT_LOST`]: a discovered Host's last instance went
+/// away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct DiscoveryLost {
+    pub host_id: String,
+}
+
+/// Payload of [`EVENT_STOPPED`]: the browse ended; `error` is set
+/// when the end was not asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct DiscoveryStopped {
     pub error: Option<String>,
 }
 
@@ -623,7 +670,13 @@ async fn publish(
     // `start`/`stop`.
     let outcome = match &change {
         DiscoveryChange::Added(host) | DiscoveryChange::Updated(host) => {
-            refresh_paired_endpoint(host).await
+            // Re-checked after the handshake, before anything is
+            // saved: a stop during that await must not re-point.
+            refresh_paired_endpoint_if(host, &|| {
+                let shared = shared.lock();
+                shared.generation == generation && shared.running
+            })
+            .await
         }
         DiscoveryChange::Removed(_) => RefreshOutcome::Unchanged,
     };
@@ -656,7 +709,12 @@ async fn publish(
                 );
                 emitter(
                     EVENT_ENDPOINT_REFRESHED.to_string(),
-                    json!({ "host_id": host.host_id, "address": host.address, "port": host.port }),
+                    serde_json::to_value(EndpointRefreshed {
+                        host_id: host.host_id.clone(),
+                        address: host.address.clone(),
+                        port: host.port,
+                    })
+                    .unwrap_or(Value::Null),
                 );
             }
             if let Some(payload) = discovered {
@@ -664,7 +722,13 @@ async fn publish(
             }
         }
         DiscoveryChange::Removed(host_id) => {
-            emitter(EVENT_LOST.to_string(), json!({ "host_id": host_id }));
+            emitter(
+                EVENT_LOST.to_string(),
+                serde_json::to_value(DiscoveryLost {
+                    host_id: host_id.clone(),
+                })
+                .unwrap_or(Value::Null),
+            );
         }
     }
 }
@@ -691,10 +755,19 @@ fn finish(
     shared.stop = None;
     shared.error = error.clone();
     for host in table.hosts() {
-        emitter(EVENT_LOST.to_string(), json!({ "host_id": host.host_id }));
+        emitter(
+            EVENT_LOST.to_string(),
+            serde_json::to_value(DiscoveryLost {
+                host_id: host.host_id.clone(),
+            })
+            .unwrap_or(Value::Null),
+        );
     }
     shared.hosts.clear();
-    emitter(EVENT_STOPPED.to_string(), json!({ "error": error }));
+    emitter(
+        EVENT_STOPPED.to_string(),
+        serde_json::to_value(DiscoveryStopped { error }).unwrap_or(Value::Null),
+    );
 }
 
 #[cfg(test)]
@@ -1140,7 +1213,7 @@ mod tests {
 
         let names: Vec<String> = events.lock().iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(names, [EVENT_DISCOVERED, EVENT_LOST, EVENT_STOPPED]);
-        assert_eq!(events.lock()[2].1, json!({ "error": null }));
+        assert_eq!(events.lock()[2].1, serde_json::json!({ "error": null }));
         let guard = shared.lock();
         assert!(!guard.running);
         assert!(guard.stop.is_none());
@@ -1268,6 +1341,25 @@ mod tests {
         assert_eq!(
             refresh_paired_endpoint(&found("host_a", "127.0.0.1", port)).await,
             RefreshOutcome::Unchanged
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_browse_does_not_repoint_after_the_handshake() {
+        let fp = "AB12-CD34-EF56-0078";
+        let (port, pin) = super::super::client::test_support::tls_host().await;
+        let mut host = paired("host_a", fp, Some("192.168.1.9"));
+        host.tls_spki_pin = Some(pin);
+        let _scratch = paired_on_disk(host);
+        // The browse that asked for this ended during the handshake:
+        // the verified address does not land in `hosts.json`.
+        assert_eq!(
+            refresh_paired_endpoint_if(&found("host_a", "127.0.0.1", port), &|| false).await,
+            RefreshOutcome::Unchanged
+        );
+        assert_eq!(
+            tcp_endpoint_of("host_a"),
+            Some(("192.168.1.9".into(), 9410))
         );
     }
 

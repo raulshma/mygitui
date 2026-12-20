@@ -23,6 +23,11 @@ import {
   type HostStreamClose,
   type HostStreamHandle,
 } from "$lib/ipc/hosts";
+import {
+  bytesToBase64,
+  type OpencodeDetection,
+  type OpencodeServeState,
+} from "$lib/ipc/client";
 import type { FetchLike, ManagedServe, ManagedServeState } from "./opencode";
 
 /** Reserved TLD (RFC 2606): no real request can ever land here. */
@@ -52,17 +57,9 @@ export function hostIdForTunnelUrl(url: string | URL): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// base64 (bytes ↔ text) without a dependency; bodies are JSON-sized
+// base64 decode (encode is the shared `bytesToBase64` in ipc/client);
+// bodies are JSON-sized, so a plain loop is fine
 // ---------------------------------------------------------------------------
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
 
 function base64ToBytes(text: string): Uint8Array {
   const binary = atob(text);
@@ -249,21 +246,10 @@ export const tunnelDispatcher: FetchLike = async (input, init) => {
   return tunnelFetch(hostId, input, init);
 };
 
-/** Daemon `opencode_detect` reply as served to a Client. */
-interface HostOpencodeDetection {
-  installed?: boolean;
-  version?: string | null;
-  major?: number | null;
-}
-
-/** Daemon `opencode_serve_status` reply (password stripped by the daemon's Client here). */
-interface HostServeState {
-  running?: boolean;
-  url?: string | null;
-  port?: number | null;
-  error?: string | null;
-  password?: string | null;
-}
+// Daemon `opencode_detect` / `opencode_serve_status` replies use the
+// generated wire shapes (`OpencodeDetection` / `OpencodeServeState`);
+// the runtime checks below stay loose because an older Host may omit
+// fields the current Rust type always sends.
 
 function tunnelError(err: unknown, fallback: string): string {
   return err instanceof Error && err.message.length > 0 ? err.message : fallback;
@@ -277,7 +263,7 @@ export async function hostOpencodeDetect(
   hostId: string,
 ): Promise<{ installed: boolean; version: string | null }> {
   try {
-    const result = (await hostOp(hostId, "opencode_detect", {})) as HostOpencodeDetection;
+    const result = (await hostOp(hostId, "opencode_detect", {})) as OpencodeDetection;
     return {
       installed: result?.installed === true,
       version: typeof result?.version === "string" ? result.version : null,
@@ -295,7 +281,7 @@ export async function hostOpencodeDetect(
  * `error` state naming the machine (the provider shows it verbatim).
  */
 export function hostManagedServe(hostId: string, label = "the machine"): ManagedServe {
-  const describe = (state: HostServeState | null): ManagedServeState => ({
+  const describe = (state: OpencodeServeState | null): ManagedServeState => ({
     running: state?.running === true,
     url: state?.running === true ? tunnelBaseUrl(hostId) : null,
     error: state?.error ?? null,
@@ -310,7 +296,7 @@ export function hostManagedServe(hostId: string, label = "the machine"): Managed
   return {
     status: async () => {
       try {
-        return describe((await hostOp(hostId, "opencode_serve_status", {})) as HostServeState);
+        return describe((await hostOp(hostId, "opencode_serve_status", {})) as OpencodeServeState);
       } catch (err) {
         return failed(err, "Host unreachable");
       }
@@ -319,7 +305,7 @@ export function hostManagedServe(hostId: string, label = "the machine"): Managed
       // Blocks until the Host's server accepts connections (Full access).
       try {
         const state = describe(
-          (await hostOp(hostId, "opencode_serve_start", {})) as HostServeState,
+          (await hostOp(hostId, "opencode_serve_start", {})) as OpencodeServeState,
         );
         // The registry reports a failed start as a stopped state with
         // its reason; name the machine there too.

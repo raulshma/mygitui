@@ -46,7 +46,7 @@
 
 import { loadVersioned, writeEnvelope } from "$lib/state/persist";
 import type { StorageLike } from "$lib/state/persist";
-import type { AiMachineKey } from "./aiTargets.svelte";
+import { parseAiMachineKey, type AiMachineKey } from "./aiTargets.svelte";
 import type { DiffSide, FileDiff, LogFilter, LogPage, RepoStatus } from "$lib/ipc/types";
 import { AiError } from "./types";
 import type { AiBackend, AiResult, AiUsage } from "./types";
@@ -486,7 +486,8 @@ export function parseChatHostSessions(data: unknown): ChatHostSessions | null {
   if (typeof data !== "object" || data === null) return null;
   const out: ChatHostSessions = {};
   for (const [machine, raw] of Object.entries(data as Record<string, unknown>)) {
-    if (typeof machine !== "string" || !machine.startsWith("host:") || machine.length === 5) {
+    const parsed = parseAiMachineKey(machine);
+    if (parsed === null || parsed === "local") {
       continue;
     }
     if (typeof raw !== "object" || raw === null) continue;

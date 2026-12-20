@@ -104,8 +104,15 @@ per-walk growth). Android fixture run stays blocked with M5.
 
 ## Phone shell, Host discovery, remote Host setup, AI on a chosen Host (2026-12)
 
-"Automated" below means the Tauri mock in headless Chromium; none of
-this pass has run on a device.
+"Automated" below means the Tauri mock in headless Chromium. A Poco
+wireless pass after the automated runs covered, on a real phone
+against a real Host: mDNS discovery finding the Host, pairing with
+matching fingerprint, the folder picker opening at the Host home,
+`basic` opening over the relay, the per-Host AI routing showing in
+the assistant header, and System Back popping correctly. It did not
+cover a real SSH setup-wizard run or an actual AI turn end to end —
+those stay in the Open column below, as do the predictive-back and
+Android-permission items.
 
 | Area | Automated evidence | Open — needs a device or a second machine |
 | --- | --- | --- |
@@ -119,7 +126,9 @@ in `build.rs`, seven in all), each with its generated `<name>:default`
 entry in the capability. Gates at the end of the pass: `svelte-check`
 0 errors, 0 warnings; `vitest` 291 files / 4108 tests; Playwright 144
 passed; Rust fmt, clippy `-D warnings`, 1350 unit + 1 integration
-test.
+test. (Post-merge note: the Windows clippy job was red on Unix-only
+test helpers in `ai_proxy.rs`/`daemon.rs`/`opencode.rs` missing
+`#[cfg(unix)]` gates; gating them is the fix, CI re-run pending.)
 
 ## User documentation
 
