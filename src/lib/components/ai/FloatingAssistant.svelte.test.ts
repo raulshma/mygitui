@@ -6,7 +6,7 @@
  * backs the mock, mirroring AssistantPanel.svelte.test.ts.
  */
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -30,6 +30,10 @@ import type { AiStore } from "../../ai/ai.svelte";
 import { AgenticRunController } from "$lib/ai/agenticRun.svelte";
 import { tabStore, type Tab } from "$lib/stores/tabs.svelte";
 import { overlayStack, OverlayLayer } from "$lib/state/overlays.svelte";
+import { contextMenu } from "$lib/components/menu/contextMenuStore.svelte";
+import { emitUiEvent, onUiEvent } from "$lib/palette/events";
+import { phoneNav } from "$lib/layout/phoneNav.svelte";
+import ContextMenu from "$lib/components/menu/ContextMenu.svelte";
 import { floatingAssistant } from "./floatingAssistantStore.svelte";
 import FloatingAssistant from "./FloatingAssistant.svelte";
 
@@ -66,6 +70,9 @@ function resetFloating(): void {
 
 beforeEach(() => {
   resetFloating();
+  overlayStack.close("floating-assistant");
+  overlayStack.close("context-menu");
+  phoneNav.setTab("home");
   store.jobs.cancelAll();
   store.jobs.clearHistory();
   store.chat.clear("/repo");
@@ -82,6 +89,10 @@ afterEach(() => {
   tabStore.tabs = [];
   tabStore.activeId = null;
   resetFloating();
+  overlayStack.close("floating-assistant");
+  overlayStack.close("context-menu");
+  contextMenu.hide();
+  phoneNav.setTab("home");
 });
 
 describe("FloatingAssistant", () => {
@@ -289,5 +300,55 @@ describe("FloatingAssistant", () => {
     render(FloatingAssistant);
     await tick();
     expect(screen.queryByRole("button", { name: /AI assistant/ })).toBeNull();
+  });
+
+  // Regression (Poco, 2026-12-21): activating the AI-location menu's
+  // "Where AI runs…" item collapsed the panel but left
+  // "floating-assistant" in the overlay stack, so every Android Back
+  // press was consumed by a synthetic Escape to nowhere.
+  it("settings menu item collapse unregisters the panel (click)", async () => {
+    const off = onUiEvent("open-ai-settings", () => phoneNav.setTab("settings"));
+    try {
+      render(FloatingAssistant);
+      render(ContextMenu);
+      await fireEvent.click(await screen.findByRole("button", { name: "Open AI assistant" }));
+      expect(await screen.findByLabelText("Ask the assistant", undefined, { timeout: 15_000 })).toBeTruthy();
+      expect(overlayStack.isOpen("floating-assistant")).toBe(true);
+      contextMenu.show(20, 20, [
+        { id: "machine-settings", label: "Where AI runs…", run: () => emitUiEvent("open-ai-settings") },
+      ]);
+      await screen.findByRole("menuitem", { name: "Where AI runs…" });
+      await new Promise((r) => setTimeout(r, 50));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Where AI runs…" }));
+      await tick();
+      await tick();
+      expect(floatingAssistant.open).toBe(false);
+      expect(overlayStack.top).toBeNull();
+    } finally {
+      off();
+    }
+  });
+
+  it("settings menu item collapse unregisters the panel (Enter)", async () => {
+    const off = onUiEvent("open-ai-settings", () => phoneNav.setTab("settings"));
+    try {
+      render(FloatingAssistant);
+      render(ContextMenu);
+      await fireEvent.click(await screen.findByRole("button", { name: "Open AI assistant" }));
+      expect(await screen.findByLabelText("Ask the assistant", undefined, { timeout: 15_000 })).toBeTruthy();
+      contextMenu.show(20, 20, [
+        { id: "machine-settings", label: "Where AI runs…", run: () => emitUiEvent("open-ai-settings") },
+      ]);
+      const item = await screen.findByRole("menuitem", { name: "Where AI runs…" });
+      await new Promise((r) => setTimeout(r, 50));
+      item.focus();
+      await fireEvent.keyDown(item, { key: "Enter" });
+      await waitFor(() => expect(floatingAssistant.open).toBe(false));
+      await tick();
+      await tick();
+      expect(overlayStack.top).toBeNull();
+    } finally {
+      off();
+    }
   });
 });

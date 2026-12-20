@@ -16,6 +16,7 @@
  *   root so the floating panel keeps the current-file context chip.
  */
 import { ai } from "$lib/ai/ai.svelte";
+import { OverlayLayer, overlayStack } from "$lib/state/overlays.svelte";
 
 export interface AssistantRepoContext {
   repoId: string;
@@ -190,6 +191,13 @@ export class FloatingAssistantStore {
       nonce: ++this.#nonce,
     };
     this.open = true;
+    // Panel-tier overlay registration lives here, synchronously with the
+    // open/close transitions: the host's $effect cleanup proved it could
+    // be skipped/replayed around the settings-event collapse (menu item
+    // -> open-ai-settings), leaving a stale entry that swallowed every
+    // Android Back press. open()/close() here keep stack membership and
+    // `open` in lockstep by construction.
+    overlayStack.open("floating-assistant", OverlayLayer.panel);
     if (opts.markSeen !== false) this.markSeen(ctx.root);
   }
 
@@ -197,6 +205,7 @@ export class FloatingAssistantStore {
   close(): void {
     this.open = false;
     this.override = null;
+    overlayStack.close("floating-assistant");
   }
 }
 

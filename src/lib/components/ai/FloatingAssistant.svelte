@@ -22,7 +22,7 @@
 	import { retainClock } from "$lib/stores/clock.svelte";
 	import { tabStore } from "$lib/stores/tabs.svelte";
 	import { onUiEvent } from "$lib/palette/events";
-	import { overlayStack, OverlayLayer } from "$lib/state/overlays.svelte";
+	import { overlayStack } from "$lib/state/overlays.svelte";
 	import { aiResultSeconds } from "$lib/ai/usage";
 	import { aiFeatureLabel } from "$lib/ai/registry";
 	import FloatingAssistantInstance from "./FloatingAssistantInstance.svelte";
@@ -446,15 +446,13 @@
 		return () => document.removeEventListener("pointerdown", onPointerDown, true);
 	});
 
-	// Register as a panel-tier overlay while open so lower surfaces
-	// (Overview's Escape-to-exit) defer to the panel, and the Escape
-	// backstop below can defer to anything registered above it
-	// (palette, context menu, …).
-	// `untrack`: open()/close() read the stack's own reactive map, which
-	// would otherwise make this effect re-run on every registration.
+	// Panel-tier registration lives in the store (openFor/close,
+	// synchronous) so lower surfaces (Overview's Escape-to-exit) defer
+	// to the panel and the Escape backstop below can defer to anything
+	// registered above it (palette, context menu, …). This effect only
+	// guarantees no stale entry survives host teardown.
+	// `untrack`: close() reads the stack's own reactive map.
 	$effect(() => {
-		if (!floating.open) return;
-		untrack(() => overlayStack.open("floating-assistant", OverlayLayer.panel));
 		return () => untrack(() => overlayStack.close("floating-assistant"));
 	});
 
