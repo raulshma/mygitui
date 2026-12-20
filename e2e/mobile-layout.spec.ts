@@ -6,11 +6,16 @@
  * This spec pushes to actual phone/tablet widths and asserts the
  * Milestone 4 exit properties the wider tests cannot see:
  *
- * - Phone portrait (390px, touch): the stacked bottom bar is the
+ * - Phone portrait (390px, touch): a touch context this narrow boots
+ *   into the phone shell (phone-shell.spec.ts covers that shell; here
+ *   Home's row opens the repository). The stacked bottom bar is the
  *   navigation, switching by TAP (not hover/click-only affordances)
  *   swaps full-width views, the commit form is reachable and
  *   fillable with a visible keyboard target, and nothing overflows
  *   horizontally (the page itself never scrolls sideways).
+ * - Narrow desktop window (390px, mouse): the Overview's
+ *   short-viewport contract — it scrolls as one column and Devices
+ *   stays reachable. (A mouse context never enters the phone shell.)
  * - Tablet portrait (834px, touch): Narrow mode keeps the activity
  *   rail, Files opens as an overlay drawer over the workspace, and
  *   there is no horizontal page overflow.
@@ -75,6 +80,16 @@ test("phone portrait (390px, touch): tap-switching, reachable commit form, no si
   await expect(bar).toBeVisible();
   await expectNoHorizontalOverflow(page);
 
+  // The phone shell owns the chrome: no desktop title bar, an app bar
+  // with the repository's name and an up arrow (the name is not
+  // repeated in the repository header below it), and the phone's
+  // bottom navigation is gone — the stacked bar is this screen's.
+  await expect(page.locator("html")).toHaveAttribute("data-phone", "true");
+  await expect(page.locator(".titlebar")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "All repositories" })).toBeVisible();
+  await expect(page.locator(".repo-header .repo-name")).toBeHidden();
+  await expect(page.getByTestId("phone-nav-bar")).toHaveCount(0);
+
   // Status is the boot view: the commit form is a visible, fillable
   // control at phone width (no hover-revealed actions needed).
   const commitForm = page.getByRole("form", { name: "Create commit" });
@@ -104,12 +119,13 @@ test("phone portrait (390px, touch): tap-switching, reachable commit form, no si
   await context.close();
 });
 
-test("phone portrait: Overview scrolls as one column — Devices reachable", async ({
+test("narrow desktop window (390px, mouse): Overview scrolls as one column — Devices reachable", async ({
   browser,
 }) => {
   test.setTimeout(240_000);
+  // A mouse context: the Overview, not the phone Home (which has its
+  // own scroller — phone-shell.spec.ts).
   const context = await browser.newContext({
-    hasTouch: true,
     viewport: { width: 390, height: 844 },
   });
   const page = await context.newPage();
@@ -119,6 +135,7 @@ test("phone portrait: Overview scrolls as one column — Devices reachable", asy
     commands: historyCommands(linearLog(3)),
   });
   await page.goto("/");
+  await expect(page.locator("html")).not.toHaveAttribute("data-phone", "true");
   await expect(page.locator(".overview-scroll")).toBeAttached({
     timeout: LAZY_TIMEOUT,
   });

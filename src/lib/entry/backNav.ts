@@ -201,30 +201,3 @@ function topmostSurface(doc: Document): HTMLElement | null {
   const surfaces = doc.querySelectorAll<HTMLElement>(SURFACE_SELECTOR);
   return surfaces.item(surfaces.length - 1) ?? null;
 }
-
-// -- superseded ----------------------------------------------------------------
-
-/** Stays exported only until `App.svelte` moves to {@link routeBack}. */
-export interface BackContext {
-  /** A modal surface App owns is open (settings, folder picker, …). */
-  hasOpenSurface: boolean;
-  /**
-   * The Machine files screen is showing. Its toggle lives in the
-   * tab strip, which is absent with no repository tab open — and
-   * the screen state persists across launches — so Back must be
-   * able to leave it or the user is trapped (device-verified).
-   */
-  machineFilesVisible: boolean;
-  /** The Overview (no active repository tab) is already showing. */
-  overviewVisible: boolean;
-}
-
-/** Decide what one back press should do. */
-export function backAction(
-  ctx: BackContext,
-): "close-surface" | "close-machine-files" | "show-overview" | "stay" {
-  if (ctx.hasOpenSurface) return "close-surface";
-  if (ctx.machineFilesVisible) return "close-machine-files";
-  if (!ctx.overviewVisible) return "show-overview";
-  return "stay";
-}

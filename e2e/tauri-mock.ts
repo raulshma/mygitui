@@ -23,6 +23,10 @@
  *   - Event shims: `plugin:event|listen` / `unlisten` resolve with ids and
  *     register the (transformCallback-registered) handler; tests can push
  *     events with `window.__TAURI_MOCK__.emit(event, payload)`.
+ *   - Plugin-listener shims: `plugin:<name>|register_listener` /
+ *     `remove_listener` (Tauri 2.9+ `addPluginListener` — the Android
+ *     back button arrives this way) register the handler's Channel;
+ *     `emit(event, payload)` reaches those too.
  *   - `window.__TAURI_MOCK__.commands` — the live command-mock map; the
  *     handle's `setCommand` replaces entries mid-test (init-script options
  *     are serialized at install, so Node-side mutations never reach it).
@@ -333,17 +337,25 @@ export function historyCommands(opts: {
   };
 }
 
-/** Boots the home screen and opens the recent repo at `path`. */
+/**
+ * Boots the home screen and opens the recent repo at `path`. Works on
+ * either home screen: the desktop Overview, or the phone Home a touch
+ * context narrower than 600px boots into (no Overview there).
+ */
 export async function openRecentRepo(page: Page, path = "/tmp/repo"): Promise<void> {
   await page.goto("/");
   const base = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? path;
-  // The Overview row's explicit "Open <name>" action opens the tab (row
-  // clicks expand the inline diffs). Wait for the scan to land first.
+  // Overview: the row's explicit "Open <name>" action opens the tab (row
+  // clicks expand the inline diffs). Phone: the row itself opens it.
+  // Wait for the scan to land first, on whichever screen booted.
   const open = page.getByRole("button", { name: `Open ${base}` });
-  await open.waitFor({ state: "visible" });
-  await open.click();
+  const row = page.getByTestId("phone-repo-row").filter({ hasText: base }).first();
+  await open.or(row).first().waitFor({ state: "visible" });
+  if (await row.isVisible()) await row.click();
+  else await open.click();
   await page
-    .locator(".overview")
+    .locator(".overview, [data-testid='phone-shell']")
+    .first()
     .waitFor({ state: "detached" })
     .catch(() => {});
 }
@@ -1510,9 +1522,26 @@ function BOOTSTRAP(options: TauriMockOptions): void {
   const callbacks = new Map<number, (raw: unknown) => void>();
   const channelIndex = new Map<number, number>();
   const listeners = new Map<number, { event: string; handler: number }>();
+  const pluginListeners = new Map<
+    number,
+    { plugin: string; event: string; handler: unknown }
+  >();
   let nextCallbackId = 1;
   let nextEventId = 1;
+  let nextPluginListenerId = 1;
   const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+
+  /** The registered callback id of a Channel arg (instance or serialized). */
+  function channelIdOf(channel: unknown): number | null {
+    if (typeof channel === "string") {
+      const match = /^__CHANNEL__:(\d+)$/.exec(channel);
+      return match === null ? null : Number(match[1]);
+    }
+    if (channel && typeof channel === "object" && "id" in channel) {
+      return Number((channel as { id: unknown }).id);
+    }
+    return null;
+  }
 
   /** Pushes one message through a Channel arg (instance or serialized id).
    *  Delivered on a MICROTASK (never synchronously inside `invoke`) — the
@@ -1522,13 +1551,7 @@ function BOOTSTRAP(options: TauriMockOptions): void {
    *  `index === nextMessageIndex` and queues the rest forever, so a constant
    *  index would strand every page after the first. */
   function deliverChannel(channel: unknown, message: unknown): void {
-    let id: number | null = null;
-    if (typeof channel === "string") {
-      const match = /^__CHANNEL__:(\d+)$/.exec(channel);
-      id = match === null ? null : Number(match[1]);
-    } else if (channel && typeof channel === "object" && "id" in channel) {
-      id = Number((channel as { id: unknown }).id);
-    }
+    const id = channelIdOf(channel);
     const callback = id === null ? undefined : callbacks.get(id);
     if (!callback || id === null) return;
     const index = channelIndex.get(id) ?? 0;
@@ -1565,8 +1588,34 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         return Promise.resolve(eventId);
       }
       if (cmd === "plugin:event|unlisten") {
-        const eventId = Number((args as { eventId?: number })?.eventId ?? 0);
+        const eventId = Number((args as { eventId?: unknown })?.eventId ?? 0);
         listeners.delete(eventId);
+        return Promise.resolve(null);
+      }
+      // Plugin-listener shims (what `addPluginListener` calls). The handler
+      // is a Channel; `registerListener` is the API's camelCase fallback.
+      const pluginListener = /^plugin:([a-z-]+)\|register_?listener$/.exec(cmd);
+      if (pluginListener) {
+        pluginListeners.set(nextPluginListenerId++, {
+          plugin: pluginListener[1],
+          event: String((args as { event?: unknown })?.event ?? ""),
+          handler: (args as { handler?: unknown })?.handler,
+        });
+        return Promise.resolve(null);
+      }
+      const pluginRemoval = /^plugin:([a-z-]+)\|remove_?listener$/.exec(cmd);
+      if (pluginRemoval) {
+        const event = String((args as { event?: unknown })?.event ?? "");
+        const channelId = Number((args as { channelId?: unknown })?.channelId);
+        for (const [id, listener] of pluginListeners) {
+          if (
+            listener.plugin === pluginRemoval[1] &&
+            listener.event === event &&
+            channelIdOf(listener.handler) === channelId
+          ) {
+            pluginListeners.delete(id);
+          }
+        }
         return Promise.resolve(null);
       }
 
@@ -1808,6 +1857,9 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         if (name !== event) continue;
         const callback = callbacks.get(handler);
         if (callback) callback({ event: name, id: 0, payload });
+      }
+      for (const listener of [...pluginListeners.values()]) {
+        if (listener.event === event) deliverChannel(listener.handler, payload);
       }
     },
   };

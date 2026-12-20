@@ -7,6 +7,7 @@
    * opens it as a tab via the tab store.
    */
   import { onMount, tick, untrack } from "svelte";
+  import { onBackButtonPress } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
   import { invoke } from "@tauri-apps/api/core";
   import { initTheme } from "$lib/theme";
@@ -20,7 +21,14 @@
     publishFocusedPath,
   } from "$lib/presence/follow";
   import { canAppLock, getAppLockEnabled } from "$lib/android/lock";
-  import { backAction, isAndroidWebView } from "$lib/entry/backNav";
+  import { isAndroidWebView, routeBack, type BackHost } from "$lib/entry/backNav";
+  import {
+    device,
+    primeDeviceMode,
+    startDeviceMode,
+  } from "$lib/layout/device.svelte";
+  import { phoneNav } from "$lib/layout/phoneNav.svelte";
+  import { backgroundApp } from "$lib/android/shell";
   import LockScreen from "$lib/android/LockScreen.svelte";
   import { pickFolder, remotePollSetPaused } from "$lib/ipc/client";
   import { servingWsClient } from "$lib/ipc/hosts";
@@ -79,6 +87,14 @@
   import iconChevronDown from "@ktibow/iconset-material-symbols/expand-more";
   import iconSettings from "@ktibow/iconset-material-symbols/settings";
   import iconBack from "@ktibow/iconset-material-symbols/arrow-back-rounded";
+  import iconMore from "@ktibow/iconset-material-symbols/more-vert";
+  import iconFolderOpen from "@ktibow/iconset-material-symbols/folder-open";
+  import iconSwap from "@ktibow/iconset-material-symbols/swap-horiz";
+  import iconHome from "@ktibow/iconset-material-symbols/home-rounded";
+  import iconTune from "@ktibow/iconset-material-symbols/tune";
+  import iconClose from "@ktibow/iconset-material-symbols/close";
+  import { showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
+  import PhoneAppBar from "$lib/components/phone/PhoneAppBar.svelte";
   // Startup: the popout-only views below are dynamically imported inside
   // the popout branch — the main window never renders them, so their
   // module trees (history graph, file-history, popout panels) stay out of
@@ -98,7 +114,7 @@
   import UpdateChip from "$lib/components/UpdateChip.svelte";
   import PwaChip from "$lib/components/PwaChip.svelte";
   import { updater } from "$lib/stores/updater.svelte";
-  import { hostAssistedInstall, hostAssistedProbe, type AssistedProbe } from "$lib/ipc/hosts";
+  import { hostDiscovery } from "$lib/stores/hostDiscovery.svelte";
   import type { DeviceProfile } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
   import type { SectionId } from "$lib/components/settings/SettingsDialog.svelte";
@@ -241,9 +257,9 @@
     () => import("$lib/components/safety/ConfirmDialog.svelte"),
     () => removeDeviceOpen,
   );
-  const upgradeConfirmOverlay = lazyOverlay(
-    () => import("$lib/components/safety/ConfirmDialog.svelte"),
-    () => upgradeConfirmOpen,
+  const hostSetupOverlay = lazyOverlay(
+    () => import("$lib/components/hosts/HostSetupWizard.svelte"),
+    () => hostSetupOpen,
   );
   const appearanceOverlay = lazyOverlay(
     () => import("$lib/components/AppearanceDialog.svelte"),
@@ -272,6 +288,16 @@
     () => import("$lib/components/HostsPanel.svelte"),
     () => !deviceDetail && showOverview,
   );
+  // The phone shell's destination screens (Home, Machines, Settings and
+  // the details pushed over them); lazy like the Overview it stands in
+  // for, so desktop never loads it.
+  const phoneShellOverlay = lazyOverlay(
+    () => import("$lib/components/phone/PhoneShell.svelte"),
+  );
+  const repoSwitcherOverlay = lazyOverlay(
+    () => import("$lib/components/phone/RepoSwitcherSheet.svelte"),
+    () => repoSwitcherOpen,
+  );
 
   /**
    * M4 F1 popout contract: a window opened with
@@ -298,16 +324,25 @@
     console.error("[mygitui] appearance init failed:", err);
   }
 
+  // Which shell renders — desktop or phone — must be known before the
+  // first paint (a later flip would flash the other layout); onMount
+  // keeps it current from here.
+  primeDeviceMode();
+
   // Zero-tab landing (or persisted Overview over open tabs): kick the
   // Overview chunk during init so it loads before #app-splash dismisses and
   // never flashes blank. Popouts and restoring sessions skip this; tabs-open
-  // sessions warm Overview on idle via overlayWarmers instead.
+  // sessions warm Overview on idle via overlayWarmers instead. The phone
+  // shell has its own landing (no Overview dashboard), warmed the same way.
   const needsOverviewAtBoot =
     popout === null &&
     !tabStore.restoring &&
     (tabStore.tabs.length === 0 || overviewStore.enabled);
-  if (needsOverviewAtBoot) {
+  if (needsOverviewAtBoot && !device.phone) {
     void overviewOverlay.chunk().catch(() => {});
+  }
+  if (popout === null && !tabStore.restoring && device.phone) {
+    void phoneShellOverlay.chunk().catch(() => {});
   }
   // Same for a persisted-active Machine files screen (ADR 0011).
   if (popout === null && !tabStore.restoring && machineFilesPrefs.enabled) {
@@ -362,6 +397,55 @@
   /** Settings hub (opened by the palette / TabStrip gear / Ctrl+Comma / AI shortcuts). */
   let settingsOpen = $state(false);
   let settingsSection = $state<SectionId>("general");
+  /**
+   * Re-opens the Settings destination's section on the phone: the
+   * destination keeps its own section state, so asking for the same
+   * section again needs a fresh signal.
+   */
+  let settingsNonce = $state(0);
+
+  /**
+   * Opens the settings hub however the shell presents it: a dialog over
+   * the desktop shell, the Settings destination on the phone.
+   */
+  function openSettings(section: SectionId = "general"): void {
+    settingsSection = section;
+    if (device.phone && popout === null) {
+      settingsNonce += 1;
+      phoneNav.setTab("settings");
+      return;
+    }
+    settingsOpen = true;
+  }
+
+  /** The phone's repository switcher sheet (the repo screen's title opens it). */
+  let repoSwitcherOpen = $state(false);
+
+  /** The repository screen's overflow menu (the phone has no title-bar controls). */
+  function repoOverflowMenu(anchor: Element): void {
+    const tab = tabStore.active;
+    const entries: MenuEntry[] = [
+      { id: "switch", label: "Switch repository", icon: iconSwap, run: () => (repoSwitcherOpen = true) },
+      { id: "all", label: "All repositories", icon: iconHome, run: () => tabStore.showRecentRepos() },
+      { separator: true },
+      {
+        id: "machine-files",
+        label: "Machine files",
+        icon: iconFolderOpen,
+        run: () => machineFilesPrefs.setEnabled(true),
+      },
+      { id: "settings", label: "Settings", icon: iconTune, run: () => openSettings("general") },
+    ];
+    if (tab) {
+      entries.push({ separator: true }, {
+        id: "close",
+        label: "Close repository",
+        icon: iconClose,
+        run: () => tabStore.closeTab(tab.id),
+      });
+    }
+    showMenuAtElement(anchor, entries, { align: "end" });
+  }
 
   // --- Remote devices (SSH) -------------------------------------------------
 
@@ -374,14 +458,19 @@
   let addDevice = $state<DialogState<{ device: DeviceProfile | null }>>(
     closedDialog(),
   );
-  /** Delete-device confirmation. */
+  /** Delete-device confirmation: `removeDeviceId` is the machine asked about (the desktop
+   * detail view's, or one the phone's detail screen named). */
   let removeDeviceOpen = $state(false);
-  let upgradeConfirmOpen = $state(false);
-  let upgradePending = $state<{
-    deviceId: string;
-    deviceName: string;
-    probe: AssistedProbe;
-  } | null>(null);
+  let removeDeviceId = $state<string | null>(null);
+  /** Asks to delete a registered SSH machine (the desktop detail's button, the phone's event). */
+  function askRemoveDevice(deviceId: string): void {
+    removeDeviceId = deviceId;
+    removeDeviceOpen = true;
+  }
+  /** Remote Host setup wizard: `hostSetupDeviceId` is the SSH Device it
+   * was opened for, or null to let it ask first. */
+  let hostSetupOpen = $state(false);
+  let hostSetupDeviceId = $state<string | null>(null);
   /**
    * Draft of the detail view's poll-interval field (seconds; blank = the
    * global default — parsed through `parsePollSecs`, 2–300 clamped).
@@ -421,33 +510,11 @@
       normalizeRemoteDeviceColor(deviceDetail?.profile.color) ?? "#38bdf8";
   });
 
-  /** Upgrade-to-Host assisted install (spec 05.4.1/06.2): probe shows the
-   * binary checksum for confirmation, then installs + registers autostart
-   * + starts the daemon over the device's SSH session. */
-  async function upgradeDeviceToHost(deviceId: string, deviceName: string): Promise<void> {
-    try {
-      const probe = await hostAssistedProbe(deviceId);
-      upgradePending = { deviceId, deviceName, probe };
-      upgradeConfirmOpen = true;
-    } catch (err) {
-      toast(describeError(err), { kind: "error" });
-    }
-  }
-
-  async function confirmUpgradeDevice(): Promise<void> {
-    const pending = upgradePending;
-    upgradePending = null;
-    if (!pending) return;
-    try {
-      toast(`Installing Host daemon on ${pending.deviceName}…`);
-      const result = await hostAssistedInstall(pending.deviceId, pending.probe.local_sha256);
-      toast(
-        `Host daemon installed on ${pending.deviceName} (fingerprint ${result.fingerprint}). ` +
-          `Pair it from the Hosts panel below.`,
-      );
-    } catch (err) {
-      toast(describeError(err), { kind: "error" });
-    }
+  /** Opens the remote Host setup wizard (install over SSH, Remote Access
+   * on, daemon up, paired with this device). */
+  function openHostSetup(deviceId: string | null): void {
+    hostSetupDeviceId = deviceId;
+    hostSetupOpen = true;
   }
 
   function openDeviceDetail(deviceId: string): void {
@@ -558,11 +625,11 @@
   }
 
   async function removeDevice(): Promise<void> {
-    const profile = deviceDetail?.profile;
+    const profile = removeDeviceId !== null ? remoteDevices.byId(removeDeviceId)?.profile : null;
     if (!profile) return;
     try {
       await remoteDevices.remove(profile.id);
-      deviceDetailId = null;
+      if (deviceDetailId === profile.id) deviceDetailId = null;
       toast(`Removed device ${profile.name}`);
     } catch (err) {
       const message = describeError(err);
@@ -612,6 +679,57 @@
    */
   const workspaceMounted = $derived(tabsOpen && !launching);
 
+  /** The phone shell's repository screen: the workspace is what shows. */
+  const inRepo = $derived(workspaceMounted && !showOverview && !showMachineFiles);
+
+  /**
+   * System back (the order is `backNav.ts`'s module doc): each read runs
+   * only once no earlier concern consumed the press.
+   */
+  const backHost: BackHost = {
+    isLocked: () => locked,
+    detailDepth: () => phoneNav.stack.length,
+    inRepo: () => inRepo,
+    machineFilesVisible: () => showMachineFiles,
+    // Leaving the repository reveals the screen it was opened from — a
+    // pushed detail included, which stays on the stack under it.
+    popDetail: () => {
+      phoneNav.pop();
+    },
+    leaveRepo: () => {
+      tabStore.showRecentRepos();
+    },
+    leaveMachineFiles: () => {
+      // Mirror MachineFilesToggle-off: the toggle is not on this screen.
+      machineFilesPrefs.setEnabled(false);
+    },
+    finish: () => {
+      // A root destination: behind the launcher, where every Android
+      // app's Back at its root goes (a browser tab stays put).
+      void backgroundApp();
+    },
+  };
+
+  function onBack(): void {
+    routeBack(backHost);
+  }
+
+  // A phone-sized browser tab (the Host-served bundle, an installed
+  // PWA) has no system-back event to subscribe to: a sentinel history
+  // entry keeps Back in the page and routes `popstate` through the same
+  // decision instead of letting the browser leave the app.
+  $effect(() => {
+    if (popout !== null || isTauri() || !device.phone) return;
+    const sentinel = { mygituiBackSentinel: true };
+    history.pushState(sentinel, "");
+    const onPopState = () => {
+      history.pushState(sentinel, "");
+      onBack();
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  });
+
   /** Repository name shown while the last session reopens. */
   const restoreName = $derived(
     tabStore.restoreRoot ? repoName(tabStore.restoreRoot) : null,
@@ -634,6 +752,15 @@
     void appSettings.githubNotifications;
     void appSettings.githubStatusChips;
     syncGithubSettings();
+  });
+
+  // LAN Host discovery follows the "Find Hosts on this network" setting.
+  // The store owns the rest (visibility pause, Android local-network
+  // permission, retry); the main window alone drives it, since one browse
+  // per app is enough and a popout closing must not stop it.
+  $effect(() => {
+    if (popout !== null) return;
+    hostDiscovery.setWanted(appSettings.hostDiscoveryAuto);
   });
 
   // Issues polling has one application-owned coordinator. Track the open
@@ -807,8 +934,12 @@
     if (!appearance.ready) {
       bootGates.push(appearance.whenReady());
     }
-    if (needsOverviewAtBoot && !overviewOverlay.landed) {
-      bootGates.push(overviewOverlay.chunk());
+    if (needsOverviewAtBoot && !(device.phone ? phoneShellOverlay : overviewOverlay).landed) {
+      bootGates.push(
+        device.phone
+          ? phoneShellOverlay.chunk().then(() => undefined)
+          : overviewOverlay.chunk().then(() => undefined),
+      );
     }
     if (bootGates.length === 0) {
       dismissSplash();
@@ -887,35 +1018,21 @@
       );
     }
 
-    // Android hardware back (Q30): a sentinel history entry keeps
-    // back presses in-app (routed by `backAction`) instead of
-    // finishing the activity mid-task. Android WebView only.
+    // System back. In the Android app a back press reaches the frontend
+    // as the app plugin's `back-button` listener (Tauri's own `AppPlugin`
+    // registers the OnBackPressedCallback that predictive back
+    // dispatches to, and stops applying its default — WebView history
+    // back, else the activity's own Back handling — as soon as a
+    // listener exists). It is a plugin listener, not a global event:
+    // `listen("back-button")` from the event API never receives it.
+    // `routeBack` decides what the press does, topmost concern first.
+    // Android only — desktop has no system back.
     if (!popout && isAndroidWebView(navigator.userAgent, isTauri())) {
-      const sentinel = { mygituiBackSentinel: true };
-      history.pushState(sentinel, "");
-      const onPopState = () => {
-        history.pushState(sentinel, "");
-        const action = backAction({
-          hasOpenSurface:
-            folderDialogOpen || settingsOpen || isPaletteOpen(),
-          machineFilesVisible: showMachineFiles,
-          overviewVisible: tabStore.activeId == null,
-        });
-        if (action === "close-surface") {
-          if (folderDialogOpen) settleFolderPick(null);
-          else if (settingsOpen) settingsOpen = false;
-          // The palette owns its close affordances; consuming the
-          // press still beats falling through to the Overview.
-        } else if (action === "close-machine-files") {
-          // Mirror MachineFilesToggle-off: the tab strip (and its
-          // toggle) may not exist on this screen.
-          machineFilesPrefs.setEnabled(false);
-        } else if (action === "show-overview") {
-          tabStore.showRecentRepos();
-        }
-      };
-      window.addEventListener("popstate", onPopState);
-      cleanups.push(() => window.removeEventListener("popstate", onPopState));
+      void onBackButtonPress(() => onBack())
+        .then((listener) => cleanups.push(() => void listener.unregister()))
+        .catch((err) =>
+          console.error("[mygitui] back-button listener failed:", err),
+        );
     }
 
     // Remote status polling is "paused when tab hidden": mirror the
@@ -956,6 +1073,10 @@
     // no debounce is needed.
     startWidthMode();
     cleanups.push(stopWidthMode);
+
+    // Same for the device class: the phone shell turns on and off with
+    // the window's width and pointer (rotation, foldables).
+    cleanups.push(startDeviceMode());
 
     // Relaunch polish: reopen the tabs (and the focused one) from the last
     // session. Runs before the CLI-arg/deep-link listeners below, so an
@@ -1071,12 +1192,15 @@
       (path) => openRepoTab(path),
       {
         onPair: (url) => {
-          // Stash for a not-yet-mounted Hosts panel (lazy overview
-          // chunk); the live event covers the already-mounted case.
+          // Stash for a not-yet-mounted pairing surface (lazy chunks);
+          // the live event covers the already-mounted case.
           try {
             localStorage.setItem("mygitui.pending-pair-payload", url);
           } catch {}
           overviewStore.enable();
+          // The phone's pairing sheet lives in its shell, which only
+          // mounts outside a repository.
+          if (device.phone && popout === null) tabStore.showRecentRepos();
           emitUiEvent("host-pair-payload", { url });
         },
         onShortcut: (name) => {
@@ -1108,8 +1232,7 @@
     // M12: the AI health chip and AI configure buttons open settings in the AI section.
     cleanups.push(
       onUiEvent("open-ai-settings", () => {
-        settingsSection = "ai";
-        settingsOpen = true;
+        openSettings("ai");
       }),
     );
 
@@ -1130,15 +1253,38 @@
 
     cleanups.push(
       onUiEvent("open-settings", (detail) => {
-        settingsSection = (detail?.section as SectionId | undefined) ?? "general";
-        settingsOpen = true;
+        openSettings((detail?.section as SectionId | undefined) ?? "general");
       }),
+    );
+
+    // The phone's detail screens ask the shell for the dialogs it owns
+    // (edit-machine, delete confirmation, the Host setup wizard).
+    cleanups.push(
+      onUiEvent("open-edit-device", ({ deviceId }) => {
+        const profile = remoteDevices.byId(deviceId)?.profile;
+        if (profile) openEditDevice(profile);
+      }),
+    );
+    cleanups.push(
+      onUiEvent("remove-device", ({ deviceId }) => askRemoveDevice(deviceId)),
+    );
+    // The phone shell has no title-bar toggle for Machine files.
+    cleanups.push(
+      onUiEvent("open-machine-files", () => machineFilesPrefs.setEnabled(true)),
     );
 
     // Palette "Add device…" (App owns the dialog state).
     cleanups.push(
       onUiEvent("open-add-device", () => {
         openAddDevice();
+      }),
+    );
+
+    // Remote Host setup wizard, from the palette, the Hosts panel, the
+    // Machines settings or a device row.
+    cleanups.push(
+      onUiEvent("open-host-setup", (detail) => {
+        openHostSetup(detail?.deviceId ?? null);
       }),
     );
 
@@ -1170,11 +1316,43 @@
         <CommandPaletteButton />
         <OverviewToggle />
         <MachineFilesToggle />
-        <AppBarMenu onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }} />
+        <AppBarMenu onOpenSettings={() => openSettings("general")} />
       {/snippet}
     </TabStrip>
   {/snippet}
-  <TitleBar tabs={!launching && tabsOpen ? repoTabs : undefined} />
+  {#if device.phone && popout === null}
+    <!-- Phone shell: no title bar — the system owns the window. An app
+         bar sits over the repository screen (title = switcher, up = back
+         to the library) and over Machine files; the home and its
+         destinations carry their own. Its up arrow runs the same step
+         system Back takes (`backHost`). -->
+    {#if !launching && !showOverview}
+      {#if showMachineFiles}
+        <PhoneAppBar title="Machine files" onBack={() => backHost.leaveMachineFiles()} />
+      {:else if workspaceMounted && active}
+        <PhoneAppBar
+          title={active.name}
+          backLabel="All repositories"
+          onBack={() => backHost.leaveRepo()}
+          onTitleClick={() => (repoSwitcherOpen = true)}
+        >
+          {#snippet actions()}
+            <button
+              class="grid size-12 place-items-center rounded-full border-0 bg-transparent text-foreground active:bg-muted"
+              type="button"
+              onclick={(event) => repoOverflowMenu(event.currentTarget)}
+              aria-label="More options"
+              aria-haspopup="menu"
+            >
+              <Icon icon={iconMore} size={24} />
+            </button>
+          {/snippet}
+        </PhoneAppBar>
+      {/if}
+    {/if}
+  {:else}
+    <TitleBar tabs={!launching && tabsOpen ? repoTabs : undefined} />
+  {/if}
   {#if popout}
     <!-- M4 F1 popout window: exactly one panel, own store wiring. -->
     <main class="popout-view flex min-h-0 flex-1 [&>*]:min-h-0 [&>*]:flex-1">
@@ -1380,10 +1558,31 @@
            devices section rides along as the children snippet). Unmounts when
            hidden so OverviewView tears down warmed sessions and Esc listeners. -->
       <main class="overview-host flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {#if overviewOverlay.module}
+        {#if device.phone && popout === null}
+          <!-- Phone: the shell with the bottom bar (Home, Machines,
+               Settings) replaces the dashboard. Same lazy mounting. -->
+          {#if phoneShellOverlay.module}
+            {@const PhoneShell = phoneShellOverlay.module.default}
+            <PhoneShell
+              onOpenRepo={(path) => void openRepoTab(path)}
+              onPickFolder={() => void pickFolderForUi()}
+              settingsSection={settingsSection}
+              settingsNonce={settingsNonce}
+            />
+          {:else}
+            {#await phoneShellOverlay.chunk() catch}
+              <p
+                class="repo-load-error m-auto text-destructive"
+                role="alert"
+              >
+                The library could not be loaded. Restart the app to try again.
+              </p>
+            {/await}
+          {/if}
+        {:else if overviewOverlay.module}
           {@const OverviewView = overviewOverlay.module.default}
           <OverviewView
-            onOpenSettings={() => { settingsSection = "general"; settingsOpen = true; }}
+            onOpenSettings={() => openSettings("general")}
             onClone={() => (cloneOpen = true)}
             onPickFolder={pickFolderForUi}
           >
@@ -1581,7 +1780,7 @@
                   <button
                     class="detail-btn danger pill-btn pill-btn-sm pill-btn-danger"
                     type="button"
-                    onclick={() => (removeDeviceOpen = true)}
+                    onclick={() => askRemoveDevice(deviceDetail.profile.id)}
                   >
                     Delete device
                   </button>
@@ -1726,9 +1925,9 @@
                           <button
                             type="button"
                             class="ml-2 underline"
-                            onclick={() => void upgradeDeviceToHost(device.profile.id, device.profile.name)}
+                            onclick={() => openHostSetup(device.profile.id)}
                           >
-                            Upgrade to Host…
+                            Set up as Host…
                           </button>
                         </span>
                         <span class="text-muted-foreground">open repos</span>
@@ -1842,7 +2041,7 @@
   {#await confirmOverlay.chunk() then ConfirmDialogModule}
     <ConfirmDialogModule.default
       bind:open={removeDeviceOpen}
-      title={`Delete device ${deviceDetail?.profile.name ?? ""}?`}
+      title={`Delete device ${removeDeviceId !== null ? (remoteDevices.byId(removeDeviceId)?.profile.name ?? "") : ""}?`}
       message="The device, its stored secrets and its pinned host key are removed. Projects you opened from it stay in the recent list as ssh:// entries."
       confirmLabel="Delete device"
       danger
@@ -1851,22 +2050,10 @@
   {/await}
 {/if}
 
-{#snippet upgradeConfirmMessage()}
-  <span class="whitespace-pre-wrap">{`Install the mygitui Host daemon on ${upgradePending?.deviceName ?? ""}?\n\nOS/arch: ${upgradePending?.probe.os ?? ""}/${upgradePending?.probe.arch ?? ""}\nBinary SHA-256: ${upgradePending?.probe.local_sha256 ?? ""}\nDestination: ${upgradePending?.probe.install_path ?? ""}\n\n${upgradePending?.probe.already_installed ? "A mygitui binary was detected there; it will be verified/upgraded." : "The binary will be pushed over SSH, checksum-verified, and autostart registered."}`}</span>
-{/snippet}
-
-{#if upgradeConfirmOpen || upgradeConfirmOverlay.landed}
-  {#await upgradeConfirmOverlay.chunk() then ConfirmDialogModule}
-    <ConfirmDialogModule.default
-      bind:open={upgradeConfirmOpen}
-      title="Install Host daemon"
-      message={upgradeConfirmMessage}
-      confirmLabel="Install"
-      onConfirm={() => void confirmUpgradeDevice()}
-      onCancel={() => {
-        upgradePending = null;
-      }}
-    />
+<!-- Remote Host setup wizard (Hosts panel, Machines settings, device rows, palette). -->
+{#if hostSetupOpen || hostSetupOverlay.landed}
+  {#await hostSetupOverlay.chunk() then HostSetupWizardModule}
+    <HostSetupWizardModule.default bind:open={hostSetupOpen} deviceId={hostSetupDeviceId} />
   {/await}
 {/if}
 
@@ -1889,8 +2076,9 @@
   {/await}
 {/if}
 
-<!-- Settings hub (opened by the palette / TabStrip gear / Ctrl+Comma / AI shortcuts). -->
-{#if settingsOpen || settingsOverlay.landed}
+<!-- Settings hub (opened by the palette / TabStrip gear / Ctrl+Comma / AI shortcuts). The
+     phone presents settings as a shell destination instead. -->
+{#if !device.phone && (settingsOpen || settingsOverlay.landed)}
   {#await settingsOverlay.chunk() then SettingsDialogModule}
     <SettingsDialogModule.default
       bind:open={settingsOpen}
@@ -1903,6 +2091,13 @@
 {#if isShortcutsOpen() || shortcutsOverlay.landed}
   {#await shortcutsOverlay.chunk() then ShortcutsOverlayModule}
     <ShortcutsOverlayModule.default />
+  {/await}
+{/if}
+
+<!-- Phone: the repository switcher sheet (the repo screen's title). -->
+{#if repoSwitcherOpen || repoSwitcherOverlay.landed}
+  {#await repoSwitcherOverlay.chunk() then RepoSwitcherModule}
+    <RepoSwitcherModule.default bind:open={repoSwitcherOpen} />
   {/await}
 {/if}
 
