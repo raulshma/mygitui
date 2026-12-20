@@ -43,6 +43,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import type { Window as TauriWindow } from "@tauri-apps/api/window";
   import { isTauri } from "$lib/entry/dragdrop";
+  import { device } from "$lib/layout/device.svelte";
   import { parsePopoutQuery } from "$lib/layout/popout";
   import { windowTitle } from "$lib/stores/windowTitle.svelte";
   import {
@@ -60,6 +61,11 @@
   const APP_NAME = "mygitui";
 
   const native = isTauri();
+
+  /** Android is Tauri, but a tablet's screen has no window to decorate:
+   *  no controls, no resize zones, no drag region, no window menu — the
+   *  system owns all of it. (Phones never show this bar at all.) */
+  const desktop = native && !device.android;
 
   /** macOS keeps the native traffic lights — no custom controls, and the
    *  bar pads its left edge so the brand does not sit under them. */
@@ -97,7 +103,7 @@
   );
 
   $effect(() => {
-    if (!native || popout === null) return;
+    if (!desktop || popout === null) return;
     let cancelled = false;
     // `title` is a core:window:default getter — no extra permission; on
     // failure the app-name fallback stays.
@@ -113,7 +119,7 @@
   });
 
   $effect(() => {
-    if (!native) return;
+    if (!desktop) return;
     const win = getCurrentWindow();
     let unlisten: (() => void) | null = null;
     let cancelled = false;
@@ -168,7 +174,7 @@
   /** Native-style window menu on right-click (Restore/Minimize/Maximize/
    *  Close, like the OS bar's system menu). */
   function windowMenu(event: MouseEvent): void {
-    if (!native) return;
+    if (!desktop) return;
     const entries: MenuEntry[] = [
       { id: "win-minimize", label: "Minimize", run: minimize },
       maximized
@@ -224,7 +230,7 @@
 <!-- Right-click opens the native-style window menu (see `windowMenu`). -->
 <header
   class="titlebar {isMac ? 'pl-[78px]' : ''} flex h-10 flex-none select-none items-stretch border-b border-border bg-card"
-  data-tauri-drag-region={native ? "deep" : undefined}
+  data-tauri-drag-region={desktop ? "deep" : undefined}
   oncontextmenu={windowMenu}
 >
   <!-- With repo tabs in the row the title text would duplicate the active
@@ -252,7 +258,7 @@
     {@render tabs()}
   {/if}
 
-  {#if native && !isMac}
+  {#if desktop && !isMac}
     <div class="controls flex flex-none items-stretch">
       <button
         class={controlButtonClass}
@@ -293,7 +299,7 @@
   {/if}
 </header>
 
-{#if native && !isMac && !maximized && !fullscreen}
+{#if desktop && !isMac && !maximized && !fullscreen}
   <!-- Window-wide resize zones (fixed, above in-panel floats at z-30 per
        the app.css z-index ladder, below every overlay tier). aria-hidden:
        purely pointer-driven, the OS keyboard paths (Alt+F4 & co) still own

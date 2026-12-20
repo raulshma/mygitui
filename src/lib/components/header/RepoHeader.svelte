@@ -509,7 +509,7 @@
   </span>
   <span class="layout-controls ml-auto flex flex-none items-center gap-1">
     <Button
-      class="text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+      class="history-toggle text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-pressed:bg-accent aria-pressed:text-accent-foreground"
       variant="ghost"
       size="icon-sm"
       type="button"
@@ -528,7 +528,7 @@
     <Hint label="Open (or focus) this repository's terminal panel">
       {#snippet child({ props })}
         <Button
-          class="text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+          class="terminal-open text-muted-foreground hover:bg-accent hover:text-accent-foreground"
           variant="ghost"
           size="icon-sm"
           type="button"

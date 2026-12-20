@@ -120,6 +120,7 @@
 <DropdownMenu.Root open={contextMenu.open} {onOpenChange}>
   <DropdownMenu.Content
     customAnchor={anchor}
+    align={contextMenu.align}
     class="menu z-1000 w-auto min-w-44 max-w-80"
     {onCloseAutoFocus}
   >

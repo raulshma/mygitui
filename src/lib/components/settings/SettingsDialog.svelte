@@ -64,6 +64,7 @@
     type ThemePreference,
   } from "$lib/theme";
   import { isTauri } from "$lib/entry/dragdrop";
+import { isTauriAndroid } from "$lib/android/background";
   import { updater } from "$lib/stores/updater.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { forgeStore } from "$lib/stores/forge.svelte";
@@ -252,6 +253,7 @@
     | "editor"
     | "terminal"
     | "openwith"
+    | "machines"
     | "ai"
     | "updates"
     | "keybinds"
@@ -263,6 +265,10 @@
     initialSection = "general",
     settings = appSettings,
     apps = customApps,
+    embedded = null,
+    section = null,
+    onSelectSection,
+    onSectionTitle,
   }: {
     open?: boolean;
     initialSection?: SectionId;
@@ -270,6 +276,19 @@
     settings?: AppSettingsStore;
     /** Custom open-with apps store (injectable for tests; default: the singleton). */
     apps?: CustomAppsStore;
+    /**
+     * Phone shell (no dialog — the content fills the Settings tab):
+     * `"list"` is the two-level hub's first level (search + section
+     * list), `"section"` renders one section's rows. `null` (desktop) is
+     * the dialog.
+     */
+    embedded?: "list" | "section" | null;
+    /** The section `embedded: "section"` renders. */
+    section?: SectionId | null;
+    /** Embedded: the user picked a section (the shell pushes its screen). */
+    onSelectSection?: (id: SectionId) => void;
+    /** Embedded section: reports its heading, for the shell's app bar. */
+    onSectionTitle?: (title: string) => void;
   } = $props();
 
   /** Active left-nav section. */
@@ -279,6 +298,7 @@
   let prevSection: SectionId = "general";
 
   $effect(() => {
+    if (embedded) return;
     if (open) {
       if (!lastOpen || initialSection !== prevSection) {
         active = initialSection;
@@ -291,7 +311,20 @@
     }
   });
 
+  // Embedded: the shell's screen decides which section is showing (it
+  // owns Back between the list and a section).
+  $effect(() => {
+    if (!embedded) return;
+    const wanted = section ?? initialSection;
+    if (active !== wanted || query !== "") {
+      active = wanted;
+      query = "";
+    }
+  });
+
   onMount(() => {
+    // Embedded, the shell routes the event into the Settings tab itself.
+    if (embedded) return;
     const off = onUiEvent("open-ai-settings", () => {
       active = "ai";
       query = "";
@@ -953,9 +986,20 @@
 
   /** Picking a section is explicit intent — leave search mode. */
   function selectSection(id: SectionId): void {
+    if (embedded) {
+      // A cross-link from another section: the shell stacks that screen.
+      onSelectSection?.(id);
+      return;
+    }
     active = id;
     query = "";
   }
+
+  // The phone's app bar shows the section's name (the component owns the
+  // only list of them).
+  $effect(() => {
+    if (embedded === "section") onSectionTitle?.(`${activeSection.label}`);
+  });
 
   function onSearchKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape" && query !== "") {
@@ -1589,6 +1633,44 @@
       ],
     },
     {
+      id: "machines",
+      label: "Machines",
+      icon: "devices",
+      blurb: "Hosts this device reaches, and how it finds them.",
+      intro:
+        "A Host is a machine running mygitui that owns repositories; this device is a Client of each Host it is paired with. Pairing always verifies the Host's fingerprint, whichever way its address was found.",
+      rows: [
+        {
+          kind: "toggle",
+          id: "host-discovery",
+          title: "Find Hosts on this network",
+          description:
+            "Listens for paired and not-yet-paired Hosts advertising Remote Access over the local network, so the Hosts panel can offer them with one tap and a paired Host whose address changed reconnects by itself. Nothing pairs without the code read on the Host. Browsing pauses while the app is in the background.",
+          keywords:
+            "discover mdns bonjour lan nearby hosts machines network remote access pairing firewall local",
+          get: () => settings.hostDiscoveryAuto,
+          set: (value) => settings.update({ hostDiscoveryAuto: value }),
+        },
+        {
+          kind: "action",
+          id: "host-setup",
+          title: "Set up another machine as a Host",
+          description:
+            "Over SSH: mygitui is installed (or updated) on the machine, Remote Access is switched on, its daemon starts, and this device is paired with it at Full access. Other devices then find it under Nearby.",
+          keywords:
+            "install host ssh device upgrade daemon remote access setup wizard pair machine discoverable",
+          buttons: [
+            {
+              label: "Set up a Host…",
+              onclick: () => emitUiEvent("open-host-setup", {}),
+            },
+          ],
+        },
+      ],
+      outro:
+        "On Android, finding Hosts on the network needs the local-network permission the app asks for the first time it looks.",
+    },
+    {
       id: "ai",
       label: "AI",
       icon: "bolt",
@@ -1897,13 +1979,24 @@
 
   /**
    * Visible sections: the per-repo "This repository" section exists only
-   * while a repository tab is active (its rows read the active tab's root).
+   * while a repository tab is active (its rows read the active tab's
+   * root). The remote Host setup installs this app's desktop binary, so
+   * its row is a desktop row only.
    */
-  const sections = $derived(
-    activeRoot === null
-      ? BASE_SECTIONS.filter((section) => section.id !== "repo")
-      : BASE_SECTIONS,
-  );
+  const sections = $derived.by<readonly SectionDef[]>(() => {
+    let list: readonly SectionDef[] = BASE_SECTIONS;
+    if (activeRoot === null) {
+      list = list.filter((section) => section.id !== "repo");
+    }
+    if (isTauriAndroid()) {
+      list = list.map((section) =>
+        section.id === "machines"
+          ? { ...section, rows: section.rows.filter((row) => row.id !== "host-setup") }
+          : section,
+      );
+    }
+    return list;
+  });
 
   /** Falls back to the first visible section when the active one hides. */
   const activeSection = $derived.by<SectionDef>(() => {
@@ -2388,7 +2481,126 @@
 {/snippet}
 
 
-{#if open}
+{#snippet body()}
+  {#if searching}
+    <section aria-label="Search results" class="flex flex-col gap-4">
+      <div class="flex flex-col gap-0.5 pb-1">
+        <h3 class="m-0 text-sm font-semibold text-foreground">Search results</h3>
+        <p class="m-0 {ROW_DESC}">
+          {#if searchResults.length === 0}
+            Nothing matches “{query}”.
+          {:else}
+            {searchResultCount}
+            {searchResultCount === 1 ? "setting" : "settings"} in
+            {searchResults.length}
+            {searchResults.length === 1 ? "section" : "sections"}
+          {/if}
+        </p>
+      </div>
+      {#if searchResults.length === 0}
+        <p class="m-0 rounded-xl border border-dashed border-border px-4 py-6 text-center {ROW_DESC}">
+          Try “wrap”, “theme”, “fetch”, “terminal”, “keys” or “updates”.
+        </p>
+      {:else}
+        {#each searchResults as group (group.section.id)}
+          <section class="flex flex-col gap-2" aria-label={group.section.label}>
+            <h4 class="m-0 text-ui-meta font-semibold uppercase tracking-wide text-muted-foreground">
+              {group.section.label}
+            </h4>
+            {@render renderRows(group.rows)}
+          </section>
+        {/each}
+      {/if}
+    </section>
+  {:else}
+    <!-- {#key} replays the entrance per section switch: 150ms,
+         transform+opacity only; reduced-motion collapses globally. -->
+    {#key activeSection.id}
+      <section aria-labelledby="settings-section-heading" class="flex animate-in flex-col gap-2 fade-in-0 slide-in-from-bottom-1 duration-150">
+        <div id="settings-section-heading" class="flex items-center gap-2.5 pb-2">
+          {#if activeSectionIcon}
+            <span class="flex size-7 flex-none items-center justify-center rounded-lg bg-primary/10 text-primary-ink">
+              <Icon icon={activeSectionIcon} size={15} />
+            </span>
+          {/if}
+          <div class="flex min-w-0 flex-col gap-0.5">
+            <h3 class="m-0 text-base font-semibold text-foreground">{activeSection.label}</h3>
+            <p class="m-0 {ROW_DESC}">{activeSection.blurb}</p>
+          </div>
+        </div>
+        {#if activeSection.intro}
+          <p class="m-0 {ROW_DESC}">{activeSection.intro}</p>
+        {/if}
+        {@render renderRows(activeSection.rows)}
+        {#if activeSection.outro}
+          <p class="m-0 {ROW_DESC}">{activeSection.outro}</p>
+        {/if}
+      </section>
+    {/key}
+  {/if}
+{/snippet}
+
+{#if embedded === "section"}
+  <!-- Phone: one section fills the tab (the shell draws the app bar). -->
+  <section
+    class="flex min-h-0 flex-1 flex-col"
+    aria-labelledby="settings-section-heading"
+    data-testid="phone-settings-section"
+  >
+    <div class="min-h-0 flex-1 overflow-y-auto px-4 py-4 pb-8">
+      {@render body()}
+    </div>
+  </section>
+{:else if embedded === "list"}
+  <!-- Phone: the hub's first level — search over a full-width section list. -->
+  <section class="flex min-h-0 flex-1 flex-col" aria-label="Settings" data-testid="phone-settings-list">
+    <div class="relative flex-none px-4 pt-2 pb-1">
+      {#if searchIcon}
+        <span class="pointer-events-none absolute left-7 top-1/2 -translate-y-1/2 text-muted-foreground">
+          <Icon icon={searchIcon} size={18} />
+        </span>
+      {/if}
+      <input
+        bind:this={searchEl}
+        bind:value={query}
+        class="h-11 w-full rounded-full border border-border bg-black/5 pl-11 pr-10 text-[1rem] text-foreground placeholder:text-muted-foreground focus-visible:-outline-offset-1 focus-visible:outline-2 focus-visible:outline-primary dark:bg-black/20"
+        type="search"
+        placeholder="Search settings"
+        aria-label="Search settings"
+        onkeydown={onSearchKeydown}
+      />
+    </div>
+    <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-8">
+      {#if searching}
+        <div class="px-2">
+          {@render body()}
+        </div>
+      {:else}
+        <ul class="m-0 flex list-none flex-col gap-0.5 p-0">
+          {#each sections as item (item.id)}
+            {@const itemIcon = appIcon(item.icon)}
+            <li>
+              <button
+                class="flex w-full cursor-pointer items-center gap-4 rounded-2xl border-0 bg-transparent px-3 py-3 text-left text-foreground active:bg-muted"
+                type="button"
+                onclick={() => selectSection(item.id)}
+                data-phone-settings-section={item.id}
+              >
+                <span class="grid size-11 flex-none place-items-center rounded-full bg-primary/10 text-primary-ink" aria-hidden="true">
+                  {#if itemIcon}<Icon icon={itemIcon} size={22} />{/if}
+                </span>
+                <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span class="text-[1rem] leading-5 font-medium">{item.label}</span>
+                  <span class="line-clamp-2 text-sm leading-5 text-muted-foreground">{item.blurb}</span>
+                </span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  </section>
+{:else if open}
   <Dialog.Root bind:open>
     <!--
       z-40 band: the settings hub is the only dialog that SPAWNS other dialogs
@@ -2487,62 +2699,7 @@
 
         <!-- Content pane (the only scroller) -->
         <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          {#if searching}
-            <section aria-label="Search results" class="flex flex-col gap-4">
-              <div class="flex flex-col gap-0.5 pb-1">
-                <h3 class="m-0 text-sm font-semibold text-foreground">Search results</h3>
-                <p class="m-0 {ROW_DESC}">
-                  {#if searchResults.length === 0}
-                    Nothing matches “{query}”.
-                  {:else}
-                    {searchResultCount}
-                    {searchResultCount === 1 ? "setting" : "settings"} in
-                    {searchResults.length}
-                    {searchResults.length === 1 ? "section" : "sections"}
-                  {/if}
-                </p>
-              </div>
-              {#if searchResults.length === 0}
-                <p class="m-0 rounded-xl border border-dashed border-border px-4 py-6 text-center {ROW_DESC}">
-                  Try “wrap”, “theme”, “fetch”, “terminal”, “keys” or “updates”.
-                </p>
-              {:else}
-                {#each searchResults as group (group.section.id)}
-                  <section class="flex flex-col gap-2" aria-label={group.section.label}>
-                    <h4 class="m-0 text-ui-meta font-semibold uppercase tracking-wide text-muted-foreground">
-                      {group.section.label}
-                    </h4>
-                    {@render renderRows(group.rows)}
-                  </section>
-                {/each}
-              {/if}
-            </section>
-          {:else}
-            <!-- {#key} replays the entrance per section switch: 150ms,
-                 transform+opacity only; reduced-motion collapses globally. -->
-            {#key activeSection.id}
-              <section aria-labelledby="settings-section-heading" class="flex animate-in flex-col gap-2 fade-in-0 slide-in-from-bottom-1 duration-150">
-                <div id="settings-section-heading" class="flex items-center gap-2.5 pb-2">
-                  {#if activeSectionIcon}
-                    <span class="flex size-7 flex-none items-center justify-center rounded-lg bg-primary/10 text-primary-ink">
-                      <Icon icon={activeSectionIcon} size={15} />
-                    </span>
-                  {/if}
-                  <div class="flex min-w-0 flex-col gap-0.5">
-                    <h3 class="m-0 text-base font-semibold text-foreground">{activeSection.label}</h3>
-                    <p class="m-0 {ROW_DESC}">{activeSection.blurb}</p>
-                  </div>
-                </div>
-                {#if activeSection.intro}
-                  <p class="m-0 {ROW_DESC}">{activeSection.intro}</p>
-                {/if}
-                {@render renderRows(activeSection.rows)}
-                {#if activeSection.outro}
-                  <p class="m-0 {ROW_DESC}">{activeSection.outro}</p>
-                {/if}
-              </section>
-            {/key}
-          {/if}
+          {@render body()}
         </div>
       </div>
 

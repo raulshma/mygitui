@@ -40,13 +40,15 @@
   // Popout windows never mount the host, so the mode stays "hidden" and
   // toasts keep their classic bottom-right home there.
   // Screen-edge offsets add the safe-area insets so toasts clear the
-  // gesture bar / cutout on edge-to-edge Android (0 on desktop).
+  // gesture bar / cutout on edge-to-edge Android (0 on desktop), and the
+  // bottom ones clear the bottom dock (phone navigation bar, stacked tab
+  // bar, commit composer — `above-dock-*` in app.css).
   const placement = $derived(
     floatingAssistant.toastMode === "open"
       ? "right-[calc(1rem_+_env(safe-area-inset-right,0px))] top-[calc(3.5rem_+_env(safe-area-inset-top,0px))]"
       : floatingAssistant.toastMode === "pill"
-        ? "right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(6rem_+_env(safe-area-inset-bottom,0px))]"
-        : "right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(1rem_+_env(safe-area-inset-bottom,0px))]",
+        ? "above-dock-pill right-[calc(1rem_+_env(safe-area-inset-right,0px))]"
+        : "above-dock-toast right-[calc(1rem_+_env(safe-area-inset-right,0px))]",
   );
 </script>
 
