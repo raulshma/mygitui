@@ -40,6 +40,7 @@ function record(overrides: Partial<AiJobRecord>): AiJobRecord {
     elapsedMs: 5,
     backend: "opencode",
     model: "m",
+    machine: null,
     usage: null,
     error: null,
     text: null,

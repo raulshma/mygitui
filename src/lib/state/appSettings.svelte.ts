@@ -161,6 +161,12 @@ export interface AppSettingsData {
    * only while its popover is open.
    */
   adbMenuFooterEnabled: boolean;
+  /**
+   * Find Hosts on the local network (mDNS) and keep the list live while
+   * the app is open. Off stops the browse entirely; pairing by address
+   * and QR keep working. Default on.
+   */
+  hostDiscoveryAuto: boolean;
 }
 
 export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
@@ -191,6 +197,7 @@ export const APP_SETTINGS_DEFAULTS: AppSettingsData = {
   quickTargetsFooterEnabled: true,
   quickTargetsHiddenRepos: [],
   adbMenuFooterEnabled: true,
+  hostDiscoveryAuto: true,
 };
 
 /** Cap on per-repo quick-targets hides (defensive; the list is user-curated). */
@@ -331,6 +338,9 @@ export function parseAppSettings(data: unknown): AppSettingsData {
   }
   if (typeof raw.adbMenuFooterEnabled === "boolean") {
     out.adbMenuFooterEnabled = raw.adbMenuFooterEnabled;
+  }
+  if (typeof raw.hostDiscoveryAuto === "boolean") {
+    out.hostDiscoveryAuto = raw.hostDiscoveryAuto;
   }
   if (Array.isArray(raw.quickTargetsHiddenRepos)) {
     const seen = new Set<string>();
@@ -493,6 +503,11 @@ export class AppSettingsStore {
   /** Footer Android mini-menu chip switch (desktop only; default on). */
   get adbMenuFooterEnabled(): boolean {
     return this.#value.adbMenuFooterEnabled;
+  }
+
+  /** Find Hosts on the local network and keep the list live (default on). */
+  get hostDiscoveryAuto(): boolean {
+    return this.#value.hostDiscoveryAuto;
   }
 
   /** Repo roots where the quick-targets chip is hidden per-repository. */

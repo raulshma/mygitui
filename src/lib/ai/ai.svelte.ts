@@ -33,9 +33,11 @@ import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { tabStore } from "$lib/stores/tabs.svelte";
 import { ConnectionSupervisor } from "./connection";
 import type { SupervisorOptions } from "./connection";
-import type { ManagedServe } from "./opencode";
+import type { ManagedServe, OpenCodeOptions, OpencodeRoute } from "./opencode";
 import type { OpenCodeProvider } from "./opencode";
 import { lazyDefaultProviders } from "./lazyProviders";
+import { aiTargets } from "./aiTargets.svelte";
+import type { AiMachineKey } from "./aiTargets.svelte";
 import { runFeature } from "./features";
 import type { AiRunHooks, FeatureCtx, FeatureDeps, FeatureGitClient, FeatureOutcome } from "./features";
 import {
@@ -242,6 +244,15 @@ export interface AiStoreDeps {
    * `() => false` forces the browser/test posture.
    */
   isTauri?: () => boolean;
+  /**
+   * Overrides which machine's opencode serves a call (tests). Receives
+   * the call's session key and this device's base options; `null` keeps
+   * the call on this device. The real app routes through `aiTargets`.
+   */
+  routeMachine?: (
+    sessionKey: string | undefined,
+    base: OpenCodeOptions,
+  ) => OpencodeRoute | null;
 }
 
 /** Parses persisted config; drops malformed entries, fills defaults. */
@@ -388,7 +399,7 @@ export class AiStore {
     // boot chunk for an opt-in feature. Injected test doubles pass
     // straight through. Live getters: settings changes apply without
     // rebuilding whichever adapter eventually constructs.
-    const lazyDefaults = lazyDefaultProviders({
+    const opencodeOptions: OpenCodeOptions = {
       resolve: () => {
         const resolved = resolveOpencode(this.config);
         // Outside Tauri there is no serve registry: managed degrades
@@ -405,7 +416,20 @@ export class AiStore {
       managed: () => (live() ? managedServeBridge : null),
       directory: opencodeDirectory,
       password: () => secretsGet(SECRET_KEYS.opencodeServerPassword),
-    });
+    };
+    // The options above describe THIS device's opencode. A repository
+    // served by another machine — or one the user pinned to another
+    // machine in AI settings — runs its AI on that machine instead: the
+    // router hands the call to a per-machine provider over the AI tunnel
+    // (`aiTargets`, `hostTunnel`).
+    const routeMachine = deps.routeMachine ?? ((sessionKey, base) => aiTargets.route(sessionKey, base));
+    // A named machine (removing a session its server owns) bypasses the
+    // repository's current choice.
+    opencodeOptions.machine = (sessionKey, machineKey) =>
+      machineKey === undefined
+        ? routeMachine(sessionKey, opencodeOptions)
+        : aiTargets.routeOfMachine(machineKey as AiMachineKey, opencodeOptions);
+    const lazyDefaults = lazyDefaultProviders(opencodeOptions);
     const providers: ProviderSet = {
       opencode: deps.providers?.opencode ?? lazyDefaults.opencode,
       openrouter: deps.providers?.openrouter ?? lazyDefaults.openrouter,
@@ -448,7 +472,13 @@ export class AiStore {
             onDelta: input.onDelta,
             runtimeMode: resolveChatRuntimeMode(this.config),
           }),
-        deleteSession: (sessionID) => this.#removeAgenticSession(sessionID),
+        deleteSession: (sessionID, machine) => this.#removeAgenticSession(sessionID, machine),
+        // Agentic sessions belong to one machine's server: the store binds
+        // them per machine and never sends one elsewhere.
+        machine: (repoId) => {
+          const target = aiTargets.resolve(repoId);
+          return { key: target.machine, label: target.label };
+        },
         model: (repoId) => modelChoice.overrideFor(repoId),
       });
 
@@ -908,6 +938,7 @@ export class AiStore {
       root: tabStore.rootFor(input.repoId) ?? null,
       repoName,
       feature: input.feature,
+      machine: this.#machineLabel(input.repoId),
     });
   }
 
@@ -1042,16 +1073,28 @@ export class AiStore {
 
   /**
    * Best-effort removal of one persistent agentic session (a chat thread
-   * was deleted). Resolves when the server answered or the backend cannot
-   * serve sessions; the chat store swallows every failure — a dead server
-   * must never make thread deletion fail.
+   * was deleted). `machineKey` names the machine whose server owns it
+   * (AI-machine routing; unset = this tab's machine). Resolves when the
+   * server answered or the backend cannot serve sessions; the chat store
+   * swallows every failure — a dead server must never make thread
+   * deletion fail.
    */
-  async #removeAgenticSession(sessionID: string): Promise<void> {
+  async #removeAgenticSession(sessionID: string, machineKey?: string): Promise<void> {
     const provider = this.#supervisor.provider("opencode");
-    if (typeof (provider as { deleteAgenticSession?: unknown }).deleteAgenticSession !== "function") {
+    const remove = (provider as { deleteAgenticSession?: unknown })
+      .deleteAgenticSession;
+    if (typeof remove !== "function") {
       return;
     }
-    await (provider as OpenCodeProvider).deleteAgenticSession(sessionID);
+    await (remove as (id: string, machine?: string) => Promise<void>)(sessionID, machineKey);
+  }
+
+  /**
+   * Display name of the machine a run for `sessionKey`'s repository is
+   * sent to (AI-machine routing) — kept on the activity record.
+   */
+  #machineLabel(sessionKey: string): string | null {
+    return aiTargets.resolve(sessionKey).label;
   }
 
   // -- feature runs -----------------------------------------------------------------
@@ -1124,6 +1167,7 @@ export class AiStore {
       root: tabStore.rootFor(runCtx.repoId) ?? null,
       repoName,
       feature: kind,
+      machine: this.#machineLabel(runCtx.repoId),
     });
     const hooks: AiRunHooks = {
       onPhase: (phase, message) => ticket.phase(phase, message),

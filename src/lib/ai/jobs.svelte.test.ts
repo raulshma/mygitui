@@ -88,6 +88,7 @@ function record(overrides: Partial<AiJobRecord> | Record<string, unknown> = {}):
     elapsedMs: 500,
     backend: "opencode",
     model: "m",
+    machine: null,
     usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
     error: null,
     text: "out",

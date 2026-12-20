@@ -38,10 +38,19 @@ export interface MenuSeparator {
 
 export type MenuEntry = MenuItem | MenuSeparator;
 
+/** Which edge of the anchor the menu hangs from. */
+export type MenuAlign = "start" | "end";
+
 interface ContextMenuState {
   open: boolean;
   x: number;
   y: number;
+  /**
+   * With `end`, the menu's end edge sits at `x` instead of its start edge:
+   * a menu under a toolbar's last button would otherwise hang past the
+   * viewport and be pushed back flush against its edge.
+   */
+  align: MenuAlign;
   entries: MenuEntry[];
 }
 
@@ -49,6 +58,7 @@ let state = $state<ContextMenuState>({
   open: false,
   x: 0,
   y: 0,
+  align: "start",
   entries: [],
 });
 
@@ -70,12 +80,19 @@ export const contextMenu = {
   get entries(): MenuEntry[] {
     return state.entries;
   },
+  get align(): MenuAlign {
+    return state.align;
+  },
 
-  /** Opens the menu at (x, y) with `entries` (closing any open instance). */
-  show(x: number, y: number, entries: MenuEntry[]): void {
+  /**
+   * Opens the menu at (x, y) with `entries` (closing any open instance).
+   * `align` decides which horizontal edge of the menu meets `x`.
+   */
+  show(x: number, y: number, entries: MenuEntry[], align: MenuAlign = "start"): void {
     if (entries.length === 0) return;
     state.x = x;
     state.y = y;
+    state.align = align;
     state.entries = entries;
     state.open = true;
     overlayStack.open("context-menu", OverlayLayer.contextMenu);
@@ -116,10 +133,7 @@ export function showMenuAtElement(
   entries: MenuEntry[],
   opts: { align?: "start" | "end"; above?: boolean } = {},
 ): void {
+  const align = opts.align ?? "start";
   const rect = anchor.getBoundingClientRect();
-  contextMenu.show(
-    (opts.align ?? "start") === "end" ? rect.right : rect.left,
-    opts.above ? rect.top : rect.bottom,
-    entries,
-  );
+  contextMenu.show(align === "end" ? rect.right : rect.left, opts.above ? rect.top : rect.bottom, entries, align);
 }

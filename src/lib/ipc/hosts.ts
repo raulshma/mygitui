@@ -7,8 +7,9 @@
  */
 
 import { isTauri } from "$lib/entry/dragdrop";
-import { callTauriCommand } from "./client";
+import { callTauriCommand, makeStreamChannel, type DiscoveredHost, type DiscoverySnapshot, type HostSetupProgress, type HostSetupStep } from "./client";
 import { degradationLabel, forgetBrowserIdentity } from "./wsTransport";
+import type { HelloAck, MgpStreamClose } from "./wsTransport";
 import { createOfflineCacheFromPrefs } from "$lib/offline/cache";
 import type {
   PairedHost,
@@ -31,6 +32,7 @@ import type {
 // Wire shapes are single-sourced from Rust via ts-rs (see ./types.ts);
 // snake_case field names end to end (docs/contracts.md).
 export type { PairedHost, SessionSummary, CheckoutRecord, Role };
+export type { DiscoveredHost, DiscoverySnapshot, HostSetupProgress, HostSetupStep } from "./client";
 export type HostEndpoint = Endpoint;
 export type HostLocalStatus = HostStatusInfo;
 export type CheckoutSummary = CheckoutRecord;
@@ -131,10 +133,19 @@ export function hostEnsureLocal(autoRegister: boolean): Promise<{
   return call("host_ensure_local", { auto_register: autoRegister });
 }
 
+/** What a Host must present before a QR challenge is sent to it (all optional). */
+export interface ExpectedPairingHost {
+  /** Fingerprint the QR announced; the dial is refused for any other. */
+  fingerprint?: string;
+  /** TLS certificate pin the QR carried: pins the dial itself. */
+  tlsPin?: string;
+}
+
 export function hostPairBeginTcp(
   address: string,
   port?: number,
   qrChallenge?: string,
+  expected?: ExpectedPairingHost,
 ): Promise<{
   started: unknown;
   host_id: string;
@@ -142,7 +153,13 @@ export function hostPairBeginTcp(
   display_name: string;
   tls_pin: string | null;
 }> {
-  return call("host_pair_begin_tcp", { address, port, qr_challenge: qrChallenge });
+  return call("host_pair_begin_tcp", {
+    address,
+    port,
+    qr_challenge: qrChallenge,
+    expected_fingerprint: expected?.fingerprint,
+    expected_tls_pin: expected?.tlsPin,
+  });
 }
 
 /** Access grant of a paired Client as served by the daemon (ADR 0015). */
@@ -201,20 +218,39 @@ export function hostRemoteAccessSetAdbEnabled(
   });
 }
 
-/** One mDNS-discovered Host candidate (never auto-paired). */
-export interface DiscoveredHost {
-  host_id: string;
-  display_name: string;
-  fingerprint: string;
-  address: string;
-  port: number;
+/**
+ * Starts the long-lived LAN browse (idempotent) and returns its state.
+ * From then on Hosts arrive as `host-discovered` / `host-lost` events
+ * and the browse's end as `host-discovery-stopped` (`$lib/ipc/client`).
+ * Rejects when the mDNS socket cannot be opened.
+ */
+export async function hostDiscoveryStart(): Promise<DiscoverySnapshot> {
+  return normalizeSnapshot(
+    await call<Partial<DiscoverySnapshot>>("host_discovery_start", {}),
+  );
 }
 
-export async function hostDiscoverHosts(timeoutSecs = 3): Promise<DiscoveredHost[]> {
-  const result = await call<{ hosts: DiscoveredHost[] }>("host_discover_hosts", {
-    timeout_secs: timeoutSecs,
-  });
-  return Array.isArray(result?.hosts) ? result.hosts : [];
+/** Stops the LAN browse and clears the list (idempotent). */
+export async function hostDiscoveryStop(): Promise<void> {
+  await call<unknown>("host_discovery_stop", {});
+}
+
+function normalizeSnapshot(raw: Partial<DiscoverySnapshot> | null | undefined): DiscoverySnapshot {
+  return {
+    watching: raw?.watching === true,
+    hosts: Array.isArray(raw?.hosts) ? raw.hosts : [],
+    error: typeof raw?.error === "string" ? raw.error : null,
+  };
+}
+
+/**
+ * Whether two fingerprints name the same key: the paired record stores
+ * the grouped form (`AB12-CD34-…`), an announcement the bare hex. An
+ * empty side never matches.
+ */
+export function sameFingerprint(a: string, b: string): boolean {
+  const bare = (fp: string): string => fp.replace(/-/g, "").toLowerCase();
+  return a !== "" && b !== "" && bare(a) === bare(b);
 }
 
 /** Assign a paired Client's Access grant level on its Host (owner op). */
@@ -237,14 +273,16 @@ export function hostRevokeAllClients(hostId: string): Promise<unknown> {
 /** Mint a one-time QR pairing challenge on the Local Host (owner op). */
 export async function hostMintQrChallenge(
   hostId: string,
-): Promise<{ challenge: string; expiresInSecs: number }> {
+): Promise<{ challenge: string; expiresInSecs: number; tlsPin: string }> {
   const result = (await protocolRequest(hostId, "pair.mintQrChallenge", {})) as {
     challenge: string;
     expiresInSecs: number;
+    tlsPin?: string;
   } | null;
   return {
     challenge: result?.challenge ?? "",
     expiresInSecs: result?.expiresInSecs ?? 300,
+    tlsPin: result?.tlsPin ?? "",
   };
 }
 
@@ -254,7 +292,11 @@ export interface QrPairingPayload {
   port: number;
   fingerprint: string;
   challenge: string;
+  /** The Host's TLS certificate pin; absent for a Host that reports none. */
+  tlsPin?: string;
 }
+
+const CERTIFICATE_PIN = /^[0-9a-fA-F]{64}$/;
 
 export function parseQrPairingPayload(text: string): QrPairingPayload | null {
   const trimmed = text.trim();
@@ -263,13 +305,18 @@ export function parseQrPairingPayload(text: string): QrPairingPayload | null {
   const address = params.get("host") ?? "";
   const fingerprint = params.get("fp") ?? "";
   const challenge = params.get("challenge") ?? "";
+  const tlsPin = params.get("pin") ?? "";
   if (!address || !fingerprint || !challenge) return null;
+  // A `pin` that is not a certificate pin refuses the whole payload,
+  // rather than being dropped in favour of an unpinned dial.
+  if (tlsPin && !CERTIFICATE_PIN.test(tlsPin)) return null;
   const port = Number(params.get("port") ?? 9410);
   return {
     address,
     port: Number.isFinite(port) && port > 0 ? port : 9410,
     fingerprint,
     challenge,
+    ...(tlsPin ? { tlsPin } : {}),
   };
 }
 
@@ -278,8 +325,10 @@ export function qrPairingPayload(
   port: number,
   fingerprint: string,
   challenge: string,
+  tlsPin = "",
 ): string {
-  return `mygitui://pair?host=${address}&port=${port}&fp=${fingerprint}&challenge=${challenge}`;
+  const pin = tlsPin ? `&pin=${tlsPin}` : "";
+  return `mygitui://pair?host=${address}&port=${port}&fp=${fingerprint}&challenge=${challenge}${pin}`;
 }
 
 export function hostPairConfirmTcp(args: {
@@ -330,6 +379,106 @@ export function protocolRequest(
   sessionId?: string,
 ): Promise<unknown> {
   return call("protocol_request", { host_id: hostId, op, session_id: sessionId, params });
+}
+
+/** How a Host stream ended (the daemon's STREAM_CLOSE payload). */
+export interface HostStreamClose {
+  reason: "eof" | "cancelled" | "error";
+  message?: string;
+}
+
+/** Handle for one Host stream opened by {@link openHostStream}. */
+export interface HostStreamHandle {
+  /** Frame id the stream runs under. */
+  id: number;
+  /** Asks the Host to stop (STREAM_CLOSE); `done` settles `cancelled`. */
+  cancel: () => void;
+  /**
+   * Settles `eof`/`cancelled` on the Host's close; rejects on an error
+   * close and when the connection drops mid-stream (never a silent stall).
+   */
+  done: Promise<HostStreamClose>;
+}
+
+/**
+ * Opens a Host stream on this Client's connection to `hostId`:
+ * `ai.http` (the assistant's tunnel to that Host's opencode) today, but
+ * any kind the daemon serves works. `onData` receives each parsed
+ * STREAM_DATA payload. Browser Clients ride the serving Host's own MGP
+ * socket; Tauri Clients open a per-stream channel on the pooled
+ * connection (`protocol_stream_open`).
+ */
+export function openHostStream(
+  hostId: string,
+  kind: string,
+  params: Record<string, unknown>,
+  onData: (data: unknown) => void,
+): HostStreamHandle {
+  const ws = servingWsClient();
+  if (ws?.openStream) {
+    const stream = ws.openStream(kind, params, onData);
+    return { id: stream.id, cancel: stream.cancel, done: stream.done };
+  }
+  let id = 0;
+  let cancelled = false;
+  let resolveDone!: (value: HostStreamClose) => void;
+  let rejectDone!: (reason: Error) => void;
+  const done = new Promise<HostStreamClose>((resolve, reject) => {
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+  // Superseded streams are cancelled without anyone awaiting `done`;
+  // keep that from surfacing as an unhandled rejection.
+  done.catch(() => {});
+  const channel = makeStreamChannel<Record<string, unknown>>((message) => {
+    if (message?.type === "close") {
+      const reason = message.reason === "error" ? "error" : message.reason === "cancelled" ? "cancelled" : "eof";
+      if (reason === "error") {
+        rejectDone(
+          new Error(typeof message.message === "string" ? message.message : "stream error"),
+        );
+      } else {
+        resolveDone({ reason });
+      }
+      return;
+    }
+    if (message?.type !== "data") return;
+    const { type: _type, ...payload } = message;
+    onData(payload);
+  });
+  const closeRemote = (): void => {
+    if (id !== 0) {
+      void call("protocol_stream_close", { host_id: hostId, stream_id: id }).catch(
+        () => {},
+      );
+    }
+  };
+  void call<{ stream_id: number }>("protocol_stream_open", {
+    host_id: hostId,
+    stream_kind: kind,
+    params,
+    on_event: channel,
+  })
+    .then((opened) => {
+      id = opened.stream_id;
+      // Cancelled before the open resolved: end it now that the id is known.
+      if (cancelled) closeRemote();
+    })
+    .catch((err: unknown) => {
+      rejectDone(err instanceof Error ? err : new Error(String(err)));
+    });
+  return {
+    get id() {
+      return id;
+    },
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      closeRemote();
+      resolveDone({ reason: "cancelled" });
+    },
+    done,
+  };
 }
 
 /** One ignored-env file relayed alongside a clone-on-target clone
@@ -496,6 +645,43 @@ export type PressureKind = "cpu" | "memory" | "io" | "disk";
 interface BrowserMgpClient {
   request(op: string, params?: unknown, sessionId?: string): Promise<unknown>;
   close?: () => void;
+  /** Handshake reply (serving Host id, name, capabilities). */
+  ack?: HelloAck | null;
+  /** Host streams over the serving socket (`log.pages`, `ai.http`). */
+  openStream?(
+    streamKind: string,
+    params: Record<string, unknown>,
+    onData: (data: unknown) => void,
+  ): { id: number; cancel: () => void; done: Promise<MgpStreamClose> };
+}
+
+/**
+ * Sessionless op against a Host from either Client kind: desktop rides
+ * `protocolRequest` on the pooled connection; a browser Client rides its
+ * MGP-over-WSS connection to the daemon serving the bundle (`hostId` is
+ * that daemon there, so the browser path ignores it).
+ */
+async function hostOp<T>(
+  hostId: string,
+  op: string,
+  params?: Record<string, unknown>,
+): Promise<T> {
+  if (isTauri()) {
+    return (await protocolRequest(hostId, op, params ?? {})) as T;
+  }
+  const client = servingWsClient();
+  if (!client) {
+    throw new Error("Host access requires the desktop Client or a daemon-served browser bundle");
+  }
+  return (await client.request(op, params ?? {})) as T;
+}
+export { hostOp };
+
+/** The Host serving a browser Client, when this is one. */
+export function servingHost(): { hostId: string; displayName: string } | null {
+  const ack = servingWsClient()?.ack;
+  if (!ack?.hostId) return null;
+  return { hostId: ack.hostId, displayName: ack.displayName || ack.hostId };
 }
 
 /**
@@ -664,36 +850,104 @@ export function parityLabel(feature: string): string | null {
   return degradationLabel(feature);
 }
 
-/** Assisted-install probe (spec 05.4.1): OS/arch + binary SHA-256 shown
- * to the user for confirmation before any push. */
-export interface AssistedProbe {
+/** What a machine reachable over SSH has on it, read before the setup
+ * wizard changes anything (spec 05.4.1): OS/arch, this app's binary
+ * checksum for confirmation, and the state of the copy already there. */
+export interface HostProbe {
   os: string;
   arch: string;
   local_binary: string;
   local_sha256: string;
-  already_installed: boolean;
+  /** Where the wizard installs. */
   install_path: string;
+  /** Some `mygitui` is on the machine (on its PATH, or the wizard's copy). */
+  already_installed: boolean;
+  installed_path: string | null;
+  installed_sha256: string | null;
+  /** Byte-identical to this app's binary. */
+  up_to_date: boolean;
+  /** Present but a different build — the setup replaces it. */
+  needs_upgrade: boolean;
+  /** Outdated, but installed somewhere the wizard does not own. */
+  unmanaged_copy: boolean;
+  /** `host admin status --json` from the installed binary; null when
+   * nothing is installed or it predates that command. */
+  status: HostRemoteStatus | null;
 }
 
-export interface AssistedInstall {
-  broker_path: string;
+/** `mygitui host admin status --json` on a Host, as the wizard reads it. */
+export interface HostRemoteStatus {
+  version: string;
+  build: string;
   fingerprint: string;
-  sha256: string;
+  hostId: string;
+  displayName: string;
+  /** A daemon process is registered and alive. */
+  running: boolean;
   autostart: string;
-  os: string;
-  arch: string;
+  remoteAccess: { enabled: boolean; port: number; announceMdns: boolean };
+  /** Port the daemon binds with this config (0 = off). */
+  effectivePort: number;
 }
 
-export function hostAssistedProbe(deviceId: string): Promise<AssistedProbe> {
+/** Phases of {@link hostSetupRemote}, in the order they are reported. */
+export const HOST_SETUP_STEPS = [
+  "probing",
+  "installing",
+  "upgrading",
+  "remote_access",
+  "autostart",
+  "restarting",
+  "starting",
+  "pairing",
+] as const satisfies readonly HostSetupStep[];
+
+export interface HostSetupResult {
+  install_path: string;
+  sha256: string;
+  fingerprint: string;
+  host_id: string;
+  display_name: string;
+  /** `installed` | `upgraded` | `up-to-date`. */
+  action: "installed" | "upgraded" | "up-to-date";
+  /** A running daemon was replaced (its Sessions ended). */
+  restarted: boolean;
+  autostart: string;
+  port: number;
+  announce_mdns: boolean;
+  version: string;
+  /** The address the pairing dialed (the SSH Device's host). */
+  address: string;
+  /** This device is paired with the Host; the record is saved. */
+  paired: boolean;
+  host: PairedHost | null;
+  /** Access this device was granted on the Host (`full`), or null. */
+  grant: "full" | null;
+  /** What did not go as planned (pairing unreachable, grant not raised). */
+  warnings: string[];
+}
+
+export function hostAssistedProbe(deviceId: string): Promise<HostProbe> {
   return call("host_assisted_probe", { device_id: deviceId });
 }
 
-export function hostAssistedInstall(
-  deviceId: string,
-  expectedSha256: string,
-): Promise<AssistedInstall> {
-  return call("host_assisted_install", {
-    device_id: deviceId,
-    expected_sha256: expectedSha256,
+/**
+ * Set a machine up as a Host over SSH and pair this device with it:
+ * install or upgrade the approved binary, Remote Access on, daemon up,
+ * pair over TCP with a challenge minted over SSH, grant Full. Progress
+ * arrives through {@link onHostSetupProgress}. A Host that is set up but
+ * not reachable over the network still succeeds, with `warnings`.
+ */
+export function hostSetupRemote(args: {
+  deviceId: string;
+  expectedSha256: string;
+  port?: number;
+  announceMdns?: boolean;
+}): Promise<HostSetupResult> {
+  return call("host_setup_remote", {
+    device_id: args.deviceId,
+    expected_sha256: args.expectedSha256,
+    port: args.port,
+    announce_mdns: args.announceMdns,
   });
 }

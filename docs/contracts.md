@@ -816,7 +816,7 @@ Additive contracts only; all commands take `repo_id` unless noted.
 | `op_cancel` | `op_id` → `bool` | Best-effort cancel of a queued/running mutation. Queued → dropped; running → stops at the next cooperative checkpoint (long libgit2 ops check between steps). Returns false when already finished. |
 | `cli_args_initial` | → `[string]` | argv captured at first launch (`mygitui <path>`), consumed once; second-launch args keep arriving via the `cli-args` event. |
 | `opencode_detect` | → `OpencodeDetection` | `{installed, path, version, major}` — PATH × PATHEXT scan (never cached) + `opencode --version` (4s timeout, sanitized env). Binary discovery augments the process PATH with, in order: the login shell's PATH (`shell_env::shell_path`), the Windows registry PATH (user + machine, re-read fresh — a running daemon's environment is frozen at spawn), and well-known install dirs (npm/bun/cargo/homebrew/`~/.opencode/bin`/…). A GUI/daemon process's minimal frozen PATH alone misses exactly these installs. |
-| `opencode_serve_status` | → `OpencodeServeState` | `{running, url, port, error, password?}` of the app-managed `opencode serve` child; reaps a child that exited. Starts nothing. `password` is the generated `OPENCODE_PASSWORD` of a running 2.x server (`null`/absent on 1.x). |
+| `opencode_serve_status` | → `OpencodeServeState` | `{running, url, port, error, password?}` of the app-managed `opencode serve` child; reaps a child that exited. Starts nothing. `password` is the generated `OPENCODE_PASSWORD` of a running 2.x server (`null`/absent on 1.x) — and is always `null` in the answer to a remote Client (a non-`local` connection): that value opens the Host's opencode without the grant ladder, so a remote Client reaches the server only through the `ai.http` stream. |
 | `opencode_serve_start` | → `OpencodeServeState` | Idempotent: returns the live server or spawns on a free 127.0.0.1 port (ready = TCP connect; ≤30s wait). The child runs from a neutral local directory — never the workspace: Windows refuses traversal through junctions/redirected folders from some process contexts (ERROR_UNTRUSTED_MOUNT_POINT), and workspaces are addressed per request anyway (`location.directory` on 2.x, `x-opencode-directory` on 1.x, t3-style). Candidates (`%SystemRoot%\System32`, `%SystemRoot%`, `C:\` on Windows; OS temp dir, `/` elsewhere) are tried in order and another is attempted only on that untrusted-mount refusal; the final error names the real fix (non-elevated run, local install/config path, or Attach mode). Older Clients may still send `cwd`/`force_cwd`; they are ignored. Non-1.x CLIs get a generated `OPENCODE_PASSWORD` (1.x carries none); a 2.x `server password <secret>` stdout line (secret at end-of-line) overwrites it as fallback — the announced secret is authoritative when the server ignored the env var. Spawn environment: the sanitized allowlist plus a PATH-only augmentation (binary's directory prepended over the login-shell PATH) — deliberately NOT the full login-shell overlay (`open_with`/`action_run` keep that): opencode children stay sanitized so profile-exported secrets are not re-admitted. Error copy names the fix ("not found on PATH — install opencode…"). |
 | `opencode_serve_stop` | → `OpencodeServeState` | Kills (tree-kill on Windows) and reaps the managed server; no-op when none runs. |
 | `detect_editors` | → `EditorApp[]` | Probes PATH + well-known install locations for common editors (VS Code family, Cursor, Windsurf, Zed, Sublime, Notepad++, JetBrains via Toolbox/standalone scans). `EditorApp = {id, name, path}`; the platform file manager (`id: "explorer"`) is always first. No subprocesses; not cached. |
@@ -1340,7 +1340,7 @@ fallback surface, which remains supported and labelled legacy (spec 04.7,
 06.4).
 
 **Registry (generated):** `src-tauri/src/mgp_ops.rs` lists every op name
-(233 today), regenerated from the Tauri invoke_handler by
+(291 today), regenerated from the Tauri invoke_handler by
 `scripts/gen-mgp-ops.sh`. The daemon dispatcher
 (`src-tauri/src/host/daemon.rs::dispatch_engine_op` +
 `dispatch_engine_op2`) serves every D-class op in the registry — repo
@@ -1365,7 +1365,7 @@ proxied:
 | `host.resources` | `{path?}` → live Host resources + per-kind pressure levels, per-disk capacities and `severeSince` stamps (sessionless, daemon-sampled every 5 s; ADR 0010, spec 02.5) |
 | `host.scanPaths` / `host.readFileChunk` / `host.writeFileChunk` / `host.removePath` | Host file relay (`host.fileRelay.v1`, sessionless; see "file transfers" above): recursive scan (50k cap) + 256 KiB-chunked range read/write (base64 on the wire) + guarded recursive remove. Client-process orchestrated; benign failure modes answer `null`/errors the relay engines classify |
 | `pair.begin` / `pair.confirm` / `pair.status` / `pair.revoke` | spec 07.3 ceremony |
-| `host.assisted` (Tauri-only) | `host_assisted_probe` / `host_assisted_install` commands (spec 05.4.1) |
+| `host.assisted` (Tauri-only) | `host_assisted_probe` / `host_setup_remote` commands (spec 05.4.1) |
 | `session.open` / `session.attach` / `session.detach` / `session.close` / `session.resume` | spec 03 lifecycle + event replay |
 | `session.updateTier1` | `{sessionId, tier1}` → persisted UI/chat state patch |
 | `presence.set` | `{sessionId, role?, focusedPath?}` (Driver/Observer, spec 03.5) |
@@ -1392,5 +1392,163 @@ Hosts panel; daemon events are bridged back as the usual Tauri events).
 The daemon serves the browser bundle embedded at build time
 (`build.rs` copies the frontend `dist/` into `$OUT_DIR/web`; filesystem
 `<data>/web` and `./dist` remain dev overrides). Streams (`terminal`,
-`log.pages`, `transfer`) ride
-StreamOpen/StreamData/StreamClose frames (spec 02.4).
+`log.pages`, `ai.http`) ride
+StreamOpen/StreamData/StreamClose frames (spec 02.4); any other
+`streamKind` — `transfer` included, the file relay being the
+`host.scanPaths` … `host.removePath` ops above — closes at once with
+`unknown stream kind`.
+
+---
+
+## Phone shell, Host discovery, remote Host setup, AI on a chosen Host (2026-12)
+
+Under ADRs 0017–0019. Everything here is additive except four changes
+to what is documented above: `opencode_serve_status` answers a remote
+Client with `password: null`; the `transfer` stream kind is refused
+(`terminal`, `log.pages` and `ai.http` are the kinds served); `ai.job.run`
+takes an unrestricted Full grant, like the `ai.http` stream (it runs a
+Client-written prompt on the Host with the Host user's privileges); and
+`host_pair_begin_tcp` takes two optional arguments, described under
+*Pairing identity* below.
+
+**Commands** (`host_commands.rs`; every name is an MGP op too, the
+client-local ones answering `capability_missing` on the daemon):
+
+| command | params → result |
+|---|---|
+| `host_discovery_start` / `host_discovery_stop` | — → `{watching, hosts, error?}`; both idempotent, `start` returns the running snapshot. While watching, the events below fire; on Android the browse holds the Wi-Fi multicast lock until `stop` (client-local). The two run one at a time and in call order, so a stop behind a browse that is already ending finishes — lock released — before the next start asks for the lock again. There is no one-shot browse: the live list is this plus the events |
+| `host_assisted_probe` | `{device_id}` → `{os, arch, local_binary, local_sha256, install_path, already_installed, installed_path?, installed_sha256?, up_to_date, needs_upgrade, unmanaged_copy, status?}` read over the SSH Device's session. `local_sha256` is the build the wizard would copy; `status` is that machine's `host admin status --json` when its installed binary is this build |
+| `host_setup_remote` | `{device_id, expected_sha256, port?, announce_mdns?}` → `{install_path, sha256, fingerprint, host_id, display_name, action, restarted, autostart, port, announce_mdns, version, address, paired, host?, grant?, warnings[]}`. `expected_sha256` is what the probe reported and the user confirmed (a different local build aborts before anything is written); `action` is `installed \| upgraded \| up-to-date`; `grant` is `full` when the Host-owner raise succeeded. `paired: false` keeps the install result and explains in `warnings` |
+| `protocol_stream_open` | `{host_id, stream_kind, params, on_event: Channel}` → `{stream_id}`. Each STREAM_DATA payload reaches `on_event` as `{"type":"data", …}` followed by exactly one `{"type":"close","reason":"eof\|cancelled\|error","message"?}` — a dropped connection ends the stream as an error close, never a stall (Tauri-only) |
+| `protocol_stream_close` | `{host_id, stream_id}` → `null`; cancels with STREAM_CLOSE |
+| `hosts_forget` | `{host_id}` → `{removed}`; drops the pairing record and its cached connections (refuses the Local Host) |
+| `host_remote_access_set_adb_enabled` | `{enabled}` → Local-Host `remoteAccess.setAdbEnabled` (Local owner only on the daemon) |
+
+`host_setup_remote` never returns the pairing challenge it minted over
+SSH: that value is a credential while it lives (single use, five
+minutes), so it stays in the backend and is used only to pair this
+Client with the machine that answered on the network.
+
+**Pairing identity.** A fingerprint is a claim — whatever answers at
+the address can announce one — so each pairing path carries what it
+already knows about the machine into the dial:
+
+- `host_pair_begin_tcp {address, port?, qr_challenge?, expected_fingerprint?, expected_tls_pin?}` → `{started, host_id, fingerprint, display_name, tls_pin}`. With `expected_fingerprint` set, the challenge is sent only once the machine has presented that fingerprint (and, when a public key is known to the caller — the setup wizard, internally — that the key backs it); with `expected_tls_pin` set the dial itself refuses any other certificate.
+- `host_pair_confirm_tcp {address, port?, code, expected_fingerprint, tls_pin?}` → `{paired: true, host}`. The Host's answer is kept only when it is the presenting machine's own: its key must be the one the presented fingerprint names, it must name this Client and the presented Host, and it must sign `<clientId>:<hostId>`. Anything else fails with `not paired: …` and nothing is written. The record stores `hostPubkeyB64` and `tlsSpkiPin`.
+- **Pairing QR** — `mygitui://pair?host=<address>&port=<port>&fp=<fingerprint>&challenge=<challenge>[&pin=<tlsSpkiPin>]`. `pair.mintQrChallenge` (a same-machine `local` Client only) returns `{challenge, expiresInSecs, tlsPin}` for the Remote Access screen to render; `pin` is left out only when the Host has no certificate yet (empty until a daemon has run there). A payload is refused whole when `host`, `fp` or `challenge` is missing or `pin` is not a 64-hex certificate pin (`parseQrPairingPayload`, Rust twin `parse_qr_pairing_payload`; a missing or unusable `port` falls back to the default), so a QR from an older Host still pairs — the fingerprint is checked, the dial is not pinned.
+
+Where the expectation comes from: a scanned QR carries the Host's fingerprint and TLS pin; the setup wizard reads the public key and pin over its SSH session (`host admin status --json`); first-contact pairing by a six-digit code has neither, so `begin` returns the presented fingerprint and captured pin for the user to compare with the Host's screen, and the same values go into `confirm`. `address` is a hostname or an IP literal — an IPv6 one bare or in brackets, the dial brackets it; anything a URL would read differently (`user@host`, a path, a query) is refused before anything is dialed, in pairing and in every later connection alike.
+
+**Events (backend → frontend):**
+
+- `host-discovered` — payload `DiscoveredHost {host_id, display_name,
+  fingerprint, address, port, addresses[], fullname}`; `address` is
+  the preferred one (first announced address that accepted a TCP
+  connect when the Host announced several), `addresses` all of them,
+  preferred first; `fingerprint` is the bare hex announced in TXT.
+- `host-lost` `{host_id}` — the Host's last mDNS instance went away.
+- `host-endpoint-refreshed` `{host_id, address, port}` — a *paired*
+  Host's saved TCP endpoint was re-pointed. Only when the announced
+  fingerprint equals the recorded one, the paired record carries a TLS
+  pin, and the announced address completed a TLS handshake presenting
+  that certificate (an mDNS record is anyone's to send; a paired record
+  without a pin is never moved), and only for an existing TCP endpoint
+  whose address is a literal IP; hostname endpoints and the transport
+  set are never touched. A Host that moved is therefore re-pointed on
+  the announcement after it is reachable again, not before.
+- `host-discovery-stopped` `{error?}` — the browse ended; `error` is
+  set when the app did not ask for it (mDNS socket unavailable).
+- `host-setup-progress` `{device_id, step, detail?}` — `step` is one
+  of `probing`, `installing`, `upgrading`, `remote_access`, `autostart`,
+  `restarting`, `starting`, `pairing`.
+
+**`ai.http` stream** (capability `streams.aihttp.v1`; daemon side
+`host/ai_proxy.rs`, Client side `src/lib/ai/hostTunnel.ts`). STREAM_OPEN
+params `{streamKind:"ai.http", method, path, headers:[[name, value]],
+bodyB64?}`; STREAM_DATA payloads are JSON `{"head": {status, statusText,
+headers}}` first, then `{"chunk": "<base64>"}` frames as the body
+decodes (SSE arrives unbuffered). Rules: Full-access only — the daemon
+refuses non-`local` connections without an unrestricted Full grant with
+an error close (`running AI on this machine requires a full access
+grant`) and re-checks the grant between body reads; the daemon adds the
+opencode serve password itself, and any `Authorization` the Client sent
+is dropped, not forwarded; `method`, `path` (origin-form only) and
+header names/values are validated against CR/LF/NUL injection; framing
+headers (`content-length`, `transfer-encoding`, …) are consumed
+daemon-side and stripped from the response head. The opencode SDKs get
+a synthetic base URL under `http://mygitui-ai.invalid/<hostId>` and a
+`fetch` that replays each request as one such stream, so the Host's
+opencode looks like a local one and the serve password never reaches
+the Client. Which Hosts can serve: `opencode_detect` (any grant) says
+whether opencode is installed there; `opencode_serve_status` reports
+the Host's server and `opencode_serve_start` / `opencode_serve_stop`
+(both Full-classified) run it there.
+
+**AI machine choice** (`src/lib/ai/aiTargets.svelte.ts`): localStorage
+`mygitui.ai.target` (versioned envelope, parse-and-drop) holds
+`{default: "auto" | "local" | "host:<hostId>", byRepo: {<repo grouping
+key>: <machine>}}`. `"auto"` follows the repository's machine — a Host
+tab uses that Host's opencode, a local or legacy SSH-device tab this
+device — so a repository opened from another machine is served there
+by default. The assistant chip shows the machine in use (`on <label>`,
+aria-label `AI runs on <label>`) with a *Where AI runs…* menu; Settings
+→ AI → *Where AI runs* sets the default. A machine that cannot be used
+is listed with the reason instead of hidden.
+
+**In-app Tauri plugins** (Rust bridge in `src-tauri/src/plugins/`, Kotlin
+class in the Android app module; the commands error on desktop and the
+frontend wrappers gate on Android first):
+
+| plugin | commands | notes |
+|---|---|---|
+| `lan` | `plugin:lan\|status`, `plugin:lan\|request`, `plugin:lan\|open_settings` | Android 17 local-network permission (`ACCESS_LOCAL_NETWORK`): `{required, granted, canAsk, shouldExplain}`; `request` resolves once the system dialog closes (a dialog left unanswered for five minutes resolves with the current status instead of waiting forever); `open_settings` → `{opened}`. `multicastLock {acquire}` is Rust-internal (`set_multicast_lock`), not a command: changes are serialized and each is given two seconds before the caller moves on, so a browse that is starting or stopping is never held up by a main thread that stopped answering. Wrapper `src/lib/android/lan.ts` |
+| `shell` | `plugin:shell\|move_to_back` | moves the app's task behind the launcher — what System Back does at a root screen (`{moved}`); wrapper `src/lib/android/shell.ts` |
+
+Both are registered in `capabilities/default.json` as `lan:default` /
+`shell:default` (generated per-command allow lists).
+
+**System Back (Android).** The press arrives through Tauri's own app
+plugin as a *plugin-listener* event: the frontend registers with
+`onBackButtonPress` (`plugin:app\|register_listener`), not with the
+global event API, and `routeBack` (`src/lib/entry/backNav.ts`) decides
+what it does, topmost first: a surface that owns Back, whatever floats
+over the content, the open repository, a pushed screen, then the root —
+`move_to_back`. The always-mounted toaster is not an overlay.
+
+**Typed UI bus events** (`src/lib/palette/events.ts`, App-owned):
+`open-edit-device {deviceId}` and `remove-device {deviceId}` (the
+confirmation is App's), `open-machine-files` (screens without a title
+bar), `open-host-setup {deviceId?}` (the remote Host setup wizard; no
+id → it asks which SSH machine first).
+
+**Settings:** `hostDiscoveryAuto` (appSettings, default `true`) — "Find
+Hosts on this network"; off keeps the browse stopped.
+
+**CLI** (`mygitui host admin`): `status [--json]` prints version,
+fingerprint, daemon state, effective port, Remote Access and each
+Client's grant; as JSON it also carries `hostId`, `displayName`,
+`autostart`, `pubkeyB64` (the Host's Ed25519 public key), `tlsSpkiPin`
+(empty until a daemon has created the certificate) and `runningDaemon`
+— `{build, port, announceMdns}` describing what the running daemon was
+started as, or `null` when none runs (or one older than the state file
+is); `build` beside it is this binary's, so the two differ while a
+daemon started from a previous binary is still up. The remote setup
+wizard reads exactly this over SSH: the key and pin are the identity it
+then requires from the machine that answers on the network, and a
+daemon left on an older build is stopped and started again. `stop`
+stops the registered daemon (TERM, KILL after two seconds; a lockfile
+naming a process that is not one of our daemons is cleared, never
+signalled); `pair-mint` prints a one-time pairing challenge — the
+remote setup wizard runs it on the new Host over SSH and pairs the
+wizard's device with it; `remote-access <enable|disable|status>
+[--port N] [--mdns|--no-mdns]` edits `remote-access.json` (applies at
+the next daemon start).
+
+A daemon registers in `<run dir>/daemon-<tag>.lock` (its pid) and
+records itself in `daemon-<tag>.state` beside it; `<tag>` is a hash of
+the Host data dir, so daemons serving different data dirs do not read
+each other's registration. Both are removed when the daemon stops
+(Ctrl-C or TERM). A registration left behind by a killed daemon counts
+for nothing — it is read only while it names a live process that is one
+of our daemons — and is replaced by the next start. An untagged
+`daemon.lock` from an older build is still read.

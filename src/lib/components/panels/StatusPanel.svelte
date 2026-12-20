@@ -70,6 +70,7 @@
   import { onRepoChange } from "$lib/events/repoEvents";
   import { pullRefresh, swipeRow } from "$lib/gestures/swipeRow";
   import { describeError } from "$lib/errors";
+  import { device } from "$lib/layout/device.svelte";
   import { copyText } from "$lib/clipboard";
   import { appSettings } from "$lib/state/appSettings.svelte";
   import { pushUndoAction } from "$lib/stores/ops.svelte";
@@ -268,9 +269,10 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    * Dismiss state of the keyboard-shortcuts hint row, persisted
    * (`shortcutsHintPrefs`, plan §6.4): shown on the first run, default off
    * after the first dismissal, re-openable from the header overflow's
-   * "Keyboard shortcuts" item.
+   * "Keyboard shortcuts" item. A phone has none of these keys: there the
+   * row and the item that reopens it are left out.
    */
-  const shortcutsHintDismissed = $derived(shortcutsHintPrefs.dismissed);
+  const shortcutsHintDismissed = $derived(shortcutsHintPrefs.dismissed || device.phone);
 
   /** Roving focus: key of the focused row (null → first visible row). */
   let focusKey: string | null = $state(null);
@@ -2926,15 +2928,17 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 Sort by name
               </DropdownMenu.RadioItem>
             </DropdownMenu.RadioGroup>
-            <DropdownMenu.Item
-              class="cursor-pointer gap-ui-3"
-              onclick={() => shortcutsHintPrefs.reopen()}
-            >
-              <span class="pointer-events-none inline-flex flex-none items-center justify-center">
-                <Icon icon={iconInfo} size={16} />
-              </span>
-              Keyboard shortcuts
-            </DropdownMenu.Item>
+            {#if !device.phone}
+              <DropdownMenu.Item
+                class="cursor-pointer gap-ui-3"
+                onclick={() => shortcutsHintPrefs.reopen()}
+              >
+                <span class="pointer-events-none inline-flex flex-none items-center justify-center">
+                  <Icon icon={iconInfo} size={16} />
+                </span>
+                Keyboard shortcuts
+              </DropdownMenu.Item>
+            {/if}
             <DropdownMenu.Separator />
             {#each FILE_ICON_THEMES as option (option.id)}
               <DropdownMenu.CheckboxItem
@@ -3233,7 +3237,13 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                 {countsText ?? ""}
               </span>
             {/if}
-            <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100">
+            <!-- Hover-only on fine pointers; in-flow and always visible on
+                 touch. The coarse override needs `translate-none`, not
+                 `transform-none`: Tailwind v4 centers with the standalone
+                 `translate` property, and a leftover half-height shift is
+                 clipped by the row's `content-visibility: auto` paint
+                 containment. The same applies to the section actions. -->
+            <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:translate-none pointer-coarse:opacity-100">
               <span
                 aria-hidden="true"
                 class={`pointer-events-none absolute -left-4 -top-ui-1 -bottom-ui-1 w-4 pointer-coarse:hidden ${isSelected(row.key)
@@ -3554,7 +3564,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                       <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{section.rows.length}</span>
                     </button>
                     {#if repoId !== null && section.id !== "ignored" && (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
-                      <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
+                      <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:translate-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                         <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
                           {#snippet child({ props })}
                             <Button
@@ -3830,7 +3840,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                           <span class="count shrink-0 min-w-5 ml-auto px-1.5 rounded-full bg-muted text-muted-foreground text-ui-micro font-semibold text-center tabular-nums transition-opacity group-hover/header:opacity-0 group-focus-within/header:opacity-0 pointer-coarse:hidden">{subSection.rows.length}</span>
                         </button>
                         {#if sub.repoId && subSection.id !== "ignored" && (subSection.id === "staged" || subSection.rows.some((row) => row.kind !== "conflicted"))}
-                          <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
+                          <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:translate-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                             <Button
                               class="relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-4"
                               variant="ghost"
@@ -3945,7 +3955,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
               </button>
               {#if repoId !== null && section.id !== "ignored" &&
                 (section.id === "staged" || section.rows.some((row) => row.kind !== "conflicted"))}
-                <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
+                <span class="section-action absolute right-[0.3rem] top-1/2 -translate-y-1/2 inline-flex opacity-0 transition-opacity group-hover/header:opacity-100 group-focus-within/header:opacity-100 pointer-coarse:static pointer-coarse:translate-none pointer-coarse:opacity-100 pointer-coarse:pr-1">
                   <Hint label={`${section.id === "staged" ? "Unstage" : "Stage"} all files in ${section.label}`}>
                     {#snippet child({ props })}
                       <Button
@@ -4083,7 +4093,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
                           </span>
                         {/snippet}
                       </Hint>
-                      <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:transform-none pointer-coarse:opacity-100">
+                      <span class="row-actions absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-px opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 pointer-coarse:static pointer-coarse:translate-none pointer-coarse:opacity-100">
                         <span
                           aria-hidden="true"
                           class="pointer-events-none absolute -left-4 -top-ui-1 -bottom-ui-1 w-4 pointer-coarse:hidden bg-[linear-gradient(to_right,transparent,var(--background))] group-hover/row:bg-[linear-gradient(to_right,transparent,color-mix(in_srgb,var(--foreground)_5%,var(--background)))]"

@@ -114,8 +114,13 @@ pub struct Daemon {
     /// Autofetch timer tasks per Session (spec 03.6): aborted on close.
     pub autofetch_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub next_op_id: std::sync::atomic::AtomicU64,
-    /// Per-stream cancel flags for StreamOpen streams (stream id -> flag).
-    pub stream_cancels: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Cancel flags for the cancellable StreamOpen streams (`log.pages`,
+    /// `ai.http`), keyed by the connection that opened the stream and
+    /// the stream id. Ids are each connection's own counter from 1, so
+    /// a bare id is shared by every client on this Host: with it, one
+    /// client's StreamClose could end another's walk (see `StreamKey`).
+    /// A connection's end sets the flags of whatever it left in flight.
+    pub stream_cancels: Mutex<HashMap<StreamKey, Arc<std::sync::atomic::AtomicBool>>>,
     /// Cancellation tokens for daemon-hosted AI jobs (run id -> flag).
     pub ai_job_cancels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Staged external-editor/mergetool copies (bufferId -> staging dir
@@ -405,6 +410,42 @@ struct ConnState {
     attached: HashSet<String>,
     /// pending > nonce bytes hex for paired challenge
     nonce_hex: Option<String>,
+    /// Names this connection's streams (see `StreamKey`): fresh per
+    /// connection, so it is not the client id — two connections of one
+    /// client (a phone and a desktop) must not reach each other's
+    /// streams either.
+    stream_scope: String,
+    /// Stream ids of this connection's terminals still in flight, so
+    /// the connection's end can kill them.
+    terminal_streams: HashSet<u64>,
+}
+
+/// A stream as its own connection names it. Stream ids are each
+/// connection's counter from 1, so every client on a Host has a stream
+/// 1; keyed by the id alone, one client's StreamClose could end
+/// another's log walk or AI tunnel, and kill its terminal. Only the
+/// connection that opened a stream can close it, write to it, or have
+/// it cancelled when it goes away.
+type StreamKey = (String, u64);
+
+/// The `terminals` key of a stream-opened terminal (opaque to clients).
+fn stream_terminal_key(scope: &str, stream_id: u64) -> String {
+    format!("stream-{scope}-{stream_id}")
+}
+
+/// The cancel flag of a stream, registered under its connection. The
+/// task running the stream removes the entry when it ends.
+fn register_stream(
+    daemon: &Daemon,
+    scope: &str,
+    stream_id: u64,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    daemon
+        .stream_cancels
+        .lock()
+        .insert((scope.to_string(), stream_id), token.clone());
+    token
 }
 
 const PREAUTH_OPS: &[&str] = &["host.info", "pair.begin", "pair.confirm", "pair.status"];
@@ -488,6 +529,8 @@ pub async fn handle_connection(
         transport: transport.to_string(),
         attached: HashSet::new(),
         nonce_hex: None,
+        stream_scope: uuid::Uuid::new_v4().to_string(),
+        terminal_streams: HashSet::new(),
     };
     let mut greeted = false;
     while let Some(frame) = rx.recv().await {
@@ -583,7 +626,7 @@ pub async fn handle_connection(
                 if !state.authenticated {
                     continue;
                 }
-                handle_stream_open(daemon.clone(), &state, frame, tx.clone()).await;
+                handle_stream_open(daemon.clone(), &mut state, frame, tx.clone()).await;
             }
             k if k == crate::mgp::kind::STREAM_DATA => {
                 if !state.authenticated {
@@ -595,16 +638,22 @@ pub async fn handle_connection(
                     continue;
                 }
                 // Terminal input: payload is (terminalId is the stream id).
-                write_terminal_input(&daemon, frame.id, &frame.payload);
+                write_terminal_input(&daemon, &state.stream_scope, frame.id, &frame.payload);
             }
             k if k == crate::mgp::kind::STREAM_CLOSE => {
                 if !state.authenticated {
                     continue;
                 }
-                if let Some(flag) = daemon.stream_cancels.lock().get(&frame.id) {
+                // Only this connection's own stream (see `StreamKey`).
+                if let Some(flag) = daemon
+                    .stream_cancels
+                    .lock()
+                    .get(&(state.stream_scope.clone(), frame.id))
+                {
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                kill_terminal(&daemon, &format!("stream-{}", frame.id));
+                kill_terminal(&daemon, &stream_terminal_key(&state.stream_scope, frame.id));
+                state.terminal_streams.remove(&frame.id);
             }
             k if k == crate::mgp::kind::PING => {
                 let pong = Frame {
@@ -661,6 +710,30 @@ pub async fn handle_connection(
         if let Some(cid) = &state.client_id {
             daemon.sessions.detach(sid, cid);
         }
+    }
+    cancel_connection_streams(&daemon, &state);
+}
+
+/// Ends what a connection left in flight when it goes away (see
+/// `StreamKey`). The tasks behind `log.pages` and `ai.http` only notice
+/// a dead channel when they next try to send, which an idle proxy never
+/// does — the cancel flag stops them now. A stream's terminal outlives
+/// its reader too: the shell sees the closed pty as a hangup, which it
+/// is free to ignore.
+fn cancel_connection_streams(daemon: &Daemon, state: &ConnState) {
+    {
+        let cancels = daemon.stream_cancels.lock();
+        for (key, flag) in cancels.iter() {
+            if key.0 == state.stream_scope {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    for stream_id in &state.terminal_streams {
+        kill_terminal(
+            daemon,
+            &stream_terminal_key(&state.stream_scope, *stream_id),
+        );
     }
 }
 
@@ -1461,9 +1534,10 @@ async fn dispatch(
             }
             match daemon.pairing.begin(&cid, &name, &pubkey) {
                 Ok(code) => {
-                    // Displayed Host-side only (admin CLI / GUI / log line).
+                    // Displayed Host-side only (admin CLI / GUI / display
+                    // file). The code itself stays out of the log.
                     daemon.pairing.write_display(&name, &code);
-                    tracing::warn!("pairing code for {name}: {code} (expires in 300s)");
+                    tracing::warn!("pairing code displayed for {name} (expires in 300s)");
                     Response::ok(json!({"started": true, "expiresInSecs": 300}))
                 }
                 Err(e) => Response::err(e.code(), e.to_string()),
@@ -1561,6 +1635,10 @@ async fn dispatch(
             Response::ok(json!({
                 "challenge": challenge,
                 "expiresInSecs": super::pairing::PAIR_CODE_TTL_SECS,
+                // Goes into the QR with the challenge: a Client that pins
+                // its dial to it reaches this Host or no one — a machine
+                // at the same address cannot read the challenge.
+                "tlsPin": super::identity::stored_tls_spki_fingerprint().unwrap_or_default(),
             }))
         }
         // Remote Access diagnostics + configuration (Milestone 2):
@@ -2041,10 +2119,18 @@ async fn dispatch(
             Response::ok(json!({"answered": rid}))
         }
         "host.listDir" => {
-            // In-app Host path picker backing op (spec 04.1.1).
-            let abs = p["path"].as_str().unwrap_or("/");
+            // In-app Host path picker backing op (spec 04.1.1). An
+            // empty path asks for the picker's start folder — the Host
+            // user's home (the phone folder picker's machine-home
+            // step) — and the response carries the resolved path.
+            let requested = p["path"].as_str().unwrap_or("");
+            let abs = if requested.is_empty() {
+                std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+            } else {
+                requested.to_string()
+            };
             let ws = LocalWorkspaceService::new(PathBuf::from("/"));
-            match ws.list_dir_absolute(Path::new(abs)) {
+            match ws.list_dir_absolute(Path::new(&abs)) {
                 Ok(entries) => Response::ok(json!({
                     "path": abs,
                     "entries": entries.iter().map(|(path, is_dir)| json!({"path": path, "isDir": is_dir})).collect::<Vec<_>>(),
@@ -2565,6 +2651,11 @@ fn client_is_observer_only(daemon: &Daemon, client_id: &str) -> bool {
 /// repository-restricted grant (unrestricted shell cannot be confined
 /// to one repository). `host.resources` stays read-level (sampled,
 /// read-only) so Viewer dashboards keep working.
+///
+/// `ai.job.run` is here for the reason `ai.http` is (see the stream
+/// handler): it runs a client-written prompt on the daemon-managed
+/// opencode serve with the Host user's privileges, which no
+/// repository-scoped grant can confine.
 fn op_requires_full(op: &str) -> bool {
     SESSIONLESS_HOST_OPS.contains(&op) && op != "host.resources"
         || op.starts_with("host.machine")
@@ -2585,6 +2676,7 @@ fn op_requires_full(op: &str) -> bool {
                 | "pty_kill"
                 | "opencode_serve_start"
                 | "opencode_serve_stop"
+                | "ai.job.run"
         )
 }
 
@@ -2855,6 +2947,8 @@ fn is_mutating_op(op: &str) -> bool {
             | "detect_editors"
             | "diagnostics_bundle"
             | "repo_check_transfer_conflicts"
+            | "opencode_detect"
+            | "opencode_serve_status"
             | "host.listSessions"
             | "host.listCheckouts"
             | "host.listDir"
@@ -3308,6 +3402,7 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "device_clone_checkout",
     "device_scan_repos",
     "device_repo_remotes",
+    "device_perf_sample",
     "remote_repo_open",
     "remote_poll_set_paused",
     "rshell_create",
@@ -3376,7 +3471,13 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "hosts_export_public",
     "hosts_import_public",
     "host_assisted_probe",
-    "host_assisted_install",
+    "host_setup_remote",
+    "host_discovery_start",
+    "host_discovery_stop",
+    "protocol_stream_open",
+    "protocol_stream_close",
+    "hosts_forget",
+    "host_remote_access_set_adb_enabled",
 ];
 
 fn forge_repo(
@@ -5569,7 +5670,17 @@ async fn dispatch_engine_op2(
             let detected = crate::opencode::opencode_detect().await;
             Some(Response::ok(json!(detected)))
         }
-        "opencode_serve_status" => Some(Response::ok(json!(daemon.opencode.status()))),
+        "opencode_serve_status" => {
+            // The serve password opens the Host's opencode without the
+            // grant ladder; a remote Client reaches that server only
+            // through `ai.http` (Full grant, re-checked per read), so the
+            // password never leaves this machine.
+            let mut serve = daemon.opencode.status();
+            if caller.auth_mode != "local" {
+                serve.password = None;
+            }
+            Some(Response::ok(json!(serve)))
+        }
         "opencode_serve_start" => {
             // Older Clients still send `cwd`/`force_cwd`; the server runs
             // from a neutral cwd and addresses workspaces per request.
@@ -8079,7 +8190,7 @@ where
 
 async fn handle_stream_open(
     daemon: Arc<Daemon>,
-    state: &ConnState,
+    state: &mut ConnState,
     frame: Frame,
     tx: mpsc::Sender<Frame>,
 ) {
@@ -8104,7 +8215,7 @@ async fn handle_stream_open(
             let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
             let root = checkout_root_for_session(&daemon, &session_id)
                 .unwrap_or_else(|| PathBuf::from("/"));
-            let terminal_key = format!("stream-{stream_id}");
+            let terminal_key = stream_terminal_key(&state.stream_scope, stream_id);
             match spawn_terminal(
                 &daemon,
                 &terminal_key,
@@ -8113,7 +8224,7 @@ async fn handle_stream_open(
                 Some((tx.clone(), stream_id)),
             ) {
                 Ok(()) => {
-                    let _ = state;
+                    state.terminal_streams.insert(stream_id);
                 }
                 Err(e) => {
                     let close = Frame {
@@ -8177,11 +8288,8 @@ async fn handle_stream_open(
                 }
             }
             let tx2 = tx.clone();
-            let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            daemon
-                .stream_cancels
-                .lock()
-                .insert(stream_id, cancel_token.clone());
+            let cancel_token = register_stream(&daemon, &state.stream_scope, stream_id);
+            let scope = state.stream_scope.clone();
             let daemon_c = daemon.clone();
             let client_id_c = state.client_id.clone().unwrap_or_default();
             let auth_local = state.auth_mode == "local";
@@ -8263,7 +8371,7 @@ async fn handle_stream_open(
                         }
                     }
                 }
-                daemon_c.stream_cancels.lock().remove(&stream_id);
+                let _ = daemon_c.stream_cancels.lock().remove(&(scope, stream_id));
                 let close = Frame {
                     kind: crate::mgp::kind::STREAM_CLOSE,
                     id: stream_id,
@@ -8282,38 +8390,110 @@ async fn handle_stream_open(
                 let _ = send_blocking(&txc, close, None);
             });
         }
-        "transfer" => {
-            // File download from the Host: params {path} → raw chunks.
-            let path = params["path"].as_str().unwrap_or("").to_string();
-            let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
-            let tx2 = tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let root = checkout_root_for_session(&daemon, &session_id).unwrap_or_default();
-                let full = root.join(&path);
-                let Ok(bytes) = std::fs::read(&full) else {
-                    let close = Frame {
-                        kind: crate::mgp::kind::STREAM_CLOSE,
-                        id: stream_id,
-                        payload: br#"{"reason":"error","message":"read failed"}"#.to_vec(),
-                    };
-                    let _ = send_blocking(&tx2, close, None);
-                    return;
-                };
-                for chunk in bytes.chunks(256 * 1024) {
-                    let f = Frame {
-                        kind: crate::mgp::kind::STREAM_DATA,
-                        id: stream_id,
-                        payload: chunk.to_vec(),
-                    };
-                    let txc = tx2.clone();
-                    if !send_blocking(&txc, f, None) {
-                        return;
-                    }
-                }
+        "ai.http" => {
+            // One HTTP request proxied to the daemon-managed opencode
+            // serve (`host::ai_proxy`): the assistant runs on this Host
+            // for a Client that chose it as its AI machine. An agentic
+            // server executes with the Host user's privileges, so this
+            // is Full-access only (ADR 0015), never for a
+            // repository-restricted grant, and the grant is re-checked
+            // between body reads like the log walk does between pages.
+            // Frames: `{"head": …}` then `{"chunk": "<base64>"}`.
+            if state.auth_mode != "local" && !conn_allows_full(&daemon, state) {
                 let close = Frame {
                     kind: crate::mgp::kind::STREAM_CLOSE,
                     id: stream_id,
-                    payload: br#"{"reason":"eof"}"#.to_vec(),
+                    payload: br#"{"reason":"error","message":"running AI on this machine requires a full access grant"}"#
+                        .to_vec(),
+                };
+                let _ = tx.send(close).await;
+                return;
+            }
+            let request = match crate::host::ai_proxy::parse_request(&params) {
+                Ok(r) => r,
+                Err(message) => {
+                    let close = Frame {
+                        kind: crate::mgp::kind::STREAM_CLOSE,
+                        id: stream_id,
+                        payload: serde_json::to_vec(
+                            &json!({"reason": "error", "message": message}),
+                        )
+                        .unwrap_or_default(),
+                    };
+                    let _ = tx.send(close).await;
+                    return;
+                }
+            };
+            let cancel_token = register_stream(&daemon, &state.stream_scope, stream_id);
+            let tx2 = tx.clone();
+            let daemon_c = daemon.clone();
+            let client_id_c = state.client_id.clone().unwrap_or_default();
+            let scope = state.stream_scope.clone();
+            let auth_local = state.auth_mode == "local";
+            tokio::task::spawn_blocking(move || {
+                let allowed = || {
+                    auth_local
+                        || daemon_c
+                            .pairing
+                            .grant_for(&client_id_c)
+                            .is_some_and(|g| g.level.allows_full() && !g.is_restricted_to_repos())
+                };
+                let mut connected = true;
+                let result = crate::host::ai_proxy::serve(
+                    &daemon_c.opencode,
+                    &request,
+                    &cancel_token,
+                    &allowed,
+                    &mut |event| {
+                        let payload = match event {
+                            crate::host::ai_proxy::AiHttpEvent::Head {
+                                status,
+                                status_text,
+                                headers,
+                            } => serde_json::to_vec(&json!({
+                                "head": {
+                                    "status": status,
+                                    "statusText": status_text,
+                                    "headers": headers,
+                                }
+                            }))
+                            .unwrap_or_default(),
+                            crate::host::ai_proxy::AiHttpEvent::Chunk(bytes) => serde_json::to_vec(
+                                &json!({"chunk": crate::host::identity::b64(&bytes)}),
+                            )
+                            .unwrap_or_default(),
+                        };
+                        let frame = Frame {
+                            kind: crate::mgp::kind::STREAM_DATA,
+                            id: stream_id,
+                            payload,
+                        };
+                        connected = send_blocking(&tx2, frame, None);
+                        connected
+                    },
+                );
+                let _ = daemon_c.stream_cancels.lock().remove(&(scope, stream_id));
+                if !connected {
+                    // The Client went away; nothing to report.
+                    return;
+                }
+                let reason = if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                    "cancelled"
+                } else if result.is_ok() {
+                    "eof"
+                } else {
+                    "error"
+                };
+                let close = Frame {
+                    kind: crate::mgp::kind::STREAM_CLOSE,
+                    id: stream_id,
+                    payload: match &result {
+                        Err(message) if reason == "error" => {
+                            serde_json::to_vec(&json!({"reason": "error", "message": message}))
+                                .unwrap_or_default()
+                        }
+                        _ => format!(r#"{{"reason":"{reason}"}}"#).into_bytes(),
+                    },
                 };
                 let _ = send_blocking(&tx2, close, None);
             });
@@ -8387,10 +8567,13 @@ fn spawn_terminal(
             master,
         },
     );
-    daemon
-        .sessions
-        .register_terminal(session_id, terminal_key)
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = daemon.sessions.register_terminal(session_id, terminal_key) {
+        // Nothing would read this pty again, and no session lists the
+        // key, so not even a session.close would find the shell: end it
+        // now instead of leaving it parked in the registry.
+        kill_terminal(daemon, terminal_key);
+        return Err(e.to_string());
+    }
     let rt_handle = tokio::runtime::Handle::try_current().ok();
     // Scrollback replay for reattach.
     let scrollback = daemon.sessions.scrollback(session_id, terminal_key);
@@ -8455,8 +8638,8 @@ fn spawn_terminal(
     Ok(())
 }
 
-fn write_terminal_input(daemon: &Daemon, stream_id: u64, data: &[u8]) {
-    let key = format!("stream-{stream_id}");
+fn write_terminal_input(daemon: &Daemon, scope: &str, stream_id: u64, data: &[u8]) {
+    let key = stream_terminal_key(scope, stream_id);
     // Clone the writer out under the map lock? Box<dyn Write> is not
     // clonable; write while holding the terminals lock (input is small
     // and infrequent relative to output).
@@ -8577,10 +8760,62 @@ pub fn broker_socket_path() -> PathBuf {
     }
 }
 
-fn acquire_lockfile(data_dir: &Path) -> Result<PathBuf, String> {
+/// Path of the file naming the registered daemon's pid.
+fn daemon_lock_path() -> PathBuf {
+    super::host_run_dir().join(format!("daemon-{}.lock", super::host_run_tag()))
+}
+
+/// What the running daemon was started as: its build, and the LAN
+/// listener it bound. Recorded beside the lockfile, so other processes
+/// can tell a daemon from the binary on disk — one still running what
+/// an interrupted setup replaced — and from the listener config (which
+/// may have changed since it started).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningDaemon {
+    pub build: String,
+    pub port: u16,
+    pub announce_mdns: bool,
+}
+
+fn daemon_state_path() -> PathBuf {
+    super::host_run_dir().join(format!("daemon-{}.state", super::host_run_tag()))
+}
+
+/// The registered daemon's [`RunningDaemon`]: `None` when no daemon
+/// runs, or one older than the state file does.
+pub fn running_daemon() -> Option<RunningDaemon> {
+    if !daemon_running() {
+        return None;
+    }
+    let state = std::fs::read(daemon_state_path()).ok()?;
+    serde_json::from_slice(&state).ok()
+}
+
+/// Removes what says a daemon is registered — both lockfile names (the
+/// untagged one is from builds that wrote it) and the state file — when
+/// it still names `pid`. For a daemon that cannot do it itself: killed,
+/// or already gone. One registered since then is left alone.
+fn forget_registered_daemon(pid: u32) {
+    if local_daemon_pid() != Some(pid) {
+        return;
+    }
+    let run = super::host_run_dir();
+    for name in [
+        "daemon.lock".to_string(),
+        format!("daemon-{}.lock", super::host_run_tag()),
+    ] {
+        let _ = std::fs::remove_file(run.join(name));
+    }
+    let _ = std::fs::remove_file(daemon_state_path());
+}
+
+/// Registers this process as the daemon (refusing when one runs) and
+/// records what it was started as.
+fn acquire_lockfile(state: &RunningDaemon) -> Result<PathBuf, String> {
     let run = super::host_run_dir();
     std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
-    let lock = run.join(format!("daemon-{}.lock", super::host_run_tag()));
+    let lock = daemon_lock_path();
     if lock.exists() {
         if let Ok(text) = std::fs::read_to_string(&lock) {
             if let Ok(pid) = text.trim().parse::<u32>() {
@@ -8591,7 +8826,9 @@ fn acquire_lockfile(data_dir: &Path) -> Result<PathBuf, String> {
         }
     }
     std::fs::write(&lock, std::process::id().to_string()).map_err(|e| e.to_string())?;
-    let _ = data_dir;
+    if let Ok(state) = serde_json::to_vec(state) {
+        let _ = std::fs::write(daemon_state_path(), state);
+    }
     Ok(lock)
 }
 
@@ -8639,9 +8876,23 @@ fn pid_is_own_daemon(pid: u32) -> bool {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         unsafe { libc_kill(pid, 0) == 0 }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // No /proc to read a state from: ask the system, as the shell's
+        // `kill -0` does. (Answering "alive" for every pid turned a
+        // lockfile left by a killed daemon into a daemon that never
+        // starts again.)
+        crate::process::command("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
     #[cfg(windows)]
     {
@@ -8681,25 +8932,44 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Pid of the currently registered local daemon (lockfile), if any.
+/// Pid of the currently registered local daemon (lockfile), if any. Reads
+/// the tagged lockfile [`acquire_lockfile`] writes; the untagged
+/// `daemon.lock` is accepted too, from builds that wrote that name.
 pub fn local_daemon_pid() -> Option<u32> {
-    let lock = super::host_run_dir().join("daemon.lock");
-    std::fs::read_to_string(lock)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
+    let run = super::host_run_dir();
+    [
+        format!("daemon-{}.lock", super::host_run_tag()),
+        "daemon.lock".to_string(),
+    ]
+    .into_iter()
+    .find_map(|name| {
+        std::fs::read_to_string(run.join(name))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+    })
+}
+
+/// True while a daemon process registered in the lockfile is alive.
+pub fn daemon_running() -> bool {
+    local_daemon_pid().is_some_and(|pid| pid_alive(pid) && pid_is_own_daemon(pid))
 }
 
 /// Stop the local daemon recorded in the lockfile (TERM, then KILL after
 /// a grace period). Used by the Client when a connect discovers a stale
 /// daemon binary (version mismatch in the Hello ack): the long-lived
 /// daemon otherwise serves "capability_missing" for newer ops forever
-/// because `ensure_daemon_running` only checks liveness. Returns true
-/// when no live daemon remains.
+/// because `ensure_daemon_running` only checks liveness. Only a process
+/// that is one of our daemons is signalled — a lockfile left by a daemon
+/// that died names a pid that may belong to something else by now, and
+/// that one is forgotten, not killed. Once the daemon is gone its
+/// registration is removed too: one that had to be killed cannot do it.
+/// Returns true when no live daemon remains.
 pub fn stop_local_daemon() -> bool {
     let Some(pid) = local_daemon_pid() else {
         return true;
     };
-    if !pid_alive(pid) {
+    if !pid_is_own_daemon(pid) || !pid_alive(pid) {
+        forget_registered_daemon(pid);
         return true;
     }
     #[cfg(windows)]
@@ -8720,6 +8990,7 @@ pub fn stop_local_daemon() -> bool {
     }
     for _ in 0..20 {
         if !pid_alive(pid) {
+            forget_registered_daemon(pid);
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -8734,6 +9005,7 @@ pub fn stop_local_daemon() -> bool {
     }
     for _ in 0..20 {
         if !pid_alive(pid) {
+            forget_registered_daemon(pid);
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -8741,35 +9013,27 @@ pub fn stop_local_daemon() -> bool {
     !pid_alive(pid)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe fn libc_kill(pid: u32, _sig: i32) -> i32 {
-    // Avoid a libc dependency: syscall via /proc presence on Linux; on
-    // macOS fall back to `kill` command probe result cached by caller.
-    #[cfg(target_os = "linux")]
-    {
-        // A zombie still has a /proc entry (and passes kill(pid, 0)) but
-        // is dead: state field 'Z' in /proc/{pid}/stat (after the comm
-        // in parens, which may itself contain spaces/parens).
-        let stat_path = format!("/proc/{pid}/stat");
-        match std::fs::read_to_string(&stat_path) {
-            Ok(stat) => {
-                let state = stat
-                    .rsplit(')')
-                    .next()
-                    .and_then(|rest| rest.split_whitespace().next());
-                if state == Some("Z") {
-                    -1
-                } else {
-                    0
-                }
+    // Avoid a libc dependency: the process's presence and state as
+    // /proc shows them.
+    // A zombie still has a /proc entry (and passes kill(pid, 0)) but
+    // is dead: state field 'Z' in /proc/{pid}/stat (after the comm
+    // in parens, which may itself contain spaces/parens).
+    let stat_path = format!("/proc/{pid}/stat");
+    match std::fs::read_to_string(&stat_path) {
+        Ok(stat) => {
+            let state = stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().next());
+            if state == Some("Z") {
+                -1
+            } else {
+                0
             }
-            Err(_) => -1,
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        0
+        Err(_) => -1,
     }
 }
 
@@ -8837,7 +9101,21 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
     init_headless_logging();
     let config = DaemonConfig::default();
     let _ = args;
-    let lock_path = acquire_lockfile(&config.data_dir)?;
+    // The LAN listener this start binds, from the config and environment
+    // now: what gets recorded as what the daemon was started as. An
+    // explicit MYGITUI_HOST_TCP_PORT override wins; the local socket
+    // surface is unaffected either way.
+    let ra_cfg = super::remote_access::load(&config.data_dir);
+    let env_port = std::env::var("MYGITUI_HOST_TCP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let tcp_port = super::remote_access::effective_tcp_port(&ra_cfg, env_port);
+    let with_mdns = tcp_port != 0 && config.announce_mdns && ra_cfg.announce_mdns;
+    let lock_path = acquire_lockfile(&RunningDaemon {
+        build: DAEMON_BUILD_ID.to_string(),
+        port: tcp_port,
+        announce_mdns: with_mdns,
+    })?;
     let daemon = Daemon::new(&config)?;
     // Host resources/pressure sampler (ADR 0010): 5 s daemon-resident
     // sampling so `host.resources` reads are cache hits and CPU% is a
@@ -8970,14 +9248,8 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
         tracing::info!("broker pipe listening at {}", bpipe_path.display());
     }
     // Direct TCP/WSS surface + mDNS: gated by the persisted Remote
-    // Access config (LAN off until the owner enables it, spec 11).
-    // An explicit MYGITUI_HOST_TCP_PORT env override wins; the local
-    // socket surface above is unaffected either way.
-    let ra_cfg = super::remote_access::load(&config.data_dir);
-    let env_port = std::env::var("MYGITUI_HOST_TCP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok());
-    let tcp_port = super::remote_access::effective_tcp_port(&ra_cfg, env_port);
+    // Access config (LAN off until the owner enables it, spec 11), as
+    // read before registering.
     if tcp_port != 0 {
         let d = daemon.clone();
         handles.push(tokio::spawn(async move {
@@ -8990,7 +9262,7 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
         tracing::info!("remote access disabled; LAN listeners off (remote-access.json)");
     }
     // mDNS announcement (only when a LAN listener exists).
-    if tcp_port != 0 && config.announce_mdns && ra_cfg.announce_mdns {
+    if with_mdns {
         let _mdns = announce_mdns(&daemon, tcp_port);
     }
     // Outbound Relay connection (persistent, backoff inside).
@@ -9001,13 +9273,40 @@ pub async fn daemon_main(args: &[String]) -> Result<(), String> {
             super::client::relay_host_loop(d, url).await;
         });
     }
-    // Serve until killed; lockfile cleaned on graceful exit.
-    let _ = tokio::signal::ctrl_c().await;
+    // Serve until asked to stop: Ctrl-C, or the TERM `host admin stop`
+    // and the desktop send. The daemon takes its own registration with
+    // it when it ends; one that is killed has it removed by the stopper.
+    wait_for_stop_signal().await;
+    let _ = daemon.opencode.stop();
     let _ = std::fs::remove_file(&lock_path);
+    let _ = std::fs::remove_file(daemon_state_path());
     for h in handles {
         h.abort();
     }
     Ok(())
+}
+
+/// Resolves on the first of Ctrl-C and SIGTERM (where SIGTERM exists).
+#[cfg(unix)]
+async fn wait_for_stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = match signal(SignalKind::terminate()) {
+        Ok(signals) => signals,
+        Err(e) => {
+            tracing::error!("cannot listen for SIGTERM ({e}); only Ctrl-C stops the daemon");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// mDNS service type for LAN discovery (spec 02.4.6). mdns-sd 0.13
@@ -11909,6 +12208,28 @@ mod e2e_tests {
         assert!(grant_allows_op(&grant, "repo_stage"));
     }
 
+    /// The assistant runs with the Host user's privileges, so nothing
+    /// under a repository-scoped grant may start it (ADR 0015/0019).
+    #[test]
+    fn running_ai_on_the_host_is_full_only() {
+        assert!(op_requires_full("ai.job.run"));
+        assert!(!grant_allows_op(
+            &AccessGrant::new(AccessLevel::Developer),
+            "ai.job.run"
+        ));
+        let mut restricted = AccessGrant::full();
+        restricted.repo_paths = vec!["/work/only-this".to_string()];
+        assert!(!grant_allows_op(&restricted, "ai.job.run"));
+        assert!(grant_allows_op(&AccessGrant::full(), "ai.job.run"));
+        // Asking which Hosts can serve is a read at every grant level.
+        for op in ["opencode_detect", "opencode_serve_status"] {
+            assert!(grant_allows_op(&AccessGrant::viewer(), op), "{op}");
+            assert!(grant_allows_op(&restricted, op), "{op}");
+        }
+        assert!(op_requires_full("opencode_serve_start"));
+        assert!(op_requires_full("opencode_serve_stop"));
+    }
+
     #[test]
     fn repo_scope_contains_paths_and_rejects_escape() {
         let root = std::env::temp_dir().join(format!(
@@ -12023,5 +12344,675 @@ mod netop_cancel_tests {
         assert!(resp2.ok, "fetch should succeed: {:?}", resp2.error);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Stream ownership (see `StreamKey`) and the `ai.http` grant ladder:
+/// a stream belongs to the connection that opened it, a connection's
+/// end cancels what it left in flight, and the assistant tunnel is
+/// Full-only at open and for as long as it runs.
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// One daemon connection over bare channels. Dropping the inbound
+    /// end is a client going away mid-stream.
+    struct Conn {
+        to_server: Option<mpsc::Sender<Frame>>,
+        from_server: mpsc::Receiver<Frame>,
+        next_id: u64,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Conn {
+        fn open(daemon: Arc<Daemon>, transport: &'static str) -> Self {
+            let (ctx, crx) = mpsc::channel::<Frame>(256);
+            let (tx, rx) = mpsc::channel::<Frame>(256);
+            let task = tokio::spawn(handle_connection(daemon, crx, tx, transport, None));
+            Self {
+                to_server: Some(ctx),
+                from_server: rx,
+                next_id: 0,
+                task,
+            }
+        }
+
+        async fn send(&self, frame: Frame) {
+            self.to_server
+                .as_ref()
+                .unwrap()
+                .send(frame)
+                .await
+                .expect("daemon connection gone");
+        }
+
+        async fn recv(&mut self) -> Frame {
+            tokio::time::timeout(Duration::from_secs(10), self.from_server.recv())
+                .await
+                .expect("timeout waiting for a daemon frame")
+                .expect("daemon closed the connection")
+        }
+
+        fn hello_frame(
+            &mut self,
+            client_id: &str,
+            auth_mode: &str,
+            signature: Option<String>,
+        ) -> Frame {
+            self.next_id += 1;
+            let hello = crate::mgp::Hello {
+                protocol: crate::mgp::ProtocolVersion { major: 1, minor: 0 },
+                client_id: client_id.into(),
+                client_name: client_id.into(),
+                auth_mode: auth_mode.into(),
+                signature,
+                pubkey_ed25519: Some(crate::host::identity::b64(&[7u8; 32])),
+            };
+            frame_json(crate::mgp::kind::HELLO, self.next_id, &hello).unwrap()
+        }
+
+        /// Same-machine trusted connection.
+        async fn hello_local(&mut self, client_id: &str) {
+            let frame = self.hello_frame(client_id, "local", None);
+            self.send(frame).await;
+            assert_eq!(self.recv().await.kind, crate::mgp::kind::HELLO);
+        }
+        async fn request(&mut self, op: &str, params: Value) -> Response {
+            self.next_id += 1;
+            let id = self.next_id;
+            let req = Request {
+                op: op.into(),
+                session_id: None,
+                params,
+            };
+            self.send(frame_json(crate::mgp::kind::REQUEST, id, &req).unwrap())
+                .await;
+            loop {
+                let f = self.recv().await;
+                if f.kind == crate::mgp::kind::RESPONSE && f.id == id {
+                    return serde_json::from_slice(&f.payload).unwrap();
+                }
+            }
+        }
+
+        async fn stream_open(&mut self, kind: &str, params: Value) -> u64 {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut params = params;
+            params["streamKind"] = json!(kind);
+            self.send(frame_json(crate::mgp::kind::STREAM_OPEN, id, &params).unwrap())
+                .await;
+            id
+        }
+
+        async fn stream_close(&mut self, id: u64) {
+            self.send(Frame {
+                kind: crate::mgp::kind::STREAM_CLOSE,
+                id,
+                payload: vec![],
+            })
+            .await;
+        }
+
+        /// The next data or close frame of stream `id`.
+        async fn stream_frame(&mut self, id: u64) -> Frame {
+            loop {
+                let f = self.recv().await;
+                if f.id == id
+                    && matches!(
+                        f.kind,
+                        k if k == crate::mgp::kind::STREAM_DATA
+                            || k == crate::mgp::kind::STREAM_CLOSE
+                    )
+                {
+                    return f;
+                }
+            }
+        }
+
+        /// `(payloads, reason, message)` of stream `id` up to its close.
+        async fn stream_to_close(&mut self, id: u64) -> (Vec<Value>, String, Option<String>) {
+            let mut payloads = Vec::new();
+            loop {
+                let f = self.stream_frame(id).await;
+                if f.kind == crate::mgp::kind::STREAM_CLOSE {
+                    let body: Value = serde_json::from_slice(&f.payload).unwrap();
+                    return (
+                        payloads,
+                        body["reason"].as_str().unwrap_or("").to_string(),
+                        body["message"].as_str().map(str::to_string),
+                    );
+                }
+                payloads.push(serde_json::from_slice(&f.payload).unwrap());
+            }
+        }
+
+        /// Blocks until the daemon has handled everything sent so far
+        /// (frames are handled in order).
+        async fn settle(&mut self) {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.send(Frame {
+                kind: crate::mgp::kind::PING,
+                id,
+                payload: vec![],
+            })
+            .await;
+            loop {
+                let f = self.recv().await;
+                if f.kind == crate::mgp::kind::PONG && f.id == id {
+                    return;
+                }
+            }
+        }
+
+        /// True when no stream frame for `id` arrives within `ms`.
+        async fn stream_quiet(&mut self, id: u64, ms: u64) -> bool {
+            match tokio::time::timeout(Duration::from_millis(ms), self.from_server.recv()).await {
+                Err(_) => true,
+                Ok(None) => false,
+                Ok(Some(f)) => !(f.id == id && f.kind != crate::mgp::kind::STREAM_DATA),
+            }
+        }
+
+        /// The client goes away; the connection's cleanup has run once
+        /// this returns.
+        async fn disconnect(mut self) {
+            drop(self.to_server.take());
+            tokio::time::timeout(Duration::from_secs(10), self.task)
+                .await
+                .expect("connection task did not end")
+                .expect("connection task panicked");
+        }
+    }
+
+    /// Waits for `condition`, failing with `what` after 10 s.
+    async fn settles(what: &str, mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    fn test_daemon(tag: &str) -> (Arc<Daemon>, PathBuf) {
+        let data_dir = std::env::temp_dir().join(format!(
+            "mygitui-streams-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        };
+        (Daemon::new(&config).unwrap(), data_dir)
+    }
+
+    /// Pairs `key` with the daemon out of band, then opens an
+    /// authenticated remote connection carrying `grant`.
+    async fn paired(
+        daemon: &Arc<Daemon>,
+        key: &Ed25519Identity,
+        client_id: &str,
+        grant: AccessGrant,
+    ) -> Conn {
+        let code = daemon
+            .pairing
+            .begin(client_id, client_id, &key.public_key_b64())
+            .unwrap();
+        daemon.pairing.confirm(client_id, &code).unwrap();
+        assert!(daemon.pairing.set_grant(client_id, grant));
+        let mut conn = Conn::open(daemon.clone(), "tcp");
+        let frame = conn.hello_frame(client_id, "paired", None);
+        conn.send(frame).await;
+        let f = conn.recv().await;
+        assert_eq!(f.kind, crate::mgp::kind::HELLO);
+        let ack: HelloAck = serde_json::from_slice(&f.payload).unwrap();
+        let nonce = super::super::identity::unhex(&ack.auth_challenge.expect("challenge")).unwrap();
+        let frame = conn.hello_frame(client_id, "paired", Some(key.sign_hex(&nonce)));
+        conn.send(frame).await;
+        assert_eq!(
+            conn.recv().await.kind,
+            crate::mgp::kind::HELLO,
+            "signed Hello refused"
+        );
+        conn
+    }
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// A stand-in for the Host's opencode serve: accepts one proxied
+    /// connection, records the request it received, answers `respond`,
+    /// and sets `hung_up` once the proxy hangs up. With `hold` the
+    /// connection stays open until then; otherwise the serve closes
+    /// first. Returns the base URL.
+    fn fake_serve(
+        respond: &[u8],
+        hold: bool,
+    ) -> (String, Seen, Arc<std::sync::atomic::AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::default();
+        let hung_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen2, hung_up2) = (seen.clone(), hung_up.clone());
+        let respond = respond.to_vec();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 8192];
+            socket
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            loop {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+                let complete = request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .is_some_and(|end| {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let body = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        request.len() >= end + 4 + body
+                    });
+                if complete {
+                    break;
+                }
+            }
+            seen2
+                .lock()
+                .push(String::from_utf8_lossy(&request).to_string());
+            let _ = socket.write_all(&respond);
+            if hold {
+                let _ = socket.set_read_timeout(None);
+                while let Ok(n) = socket.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            hung_up2.store(true, Ordering::Relaxed);
+        });
+        (url, seen, hung_up)
+    }
+
+    /// A live child for the attached registry (reaped when the daemon
+    /// goes away).
+    #[cfg(unix)]
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    /// Runs a stream test on a multi-thread runtime whose shutdown does
+    /// not wait for blocking tasks. A tunnel that fails to end when its
+    /// client goes away must fail its test, not hang the suite on the
+    /// daemon task it left behind (a runtime's `Drop` waits for those).
+    fn run_stream_test(test: impl std::future::Future<Output = ()>) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(test)));
+        rt.shutdown_background();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    const HELD_SSE: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    fn ai_event_params() -> Value {
+        json!({"method": "GET", "path": "/api/event"})
+    }
+
+    #[test]
+    fn the_transfer_stream_is_not_served() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("transfer");
+            let mut conn = Conn::open(daemon.clone(), "local");
+            conn.hello_local("owner").await;
+            let stream = conn
+                .stream_open("transfer", json!({"path": "/etc/hostname"}))
+                .await;
+            let f = conn.stream_frame(stream).await;
+            assert_eq!(
+                f.kind,
+                crate::mgp::kind::STREAM_CLOSE,
+                "no data frame first"
+            );
+            let body: Value = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(body["reason"], "error");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown stream kind"),
+                "{}",
+                body["message"]
+            );
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ai_http_needs_an_unrestricted_full_grant() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("aigrant");
+            // Nothing listens here: a stream that got past the gate would
+            // fail on the connect instead of on the grant.
+            let port = {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            daemon
+                .opencode
+                .attach_for_tests(sleeper(), format!("http://127.0.0.1:{port}"), None);
+            let key = Ed25519Identity::generate().unwrap();
+            let mut restricted = AccessGrant::full();
+            restricted.repo_paths.push("/".into());
+            let refusals = [
+                (AccessGrant::viewer(), "viewer"),
+                (AccessGrant::new(AccessLevel::Developer), "developer"),
+                (restricted, "repository-restricted full"),
+            ];
+            for (grant, label) in refusals {
+                let client_id = format!("client-{label}");
+                let mut conn = paired(&daemon, &key, &client_id, grant).await;
+                let stream = conn.stream_open("ai.http", ai_event_params()).await;
+                let f = conn.stream_frame(stream).await;
+                assert_eq!(f.kind, crate::mgp::kind::STREAM_CLOSE, "{label}");
+                let body: Value = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(body["reason"], "error", "{label}");
+                assert!(
+                    body["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("full access grant"),
+                    "{label}: {}",
+                    body["message"]
+                );
+                assert!(
+                    daemon.stream_cancels.lock().is_empty(),
+                    "{label}: refused at open, so nothing is left in flight"
+                );
+                drop(conn);
+            }
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ai_http_runs_for_a_full_grant_with_the_serves_own_credentials() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("aiok");
+            let (url, seen, _) = fake_serve(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"ok\":1}",
+            false,
+        );
+            daemon
+                .opencode
+                .attach_for_tests(sleeper(), url, Some("serve-secret".into()));
+            let key = Ed25519Identity::generate().unwrap();
+            let mut conn = paired(&daemon, &key, "client-full", AccessGrant::full()).await;
+            let stream = conn
+            .stream_open(
+                "ai.http",
+                json!({
+                    "method": "POST",
+                    "path": "/api/session?x=1",
+                    "headers": [["content-type", "application/json"], ["authorization", "Basic Y2xpZW50"]],
+                    "bodyB64": crate::host::identity::b64(b"{}"),
+                }),
+            )
+            .await;
+            let (payloads, reason, message) = conn.stream_to_close(stream).await;
+            assert_eq!((reason.as_str(), message), ("eof", None));
+            assert_eq!(payloads[0]["head"]["status"], 200);
+            let mut body = Vec::new();
+            for payload in &payloads[1..] {
+                body.extend(
+                    crate::host::identity::unb64(payload["chunk"].as_str().unwrap()).unwrap(),
+                );
+            }
+            assert_eq!(body, b"{\"ok\":1}");
+
+            // The serve saw the daemon's credentials and framing, never the
+            // Client's.
+            let request = seen.lock()[0].clone();
+            assert!(
+                request.starts_with("POST /api/session?x=1 HTTP/1.1\r\n"),
+                "{request:?}"
+            );
+            let expected = crate::host::identity::b64(b"opencode:serve-secret");
+            assert!(
+                request.contains(&format!("Authorization: Basic {expected}\r\n")),
+                "{request:?}"
+            );
+            assert!(!request.contains("Y2xpZW50"), "{request:?}");
+            assert!(
+                request.contains("content-type: application/json\r\n"),
+                "{request:?}"
+            );
+            assert!(request.ends_with("\r\n\r\n{}"), "{request:?}");
+
+            // The serve password itself stays on the Host.
+            let status = conn.request("opencode_serve_status", json!({})).await;
+            assert!(status.ok, "{:?}", status.error);
+            assert_eq!(status.result.unwrap()["password"], Value::Null);
+
+            drop(conn);
+            let mut owner = Conn::open(daemon.clone(), "local");
+            owner.hello_local("owner").await;
+            let status = owner.request("opencode_serve_status", json!({})).await;
+            assert_eq!(status.result.unwrap()["password"], "serve-secret");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoking_the_grant_ends_a_running_ai_tunnel() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("airevoke");
+            let (url, _, hung_up) = fake_serve(HELD_SSE, true);
+            daemon.opencode.attach_for_tests(sleeper(), url, None);
+            let key = Ed25519Identity::generate().unwrap();
+            let mut conn = paired(&daemon, &key, "client-revoked", AccessGrant::full()).await;
+            let stream = conn.stream_open("ai.http", ai_event_params()).await;
+            let f = conn.stream_frame(stream).await;
+            assert_eq!(f.kind, crate::mgp::kind::STREAM_DATA);
+            assert_eq!(
+                daemon.stream_cancels.lock().len(),
+                1,
+                "the tunnel is in flight"
+            );
+
+            // Still an authorized Client — just no longer allowed to run AI
+            // here, which the tunnel re-checks between reads.
+            assert!(daemon
+                .pairing
+                .set_grant("client-revoked", AccessGrant::viewer()));
+            let (_, reason, message) = conn.stream_to_close(stream).await;
+            assert_eq!(
+                (reason.as_str(), message.as_deref()),
+                ("error", Some("access revoked"))
+            );
+            settles("the serve connection to hang up", move || {
+                hung_up.load(Ordering::Relaxed)
+            })
+            .await;
+            assert!(daemon.stream_cancels.lock().is_empty());
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_going_away_ends_its_ai_tunnel() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("aigone");
+            let (url, _, hung_up) = fake_serve(HELD_SSE, true);
+            daemon.opencode.attach_for_tests(sleeper(), url, None);
+            let mut conn = Conn::open(daemon.clone(), "local");
+            conn.hello_local("owner").await;
+            let stream = conn.stream_open("ai.http", ai_event_params()).await;
+            let f = conn.stream_frame(stream).await;
+            assert_eq!(f.kind, crate::mgp::kind::STREAM_DATA);
+            assert_eq!(daemon.stream_cancels.lock().len(), 1);
+
+            conn.disconnect().await;
+            settles("the tunnel to end", || {
+                daemon.stream_cancels.lock().is_empty()
+            })
+            .await;
+            settles("the serve connection to hang up", move || {
+                hung_up.load(Ordering::Relaxed)
+            })
+            .await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_belongs_to_the_connection_that_opened_it() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("scope");
+            let (url, _, hung_up) = fake_serve(HELD_SSE, true);
+            daemon.opencode.attach_for_tests(sleeper(), url, None);
+            let mut a = Conn::open(daemon.clone(), "local");
+            a.hello_local("a").await;
+            let mut b = Conn::open(daemon.clone(), "local");
+            b.hello_local("b").await;
+
+            let a_stream = a.stream_open("ai.http", ai_event_params()).await;
+            assert_eq!(
+                a.stream_frame(a_stream).await.kind,
+                crate::mgp::kind::STREAM_DATA
+            );
+            let flag_of_a = daemon
+                .stream_cancels
+                .lock()
+                .values()
+                .next()
+                .cloned()
+                .unwrap();
+            let not_cancelled =
+                || !flag_of_a.load(Ordering::Relaxed) && !hung_up.load(Ordering::Relaxed);
+
+            // Stream ids are each connection's own counter, so B naming
+            // A's id — whether closing it or by going away — touches
+            // nothing of A's.
+            b.stream_close(a_stream).await;
+            b.settle().await;
+            assert!(not_cancelled());
+            assert!(
+                a.stream_quiet(a_stream, 300).await,
+                "A's stream was closed from outside"
+            );
+
+            b.disconnect().await;
+            assert!(not_cancelled());
+            assert!(
+                a.stream_quiet(a_stream, 300).await,
+                "B going away ended A's stream"
+            );
+
+            // A closing its own stream is what ends it.
+            a.stream_close(a_stream).await;
+            let (_, reason, _) = a.stream_to_close(a_stream).await;
+            assert_eq!(reason, "cancelled");
+            settles("the serve connection to hang up", move || {
+                hung_up.load(Ordering::Relaxed)
+            })
+            .await;
+            assert!(daemon.stream_cancels.lock().is_empty());
+            drop(a);
+            let _ = std::fs::remove_dir_all(&data_dir);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_going_away_ends_its_stream_terminal() {
+        run_stream_test(async {
+            let (daemon, data_dir) = test_daemon("terminal");
+            let repo = std::env::temp_dir().join(format!(
+                "mygitui-streams-repo-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&repo).unwrap();
+            git2::Repository::init(&repo).unwrap();
+            let mut conn = Conn::open(daemon.clone(), "local");
+            conn.hello_local("owner").await;
+            let opened = conn
+                .request("session.open", json!({"path": repo.to_string_lossy()}))
+                .await;
+            assert!(opened.ok, "session.open: {:?}", opened.error);
+            let session_id = opened.result.unwrap()["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let stream = conn
+                .stream_open("terminal", json!({"sessionId": session_id}))
+                .await;
+            settles("the shell to start", || {
+                !daemon.sessions.terminal_ids(&session_id).is_empty()
+            })
+            .await;
+            let keys = daemon.terminals.lock().keys().cloned().collect::<Vec<_>>();
+            assert_eq!(keys.len(), 1, "{keys:?}");
+            assert!(
+                keys[0].starts_with("stream-") && keys[0].ends_with(&format!("-{stream}")),
+                "the terminal is keyed by its connection and stream: {:?}",
+                keys[0]
+            );
+            let f = conn.stream_frame(stream).await;
+            assert_ne!(
+                f.kind,
+                crate::mgp::kind::STREAM_CLOSE,
+                "shell exited at once"
+            );
+
+            conn.disconnect().await;
+            settles("the terminal to be killed", || {
+                daemon.terminals.lock().is_empty()
+                    && daemon.sessions.terminal_ids(&session_id).is_empty()
+            })
+            .await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+            let _ = std::fs::remove_dir_all(&repo);
+        })
     }
 }

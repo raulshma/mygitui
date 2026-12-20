@@ -2,11 +2,13 @@
 //! pairing, sessions, transports. See 01-architecture.md.
 
 pub mod admin;
+pub mod ai_proxy;
 pub mod assist;
 pub mod autostart;
 pub mod client;
 pub mod clipboard;
 pub mod daemon;
+pub mod discovery;
 pub mod identity;
 pub mod migration;
 pub mod pairing;

@@ -60,7 +60,16 @@ instead of staying Client-process.
   **live round-trip** against a stub OpenAI-compatible provider in the noble
   container (`AI JOB PASS`: job `done`, assistant chat appended); the
   no-provider failure boundary is covered by
-  `ai_job_run_blocking_reports_serve_failure_without_provider`.
+  `ai_job_run_blocking_reports_serve_failure_without_provider`. The op is
+  Full-classified and refused for a Developer or repository-restricted
+  grant (`running_ai_on_the_host_is_full_only`).
+- Streams are owned by their connection and limited to the kinds the
+  daemon serves: a connection that ends takes its in-flight streams with
+  it (`a_stream_belongs_to_the_connection_that_opened_it`), and any
+  other `streamKind` — `transfer` included, so no Client reads Host
+  files by path through a stream — closes with `unknown stream kind`
+  (`the_transfer_stream_is_not_served`). `ai.http` is open to an
+  unrestricted Full grant only (`ai_http_needs_an_unrestricted_full_grant`).
 - Assisted install is implemented backend-side (probe/push/verify/autostart);
   the GUI wizard is the Device-row “Upgrade to Host…” confirm flow, not a
   multi-step wizard screen.

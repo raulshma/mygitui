@@ -3,6 +3,8 @@
 
 pub mod background;
 pub mod files;
+pub mod lan;
 pub mod lock;
 pub mod qrscan;
+pub mod shell;
 pub mod widgets;

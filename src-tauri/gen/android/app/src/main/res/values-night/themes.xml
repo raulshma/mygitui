@@ -2,6 +2,7 @@
     <!-- Base application theme (dark scheme): see values/themes.xml
          for the edge-to-edge rationale; bar icons flip to light. -->
     <style name="Theme.mygitui" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>

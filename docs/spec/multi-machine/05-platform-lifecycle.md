@@ -8,8 +8,8 @@ One binary per OS/arch (`mygitui[.exe]`) with modes:
 mygitui                                  desktop app (Tauri entry, unchanged)
 mygitui host daemon [--local-managed]    Host daemon (§01.2)
 mygitui host broker                      SSH stdio proxy (§02.4.3)
-mygitui host admin <cmd>                 pairing codes, register/unregister autostart,
-                                         status, export-logs, fingerprint display
+mygitui host admin <cmd>                 status [--json], fingerprint, pair-code, pair-mint, stop,
+                                         grant/revoke, remote-access, autostart, relay, export-logs
 mygitui relay serve [--listen …] [--tlscert/--tlskey …]   Relay (§02.4.5)
 ```
 
@@ -39,11 +39,12 @@ Registration/unregistration via `mygitui host admin autostart enable|disable|sta
 
 ### 4.1 Assisted install (Add Host wizard, desktop Client)
 
-1. User enters SSH endpoint (reuses today's Device form fields: host/port/user/auth incl. keyring-stored password) — or picks mDNS-discovered Host then supplies SSH details.
-2. Client SSHes in (russh, existing host-key TOFU), probes `uname -s/-m` + existing `mygitui host admin status` (already-installed detection).
-3. Client presents: detected OS/arch, daemon version, artifact SHA-256 (from signed manifest) for user confirmation.
-4. Push binary via SFTP to §2 path (temp name + atomic rename; create dirs; `chmod +x` POSIX), verify remote SHA-256, run `host admin autostart enable`, start daemon, wait for broker/local-socket response, record `{sshAlias?, brokerPath, endpoints}`.
-5. Proceed to Pairing (§02.5/§07.3) over Broker. Failure at any step ⇒ manual-install guidance (§4.2) with the exact command and expected checksum; partial state cleaned (temp files removed; a half-registered autostart is rolled back).
+1. The user picks a machine already registered as an SSH Device in the app (today's Device form fields: host/port/user/auth incl. keyring-stored password).
+2. Client SSHes in (russh, existing host-key TOFU), probes `uname -s/-m`, what `mygitui` is installed there (path, SHA-256, `host admin status --json`) and the SHA-256 of the binary it would install.
+3. Client presents, for confirmation: OS/arch, what is installed (nothing, this build, an older build, a build this setup did not install), the Remote Access port and whether to announce over mDNS. Nothing is written before confirmation. The artifact is the desktop app's own `mygitui` binary, so the machine must share the Client's CPU architecture; another architecture, or a foreign install in the way, stops the wizard with manual-install guidance (§4.2).
+4. Push binary via SFTP to §2 path (temp name + atomic rename; create dirs; `chmod +x` POSIX), verify remote SHA-256, `host admin remote-access enable --port N [--mdns|--no-mdns]`, `host admin autostart enable` (best-effort, the outcome is labelled), then start the daemon — or restart it when it ran the old binary or an older listener config (its Sessions end) — and wait for `host admin status` to answer on the configured port.
+5. Pairing over direct TCP (§02.4.2, §07.3) with a one-time challenge minted over the SSH session (`host admin pair-mint`). The machine answering on the network must present the identity SSH reported — the fingerprint `host admin status --json` returned, backed by that key, over a connection pinned to the TLS certificate it reported — or pairing is refused before the challenge leaves the Client. The wizard's user owns the machine — they just installed the Host over SSH — so the wizard also grants that Client Full (`host admin grant <clientId> full` over SSH). A Host that is installed but not reachable on the network is reported as a success with what is missing; every other device pairs with it from a QR or code as Viewer.
+6. A failure at any step stops the wizard with the reason and *Try again*; an unsupported machine or architecture points at manual install (§4.2). Nothing is paired, what was installed stays, and running it again re-checks and continues. The binary in place is replaced only by a copy the Host verified, and a failed transfer removes its temp file.
 
 ### 4.2 Manual install (headless-first)
 
@@ -63,8 +64,8 @@ Daemon serves assets embedded at build time (`build.rs` copies the frontend `dis
 
 ## 6. Multiple daemons / conflicts
 
-One daemon per user per machine (lockfile + socket bind; second start prints existing PID/status and exits 0). Two OS users on one machine = two daemons, two HostIds, separate data dirs — supported naturally. Port 9410 busy ⇒ daemon logs, disables TCP surface, Local/SSH paths unaffected, admin status reports it.
+One daemon per Host data dir (lockfile + socket bind; the lockfile and state file are named for the data dir — §03.8 — so daemons serving different data dirs never read each other's registration; second start prints existing PID/status and exits 0). Two OS users on one machine = two daemons, two HostIds, separate data dirs — supported naturally. Port 9410 busy ⇒ daemon logs, disables TCP surface, Local/SSH paths unaffected, admin status reports it.
 
 ## 7. Diagnostics
 
-`host admin status` prints: version, protocol, HostId/fingerprint, endpoints, autostart state, paired Clients (§07), live Sessions. `host admin export-logs` streams daemon log + store inventory to a Client-chosen path (D-read §04.5). Existing in-app diagnostics (§contracts Diagnostics) gain a Host selector.
+`host admin status` prints: version, protocol, HostId/fingerprint, endpoints, autostart state, paired Clients (§07), live Sessions. With `--json` it also carries the Host's public key and TLS certificate pin, and `runningDaemon` — the build and LAN listener the running daemon was started with, which differs from the binary's own build while a daemon from a previous binary is still up (§contracts). `host admin export-logs` streams daemon log + store inventory to a Client-chosen path (D-read §04.5). Existing in-app diagnostics (§contracts Diagnostics) gain a Host selector.

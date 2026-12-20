@@ -92,6 +92,9 @@
   import { untrack } from "svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import { onUiEvent } from "$lib/palette/events";
+  import { dockBottom } from "$lib/layout/bottomDock.svelte";
+  import { widthMode } from "$lib/layout/widthMode.svelte";
+  import { workspaceStacked } from "$lib/layout/workspaceStacked.svelte";
 
   let {
     repoId,
@@ -133,6 +136,14 @@
   const iconOptions = $derived(appIcon("tune")!);
   const iconRecents = $derived(appIcon("history")!);
   const iconCaret = $derived(appIcon("chevron-down")!);
+
+  /**
+   * At the window's bottom edge — the composer of the stacked Status
+   * view. There it joins the bottom dock, so the floating layers
+   * (assistant trigger, toasts) clear it; docked at the bottom of a
+   * sidebar it is in nothing's way.
+   */
+  const docked = $derived(widthMode.current === "stacked" && workspaceStacked.active === "status");
 
   // -- Scope selection (plan §6.1) ----------------------------------------------
   //
@@ -763,6 +774,7 @@
 <form
   class="commit-bar @container flex-none flex flex-col gap-1 px-2 py-1.5 border-t border-border bg-card text-ui-base"
   aria-label="Create commit"
+  use:dockBottom={docked}
   onsubmit={(e) => {
     e.preventDefault();
     void doCommit();

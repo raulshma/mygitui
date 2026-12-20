@@ -299,6 +299,29 @@ export interface MgpWsClientOptions {
    * failed attempt up to `reconnectMaxDelayMs` (with jitter). */
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+  /** How long a socket may take to open before the attempt counts as
+   * unreachable (ms). A refused connection reports itself at once; this
+   * bounds the one that is accepted and never answered. */
+  connectTimeoutMs?: number;
+}
+
+/** How long the Host has to ack a HELLO before the handshake counts as
+ * failed (ms). */
+const HELLO_TIMEOUT_MS = 10_000;
+
+/**
+ * The socket never opened: the Host was not reached, so it said
+ * nothing. A refused connection raises this from its `error` event; one
+ * that is accepted and never completed — a listener holding the upgrade
+ * request, a black-holed route — fires no event at all, and the client
+ * stops waiting for it at `connectTimeoutMs`. Distinct from a refused
+ * handshake, which is a Host that was reached.
+ */
+export class MgpUnreachableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MgpUnreachableError";
+  }
 }
 
 export class MgpWsClient {
@@ -319,6 +342,7 @@ export class MgpWsClient {
   readonly url: string;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly connectTimeoutMs: number;
   /** Identity/auth mode from the last explicit `connect` — reconnects
    * replay the same handshake (paired auth re-signs the challenge). */
   private identity: BrowserIdentity | null = null;
@@ -332,6 +356,7 @@ export class MgpWsClient {
     this.url = url;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 500;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30_000;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     // A regained network retries immediately instead of waiting out
     // the backoff (the Host may be back before the timer fires).
     if (typeof window !== "undefined") {
@@ -393,47 +418,119 @@ export class MgpWsClient {
   }
 
   /** One socket + HELLO exchange (no reconnect bookkeeping): used by
-   * the initial `connect` and by every reconnect attempt. */
+   * the initial `connect` and by every reconnect attempt. A failed
+   * attempt leaves no socket behind (see `discardSocket`). */
   private async openAndHandshake(): Promise<HelloAck> {
     const identity = this.identity!;
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error(`websocket connect failed: ${this.url}`));
-    });
-    ws.onmessage = (ev) => this.onMessage(ev);
-    ws.onclose = () => {
-      for (const [, p] of this.pending) p.reject(new Error("connection closed"));
-      this.pending.clear();
-      for (const [, s] of this.streams) s.reject(new Error("connection closed"));
-      this.streams.clear();
-      if (this.ws === ws) {
-        this.ws = null;
-        this.ack = null;
-      }
-      if (!this.intentionalClose) {
-        this.notifyConnection(false);
-        this.scheduleReconnect();
-      }
-    };
-    const hello = {
-      protocol: { major: 1, minor: 0 },
-      client_id: identity.clientId,
-      client_name: identity.clientName,
-      auth_mode: this.authMode,
-      ...(identity.pubkeyB64 ? { pubkey_ed25519: identity.pubkeyB64 } : {}),
-    };
-    const ack = await this.sendHello(hello);
-    if (ack.auth_challenge && identity.signHex) {
-      const signature = await identity.signHex(unhex(ack.auth_challenge));
-      const ack2 = await this.sendHello({ ...hello, signature });
-      this.ack = ack2;
-      return ack2;
+    try {
+      await this.openSocket(ws);
+      ws.onmessage = (ev) => this.onMessage(ev);
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+          this.ack = null;
+        }
+        this.drain();
+        if (!this.intentionalClose) {
+          this.notifyConnection(false);
+          this.scheduleReconnect();
+        }
+      };
+      const hello = {
+        protocol: { major: 1, minor: 0 },
+        client_id: identity.clientId,
+        client_name: identity.clientName,
+        auth_mode: this.authMode,
+        ...(identity.pubkeyB64 ? { pubkey_ed25519: identity.pubkeyB64 } : {}),
+      };
+      const ack = await this.sendHello(hello);
+      const finalAck =
+        ack.auth_challenge && identity.signHex
+          ? await this.sendHello({
+              ...hello,
+              signature: await identity.signHex(unhex(ack.auth_challenge)),
+            })
+          : ack;
+      // Closed while the handshake was in flight: this connection is
+      // not the client's to announce any more.
+      if (this.intentionalClose) throw new Error("connection closed");
+      this.ack = finalAck;
+      return finalAck;
+    } catch (err) {
+      this.discardSocket(ws);
+      throw err;
     }
-    this.ack = ack;
-    return ack;
+  }
+
+  /**
+   * The socket-open step, bounded by `connectTimeoutMs`. Unbounded, a
+   * socket that never answers holds the bundle's boot for good
+   * (`main.ts` awaits the first connect), and a reconnect attempt
+   * hanging here keeps `reconnectInFlight` set — one such attempt and
+   * the client never reconnects again.
+   */
+  private openSocket(ws: WebSocket): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (err: MgpUnreachableError | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(
+        () => settle(new MgpUnreachableError(`websocket connect timeout: ${this.url}`)),
+        this.connectTimeoutMs,
+      );
+      ws.onopen = () => settle(null);
+      ws.onerror = () =>
+        settle(new MgpUnreachableError(`websocket connect failed: ${this.url}`));
+    });
+  }
+
+  /**
+   * Releases a socket whose handshake did not complete. The handlers go
+   * first: `close()` on a connecting socket raises an `error` and a
+   * `close` event of its own, and neither is news about the connection
+   * this client may be holding by then. What went out on this socket
+   * while it was open ends here — its `close` handler, which would
+   * otherwise do it, is gone.
+   */
+  private discardSocket(ws: WebSocket): void {
+    ws.onopen = ws.onerror = null;
+    ws.onmessage = ws.onclose = null;
+    if (this.ws === ws) {
+      this.ws = null;
+      this.ack = null;
+      this.drain();
+    }
+    try {
+      ws.close();
+    } catch {
+      // Already closing: nothing holds the socket either way.
+    }
+  }
+
+  /**
+   * Ends everything in flight: no answer can arrive on a closed socket,
+   * so each pending request, open stream and unfinished handshake
+   * rejects. Nothing else would end them — `request` has no timeout of
+   * its own, a slow op being a legitimate answer — so a socket that
+   * goes away must call this.
+   */
+  private drain(): void {
+    const closed = new Error("connection closed");
+    for (const [, p] of this.pending) p.reject(closed);
+    this.pending.clear();
+    for (const [, s] of this.streams) s.reject(closed);
+    this.streams.clear();
+    this.helloWaiters.clear();
+    for (const reject of this.helloRejects) reject(closed);
+    this.helloRejects.clear();
   }
 
   /** Schedule the next reconnect attempt with capped exponential
@@ -476,27 +573,36 @@ export class MgpWsClient {
     const payload = new TextEncoder().encode(JSON.stringify(hello));
     this.ws?.send(encodeFrame(FRAME.HELLO, 0, payload));
     return new Promise((resolve, reject) => {
+      const settle = (): void => {
+        clearTimeout(timer);
+        this.helloWaiters.delete(onAck);
+        this.helloRejects.delete(reject);
+      };
       const onAck = (frame: MgpFrame) => {
         if (frame.kind === FRAME.HELLO) {
-          this.helloWaiters.delete(onAck);
+          settle();
           resolve(JSON.parse(new TextDecoder().decode(frame.payload)) as HelloAck);
         } else if (frame.kind === FRAME.RESPONSE) {
-          this.helloWaiters.delete(onAck);
+          settle();
           const err = JSON.parse(new TextDecoder().decode(frame.payload)) as {
             error?: { message?: string };
           };
           reject(new Error(err.error?.message ?? "hello refused"));
         }
       };
-      this.helloWaiters.add(onAck);
-      setTimeout(() => {
-        this.helloWaiters.delete(onAck);
+      const timer = setTimeout(() => {
+        settle();
         reject(new Error("handshake timeout"));
-      }, 10_000);
+      }, HELLO_TIMEOUT_MS);
+      this.helloWaiters.add(onAck);
+      // A socket that closes before the ack ends the wait in `drain`
+      // rather than at the timer.
+      this.helloRejects.add(reject);
     });
   }
 
   private helloWaiters = new Set<(frame: MgpFrame) => void>();
+  private helloRejects = new Set<(err: Error) => void>();
 
   private onMessage(ev: MessageEvent): void {
     if (!(ev.data instanceof ArrayBuffer)) return;
@@ -702,6 +808,9 @@ export class MgpWsClient {
     this.ws?.close();
     this.ws = null;
     this.ack = null;
+    // Ends what is in flight now; the socket's own `close` would do it
+    // a moment later, and a client between reconnects has no socket.
+    this.drain();
   }
 }
 
@@ -710,6 +819,11 @@ export class MgpWsClient {
  * pair.begin → user-supplied code (via `promptCode`) → pair.confirm →
  * reconnect paired. Returns the connected client, or null when the Host
  * is unreachable / pairing is declined.
+ *
+ * The ceremony is the answer to a Host that refuses paired auth, not to
+ * one that cannot be reached: an unreachable Host resolves null at
+ * once, without a second wait on the same route (or a pairing prompt
+ * nobody could answer).
  */
 export async function connectWithPairing(
   url: string,
@@ -721,8 +835,9 @@ export async function connectWithPairing(
     await first.connect(identity, "paired");
     await first.request("host.info", {});
     return first;
-  } catch {
+  } catch (err) {
     first.close();
+    if (err instanceof MgpUnreachableError) return null;
   }
   if (!identity.pubkeyB64) return null;
   const pairing = new MgpWsClient(url);

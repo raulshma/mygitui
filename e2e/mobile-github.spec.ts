@@ -4,7 +4,8 @@
  * TAP, the PR list renders from the (mocked) forge, tapping a PR
  * shows its detail, and nothing scrolls sideways. Mirrors
  * mobile-layout.spec.ts conventions (390px touch context, geometry
- * assertions, tracked page errors).
+ * assertions, tracked page errors). That context boots into the phone
+ * shell, so the repository is opened from the phone Home.
  */
 
 import { expect, test } from "@playwright/test";

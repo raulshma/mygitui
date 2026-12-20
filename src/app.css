@@ -554,10 +554,114 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
     padding-left: env(safe-area-inset-left, 0px);
   }
+
+  /* Phone shell (`device.svelte.ts` mirrors the mode onto <html>): the
+   * app bar pads the status-bar inset and the bottom bar the navigation
+   * inset themselves, so here the shell draws edge to edge. The
+   * repository workspace keeps its own bottom strip, which pads itself. */
+  html[data-phone="true"] .app-shell {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  html[data-phone="true"] .status-bar-root {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
 }
 
 ::selection {
   background: color-mix(in oklch, var(--primary) 30%, transparent);
+}
+
+/* ---------------------------------------------------------------------------
+ * Phone shell (html[data-phone="true"], set by `device.svelte.ts`)
+ *
+ * A dialog on a phone is a bottom sheet: anchored to the bottom edge,
+ * full width, square at the bottom, padded for the gesture area — the
+ * thumb-reachable form of a dialog — and it slides up instead of
+ * zooming out of the screen's center. Unlayered on purpose: it must win
+ * over the eight style sheets (components layer) on every theme.
+ * ------------------------------------------------------------------------- */
+html[data-phone="true"] :is(.cn-dialog-content, .cn-alert-dialog-content) {
+  top: auto;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  max-width: none;
+  max-height: 92dvh;
+  overflow-y: auto;
+  transform: none;
+  translate: none;
+  border-radius: 1.75rem 1.75rem 0 0;
+  padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-phone="true"] :is(.cn-dialog-content, .cn-alert-dialog-content)[data-state="open"] {
+    animation: phone-sheet-in 200ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  html[data-phone="true"] :is(.cn-dialog-content, .cn-alert-dialog-content)[data-state="closed"] {
+    animation: phone-sheet-out 140ms ease-in forwards;
+  }
+}
+
+@keyframes phone-sheet-in {
+  from {
+    translate: 0 100%;
+  }
+}
+
+@keyframes phone-sheet-out {
+  to {
+    translate: 0 100%;
+  }
+}
+
+/* Repository header on a phone: the app bar already names the repository
+   (and switches between them) and the bottom tabs hold History and
+   Terminal, so the row keeps what acts on the repository — branch, Host,
+   sync and its overflow. */
+html[data-phone="true"] .repo-header :is(.repo-name, .history-toggle, .terminal-open) {
+  display: none;
+}
+
+/* ---------------------------------------------------------------------------
+ * Floating layers above the bottom dock
+ *
+ * `bottomDock.svelte.ts` publishes the height of the chrome along the
+ * window's bottom edge (the phone's navigation bar, the stacked tab bar,
+ * the commit composer) as `--dock-bottom`. A layer floating at that edge
+ * keeps its usual distance from the window when nothing is docked, and
+ * clears the dock by its margin otherwise — never sitting lower than it
+ * would without a dock:
+ *
+ *   max(usual − dock, margin) + dock
+ *
+ * Unlayered like the phone-shell rules: it has to win over the utilities
+ * on every theme.
+ * ------------------------------------------------------------------------- */
+.above-dock-fab {
+  /* The resolved offset, for what hangs off this corner (the panel). */
+  --fab-bottom: calc(
+    max(2.25rem + env(safe-area-inset-bottom, 0px) - var(--dock-bottom, 0px), 1rem) +
+      var(--dock-bottom, 0px)
+  );
+  bottom: var(--fab-bottom);
+}
+
+.above-dock-toast {
+  bottom: calc(
+    max(1rem + env(safe-area-inset-bottom, 0px) - var(--dock-bottom, 0px), 0.5rem) +
+      var(--dock-bottom, 0px)
+  );
+}
+
+/* Above the assistant's status pill, which is taller than its button. */
+.above-dock-pill {
+  bottom: calc(
+    max(6rem + env(safe-area-inset-bottom, 0px) - var(--dock-bottom, 0px), 4.75rem) +
+      var(--dock-bottom, 0px)
+  );
 }
 
 /* ---------------------------------------------------------------------------

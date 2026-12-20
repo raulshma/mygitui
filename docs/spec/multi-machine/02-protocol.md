@@ -36,11 +36,13 @@ First frame from Client: `{protocol:{major,minor}, clientId, clientName, auth:{m
 
 ### 2.3 Capabilities
 
-HelloAck `capabilities[]` strings, e.g. `streams.terminal.v1`, `editor.stream.v1`, `ai.agentic.v1`, `mdns.v1`, `relay.v1`. Clients gate features on presence and label absence (§04); unknown capabilities ignored.
+HelloAck `capabilities[]` strings, e.g. `streams.terminal.v1`, `streams.aihttp.v1`, `editor.stream.v1`, `ai.agentic.v1`, `mdns.v1`, `relay.v1`. Clients gate features on presence and label absence (§04); unknown capabilities ignored.
 
 ### 2.4 Streams
 
-Stream kinds: `terminal` (PTY), `action` (custom command run), `op.progress` (long op output, replaces Channel), `log.pages` (commit log/file-history paging), `forge.log` (workflow log tail), `transfer` (file import/export/copy bytes with progress/cancel). `StreamOpen{id}` → Host `StreamData*` → `StreamClose{reason: eof|cancelled|error}`. Client cancel = StreamClose; Host aborts underlying work (PTY SIGHUP today-equivalent, exec channel drop, generation-token check between pages as in the current remote log lane commentary — now daemon-side so cancellation actually reaches the work).
+Stream kinds: `terminal` (PTY), `action` (custom command run), `op.progress` (long op output, replaces Channel), `log.pages` (commit log/file-history paging), `forge.log` (workflow log tail), `ai.http` (one HTTP request proxied to the daemon-managed opencode serve; below). `StreamOpen{id}` → Host `StreamData*` → `StreamClose{reason: eof|cancelled|error}`. Client cancel = StreamClose; Host aborts underlying work (PTY SIGHUP today-equivalent, exec channel drop, generation-token check between pages as in the current remote log lane commentary — now daemon-side so cancellation actually reaches the work). A stream belongs to the connection that opened it: when the connection ends, what it left in flight is cancelled. File bytes never ride a stream — there is no `transfer` kind (the daemon closes any other `streamKind` with `unknown stream kind`); the file relay is the `host.scanPaths` / `host.readFileChunk` / `host.writeFileChunk` / `host.removePath` ops.
+
+`ai.http` (capability `streams.aihttp.v1`, ADR 0019) is how the assistant runs on a Host the user chose. `params`: `{method, path, headers: [[name, value]], bodyB64?}`. STREAM_DATA payloads are JSON: `{"head": {status, statusText, headers}}`, then `{"chunk": "<base64>"}` frames as the body decodes (SSE unbuffered). Open to an unrestricted Full grant only — a non-`local` connection without one receives `StreamClose{reason: error}` (`running AI on this machine requires a full access grant`) — and the grant is re-checked between body reads. The daemon targets its own loopback opencode serve, adds the serve password itself and drops any `Authorization` the Client sent, so the Client never learns it. `method` (uppercase token), `path` (origin-form, no control characters or spaces) and header names (tokens) and values (no CR/LF/NUL) are validated so nothing can split the request; framing headers are consumed daemon-side and stripped from the response head.
 
 ### 2.5 Operation catalog (new surface; existing ops reused)
 
@@ -69,7 +71,7 @@ All ops from `docs/contracts.md` M1–M13 are carried as Request `op` values wit
 | `ai.chat.append` | `{sessionId, message}` | appends **user-role** messages only; `assistant`/`system` entries are daemon/opencode-produced (§03.6) |
 | `ai.job.start` | `{sessionId, runId?, feature}` | creates a `queued` job record |
 | `ai.job.update` | `{sessionId, runId, status, detail}` | Clients may set non-terminal status (`queued`/`running`) + detail only; terminal statuses are daemon-owned (`ai.job.run`) |
-| `ai.job.run` / `ai.job.cancel` / `ai.context` | (§03.6) | daemon-hosted execution against the daemon-managed opencode serve |
+| `ai.job.run` / `ai.job.cancel` / `ai.context` | (§03.6) | daemon-hosted execution against the daemon-managed opencode serve. `ai.job.run` takes an unrestricted Full grant, for the reason `ai.http` does: the prompt is Client-written and runs on the Host with the Host user's privileges, which no repository-scoped grant can confine |
 | `host.listDir` | `{path}` | in-app Host path picker listing (§04.1.1) |
 | `host.createDir` | `{path}` | picker "new folder" creation (sessionless, §04.1.1) |
 | `host.resources` | `{path?}` | live Host resources + derived pressure (sessionless, ADR 0010): `{sampledAtMs, cpuPercent, cpuCount, memoryUsedBytes, memoryTotalBytes, loadAverageOne, storage{freeBytes,totalBytes,mount} (volume holding `path`, else the daemon data volume), disks[{mount,label,freeBytes,totalBytes}], pressure{cpu,memory,io,disk: none\|elevated\|severe, per-kind severeSinceMs}, os}`; sampled daemon-side every 5 s, capability `host.resources.v1`. Windows reports CPU/IO pressure `none` (no stall signal; gauges live) — labelled, §04 |
@@ -112,7 +114,9 @@ Relay verifies only: rendezvousId format, one live Host per ID (new registration
 
 ### 4.6 Discovery (mDNS)
 
-Daemon announces `_mygitui._tcp` TXT `{hostId, fp=<fingerprint16>, v=<major.minor>, name=<displayName>}` port 9410. Clients browse on Add-Host screens; unpaired entries show name+fingerprint for user recognition. Disable-able daemon setting (`announce=false`), default on. Discovery never auto-pairs.
+Daemon announces `_mygitui._tcp.local.` (instance `mygitui-<first 4 hex of fp>`) TXT `{hostId, fp=<fingerprint without dashes>, v=1.0, name=<displayName>}` port 9410, with every non-loopback interface address. Clients browse while their *Find Hosts on this network* setting is on (default) and the app is visible; each resolved instance becomes a candidate `{hostId, displayName, fingerprint, address, port, addresses[], fullname}` — `addresses` preferred first (routable IPv4, link-local IPv4, IPv6, IPv6 link-local) and, when there are several, probed once on the announced port so the one that accepts connections leads. Unpaired entries show name + fingerprint for user recognition. Disable-able daemon setting (`announce=false`), default on. Discovery never auto-pairs: it yields candidates whose identity the pairing ceremony still verifies.
+
+The one thing a browse does to an existing record is follow a moved Host (ADR 0018). An announcement carries the `hostId` of a paired Host *and* the fingerprint recorded for it ⇒ that record's TCP endpoint — only one whose address is a literal IP — is re-pointed to the announced address and port and saved, and the Client emits `host-endpoint-refreshed`. An announcement under a different fingerprint, a hostname endpoint, or a paired Host without a TCP endpoint changes nothing, and no transport is ever added. The address was only ever a hint: the connection is authenticated by the pinned key either way.
 
 ## 5. Pairing flows (summary; normative crypto §07.3)
 

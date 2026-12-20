@@ -169,7 +169,13 @@ pub fn run() {
         .plugin(crate::plugins::widgets::init())
         // Milestone 5: Android app-lock biometric prompt (Kotlin bridge
         // in the app module; inert on desktop).
-        .plugin(crate::plugins::lock::init());
+        .plugin(crate::plugins::lock::init())
+        // Android 17 local-network permission + mDNS multicast lock for
+        // Host discovery and direct-TCP pairing (inert on desktop).
+        .plugin(crate::plugins::lan::init())
+        // Phone shell: Back at a root screen backgrounds the task
+        // instead of finishing the activity (inert on desktop).
+        .plugin(crate::plugins::shell::init());
     // Desktop-only plugins (Milestone 5): window-state has no mobile
     // surface and single-instance has no `init` on mobile — neither
     // crate exposes its API there.
@@ -574,17 +580,20 @@ pub fn run() {
             host_commands::host_remote_access_status,
             host_commands::host_remote_access_set_enabled,
             host_commands::host_remote_access_set_adb_enabled,
-            host_commands::host_discover_hosts,
+            host_commands::host_discovery_start,
+            host_commands::host_discovery_stop,
             host_commands::host_sessions,
             host_commands::host_open_session,
             host_commands::host_close_session,
             host_commands::protocol_request,
+            host_commands::protocol_stream_open,
+            host_commands::protocol_stream_close,
             host_commands::host_relay_export,
             host_commands::host_relay_import,
             host_commands::mgp_local_request,
             host_commands::mgp_editor_open_staged,
             host_commands::host_assisted_probe,
-            host_commands::host_assisted_install,
+            host_commands::host_setup_remote,
             host_commands::hosts_export_public,
             host_commands::hosts_import_public,
             updater::updater_check,

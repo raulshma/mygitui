@@ -120,11 +120,38 @@ pub fn save_hosts(hosts: &[PairedHost]) -> Result<(), String> {
     super::write_json_atomic(&hosts_json_path(), &v, true)
 }
 
-pub fn upsert_host(host: PairedHost) {
+/// Held across every load-change-save of `hosts.json` in this process.
+/// Pairing, unpairing and discovery's endpoint refresh each rewrite the
+/// whole file from what it read a moment earlier; two of them
+/// interleaved, one change is silently lost.
+static HOSTS_EDIT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// `load_hosts`, `edit`, `save_hosts` as one step: no other writer's
+/// change lands between the read and the write. Nothing is saved unless
+/// `edit` changed something, which it says by returning `true`.
+pub fn edit_hosts(edit: impl FnOnce(&mut Vec<PairedHost>) -> bool) -> Result<bool, String> {
+    let _edit = HOSTS_EDIT.lock();
     let mut hosts = load_hosts();
-    hosts.retain(|h| h.host_id != host.host_id);
-    hosts.push(host);
-    let _ = save_hosts(&hosts);
+    if !edit(&mut hosts) {
+        return Ok(false);
+    }
+    save_hosts(&hosts)?;
+    Ok(true)
+}
+
+/// `load_hosts` under the same lock, for a reader that must not see a
+/// half-applied sequence of edits.
+pub fn with_hosts<R>(read: impl FnOnce(&[PairedHost]) -> R) -> R {
+    let _edit = HOSTS_EDIT.lock();
+    read(&load_hosts())
+}
+
+pub fn upsert_host(host: PairedHost) {
+    let _ = edit_hosts(|hosts| {
+        hosts.retain(|h| h.host_id != host.host_id);
+        hosts.push(host);
+        true
+    });
 }
 
 /// Forgets a paired Host Client-side (spec Q63 unpair): removes its
@@ -132,14 +159,12 @@ pub fn upsert_host(host: PairedHost) {
 /// The Host-side pairing record is untouched — the owner revokes that
 /// Host-side (`pair.revoke` / Remote Access) independently.
 pub fn remove_host(host_id: &str) -> bool {
-    let mut hosts = load_hosts();
-    let before = hosts.len();
-    hosts.retain(|h| h.host_id != host_id);
-    if hosts.len() == before {
-        return false;
-    }
-    let _ = save_hosts(&hosts);
-    true
+    edit_hosts(|hosts| {
+        let before = hosts.len();
+        hosts.retain(|h| h.host_id != host_id);
+        hosts.len() != before
+    })
+    .unwrap_or(false)
 }
 
 /// Client identity (spec 07.2.2): Ed25519 keypair per desktop install,
@@ -191,6 +216,39 @@ impl ClientIdentity {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Live per-stream sinks keyed by frame id (see `ProtocolConnection::open_stream`).
+type StreamMap = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<StreamEvent>>>>;
+
+/// One frame of a Host stream, routed by frame id.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// STREAM_DATA payload (parsed JSON).
+    Data(Value),
+    /// STREAM_CLOSE: `reason` is `eof`, `cancelled` or `error`; `error`
+    /// carries a message. Also emitted when the connection drops
+    /// mid-stream (`reason: "error"`).
+    Close {
+        reason: String,
+        message: Option<String>,
+    },
+}
+
+impl StreamEvent {
+    fn parse(frame: &Frame) -> Option<StreamEvent> {
+        let payload: Value = parse_json(frame).unwrap_or(Value::Null);
+        if frame.kind == crate::mgp::kind::STREAM_DATA {
+            return Some(StreamEvent::Data(payload));
+        }
+        if frame.kind == crate::mgp::kind::STREAM_CLOSE {
+            return Some(StreamEvent::Close {
+                reason: payload["reason"].as_str().unwrap_or("eof").to_string(),
+                message: payload["message"].as_str().map(str::to_string),
+            });
+        }
+        None
+    }
+}
+
 /// One live MGP connection to a Host with request/response correlation.
 pub struct ProtocolConnection {
     tx: mpsc::Sender<Frame>,
@@ -199,6 +257,7 @@ pub struct ProtocolConnection {
     pub hello_ack: HelloAck,
     pub host: PairedHost,
     event_rx: Mutex<Option<mpsc::Receiver<crate::mgp::Event>>>,
+    streams: StreamMap,
 }
 
 impl ProtocolConnection {
@@ -283,6 +342,55 @@ impl ProtocolConnection {
             .send(frame)
             .await
             .map_err(|_| "connection closed".to_string())
+    }
+
+    /// Opens a Host stream on this connection (spec 02.4; kinds
+    /// `terminal`, `log.pages`, `transfer`, `ai.http`). Data frames and
+    /// the closing frame arrive on the returned receiver; it ends after
+    /// the close (or with an error close when the connection drops).
+    pub async fn open_stream(
+        &self,
+        kind: &str,
+        params: Value,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<StreamEvent>), String> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut params = match params {
+            Value::Object(_) | Value::Null => params,
+            _ => Value::Null,
+        };
+        params["streamKind"] = Value::String(kind.to_string());
+        let frame =
+            frame_json(crate::mgp::kind::STREAM_OPEN, id, &params).map_err(|e| e.to_string())?;
+        if frame.payload.len() + 9 > crate::mgp::MAX_FRAME_BYTES {
+            return Err(format!(
+                "frame_too_large: `{kind}` stream params are {} bytes (max {})",
+                frame.payload.len() + 9,
+                crate::mgp::MAX_FRAME_BYTES
+            ));
+        }
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        self.streams.lock().insert(id, event_tx);
+        if let Err(e) = self.tx.send(frame).await {
+            self.streams.lock().remove(&id);
+            return Err(format!("connection closed: {e}"));
+        }
+        Ok((id, event_rx))
+    }
+
+    /// Ends a stream opened with `open_stream`: sends STREAM_CLOSE (the
+    /// daemon sets the stream's cancel token) and stops routing its
+    /// frames here. The Host's own close frame is then ignored.
+    pub async fn close_stream(&self, id: u64) {
+        self.streams.lock().remove(&id);
+        let _ = self
+            .send_frame(Frame {
+                kind: crate::mgp::kind::STREAM_CLOSE,
+                id,
+                payload: Vec::new(),
+            })
+            .await;
     }
 }
 
@@ -385,6 +493,33 @@ async fn open_local_pipe(
     }
 }
 
+/// The URL of a Host's direct-TCP endpoint. `address` is a hostname or
+/// an IP literal; an IPv6 literal goes in brackets, since a URL cannot
+/// carry one bare. Anything a URL would read differently is refused —
+/// a path, a query, or a userinfo part, where `user@host` dials a
+/// machine other than the one shown: the address comes from a typed
+/// field or a scanned QR, and the dial must go to exactly what was
+/// shown.
+pub(crate) fn tcp_ws_url(address: &str, port: u16) -> Result<String, String> {
+    let literal = address
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(address);
+    if literal.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(format!("wss://[{literal}]:{port}/mgp"));
+    }
+    let is_name = !literal.is_empty()
+        && literal
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if is_name {
+        return Ok(format!("wss://{literal}:{port}/mgp"));
+    }
+    Err(format!(
+        "{address:?} is not a Host address (a name or an IP, an IPv6 one in brackets; the port is given separately)"
+    ))
+}
+
 /// Connect over direct TCP/WSS with pinned-cert verification (desktop).
 /// `tls_config` is built by the caller from the pinned SPKI (hard-fail on
 /// change, spec 07.3); here we accept a prebuilt rustls client config.
@@ -395,7 +530,7 @@ pub async fn connect_tcp_ws(
     port: u16,
     tls_config: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<ProtocolConnection, String> {
-    let url = format!("wss://{address}:{port}/mgp");
+    let url = tcp_ws_url(address, port)?;
     let ws = match tls_config {
         Some(config) => {
             let connector = tokio_tungstenite::Connector::Rustls(config.clone());
@@ -574,12 +709,28 @@ async fn connect_over_channels(
     // Response router for the rest of the connection lifetime.
     let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
     let pending2 = pending.clone();
+    let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let streams2 = streams.clone();
     let (ev_tx, ev_rx) = mpsc::channel::<crate::mgp::Event>(1024);
     tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if frame.kind == crate::mgp::kind::EVENT {
                 if let Ok(event) = parse_json::<crate::mgp::Event>(&frame) {
                     let _ = ev_tx.try_send(event);
+                }
+                continue;
+            }
+            if frame.kind == crate::mgp::kind::STREAM_DATA
+                || frame.kind == crate::mgp::kind::STREAM_CLOSE
+            {
+                let closing = frame.kind == crate::mgp::kind::STREAM_CLOSE;
+                let sink = if closing {
+                    streams2.lock().remove(&frame.id)
+                } else {
+                    streams2.lock().get(&frame.id).cloned()
+                };
+                if let (Some(sink), Some(event)) = (sink, StreamEvent::parse(&frame)) {
+                    let _ = sink.send(event);
                 }
                 continue;
             }
@@ -608,6 +759,13 @@ async fn connect_over_channels(
         for (_, sender) in map.drain() {
             let _ = sender.send(Err("connection closed".into()));
         }
+        drop(map);
+        for (_, sink) in streams2.lock().drain() {
+            let _ = sink.send(StreamEvent::Close {
+                reason: "error".into(),
+                message: Some("connection closed".into()),
+            });
+        }
     });
     Ok(ProtocolConnection {
         tx,
@@ -616,6 +774,7 @@ async fn connect_over_channels(
         hello_ack: ack,
         host: host_stub,
         event_rx: Mutex::new(Some(ev_rx)),
+        streams,
     })
 }
 
@@ -1296,7 +1455,7 @@ pub async fn connect_tcp_ws_pinned(
     auth_mode: &str,
 ) -> Result<(ProtocolConnection, Option<String>), String> {
     let (config, captured) = pinned_client_config(expected_pin);
-    let url = format!("wss://{address}:{port}/mgp");
+    let url = tcp_ws_url(address, port)?;
     let connector = tokio_tungstenite::Connector::Rustls(config.clone());
     let (stream, _) =
         tokio_tungstenite::connect_async_tls_with_config(&url, None, true, Some(connector))
@@ -1334,23 +1493,271 @@ pub async fn connect_tcp_ws_pinned(
     Ok((conn, pin))
 }
 
+/// True when the machine at `address:port` completes a TLS handshake
+/// presenting the certificate `pin` names; nothing is sent over the
+/// connection and no identity is needed. An announcement on the LAN is
+/// anyone's to make, the certificate is not: this is what discovery
+/// checks before re-pointing a paired Host's endpoint at an address.
+pub async fn presents_pinned_certificate(address: &str, port: u16, pin: &str) -> bool {
+    if pin.is_empty() {
+        return false;
+    }
+    let (config, _captured) = pinned_client_config(Some(pin.to_string()));
+    let handshake = async {
+        let tcp = tokio::net::TcpStream::connect((address, port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let server_name = rustls::pki_types::ServerName::try_from(address.to_string())
+            .map_err(|e| e.to_string())?;
+        tokio_rustls::TlsConnector::from(config)
+            .connect(server_name, tcp)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(super::discovery::VERIFY_TIMEOUT, handshake).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::debug!(address, port, error = %e, "pinned certificate check refused");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Loopback stand-ins for a Host on the LAN, for the tests that
+    //! check a certificate before trusting an address.
+
+    use std::sync::Arc;
+
+    /// A loopback TLS server on `bind`, presenting a freshly generated
+    /// certificate; answers handshakes only. Returns its port and the pin
+    /// Clients would hold for it.
+    pub(crate) async fn tls_host_on(bind: std::net::IpAddr) -> (u16, String) {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let pin = super::super::identity::tls_spki_fingerprint(&cert.pem());
+        // Named provider: the daemon installs the process default only
+        // when it serves, which these tests do not wait for.
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                cert.der().as_ref().to_vec(),
+            )],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key_pair.serialize_der(),
+            )),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind((bind, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+        (port, pin)
+    }
+
+    /// [`tls_host_on`] on the IPv4 loopback.
+    pub(crate) async fn tls_host() -> (u16, String) {
+        tls_host_on(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await
+    }
+
+    /// A loopback port that accepts TCP connections and then closes them,
+    /// offering no certificate.
+    pub(crate) async fn plain_listener() -> u16 {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        port
+    }
+
+    /// A loopback port nothing listens on.
+    pub(crate) fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// `hosts.json` resolves through the environment: a scratch dir, held
+    /// under the env lock (`HOST_ENV_TEST_LOCK`) for as long as this lives.
+    pub(crate) struct ScratchHosts {
+        dir: std::path::PathBuf,
+        _env: parking_lot::MutexGuard<'static, ()>,
+    }
+
+    impl ScratchHosts {
+        pub(crate) fn new(tag: &str) -> Self {
+            let env = crate::host::HOST_ENV_TEST_LOCK.lock();
+            let dir =
+                std::env::temp_dir().join(format!("mygitui-hosts-{tag}-{}", std::process::id()));
+            std::env::set_var("MYGITUI_CLIENT_DATA", &dir);
+            ScratchHosts { dir, _env: env }
+        }
+    }
+
+    impl Drop for ScratchHosts {
+        fn drop(&mut self) {
+            std::env::remove_var("MYGITUI_CLIENT_DATA");
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub(crate) fn paired(host_id: &str) -> super::PairedHost {
+        super::PairedHost {
+            host_id: host_id.into(),
+            display_name: "Paired".into(),
+            fingerprint: "AB12-CD34-EF56-0078".into(),
+            endpoints: Vec::new(),
+            host_pubkey_b64: String::new(),
+            tls_spki_pin: None,
+            paired_at: String::new(),
+            relay_url: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
 
+    #[tokio::test]
+    async fn a_pinned_check_passes_only_for_the_certificate_it_names() {
+        let (port, pin) = tls_host().await;
+        assert!(presents_pinned_certificate("127.0.0.1", port, &pin).await);
+        assert!(!presents_pinned_certificate("127.0.0.1", port, &"0".repeat(64)).await);
+        // No pin: nothing to check the certificate against.
+        assert!(!presents_pinned_certificate("127.0.0.1", port, "").await);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_check_refuses_an_address_that_is_not_the_host() {
+        let other_pin = "1".repeat(64);
+        let plain = plain_listener().await;
+        assert!(!presents_pinned_certificate("127.0.0.1", plain, &other_pin).await);
+        assert!(!presents_pinned_certificate("127.0.0.1", closed_port(), &other_pin).await);
+    }
+
     #[test]
-    fn discovered_from_parts_requires_host_id() {
-        let mut props: HashMap<String, String> = HashMap::new();
-        assert!(discovered_from_parts(&props, 9410, Some("192.168.1.10".into())).is_none());
-        props.insert("hostId".into(), "host_abc".into());
-        props.insert("fp".into(), "AB12CD34".into());
-        props.insert("name".into(), "Studio PC".into());
-        let found = discovered_from_parts(&props, 9410, Some("192.168.1.10".into())).unwrap();
-        assert_eq!(found.host_id, "host_abc");
-        assert_eq!(found.display_name, "Studio PC");
-        assert_eq!(found.fingerprint, "AB12CD34");
-        assert_eq!(found.address, "192.168.1.10");
-        assert_eq!(found.port, 9410);
+    fn a_tcp_url_brackets_ipv6_and_refuses_what_a_url_would_read_differently() {
+        assert_eq!(
+            tcp_ws_url("192.168.1.10", 9410).unwrap(),
+            "wss://192.168.1.10:9410/mgp"
+        );
+        assert_eq!(
+            tcp_ws_url("my-pc.local.", 9410).unwrap(),
+            "wss://my-pc.local.:9410/mgp"
+        );
+        // Bare or bracketed, the dial is the same.
+        assert_eq!(
+            tcp_ws_url("fd00::5", 9410).unwrap(),
+            "wss://[fd00::5]:9410/mgp"
+        );
+        assert_eq!(
+            tcp_ws_url("[fd00::5]", 9410).unwrap(),
+            tcp_ws_url("fd00::5", 9410).unwrap()
+        );
+        for not_an_address in [
+            "",
+            "a b",
+            "host/path",
+            "host?x",
+            "host#f",
+            // A URL dials the machine after the `@`, not the one shown.
+            "shown@other",
+            "[::1",
+            "::1]",
+            "user@[::1]",
+        ] {
+            assert!(
+                tcp_ws_url(not_an_address, 9410).is_err(),
+                "{not_an_address:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_at_an_ipv6_literal_is_reached_through_its_bracketed_url() {
+        // A machine without an IPv6 loopback has nothing to test here.
+        let Ok(probe) = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await
+        else {
+            return;
+        };
+        drop(probe);
+        let (port, pin) = tls_host_on(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)).await;
+        let (config, captured) = pinned_client_config(Some(pin));
+        let url = tcp_ws_url("::1", port).unwrap();
+        assert_eq!(url, format!("wss://[::1]:{port}/mgp"));
+        // The server answers handshakes only, so the WebSocket upgrade
+        // fails after it — but past the URL parse, the TCP connect and
+        // the pinned TLS handshake, which is what the bracketing is for.
+        let upgrade = tokio_tungstenite::connect_async_tls_with_config(
+            &url,
+            None,
+            true,
+            Some(tokio_tungstenite::Connector::Rustls(config)),
+        )
+        .await;
+        assert!(
+            upgrade.is_err(),
+            "a handshake-only server completes no upgrade"
+        );
+        assert!(
+            captured.lock().is_some(),
+            "the TLS handshake did not complete against the pinned certificate"
+        );
+    }
+
+    #[test]
+    fn hosts_edits_are_one_load_change_save() {
+        let _scratch = ScratchHosts::new("edit");
+        upsert_host(paired("h1"));
+        upsert_host(paired("h2"));
+        let removed = edit_hosts(|hosts| {
+            hosts.retain(|h| h.host_id != "h2");
+            true
+        });
+        assert_eq!(removed, Ok(true));
+        assert_eq!(
+            with_hosts(|hosts| hosts.iter().map(|h| h.host_id.clone()).collect::<Vec<_>>()),
+            ["h1"]
+        );
+        // An edit that changes nothing saves nothing.
+        assert_eq!(edit_hosts(|_| false), Ok(false));
+        assert!(remove_host("h1"));
+        assert!(!remove_host("h1"));
+        assert!(load_hosts().is_empty());
+    }
+
+    #[test]
+    fn concurrent_edits_each_land() {
+        let _scratch = ScratchHosts::new("concurrent");
+        upsert_host(paired("base"));
+        let edits: Vec<_> = (0..8)
+            .map(|i| std::thread::spawn(move || upsert_host(paired(&format!("h{i}")))))
+            .collect();
+        for edit in edits {
+            edit.join().unwrap();
+        }
+        assert_eq!(load_hosts().len(), 9);
     }
 
     #[test]
@@ -1432,85 +1839,8 @@ mod tests {
     }
 }
 
-/// A Host found via LAN mDNS discovery (`_mygitui._tcp`). Discovery
-/// never pairs anything: it yields connect candidates whose identity
-/// the pairing ceremony still verifies (fingerprint + pin).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DiscoveredHost {
-    pub host_id: String,
-    pub display_name: String,
-    /// Fingerprint with dashes removed, as announced in TXT (`fp`).
-    pub fingerprint: String,
-    pub address: String,
-    pub port: u16,
-}
-
-/// Build a discovery candidate from resolved TXT properties + first
-/// address (pure; unit-tested). Returns `None` without a hostId.
-fn discovered_from_parts(
-    properties: &HashMap<String, String>,
-    port: u16,
-    address: Option<String>,
-) -> Option<DiscoveredHost> {
-    let host_id = properties.get("hostId")?.clone();
-    if host_id.is_empty() {
-        return None;
-    }
-    Some(DiscoveredHost {
-        host_id,
-        display_name: properties
-            .get("name")
-            .cloned()
-            .unwrap_or_else(|| "mygitui-host".to_string()),
-        fingerprint: properties.get("fp").cloned().unwrap_or_default(),
-        address: address.unwrap_or_default(),
-        port,
-    })
-}
-
-/// Browse `_mygitui._tcp` for `timeout` and return resolved Hosts
-/// (deduplicated by host_id, first address wins). Best-effort: any
-/// mDNS failure yields whatever was collected (possibly empty) —
-/// manual address entry remains the fallback (spec Q9).
-pub async fn discover_hosts(timeout: Duration) -> Vec<DiscoveredHost> {
-    let daemon = match mdns_sd::ServiceDaemon::new() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-    let receiver = match daemon.browse(super::daemon::MDNS_SERVICE_TYPE) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-    let mut found: Vec<DiscoveredHost> = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    // Poll with per-event timeout until the deadline passes.
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match tokio::time::timeout(deadline - now, receiver.recv_async()).await {
-            Ok(Ok(event)) => {
-                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
-                    let mut props: HashMap<String, String> = HashMap::new();
-                    for key in ["hostId", "fp", "name", "v"] {
-                        if let Some(v) = info.get_property_val_str(key) {
-                            props.insert(key.to_string(), v.to_string());
-                        }
-                    }
-                    let address = info.get_addresses_v4().iter().next().map(|a| a.to_string());
-                    if let Some(host) = discovered_from_parts(&props, info.get_port(), address) {
-                        if !found.iter().any(|h| h.host_id == host.host_id) {
-                            found.push(host);
-                        }
-                    }
-                }
-            }
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
-    found
-}
+/// LAN mDNS discovery lives in [`super::discovery`].
+pub use super::discovery::DiscoveredHost;
 
 #[cfg(test)]
 mod relay_e2e_tests {

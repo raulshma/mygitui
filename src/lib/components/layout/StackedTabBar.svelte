@@ -29,6 +29,7 @@
   } from "$lib/layout/layoutModel";
   import { stackedViewLabel } from "$lib/layout/stackedPlan";
   import { showMenuAtElement } from "$lib/components/menu/contextMenuStore.svelte";
+  import { dockBottom } from "$lib/layout/bottomDock.svelte";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
 
@@ -92,6 +93,7 @@
   role="toolbar"
   aria-orientation="horizontal"
   aria-label="Workspace views"
+  use:dockBottom={true}
 >
   {#each views as panel (panel)}
     {@const count = badges[panel] ?? 0}

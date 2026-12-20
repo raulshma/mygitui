@@ -25,22 +25,28 @@
  * in the prompt instead of failing the turn.
  *
  * Agentic mode (M13 chunk 3): a thread binds ONE opencode session 1:1
- * (`ChatThread.opencodeSessionId`, created lazily on the thread's first
- * agentic message, persisted on the record, restored across restarts,
- * deleted with the thread). Agentic turns skip the client-side context
- * gather and transcript window — the server session owns history and the
- * agent reads the repo itself; pasted notes are part of the message and
- * always flow. The per-turn assistant bubble records the mode that
- * actually ran (`mode`), the frozen progress timeline (`progress`),
- * and — when Tools was requested but no agentic path can serve
- * (OpenRouter-only backend, 1.x server) — a visible degrade note
- * (`degradedNote`) instead of silently answering single-shot.
+ * PER MACHINE (`ChatThread.opencodeSessionId` for this device,
+ * {@link ChatHostSessions} for paired Hosts — AI-machine routing), created
+ * lazily on the thread's first agentic message there, persisted on the
+ * record, restored across restarts, deleted with the thread. A session
+ * is only ever reused on the machine whose server created it: switching
+ * a repository's AI machine starts a fresh session there while the
+ * earlier one stays bound for switching back. Agentic turns skip the
+ * client-side context gather and transcript window — the server session
+ * owns history and the agent reads the repo itself; pasted notes are
+ * part of the message and always flow. The per-turn assistant bubble
+ * records the mode that actually ran (`mode`), the frozen progress
+ * timeline (`progress`), and — when Tools was requested but no agentic
+ * path can serve (OpenRouter-only backend, 1.x server) — a visible
+ * degrade note (`degradedNote`) instead of silently answering
+ * single-shot.
  *
  * Lives in a `.svelte.ts` module because `$state` only compiles there.
  */
 
 import { loadVersioned, writeEnvelope } from "$lib/state/persist";
 import type { StorageLike } from "$lib/state/persist";
+import type { AiMachineKey } from "./aiTargets.svelte";
 import type { DiffSide, FileDiff, LogFilter, LogPage, RepoStatus } from "$lib/ipc/types";
 import { AiError } from "./types";
 import type { AiBackend, AiResult, AiUsage } from "./types";
@@ -72,6 +78,13 @@ export const CHAT_STORAGE_KEY = "mygitui.ai.chat";
  * never messages.
  */
 export const CHAT_SESSIONS_KEY = "mygitui.ai.chat.sessions";
+/**
+ * Sibling envelope for the threads' session bindings on PAIRED HOSTS
+ * (AI-machine routing): `machine key → repo root → session id`. Kept
+ * apart from {@link CHAT_SESSIONS_KEY} so that envelope stays what it
+ * always was — this device's bindings.
+ */
+export const CHAT_HOST_SESSIONS_KEY = "mygitui.ai.chat.sessions.hosts";
 /** Stored messages per thread, newest kept (user + assistant together). */
 export const CHAT_MESSAGE_CAP = 60;
 /** Threads (repo roots) kept, oldest-inserted dropped — storage stays bounded. */
@@ -128,6 +141,11 @@ export interface ChatMessage {
   // -- assistant only -------------------------------------------------------
   backend?: AiBackend | null;
   model?: string | null;
+  /**
+   * Name of the machine whose opencode served the turn (AI-machine
+   * routing; meaningful with `backend === "opencode"`).
+   */
+  machine?: string | null;
   /** Round-trip duration of the turn. */
   elapsedMs?: number;
   usage?: AiUsage | null;
@@ -293,11 +311,18 @@ export interface ChatStoreDeps {
   agentic?: ChatAgenticRunner;
   /**
    * Best-effort persistent-session removal for a deleted thread (wired by
-   * `AiStore`; the store swallows every failure).
+   * `AiStore`; the store swallows every failure). `machine` names the
+   * machine whose server owns the session.
    */
-  deleteSession?: (sessionID: string) => Promise<void>;
+  deleteSession?: (sessionID: string, machine: AiMachineKey) => Promise<void>;
   /** Per-repo model override reader (the picker's choice; `null` = default). */
   model?: (repoId: string) => string | null;
+  /**
+   * Which machine's opencode serves `repoId` (AI-machine routing). Absent
+   * = this device. Agentic sessions are bound per machine, so a thread
+   * followed onto another machine starts a fresh session there.
+   */
+  machine?: (repoId: string) => { key: AiMachineKey; label: string } | null;
 }
 
 /**
@@ -332,6 +357,7 @@ export function parseChatThreads(data: unknown): Record<string, ChatMessage[]> |
         at: m.at,
         backend: m.backend === "opencode" || m.backend === "openrouter" ? m.backend : null,
         model: typeof m.model === "string" ? m.model : null,
+        machine: typeof m.machine === "string" && m.machine.length > 0 ? capSafe(m.machine, 120) : undefined,
         elapsedMs: typeof m.elapsedMs === "number" ? m.elapsedMs : undefined,
         usage: typeof m.usage === "object" && m.usage !== null ? (m.usage as AiUsage) : undefined,
         error: typeof m.error === "string" ? m.error : undefined,
@@ -448,6 +474,31 @@ export function parseChatSessions(data: unknown): Record<string, string> | null 
   return Object.keys(out).length > 0 ? out : null;
 }
 
+/** Session bindings on paired Hosts: machine key → repo root → session id. */
+export type ChatHostSessions = Record<string, Record<string, string>>;
+
+/**
+ * Parse-and-drop validation for the Host session-bindings envelope:
+ * `machine key → root → non-empty session id`; bindings of unknown
+ * machine kinds and everything else are dropped.
+ */
+export function parseChatHostSessions(data: unknown): ChatHostSessions | null {
+  if (typeof data !== "object" || data === null) return null;
+  const out: ChatHostSessions = {};
+  for (const [machine, raw] of Object.entries(data as Record<string, unknown>)) {
+    if (typeof machine !== "string" || !machine.startsWith("host:") || machine.length === 5) {
+      continue;
+    }
+    if (typeof raw !== "object" || raw === null) continue;
+    const sessions: Record<string, string> = {};
+    for (const [root, id] of Object.entries(raw as Record<string, unknown>)) {
+      if (root !== "" && typeof id === "string" && id.length > 0) sessions[root] = id;
+    }
+    if (Object.keys(sessions).length > 0) out[machine] = sessions;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function emptyThreads(): Record<string, ChatThread> {
   return {};
 }
@@ -469,8 +520,14 @@ export class ChatStore {
   readonly #now: () => number;
   readonly #mintId: () => string;
   readonly #agentic: ChatAgenticRunner | null;
-  readonly #deleteSession: ((sessionID: string) => Promise<void>) | null;
+  readonly #deleteSession: ((sessionID: string, machine: AiMachineKey) => Promise<void>) | null;
   readonly #model: ((repoId: string) => string | null) | null;
+  readonly #machine: ((repoId: string) => { key: AiMachineKey; label: string } | null) | null;
+  /**
+   * Session bindings on paired Hosts (machine key → root → session id);
+   * this device's bindings live on the threads themselves.
+   */
+  #hostSessions: ChatHostSessions = {};
   /** root → in-flight job id (cancel + streaming lookup). */
   readonly #active = new Map<string, string>();
 
@@ -489,6 +546,13 @@ export class ChatStore {
     this.#agentic = deps.agentic ?? null;
     this.#deleteSession = deps.deleteSession ?? null;
     this.#model = deps.model ?? null;
+    this.#machine = deps.machine ?? null;
+    this.#hostSessions =
+      loadVersioned<ChatHostSessions>({
+        storage: this.#storage,
+        key: CHAT_HOST_SESSIONS_KEY,
+        parse: parseChatHostSessions,
+      }) ?? {};
     const loadedThreads =
       loadVersioned<Record<string, ChatMessage[]>>({
         storage: this.#storage,
@@ -513,9 +577,14 @@ export class ChatStore {
     return this.threads[root]?.messages ?? [];
   }
 
-  /** The thread's persistent opencode session binding (`null` when unbound). */
-  sessionFor(root: string): string | null {
-    return this.threads[root]?.opencodeSessionId ?? null;
+  /**
+   * The thread's persistent opencode session binding on `machine`
+   * (`null` when unbound there).
+   */
+  sessionFor(root: string, machine: AiMachineKey = "local"): string | null {
+    return machine === "local"
+      ? (this.threads[root]?.opencodeSessionId ?? null)
+      : (this.#hostSessions[machine]?.[root] ?? null);
   }
 
   /** The in-flight job id for `root` (status-bar/panel cancel lookup). */
@@ -566,11 +635,15 @@ export class ChatStore {
     });
     this.busy[opts.root] = true;
 
+    /** The machine this turn's AI runs on (sessions are bound per machine). */
+    const machine = this.#machine?.(opts.repoId) ?? { key: "local" as const, label: null };
+
     const ticket = this.#jobs.begin({
       repoId: opts.repoId,
       root: opts.root,
       repoName: opts.repoName ?? null,
       feature: "chat",
+      machine: machine.label,
     });
     this.#active.set(opts.root, ticket.id);
     const startedAt = this.#now();
@@ -616,7 +689,7 @@ export class ChatStore {
             prompt,
             system: chatSystemFor("agentic"),
             model: this.#model?.(opts.repoId) ?? undefined,
-            sessionID: this.#session(opts.root) ?? undefined,
+            sessionID: this.sessionFor(opts.root, machine.key) ?? undefined,
             ticket,
             onDelta: (delta) => {
               // Partial-text tracking only: the AiStore wrapper is the
@@ -640,6 +713,7 @@ export class ChatStore {
             at: this.#now(),
             backend: result.backend,
             model: result.model,
+            machine: machine.label,
             elapsedMs,
             usage: result.usage ?? null,
             mode,
@@ -664,7 +738,7 @@ export class ChatStore {
           // mid-run), THEN the binding — the reverse order would have the
           // recreated null binding overwrite the fresh session id.
           this.#append(opts.root, reply);
-          this.#setSession(opts.root, result.sessionID);
+          this.#setSession(opts.root, machine.key, result.sessionID);
           return reply;
         } catch (agenticErr) {
           // Pre-run refusal (OpenRouter-only backend, 1.x server):
@@ -700,6 +774,9 @@ export class ChatStore {
       else ticket.signal.addEventListener("abort", onExternalAbort, { once: true });
 
       ticket.phase("generating");
+      // The context gather awaited: name the machine the router resolves
+      // for this call, not the one chosen when the turn began.
+      const servedBy = this.#machine?.(opts.repoId) ?? machine;
       const onDelta = (delta: string): void => {
         streamed += delta;
         ticket.delta(delta);
@@ -732,6 +809,7 @@ export class ChatStore {
         at: this.#now(),
         backend: result.backend,
         model: result.model,
+        machine: servedBy.label,
         elapsedMs,
         usage: result.usage ?? null,
         mode,
@@ -814,33 +892,68 @@ export class ChatStore {
 
   /**
    * Drops the thread for `root` (memory + storage) — the "new chat"
-   * action. The thread's persistent opencode session is removed
-   * best-effort (fire-and-forget; a dead server must not block thread
-   * deletion), so the next agentic message creates a fresh session.
+   * action. The thread's persistent opencode sessions — one per machine
+   * it ran on — are removed best-effort (fire-and-forget; a dead server
+   * must not block thread deletion), so the next agentic message creates
+   * a fresh session.
    */
   clear(root: string): void {
-    const sessionId = this.threads[root]?.opencodeSessionId ?? null;
-    if (sessionId !== null) {
-      void this.#deleteSession?.(sessionId).catch(() => {});
+    const bound: Array<[AiMachineKey, string]> = [];
+    const local = this.threads[root]?.opencodeSessionId ?? null;
+    if (local !== null) bound.push(["local", local]);
+    for (const [machine, sessions] of Object.entries(this.#hostSessions)) {
+      const remote = sessions[root];
+      if (remote !== undefined) bound.push([machine as AiMachineKey, remote]);
+    }
+    for (const [machine, sessionID] of bound) {
+      void this.#deleteSession?.(sessionID, machine).catch(() => {});
     }
     delete this.threads[root];
     this.#persistMessages();
-    if (sessionId !== null) this.#persistSessions();
+    if (local !== null) this.#persistSessions();
+    if (this.#dropHostSessions((_machine, bound) => bound === root)) {
+      this.#persistHostSessions();
+    }
   }
 
   // -- internals ---------------------------------------------------------------
 
-  /** Writes the thread's persistent session binding (after an agentic run). */
-  #setSession(root: string, sessionID: string): void {
-    const thread = this.threads[root];
-    if (thread === undefined || thread.opencodeSessionId === sessionID) return;
-    this.threads[root] = { ...thread, opencodeSessionId: sessionID };
-    this.#persistSessions();
+  /** Writes the thread's persistent session binding on `machine` (after an agentic run). */
+  #setSession(root: string, machine: AiMachineKey, sessionID: string): void {
+    if (machine === "local") {
+      const thread = this.threads[root];
+      if (thread === undefined || thread.opencodeSessionId === sessionID) return;
+      this.threads[root] = { ...thread, opencodeSessionId: sessionID };
+      this.#persistSessions();
+      return;
+    }
+    const sessions = this.#hostSessions[machine] ?? {};
+    if (sessions[root] === sessionID) return;
+    this.#hostSessions = { ...this.#hostSessions, [machine]: { ...sessions, [root]: sessionID } };
+    this.#persistHostSessions();
   }
 
-  /** The thread's session binding for the agentic runner (`null` = fresh). */
-  #session(root: string): string | undefined {
-    return this.threads[root]?.opencodeSessionId ?? undefined;
+  /**
+   * Removes Host session bindings matching `drop`; returns whether any
+   * went (the caller persists then).
+   */
+  #dropHostSessions(drop: (machine: AiMachineKey, root: string) => boolean): boolean {
+    let changed = false;
+    const next: ChatHostSessions = {};
+    for (const [machine, sessions] of Object.entries(this.#hostSessions)) {
+      const kept: Record<string, string> = {};
+      for (const [root, id] of Object.entries(sessions)) {
+        if (drop(machine as AiMachineKey, root)) changed = true;
+        else kept[root] = id;
+      }
+      if (Object.keys(kept).length > 0) next[machine] = kept;
+    }
+    if (changed) this.#hostSessions = next;
+    return changed;
+  }
+
+  #persistHostSessions(): void {
+    writeEnvelope(this.#storage, CHAT_HOST_SESSIONS_KEY, this.#hostSessions);
   }
 
   #append(root: string, message: ChatMessage): void {
@@ -858,9 +971,14 @@ export class ChatStore {
     // opening many repositories cannot grow storage without bound.
     const roots = Object.keys(this.threads);
     let evictedSession = false;
-    for (const stale of roots.slice(0, Math.max(0, roots.length - CHAT_THREAD_CAP))) {
+    const staleRoots = roots.slice(0, Math.max(0, roots.length - CHAT_THREAD_CAP));
+    for (const stale of staleRoots) {
       if (this.threads[stale]?.opencodeSessionId != null) evictedSession = true;
       delete this.threads[stale];
+    }
+    if (this.#dropHostSessions((_machine, bound) => staleRoots.includes(bound))) {
+      evictedSession = true;
+      this.#persistHostSessions();
     }
     this.#persistMessages();
     if (evictedSession) this.#persistSessions();

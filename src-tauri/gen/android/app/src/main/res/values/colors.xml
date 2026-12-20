@@ -7,4 +7,7 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!-- The web app's background custom property (light scheme; see the
+         :root tokens in src/app.css). values-night holds the dark one. -->
+    <color name="window_background">#FCFCFC</color>
 </resources>

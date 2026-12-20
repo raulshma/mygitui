@@ -394,6 +394,12 @@ impl DeviceSession {
         *self.status.borrow()
     }
 
+    /// The `host:port` this session dials (as stored on the Device; the
+    /// host is a name or address, never an ssh-config alias).
+    pub fn endpoint(&self) -> (String, u16) {
+        (self.host.clone(), self.port)
+    }
+
     fn set_status(&self, status: DeviceStatus) {
         if *self.status.borrow() != status {
             let _ = self.status.send_replace(status);
@@ -686,6 +692,7 @@ impl DeviceSession {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code: Option<u32> = None;
+        let mut exit_signal: Option<russh::Sig> = None;
         loop {
             match tokio::time::timeout(timeout, channel.wait()).await {
                 Ok(None) => break, // channel closed by the server
@@ -702,6 +709,9 @@ impl DeviceSession {
                     stderr.extend_from_slice(&data);
                 }
                 Ok(Some(ChannelMsg::ExitStatus { exit_status })) => exit_code = Some(exit_status),
+                Ok(Some(ChannelMsg::ExitSignal { signal_name, .. })) => {
+                    exit_signal = Some(signal_name)
+                }
                 Ok(Some(ChannelMsg::Eof)) => {}
                 Ok(Some(ChannelMsg::Close)) => break,
                 Ok(Some(_)) => {}
@@ -709,7 +719,7 @@ impl DeviceSession {
             }
         }
         Ok(ExecOutput {
-            exit_code: exit_code.unwrap_or(0),
+            exit_code: exec_exit_code(exit_code, exit_signal)?,
             stdout,
             stderr,
         })
@@ -866,6 +876,7 @@ impl DeviceSession {
         let mut out_buf: Vec<u8> = Vec::new();
         let mut err_buf: Vec<u8> = Vec::new();
         let mut exit_code: Option<u32> = None;
+        let mut exit_signal: Option<russh::Sig> = None;
         let mut idle = Duration::ZERO;
         loop {
             if should_abort() {
@@ -913,6 +924,10 @@ impl DeviceSession {
                     idle = Duration::ZERO;
                     exit_code = Some(exit_status);
                 }
+                Ok(Some(ChannelMsg::ExitSignal { signal_name, .. })) => {
+                    idle = Duration::ZERO;
+                    exit_signal = Some(signal_name);
+                }
                 Ok(Some(ChannelMsg::Eof)) => idle = Duration::ZERO,
                 Ok(Some(ChannelMsg::Close)) => break,
                 Ok(Some(_)) => idle = Duration::ZERO,
@@ -932,7 +947,7 @@ impl DeviceSession {
             }
         }
         Ok(ExecOutput {
-            exit_code: exit_code.unwrap_or(0),
+            exit_code: exec_exit_code(exit_code, exit_signal)?,
             stdout,
             stderr,
         })
@@ -1175,8 +1190,39 @@ fn finish_exec_to_writer(
     exit_code: Option<u32>,
     stderr: Vec<u8>,
 ) -> Result<(u32, Vec<u8>), String> {
-    let code = exit_code.ok_or_else(|| "remote command ended without exit status".to_string())?;
-    Ok((code, stderr))
+    Ok((exec_exit_code(exit_code, None)?, stderr))
+}
+
+/// How an exec channel's command ended, as an exit code. A command
+/// killed by a signal, or a channel that closed without a status (the
+/// connection dropped: whether the command ran to its end is unknown),
+/// is an error rather than exit 0 — `ExecOutput::checked` would pass
+/// for work that never finished, on every lane alike.
+fn exec_exit_code(exit_code: Option<u32>, exit_signal: Option<russh::Sig>) -> Result<u32, String> {
+    if let Some(signal) = exit_signal {
+        return Err(format!("remote command killed by signal {signal:?}"));
+    }
+    exit_code.ok_or_else(|| "remote command ended without exit status".to_string())
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::exec_exit_code;
+
+    #[test]
+    fn a_command_that_ended_reports_its_exit_code() {
+        assert_eq!(exec_exit_code(Some(0), None).unwrap(), 0);
+        assert_eq!(exec_exit_code(Some(124), None).unwrap(), 124);
+    }
+
+    #[test]
+    fn a_command_killed_by_a_signal_or_left_without_a_status_never_reads_as_exit_0() {
+        // Should a status and a signal both arrive, the signal wins.
+        let killed = exec_exit_code(Some(0), Some(russh::Sig::KILL)).unwrap_err();
+        assert!(killed.contains("killed by signal KILL"), "got: {killed}");
+        let dropped = exec_exit_code(None, None).unwrap_err();
+        assert!(dropped.contains("without exit status"), "got: {dropped}");
+    }
 }
 
 /// Feed one chunk of stream data into `buf`, emitting complete lines via

@@ -353,6 +353,25 @@ export interface OpenCodeOptions {
   approvalTimeoutSeconds?: () => number | undefined;
   /** Injectable fetch (tests); defaults to `globalThis.fetch`. */
   fetchImpl?: FetchLike;
+  /**
+   * Routes one call to the opencode on ANOTHER machine (the AI-machine
+   * choice, `aiTargets.svelte.ts`): returns that machine's options plus a
+   * cache key, or `null` for this device. Read per call with the call's
+   * session key, so the same adapter serves every repository on whichever
+   * machine the user chose.
+   */
+  machine?: (sessionKey?: string, machineKey?: string) => OpencodeRoute | null;
+}
+
+/** One machine's provider wiring (see {@link OpenCodeOptions.machine}). */
+export interface OpencodeRoute {
+  /** Stable machine identity — one provider instance is kept per key. */
+  key: string;
+  /** Human name of the machine (activity records, refusals). */
+  label?: string;
+  options: OpenCodeOptions;
+  /** Message refusing an agentic run on this route (`null` = allowed). */
+  refuseAgentic?: (sessionKey?: string) => string | null;
 }
 
 /**

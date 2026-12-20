@@ -4,8 +4,12 @@
          pads by the safe-area insets itself (viewport-fit=cover +
          env(safe-area-inset-*) in src/app.css), so no platform scrim
          is enforced behind them. Light-scheme bar icons here,
-         dark-scheme in values-night. -->
+         dark-scheme in values-night.
+         windowBackground is the web app's own background: Android 10–11
+         open on it and Android 12+ paint the splash over it, so a cold
+         start shows no colour flash before the WebView draws. -->
     <style name="Theme.mygitui" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>

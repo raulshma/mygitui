@@ -750,6 +750,16 @@ export function resetChannelFactory(): void {
   channelFactoryOverride = null;
 }
 
+/**
+ * A stream channel for callers outside {@link runStream} (Host streams):
+ * the test override when one is registered, else the runtime default.
+ */
+export function makeStreamChannel<T>(
+  onMessage: (message: T) => void,
+): ChannelLike<T> {
+  return (channelFactoryOverride ?? defaultChannelFactory)<T>(onMessage);
+}
+
 /** Handle for one opened Host stream (mirrors the MGP transport's). */
 export interface StreamOpenerHandle {
   cancel: () => void;
@@ -4631,6 +4641,111 @@ export function onDeviceStatus(
   cb: (event: DeviceStatusEvent) => void,
 ): Promise<() => void> {
   return subscribe("device-status", cb);
+}
+
+// ---------------------------------------------------------------------------
+// LAN Host discovery (Rust: src-tauri/src/host/discovery.rs)
+// ---------------------------------------------------------------------------
+
+/**
+ * One mDNS-discovered Host candidate (never auto-paired: the pairing
+ * ceremony still verifies its fingerprint and pins its certificate).
+ */
+export interface DiscoveredHost {
+  host_id: string;
+  display_name: string;
+  /** Fingerprint without dashes, as announced. */
+  fingerprint: string;
+  /** Preferred connect address (the reachable one, when several announced). */
+  address: string;
+  port: number;
+  /** Every announced address, preferred first. */
+  addresses?: string[];
+  /** mDNS instance fullname the Host was resolved under. */
+  fullname?: string;
+}
+
+/** Payload of `host-endpoint-refreshed`: a paired Host's TCP endpoint moved. */
+export interface HostEndpointRefreshedEvent {
+  host_id: string;
+  address: string;
+  port: number;
+}
+
+/** Payload of `host-lost` / `host-discovery-stopped`. */
+export interface HostDiscoveryEvent {
+  host_id?: string;
+  /** Set on `host-discovery-stopped` when the browse ended on its own. */
+  error?: string | null;
+}
+
+/** State of the long-lived LAN browse at one moment. */
+export interface DiscoverySnapshot {
+  watching: boolean;
+  hosts: DiscoveredHost[];
+  error: string | null;
+}
+
+/**
+ * Phases of the remote Host setup (`host_setup_remote`), in the order
+ * they are reported. One is skipped when it does not apply (nothing to
+ * install, no daemon to restart).
+ */
+export type HostSetupStep =
+  | "probing"
+  | "installing"
+  | "upgrading"
+  | "remote_access"
+  | "autostart"
+  | "restarting"
+  | "starting"
+  | "pairing";
+
+/** `host-setup-progress` payload. */
+export interface HostSetupProgress {
+  device_id: string;
+  step: HostSetupStep;
+  detail: string | null;
+}
+
+/**
+ * Subscribes to `host-discovered` (a Host appeared on the LAN or its
+ * record changed). Same contract as {@link onRepoChanged}: never throws,
+ * no-op unlisten outside Tauri.
+ */
+export function onHostDiscovered(
+  cb: (host: DiscoveredHost) => void,
+): Promise<() => void> {
+  return subscribe("host-discovered", cb);
+}
+
+/** Subscribes to `host-lost` (a discovered Host stopped announcing). */
+export function onHostLost(
+  cb: (event: { host_id: string }) => void,
+): Promise<() => void> {
+  return subscribe("host-lost", cb);
+}
+
+/** Subscribes to `host-endpoint-refreshed` (paired endpoint re-pointed). */
+export function onHostEndpointRefreshed(
+  cb: (event: HostEndpointRefreshedEvent) => void,
+): Promise<() => void> {
+  return subscribe("host-endpoint-refreshed", cb);
+}
+
+/** Subscribes to `host-discovery-stopped` (the browse ended). */
+export function onDiscoveryStopped(
+  cb: (event: HostDiscoveryEvent) => void,
+): Promise<() => void> {
+  return subscribe("host-discovery-stopped", cb);
+}
+
+/** Subscribes to `host-setup-progress` (the remote Host setup wizard;
+ * one event per phase of `host_setup_remote`). */
+export function onHostSetupProgress(
+  cb: (event: HostSetupProgress) => void,
+): Promise<() => void> {
+  return subscribe("host-setup-progress", cb);
 }
 
 // ---------------------------------------------------------------------------

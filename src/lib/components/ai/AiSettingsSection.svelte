@@ -43,6 +43,13 @@
   import { describeError } from "$lib/errors";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
+  import {
+    aiTargets,
+    describeAiProblem,
+    type AiMachine,
+    type AiMachineKey,
+  } from "$lib/ai/aiTargets.svelte";
+  import { tabStore } from "$lib/stores/tabs.svelte";
 
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -403,7 +410,65 @@
   // --- Initial load & effect hooks ---
   onMount(() => {
     void refreshInstallState();
+    void aiTargets.refresh();
   });
+
+  // --- Where AI runs (AI-machine routing) ---
+
+  /** Every machine that can run OpenCode, this device first. */
+  const machines = $derived(aiTargets.list());
+  /** One row of the default choice: Automatic, or a machine. */
+  interface MachineOption {
+    key: AiMachineKey | "auto";
+    machine: AiMachine | null;
+  }
+  /** The default choice's options: Automatic, then each machine. */
+  const machineOptions = $derived<MachineOption[]>([
+    { key: "auto", machine: null },
+    ...machines.map(
+      (machine): MachineOption => ({ key: machine.key, machine }),
+    ),
+  ]);
+  /** Repositories with a choice of their own: key, machine key. */
+  const repoTargets = $derived(Object.entries(aiTargets.repoTargets));
+  let checkingMachines = $state(false);
+
+  function refreshMachines(): void {
+    checkingMachines = true;
+    void aiTargets
+      .refresh(true)
+      .catch((err: unknown) => toast(describeError(err), { kind: "error" }))
+      .finally(() => (checkingMachines = false));
+  }
+
+  /** A machine's second line: OpenCode version, or why it cannot run AI. */
+  function machineLine(key: AiMachineKey | "auto"): string {
+    if (key === "auto") {
+      return "Each repository uses the machine that serves it — a paired Host's own OpenCode, or this device for repositories opened here.";
+    }
+    const machine = aiTargets.machine(key);
+    if (machine === undefined || machine.problem === "unknown") return "Checking…";
+    if (machine.problem !== null) {
+      const text = describeAiProblem(machine.problem, "this machine");
+      return text.charAt(0).toUpperCase() + text.slice(1);
+    }
+    const version = machine.version ? `OpenCode ${machine.version}` : "OpenCode installed";
+    return machine.hostId === null
+      ? `${version} · this device`
+      : `${version} · paired Host, Full access`;
+  }
+
+  function machineUsable(key: AiMachineKey | "auto"): boolean {
+    if (key === "auto") return true;
+    const problem = aiTargets.machine(key)?.problem;
+    return problem === null || problem === "unknown";
+  }
+
+  /** A pinned repository's display name (its open tab's name, else the key). */
+  function repoLabel(repoKey: string): string {
+    const tab = tabStore.tabs.find((entry) => entry.repositoryKey === repoKey || entry.root === repoKey);
+    return tab?.repositoryDisplayName || tab?.name || repoKey;
+  }
 
   async function refreshInstallState(): Promise<void> {
     // Auto-load model lists only for backends this configuration may
@@ -635,7 +700,7 @@
           </div>
           <span class="text-ui-meta text-muted-foreground">
             {option === "opencode"
-              ? "Local server on this machine, managed automatically by mygitui."
+              ? "Server on this machine — or on a paired Host you pick below — managed automatically by mygitui."
               : "Direct cloud API with model routing. Requires an OpenRouter API key."}
           </span>
         </button>
@@ -668,7 +733,105 @@
   </section>
 
   <!-- =========================================================================
-       3. OpenCode Setup Card
+       3. Where AI runs (AI-machine routing)
+       ========================================================================= -->
+  <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex flex-col gap-0.5">
+        <h4 class="m-0 text-sm font-semibold text-foreground">Where AI runs</h4>
+        <span class="text-ui-meta text-muted-foreground">
+          The assistant and AI features use the OpenCode of one machine per repository — this device, or a
+          paired Host that runs mygitui.
+        </span>
+      </div>
+      <Button
+        variant="outline"
+        size="sm"
+        class="flex flex-none items-center gap-1.5 rounded-full text-ui-meta"
+        type="button"
+        disabled={checkingMachines}
+        onclick={refreshMachines}
+      >
+        <span class={checkingMachines ? "animate-spin" : ""}>
+          <Icon icon={iconRefresh} size={14} />
+        </span>
+        <span>{checkingMachines ? "Checking…" : "Check machines"}</span>
+      </Button>
+    </div>
+
+    <!-- Default machine (Automatic, then one card per machine) -->
+    <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Default machine for AI">
+      {#each machineOptions as { key, machine } (key)}
+        {@const selected = key === "auto" ? aiTargets.isAuto : aiTargets.defaultTarget === key}
+        {@const usable = machineUsable(key)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={selected}
+          disabled={!usable}
+          class="flex flex-col gap-2 rounded-xl border p-3.5 text-left transition-all {selected
+            ? 'border-primary bg-primary/[0.08] shadow-sm'
+            : 'border-border bg-background/50 hover:border-border hover:bg-muted/30'} {usable
+            ? ''
+            : 'cursor-not-allowed opacity-60'}"
+          onclick={() => aiTargets.setDefault(key)}
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="min-w-0 truncate text-sm font-semibold text-foreground">
+              {key === "auto" ? "Automatic" : machine?.label ?? key}
+            </span>
+            {#if key !== "auto"}
+              <span
+                class="flex flex-none items-center gap-1.5 rounded-full px-2 py-0.5 text-ui-micro {usable
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-[var(--app-modified)]/10 text-[var(--app-modified)]'}"
+              >
+                <span class="size-1.5 rounded-full {usable ? 'bg-emerald-500' : 'bg-[var(--app-modified)]'}"></span>
+                <span>{usable ? "Ready" : "Unavailable"}</span>
+              </span>
+            {/if}
+          </div>
+          <span class="text-ui-meta text-muted-foreground [overflow-wrap:anywhere]">
+            {machineLine(key)}
+          </span>
+        </button>
+      {/each}
+    </div>
+
+    {#if repoTargets.length > 0}
+      <!-- Repositories with a choice of their own -->
+      <div class="flex flex-col gap-1.5 rounded-lg border border-border bg-background/50 p-3.5">
+        <span class="text-sm font-medium text-foreground">Repositories with their own choice</span>
+        <ul class="m-0 flex list-none flex-col gap-1 p-0" aria-label="Per-repository AI machines">
+          {#each repoTargets as [repoKey, machineKey] (repoKey)}
+            <li class="flex items-center justify-between gap-3 text-ui-meta">
+              <span class="min-w-0 flex-1 truncate" title={repoKey}>
+                <span class="text-foreground">{repoLabel(repoKey)}</span>
+                <span class="text-muted-foreground"> — uses {aiTargets.labelFor(machineKey)}</span>
+              </span>
+              <Button
+                variant="ghost"
+                size="xs"
+                class="h-auto flex-none p-1 text-ui-micro text-muted-foreground hover:text-foreground"
+                type="button"
+                aria-label="Use the default machine for {repoLabel(repoKey)}"
+                onclick={() => aiTargets.clearForRepo(repoKey)}
+              >
+                Use default
+              </Button>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+    <p class="m-0 text-ui-micro text-muted-foreground">
+      To choose a machine for one repository, use the “on &lt;machine&gt;” menu in the assistant's tab strip.
+      Running AI on a paired Host needs Full access there and keeps that Host's server password on the Host.
+    </p>
+  </section>
+
+  <!-- =========================================================================
+       4. OpenCode Setup Card
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex items-center justify-between gap-3">
@@ -725,7 +888,7 @@
       <span class="flex min-w-0 flex-col gap-0.5">
         <span id="opencode-enable-label" class="text-sm font-medium text-foreground">Enable OpenCode</span>
         <span class="text-ui-meta text-muted-foreground">
-          Allows AI operations and agentic jobs to dispatch to the local OpenCode server.
+          Allows AI operations and agentic jobs to dispatch to the OpenCode server — this device's, or the chosen machine's.
         </span>
       </span>
       <Switch
@@ -904,7 +1067,7 @@
   </section>
 
   <!-- =========================================================================
-       4. OpenRouter Setup Card
+       5. OpenRouter Setup Card
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex items-center justify-between gap-3">
@@ -1026,7 +1189,7 @@
   </section>
 
   <!-- =========================================================================
-       5. Feature Capabilities & Agentic Budget
+       6. Feature Capabilities & Agentic Budget
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex flex-col gap-0.5">
@@ -1219,7 +1382,7 @@
   </section>
 
   <!-- =========================================================================
-       6. Usage Budget Card
+       7. Usage Budget Card
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex flex-col gap-0.5">
@@ -1263,7 +1426,7 @@
   </section>
 
   <!-- =========================================================================
-       7. Custom Prompts Card
+       8. Custom Prompts Card
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex items-center justify-between gap-3">
@@ -1361,7 +1524,7 @@
   </section>
 
   <!-- =========================================================================
-       8. Saved Permissions Card
+       9. Saved Permissions Card
        ========================================================================= -->
   <section class="flex flex-col gap-3 rounded-xl border border-border bg-card/40 p-4 transition-colors">
     <div class="flex items-center justify-between gap-3">

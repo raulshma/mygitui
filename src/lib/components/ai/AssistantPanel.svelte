@@ -48,6 +48,8 @@
   import type { AiJob, AiJobRecord } from "$lib/ai/jobs.svelte";
   import type { ChatMessage } from "$lib/ai/chat.svelte";
   import { emitUiEvent } from "$lib/palette/events";
+  import { aiTargets } from "$lib/ai/aiTargets.svelte";
+  import AiMachinePicker from "./AiMachinePicker.svelte";
   import AiMarkdown from "./AiMarkdown.svelte";
   import AgenticRunTranscript from "./AgenticRunTranscript.svelte";
 
@@ -296,6 +298,11 @@
     if (message.mode) parts.push(message.mode);
     if (message.model) parts.push(`via ${message.model}`);
     if (message.backend) parts.push(message.backend);
+    // Which machine's opencode answered (AI-machine routing) — only when
+    // it is not obvious (one machine known).
+    if (message.backend === "opencode" && aiTargets.isNotable(message.machine)) {
+      parts.push(`on ${message.machine}`);
+    }
     if (typeof message.elapsedMs === "number") parts.push(aiResultSeconds(message.elapsedMs));
     const usage = aiUsageLabel(message.usage ?? null);
     if (usage !== null) parts.push(usage);
@@ -432,6 +439,10 @@
       >
         Activity
       </button>
+      {#if tab === "chat"}
+        <!-- Which machine's opencode answers (AI-machine routing). -->
+        <AiMachinePicker {repoId} {root} compact />
+      {/if}
       <span class="spacer flex-1"></span>
       {#if tab === "chat"}
         <Hint label="Clear this conversation">
@@ -856,7 +867,8 @@
                   </span>
                   <span class="repo min-w-0 flex-none text-muted-foreground">{record.repoName ?? record.repoId}</span>
                   <span class="spacer min-w-0 flex-1 truncate text-ui-meta text-muted-foreground">
-                    {#if record.model}{record.model}{/if}
+                    {#if record.model}{record.model}{/if}{#if record.backend === "opencode" &&
+                      aiTargets.isNotable(record.machine)}{record.model ? " · " : ""}on {record.machine}{/if}
                   </span>
                   <span class="tokens flex-none tabular-nums text-ui-meta text-muted-foreground">
                     {aiUsageLabel(record.usage) ?? ""}

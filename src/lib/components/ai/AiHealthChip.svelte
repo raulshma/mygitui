@@ -15,11 +15,13 @@
    */
   import { ai } from "$lib/ai/ai.svelte";
   import { aiHealth } from "$lib/ai/health";
+  import type { AiHealthView } from "$lib/ai/health";
+  import { aiTargets, describeAiProblem } from "$lib/ai/aiTargets.svelte";
   import { isTauri } from "$lib/entry/dragdrop";
   import { emitUiEvent } from "$lib/palette/events";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   // The supervisor is a plain Svelte-store-contract observable, not a
   // runes store — mirror it into $state like AiSettings does.
@@ -51,11 +53,51 @@
     };
   });
 
-  const view = $derived(
+  const base = $derived(
     aiHealth(statuses, ai.config.backend, ai.config.allowFallback !== false),
   );
 
+  // Which machine's opencode the active repository's AI runs on (AI-machine
+  // routing). Named when it is not obvious (another machine, or this device
+  // among several); a machine that cannot run AI right now degrades the chip
+  // whatever the last supervisor probe of the "opencode" backend said.
+  const machine = $derived(aiTargets.resolve());
+  const showMachine = $derived(
+    ai.config.backend === "opencode" &&
+      aiTargets.isNotable(machine.label) &&
+      !base.label.startsWith("via fallback"),
+  );
+  const blocked = $derived(
+    ai.config.backend === "opencode" &&
+      machine.problem !== null &&
+      machine.problem !== "unknown" &&
+      machine.machine !== "local"
+        ? describeAiProblem(machine.problem, machine.label)
+        : null,
+  );
+  const view = $derived.by<AiHealthView>(() => {
+    const label = `${base.label}${showMachine ? ` · ${machine.label}` : ""}`;
+    if (blocked === null) {
+      return {
+        ...base,
+        label,
+        detail: `${base.detail}\nAI runs on ${machine.label}`,
+      };
+    }
+    return {
+      tone: "down",
+      label,
+      detail: `${base.detail}\n${blocked}`,
+    };
+  });
+
   let { compact = false }: { compact?: boolean } = $props();
+
+  // Probe the machines once the chip is on screen (untracked: the refresh
+  // writes the state this component reads).
+  $effect(() => {
+    untrack(() => void aiTargets.refresh());
+  });
 </script>
 
 {#if ai.isEnabled()}

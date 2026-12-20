@@ -117,6 +117,7 @@
     activeSnapshotIntervalMs,
   } from "$lib/forge/chips.svelte";
   import { isGithubFeatureEnabled } from "$lib/state/githubGate";
+  import { dockBottom } from "$lib/layout/bottomDock.svelte";
 
   const iconBranch = $derived(appIcon("account-tree")!);
   const iconSync = $derived(appIcon("sync")!);
@@ -920,8 +921,10 @@
 
 <!-- The hook-output overlay is a sibling of the footer, not a child: the
      footer's overflow-hidden would clip it. Anchored to this wrapper's top
-     edge, it floats over the workspace without shifting anything. -->
-<div class="status-bar-root relative min-w-0 flex-none">
+     edge, it floats over the workspace without shifting anything. The
+     wrapper joins the bottom dock: it, and whatever stacks above it, is
+     what floating layers have to clear. -->
+<div class="status-bar-root relative min-w-0 flex-none" use:dockBottom={true}>
   {#if logRepoId !== null && opLogsFor(logRepoId) !== null}
     <div
       class="op-log-layer absolute inset-x-0 bottom-full z-10 shadow-md [&>section]:border-b-0"

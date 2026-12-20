@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   BROWSER_DEGRADED,
+  connectWithPairing,
   decodeFrame,
   degradationLabel,
   encodeFrame,
   forgetBrowserIdentity,
   FRAME,
+  MgpUnreachableError,
   MgpWsClient,
+  type BrowserIdentity,
   type MgpFrameKind,
 } from "./wsTransport";
 
@@ -334,6 +337,532 @@ describe("browser transport reconnection (Milestone 3)", () => {
       expect(DropFakeWebSocket.instances).toHaveLength(before);
     } finally {
       g.WebSocket = prev;
+    }
+  });
+});
+
+describe("a connect attempt is bounded (socket-open timeout)", () => {
+  /** The Host answers: the socket opens and acks every HELLO. */
+  class OpeningSocket {
+    static OPEN = 1;
+    static instances: OpeningSocket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(public url: string) {
+      OpeningSocket.instances.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+
+    send(data: Uint8Array): void {
+      const frame = decodeFrame(data);
+      if (frame.kind !== FRAME.HELLO) return;
+      const ack = encodeFrame(
+        FRAME.HELLO,
+        frame.id,
+        new TextEncoder().encode(
+          JSON.stringify({
+            protocol: { major: 1, minor: 0 },
+            hostId: "host-1",
+            fingerprint: "FP",
+            daemonVersion: "test",
+            displayName: "host",
+            capabilities: [],
+          }),
+        ),
+      );
+      queueMicrotask(() => this.onmessage?.({ data: ack.buffer }));
+    }
+
+    /** The Host goes away mid-connection. */
+    serverDrop(): void {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+
+    close(): void {
+      this.readyState = 3;
+    }
+  }
+
+  /**
+   * A route that black-holes the upgrade: the request is neither
+   * accepted nor refused, so the socket fires no `open`, no `error`.
+   * (A dev server's listener holds a non-HMR upgrade exactly like
+   * this.)
+   */
+  class SilentSocket {
+    static OPEN = 1;
+    static instances: SilentSocket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(public url: string) {
+      SilentSocket.instances.push(this);
+    }
+
+    send(): void {}
+
+    /** What a browser does to a connecting socket: an `error`, then a
+     * `close`, on later tasks. */
+    close(): void {
+      this.readyState = 3;
+      queueMicrotask(() => {
+        this.onerror?.();
+        this.onclose?.();
+      });
+    }
+  }
+
+  /**
+   * Opens, but leaves the HELLO unanswered until the test refuses it:
+   * the socket is open and not yet handshaked, where a client that
+   * stays the page's transport can already be sending.
+   */
+  class UnhandshakedSocket {
+    static OPEN = 1;
+    static instances: UnhandshakedSocket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(public url: string) {
+      UnhandshakedSocket.instances.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+
+    send(): void {}
+
+    /** The Host refuses the pending HELLO (`hello refused`). */
+    refuse(): void {
+      const frame = encodeFrame(
+        FRAME.RESPONSE,
+        0,
+        new TextEncoder().encode(
+          JSON.stringify({ ok: false, error: { code: "unauthenticated", message: "hello refused" } }),
+        ),
+      );
+      queueMicrotask(() => this.onmessage?.({ data: frame.buffer }));
+    }
+
+    close(): void {
+      this.readyState = 3;
+      queueMicrotask(() => this.onclose?.());
+    }
+  }
+
+  /**
+   * What the daemon does for a key it does not know on a `paired`
+   * Hello: an ack with no challenge, then `hello refused` and the
+   * connection closed. On a `pairing` Hello it acks and answers.
+   */
+  class UnpairedHostSocket {
+    static OPEN = 1;
+    static modes: string[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(public url: string) {
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+
+    send(data: Uint8Array): void {
+      const frame = decodeFrame(data);
+      const reply = (
+        kind: MgpFrameKind,
+        body: string,
+      ): Uint8Array<ArrayBuffer> =>
+        encodeFrame(kind, frame.id, new TextEncoder().encode(body));
+      if (frame.kind === FRAME.REQUEST) {
+        queueMicrotask(() =>
+          this.onmessage?.({
+            data: reply(FRAME.RESPONSE, JSON.stringify({ ok: true, result: {} })).buffer,
+          }),
+        );
+        return;
+      }
+      if (frame.kind !== FRAME.HELLO) return;
+      const hello = JSON.parse(new TextDecoder().decode(frame.payload)) as {
+        auth_mode?: string;
+      };
+      UnpairedHostSocket.modes.push(hello.auth_mode ?? "");
+      queueMicrotask(() =>
+        this.onmessage?.({
+          data: reply(
+            FRAME.HELLO,
+            JSON.stringify({
+              protocol: { major: 1, minor: 0 },
+              hostId: "host-1",
+              fingerprint: "FP",
+              daemonVersion: "test",
+              displayName: "host",
+              capabilities: [],
+            }),
+          ).buffer,
+        }),
+      );
+      if (hello.auth_mode === "paired") {
+        // ...and the connection is closed right after.
+        queueMicrotask(() => {
+          this.readyState = 3;
+          this.onclose?.();
+        });
+      }
+    }
+
+    close(): void {
+      this.readyState = 3;
+      queueMicrotask(() => this.onclose?.());
+    }
+  }
+
+  const IDENTITY: BrowserIdentity = { clientId: "c1", clientName: "test" };
+  const HOST = "wss://host.invalid/mgp";
+  const POLL = { timeout: 3_000, interval: 10 } as const;
+
+  /** Swaps the page's `WebSocket`; returns the restore fn. */
+  function serveWith<T>(socket: { new (url: string): T }): () => void {
+    const g = globalThis as unknown as { WebSocket: unknown };
+    const prev = g.WebSocket;
+    g.WebSocket = socket;
+    return () => {
+      g.WebSocket = prev;
+    };
+  }
+
+  it("gives up on a socket that never opens, and holds nothing against the next attempt", async () => {
+    OpeningSocket.instances = [];
+    SilentSocket.instances = [];
+    const restore = serveWith(SilentSocket);
+    try {
+      const client = new MgpWsClient("wss://host.invalid/mgp", {
+        connectTimeoutMs: 20,
+      });
+      await expect(
+        client.connect(IDENTITY, "paired"),
+      ).rejects.toBeInstanceOf(MgpUnreachableError);
+
+      // The attempt released its socket: it is closed, and nothing
+      // listens for a late `open` or the `close` that follows.
+      const silent = SilentSocket.instances[0]!;
+      expect(silent.readyState).toBe(3);
+      expect(silent.onopen).toBeNull();
+      expect(silent.onclose).toBeNull();
+      expect(client.isConnected()).toBe(false);
+
+      // The same client reaches a Host that answers.
+      restore();
+      OpeningSocket.instances = [];
+      const restoreOpening = serveWith(OpeningSocket);
+      try {
+        await expect(client.connect(IDENTITY, "paired")).resolves.toMatchObject({
+          hostId: "host-1",
+        });
+        expect(client.isConnected()).toBe(true);
+        client.close();
+      } finally {
+        restoreOpening();
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it("a hung reconnect attempt does not wedge the reconnect loop", async () => {
+    OpeningSocket.instances = [];
+    const restore = serveWith(OpeningSocket);
+    const client = new MgpWsClient("wss://host.invalid/mgp", {
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 20,
+      connectTimeoutMs: 20,
+    });
+    try {
+      const transitions: boolean[] = [];
+      client.onConnectionChange((up) => transitions.push(up));
+      await client.connect(IDENTITY, "paired");
+
+      // The Host drops, and its address now black-holes the retry.
+      OpeningSocket.instances[0]!.serverDrop();
+      const restoreSilent = serveWith(SilentSocket);
+      try {
+        SilentSocket.instances = [];
+        // Every attempt gives up, and the loop keeps going: a second
+        // socket goes out without anyone nudging the client.
+        await vi.waitFor(
+          () => expect(SilentSocket.instances.length).toBeGreaterThanOrEqual(2),
+          POLL,
+        );
+        // Each socket it gave up on is closed; only the newest can
+        // still be waiting.
+        expect(
+          SilentSocket.instances.filter((s) => s.readyState !== 3).length,
+        ).toBeLessThanOrEqual(1);
+        expect(client.isConnected()).toBe(false);
+        // Giving up on a socket that never opened is not a "Host went
+        // away" transition.
+        expect(transitions).toEqual([true, false]);
+      } finally {
+        restoreSilent();
+      }
+
+      // The Host is back: the loop is still alive and reaches it.
+      await vi.waitFor(() => expect(client.isConnected()).toBe(true), POLL);
+      expect(transitions[transitions.length - 1]).toBe(true);
+    } finally {
+      // A failed assertion must not leave this loop running into the
+      // next test.
+      client.close();
+      restore();
+    }
+  });
+
+  it("an unreachable Host resolves null without the pairing ceremony", async () => {
+    /** The connection is refused outright: unreachable, reported at once. */
+    class RefusedSocket {
+      static OPEN = 1;
+      static instances: RefusedSocket[] = [];
+      readyState = 0;
+      binaryType = "";
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      constructor(public url: string) {
+        RefusedSocket.instances.push(this);
+        queueMicrotask(() => this.onerror?.());
+      }
+
+      send(): void {}
+
+      close(): void {
+        this.readyState = 3;
+      }
+    }
+
+    // A paired identity: left to itself, the failed first connect would
+    // fall through to pair.begin and prompt for a code.
+    RefusedSocket.instances = [];
+    const restore = serveWith(RefusedSocket);
+    try {
+      const promptCode = vi.fn(async () => "123456");
+      const client = await connectWithPairing(
+        "wss://host.invalid/mgp",
+        { ...IDENTITY, pubkeyB64: "pk", signHex: async () => "ff" },
+        promptCode,
+      );
+      expect(client).toBeNull();
+      // One socket, not a pairing one too.
+      expect(RefusedSocket.instances).toHaveLength(1);
+      expect(promptCode).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  it("a refused paired handshake still leads into the pairing ceremony", async () => {
+    /** Opens; refuses paired auth for this key, accepts pairing mode. */
+    class RefusingSocket {
+      static OPEN = 1;
+      static instances: RefusingSocket[] = [];
+      static modes: string[] = [];
+      readyState = 0;
+      binaryType = "";
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      constructor(public url: string) {
+        RefusingSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+
+      send(data: Uint8Array): void {
+        const frame = decodeFrame(data);
+        const reply = (
+          kind: MgpFrameKind,
+          body: string,
+        ): Uint8Array<ArrayBuffer> => encodeFrame(kind, frame.id, new TextEncoder().encode(body));
+        if (frame.kind === FRAME.REQUEST) {
+          // pair.begin is accepted; the test's prompt then declines.
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: reply(FRAME.RESPONSE, JSON.stringify({ ok: true, result: {} })).buffer,
+            }),
+          );
+          return;
+        }
+        if (frame.kind !== FRAME.HELLO) return;
+        const hello = JSON.parse(
+          new TextDecoder().decode(frame.payload),
+        ) as { auth_mode?: string };
+        RefusingSocket.modes.push(hello.auth_mode ?? "");
+        const ack =
+          hello.auth_mode === "paired"
+            ? reply(
+                FRAME.RESPONSE,
+                JSON.stringify({
+                  ok: false,
+                  error: { code: "unknown_client", message: "not paired" },
+                }),
+              )
+            : reply(
+                FRAME.HELLO,
+                JSON.stringify({
+                  protocol: { major: 1, minor: 0 },
+                  hostId: "host-1",
+                  fingerprint: "FP",
+                  daemonVersion: "test",
+                  displayName: "host",
+                  capabilities: [],
+                }),
+              );
+        queueMicrotask(() => this.onmessage?.({ data: ack.buffer }));
+      }
+
+      close(): void {
+        this.readyState = 3;
+      }
+    }
+
+    RefusingSocket.instances = [];
+    RefusingSocket.modes = [];
+    const restore = serveWith(RefusingSocket);
+    try {
+      // The user declines the code: the ceremony ran, and that is the
+      // reason the result is null.
+      const promptCode = vi.fn(async () => null);
+      const client = await connectWithPairing(
+        "wss://host.invalid/mgp",
+        { ...IDENTITY, pubkeyB64: "pk", signHex: async () => "ff" },
+        promptCode,
+      );
+      expect(client).toBeNull();
+      expect(RefusingSocket.modes[0]).toBe("paired");
+      expect(RefusingSocket.modes[1]).toBe("pairing");
+      expect(promptCode).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("a Host that acks an unpaired client, then closes, still leads into the pairing ceremony", async () => {
+    // `connect` resolves on that ack (it carries no challenge): only
+    // the `host.info` probe finds the socket gone. A boot that skipped
+    // the probe would mount on a dead connection and never pair.
+    UnpairedHostSocket.modes = [];
+    const restore = serveWith(UnpairedHostSocket);
+    try {
+      const promptCode = vi.fn(async () => null);
+      const client = await connectWithPairing(
+        HOST,
+        { ...IDENTITY, pubkeyB64: "pk", signHex: async () => "ff" },
+        promptCode,
+      );
+      expect(client).toBeNull();
+      expect(UnpairedHostSocket.modes).toEqual(["paired", "pairing"]);
+      expect(promptCode).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("a request sent on a reconnecting socket that then fails its handshake is rejected, not stranded", async () => {
+    OpeningSocket.instances = [];
+    const restore = serveWith(OpeningSocket);
+    const client = new MgpWsClient(HOST, {
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 20,
+      connectTimeoutMs: 20,
+    });
+    try {
+      await client.connect(IDENTITY, "paired");
+
+      // The Host drops; its replacement opens but does not ack the
+      // HELLO. The client is still the page's transport, so a request
+      // goes out on the open, unhandshaked socket.
+      OpeningSocket.instances[0]!.serverDrop();
+      const restoreUnhandshaked = serveWith(UnhandshakedSocket);
+      try {
+        UnhandshakedSocket.instances = [];
+        await vi.waitFor(
+          () => expect(UnhandshakedSocket.instances[0]?.readyState).toBe(1),
+          POLL,
+        );
+        let settled = false;
+        const request = client.request("host.info");
+        void request.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        await Promise.resolve();
+        expect(settled, "the request is waiting for its answer").toBe(false);
+
+        // The handshake fails: the socket is released, and with it the
+        // request — nothing else would ever end it.
+        UnhandshakedSocket.instances[0]!.refuse();
+        await expect(request).rejects.toThrow("connection closed");
+        expect(UnhandshakedSocket.instances[0]!.readyState).toBe(3);
+      } finally {
+        restoreUnhandshaked();
+      }
+    } finally {
+      client.close();
+      restore();
+    }
+  });
+
+  it("an intentional close during the socket-open wait ends the attempt and reconnects nothing", async () => {
+    SilentSocket.instances = [];
+    const restore = serveWith(SilentSocket);
+    const client = new MgpWsClient(HOST, { connectTimeoutMs: 20 });
+    try {
+      const connecting = client.connect(IDENTITY, "paired");
+      await vi.waitFor(() => expect(SilentSocket.instances).toHaveLength(1), POLL);
+      client.close();
+      await expect(connecting).rejects.toBeInstanceOf(MgpUnreachableError);
+      // The browser's `error`/`close` pair lands on nobody, and no
+      // further socket goes out.
+      await new Promise((r) => setTimeout(r, 80));
+      expect(SilentSocket.instances).toHaveLength(1);
+      const socket = SilentSocket.instances[0]!;
+      expect(socket.onerror).toBeNull();
+      expect(socket.onclose).toBeNull();
+    } finally {
+      client.close();
+      restore();
     }
   });
 });
