@@ -152,9 +152,9 @@ test helpers in `ai_proxy.rs`/`daemon.rs`/`opencode.rs` missing
    credential.
 2. Create the release keystore outside the repo and set the
    `ANDROID_KEYSTORE_*` secrets; the `android-release-signed`
-   workflow job then builds signed universal + per-ABI APKs and
-   the AAB (pipeline verified locally — see M5) for publication
-   from GitHub Releases.
+   workflow job then builds the signed arm64 APK only
+   (`app-arm64-release.apk`; pipeline verified locally — see M5)
+   for publication from GitHub Releases.
 3. Run the fixture performance pass (basic, commits-100k,
    files-scale) on Android emulator/device and browser; fill the
    target table with measured values and conditions.

@@ -4,7 +4,7 @@ name: Android
 # APK is reproducible from a clean checkout, not just from a
 # maintainer laptop. Produces the *debug* APK as a workflow artifact.
 #
-# Signed release artifacts (universal + per-ABI APKs, AAB) need a
+# Signed release artifacts (the arm64 APK only) need a
 # release keystore that lives OUTSIDE this repository (spec: "keep
 # signing credentials outside the repository"). The
 # `android-release-signed` job below builds them only when the
@@ -92,8 +92,8 @@ jobs:
           path: src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
           if-no-files-found: error
 
-  # Signed release artifacts (spec Q75): universal release APK,
-  # per-ABI split APKs and an AAB. Runs only when the release
+  # Signed release artifact (spec Q75): the arm64 split APK only
+  # (`app-arm64-release.apk`). Runs only when the release
   # keystore secrets are configured (see the secret list in
   # docs/spec/multi-machine/12-lan-and-mobile-plan.md); without
   # them the job succeeds with a notice and produces nothing — an
@@ -134,7 +134,7 @@ jobs:
         if: steps.signing.outputs.present == 'true'
         with:
           toolchain: "1.100.1"
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+          targets: aarch64-linux-android
 
       # sdkmanager directly (see android-debug-apk for why setup-android
       # was dropped).
@@ -223,7 +223,7 @@ jobs:
               print("signingConfigs block inserted")
           PY
 
-      - name: Build signed release APKs and AAB
+      - name: Build signed arm64 release APK
         if: steps.signing.outputs.present == 'true'
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
@@ -233,23 +233,23 @@ jobs:
         run: |
           export PATH="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           # `--` stops npm from eating the tauri flags (see debug job).
-          npm run tauri -- android build --apk -t aarch64 armv7 x86_64 i686
-          npm run tauri -- android build --apk --aab --split-per-abi -t aarch64 armv7 x86_64 i686
+          # arm64 split APK only — no universal APK, per-ABI siblings,
+          # or AAB (one frontend build + one Rust target instead of two
+          # builds over four targets).
+          npm run tauri -- android build --apk --split-per-abi -t aarch64
 
       - uses: actions/upload-artifact@v4
         if: steps.signing.outputs.present == 'true'
         with:
           name: mygitui-android-release-signed
-          path: |
-            src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-            src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
+          path: src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
           if-no-files-found: error
 
       # On a tag run the Release workflow owns the (draft) GitHub release;
       # attach the signed Android binaries to it once it exists. The two
       # workflows run in parallel and this job is usually the long pole,
       # but a warm cache can finish first — wait briefly for the draft.
-      - name: Attach signed APKs/AAB to the GitHub release
+      - name: Attach signed arm64 APK to the GitHub release
         if: ${{ steps.signing.outputs.present == 'true' && github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -259,5 +259,4 @@ jobs:
             sleep 15
           done
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk \
-            src-tauri/gen/android/app/build/outputs/bundle/*/app-*.aab
+            src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
