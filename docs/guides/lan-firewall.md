@@ -31,6 +31,30 @@ connections regardless of firewall rules — use a trusted LAN, a
 matching VPN (Tailscale/WireGuard addresses work like LAN addresses),
 or a phone hotspot with the computer on the same hotspot.
 
+## Finding Hosts on the network
+
+With **Find Hosts on this network** on (Settings → Hosts; on by
+default), the desktop and Android apps browse the LAN for
+`_mygitui._tcp` while the app is visible and list what they find under
+*Nearby*, marking the ones this device is already paired with. The rest
+are one tap from pairing. Discovery never pairs on its own: the pairing
+ceremony still checks the Host's fingerprint.
+
+- Browsing is mDNS (UDP multicast to port 5353). Client isolation, many
+  guest networks and some VPNs drop multicast, so nothing is listed
+  there — the Host itself stays reachable at `https://<host>:9410` and
+  can be added by address.
+- A Host announces every non-loopback address it has, Docker and VPN
+  bridges included. When there are several, the app tries each on the
+  announced port and offers the one that answers.
+- Android 17 and later ask for **Local network access** the first time
+  the app looks for or connects to a Host on the LAN. While it is
+  denied neither works; allow it in the app's system settings.
+- A paired Host that moves (new DHCP lease, Wi-Fi to Ethernet) needs no
+  re-pairing: as soon as it is announced again under the recorded
+  fingerprint, its saved address is updated. Only the address changes —
+  connections are still authenticated by the key pinned at pairing.
+
 ## Troubleshooting
 
 The Remote Access card is the diagnostics surface: enabled state,
@@ -41,10 +65,14 @@ and connection state. CLI equivalents:
   (legacy pairings show as `SUSPENDED` — see
   [Pairing and permissions](pairing-permissions.md)).
 - `mygitui host admin fingerprint` — the identity Clients pin.
+- `mygitui host admin remote-access status` — the Remote Access switch,
+  port and whether the Host is announced (the setting as saved; the
+  daemon applies it on its next start).
 
 Common causes of failure: Remote Access still disabled, firewall
 blocking 9410, client isolation on the router/guest network,
 certificate not yet trusted in the browser (pairing itself is
-unaffected — the Android app pins by fingerprint), or the Host moving
-to a new IP (rediscovers by pinned identity on Android; browsers need
-the new address or the `.local` name).
+unaffected — the Android app pins by fingerprint), or the Host having
+moved to a new IP (the apps update a paired Host's address through
+discovery, see above; in a browser, enter the new address or use the
+`.local` name).

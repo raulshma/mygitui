@@ -1,0 +1,5 @@
+# Run the assistant on a machine the user chooses
+
+The assistant runs on whichever machine's opencode the user picks: this device, or any paired Host that advertises the AI tunnel. A Host's repositories default to that Host's opencode, so a repository opened from another machine is served there; the choice can be pinned per repository or set as the default, and the assistant always shows which machine it is on.
+
+The tunnel is a Host stream (`ai.http`) that carries one HTTP request to the daemon-managed `opencode serve`. An agentic server executes with the Host user's privileges, so only an unrestricted Full grant may open it — never Viewer, Developer or a repository-restricted grant, and never from a repository the grant does not cover (ADR 0015). The daemon adds the serve password itself, drops any authorization the Client sent, validates the request line and headers, and re-checks the grant while the body streams. A machine that cannot be used is listed with the reason rather than hidden.

@@ -70,7 +70,12 @@ Per Session, buffers keyed by Checkout-relative POSIX path: `{bufferId, path, co
   checkouts.json                CheckoutId registry {path, displayName, lastOpened}
   sessions/<sessionId>/ {session.json, events.jsonl, buffers/, approvals.json}
   logs/                         daemon log (existing diagnostics conventions)
-  run/      {host.sock | pipe name, daemon.lock}
+  run/      {host.sock | pipe name, daemon-<tag>.lock, daemon-<tag>.state}
+            <tag> = hash of the Host data dir. The lockfile holds the
+            daemon's pid; the state file what it was started as
+            {build, port, announceMdns}. Both are removed when the daemon
+            stops; a registration naming a dead or foreign process is not
+            one (an untagged daemon.lock from an older build is still read)
 ```
 
 All JSON stores written atomically (tmp+rename, as today's `devices.json` handling); `0600` on identity/pairing (contain secrets-adjacent trust material; pairing records hold public keys only).

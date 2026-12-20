@@ -1,0 +1,5 @@
+# Give phones their own shell and route system Back through it
+
+On a phone (Android, or a touch screen narrower than 600px) the app shows a phone shell instead of the desktop chrome squeezed narrow: Home, Machines and Settings on a bottom navigation bar, each item opening as its own screen with an up arrow, dialogs as bottom sheets, and no title bar or panel dock. The repository keeps the shared views (status, history, files, diff, GitHub) under a top app bar with the stacked view bar at the bottom, so repository work stays one code path. Phone-sized browser tabs get the same shell.
+
+System Back is one decision for every screen (`routeBack`, topmost first): a surface that owns its back, then whatever floats over the content, then the open repository, a pushed screen, and finally the root — where the app moves behind the launcher instead of finishing, so open repositories, terminals and streams survive. The app bar's up arrow and Back always run the same step. On Android the press arrives through Tauri's app-plugin listener (`onBackButtonPress`), which is not a global event; a notification is never an overlay.

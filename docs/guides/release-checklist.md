@@ -102,6 +102,25 @@ at ~28–49 ms and RSS flat across repeated walks (267→269 MiB — the
 retained remainder is libgit2 pack caches + allocator arenas, not
 per-walk growth). Android fixture run stays blocked with M5.
 
+## Phone shell, Host discovery, remote Host setup, AI on a chosen Host (2026-12)
+
+"Automated" below means the Tauri mock in headless Chromium; none of
+this pass has run on a device.
+
+| Area | Automated evidence | Open — needs a device or a second machine |
+| --- | --- | --- |
+| Phone shell + System Back (ADR 0017) | `e2e/phone-shell.spec.ts` 8/8: seven at 390×844 with an Android UA and touch (tab bar, detail screens, sheets flush with the bottom edge, floating layers above the bar, menus, change rows), where Back is delivered through the mocked `plugin:app` listener the app registers with `onBackButtonPress` — root screens call `move_to_back`, a detail pops, a sheet closes, a repository returns to the library; the eighth runs a phone-sized browser tab with no Tauri mock, where the history sentinel gives `history.back()` the same routing — a detail pops, a sheet closes, a root stays put with the sentinel re-armed. `backNav.test.ts` 22. The pass found and fixed two defects that only a Back press reveals: the listener was registered with the global event API, which never receives the press, and the always-mounted toaster counted as an open overlay, so Back never left the current screen. (`e2e/mobile-layout.spec.ts` is now 4 tests: the 390px case with a mouse is a narrow desktop window and expects the desktop layout.) | Predictive-back animation, `move_to_back` at the root, the local-network permission dialog on Android 17+. The Kotlin `ShellPlugin`/`LanPlugin` are compile-verified only |
+| Host discovery (ADR 0018) | Rust `host::discovery` 13 tests (address order, reachable-first probing, fingerprint-gated endpoint refresh that never widens a transport, browse events); `hostDiscovery.svelte.test.ts` 14, `lan.test.ts` 10 | The browse and the paired-Host address follow on a real LAN, including a Host that changes address; the permission flow on Android 17+ (the device evidence in M5 is Android 15 and predates this pass) |
+| Remote Host setup wizard | Rust `host::assist` 5 tests; `setupSteps.test.ts` 5, `pairingFlow.test.ts` 13 (QR fingerprint mismatch refuses before confirming) | Not exercised against a real SSH machine: one full run (install → Remote Access → autostart → pair as owner) plus the wrong-architecture and firewalled-port paths |
+| AI on a chosen Host (ADR 0019) | Rust `host::ai_proxy` 12 tests (request validation, incremental body decoder, dropped headers); `hostTunnel.test.ts` 15, `aiTargets.svelte.test.ts` 15 | Not run end to end across two machines: the assistant on Host B driven from Client A, and the Viewer/Developer refusal shown in the picker |
+
+`lan` and `shell` are declared like the other bridge plugins (inlined
+in `build.rs`, seven in all), each with its generated `<name>:default`
+entry in the capability. Gates at the end of the pass: `svelte-check`
+0 errors, 0 warnings; `vitest` 291 files / 4108 tests; Playwright 144
+passed; Rust fmt, clippy `-D warnings`, 1350 unit + 1 integration
+test.
+
 ## User documentation
 
 - [Android app](android.md)
@@ -140,3 +159,7 @@ per-walk growth). Android fixture run stays blocked with M5.
    two cold-start flakes passed on retry). The desktop binary GUI
    walk itself could not run in this environment (no display or
    Xvfb available) and remains to be executed on a display machine.
+5. Run the 2026-12 pass above on a device and, where a second machine
+   is named, with one: phone shell and System Back, discovery and the
+   paired-Host address follow, one real remote Host setup, the
+   assistant on a chosen Host.

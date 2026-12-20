@@ -78,9 +78,15 @@ The LAN workflow works without a cloud account or internet connection. External 
 49. As a privacy-conscious user, I want local diagnostics and deliberate export, so that repository contents and credentials stay out of telemetry.
 50. As an operator, I want signed updates, release notes and compatibility guidance, so that different Client and Host versions remain usable where compatible.
 
+### Hosts and AI (added 2026-12)
+
+51. As a desktop user, I want to set up another computer as a Host over SSH from this app — install, Remote Access, start at login, pairing — so that my other devices can reach it without my signing in there by hand.
+52. As a user, I want Hosts on my network listed when I allow it, so that pairing is one tap; discovery never pairs or trusts anything for me.
+53. As an AI user with a repository on several machines, I want to choose which machine's opencode runs the assistant and see which one is in use, so that tools run where the work is.
+
 ## Implementation Decisions
 
-- Follow ADRs 0014–0016. Share Svelte application logic across desktop, Android and web. Package Android with Tauri v2 and Kotlin plugins. Serve the Browser Client from its single Host. Keep execution, credentials, Sessions and Checkouts on the Host under the Host user’s privileges.
+- Follow ADRs 0014–0016, and 0017–0019 for the phone shell with one System Back decision, discovery that offers candidates and follows a moved Host by fingerprint, and the assistant on a machine the user chooses (a Full-access-only `ai.http` Host stream). Share Svelte application logic across desktop, Android and web. Package Android with Tauri v2 and Kotlin plugins. Serve the Browser Client from its single Host. Keep execution, credentials, Sessions and Checkouts on the Host under the Host user’s privileges.
 - Separate daemon lifetime, autostart and network exposure. Enable direct TLS connections only on selected interfaces, using configurable port 9410 by default. Advertise discovery only when enabled. Require approval for scoped firewall changes. Preserve existing desktop transports.
 - Cover configured addresses with generated or supplied trusted certificates. Verify identity independently of discovery. Android pins the verified Host. Guide browser trust before relying on delivered code. Require renewed trust on identity change. Never fall back to plaintext.
 - Use a single-use five-minute QR challenge or six-digit code plus explicit Host approval. Keep the existing five-failure, fifteen-minute lockout. Preserve legacy keys but suspend unreviewed remote grants. Trusted local desktop access continues automatically.
