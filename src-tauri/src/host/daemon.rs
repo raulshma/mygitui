@@ -2119,10 +2119,18 @@ async fn dispatch(
             Response::ok(json!({"answered": rid}))
         }
         "host.listDir" => {
-            // In-app Host path picker backing op (spec 04.1.1).
-            let abs = p["path"].as_str().unwrap_or("/");
+            // In-app Host path picker backing op (spec 04.1.1). An
+            // empty path asks for the picker's start folder — the Host
+            // user's home (the phone folder picker's machine-home
+            // step) — and the response carries the resolved path.
+            let requested = p["path"].as_str().unwrap_or("");
+            let abs = if requested.is_empty() {
+                std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+            } else {
+                requested.to_string()
+            };
             let ws = LocalWorkspaceService::new(PathBuf::from("/"));
-            match ws.list_dir_absolute(Path::new(abs)) {
+            match ws.list_dir_absolute(Path::new(&abs)) {
                 Ok(entries) => Response::ok(json!({
                     "path": abs,
                     "entries": entries.iter().map(|(path, is_dir)| json!({"path": path, "isDir": is_dir})).collect::<Vec<_>>(),
