@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.enableEdgeToEdge
+import com.raulshma.mygitui.lan.LanPlugin
 import java.io.File
 
 class MainActivity : TauriActivity() {
@@ -28,6 +29,18 @@ class MainActivity : TauriActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     forwardShareIntent(intent)
+  }
+
+  // The generated activity chain has no override for this; the lan
+  // plugin holds its `request` invoke open until the local-network
+  // permission dialog closes, and this is where that result lands.
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray,
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    LanPlugin.onPermissionResult(requestCode, grantResults)
   }
 
   // The deep-link plugin only forwards ACTION_VIEW data URLs

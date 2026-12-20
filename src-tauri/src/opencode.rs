@@ -719,6 +719,29 @@ fn server_working_dirs() -> Vec<PathBuf> {
 }
 
 impl OpenCodeServerRegistry {
+    /// Reports a server already running at `url` in place of the
+    /// OpenCode child this would spawn: tests stand in their own
+    /// upstream. `child` is what `stop` and drop reap.
+    #[cfg(test)]
+    pub(crate) fn attach_for_tests(
+        &self,
+        child: std::process::Child,
+        url: String,
+        password: Option<String>,
+    ) {
+        let port = url
+            .rsplit(':')
+            .next()
+            .and_then(|tail| tail.trim_end_matches('/').parse().ok())
+            .unwrap_or(0);
+        *self.inner.entry.lock() = Some(ServeEntry {
+            child,
+            port,
+            url: Arc::new(Mutex::new(url)),
+            password: Arc::new(Mutex::new(password)),
+        });
+    }
+
     /// Reaps the entry when the child already exited.
     fn reap_dead(live: &mut Option<ServeEntry>) {
         let dead = match live.as_mut() {

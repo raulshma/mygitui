@@ -86,7 +86,13 @@ describe("parseAppSettings", () => {
       quickTargetsFooterEnabled: true,
       quickTargetsHiddenRepos: [],
       adbMenuFooterEnabled: true,
+      hostDiscoveryAuto: true,
     });
+  });
+
+  it("validates LAN Host discovery setting (boolean only, default on)", () => {
+    expect(parseAppSettings({ hostDiscoveryAuto: false }).hostDiscoveryAuto).toBe(false);
+    expect(parseAppSettings({ hostDiscoveryAuto: "off" }).hostDiscoveryAuto).toBe(true);
   });
 
   it("validates quick-targets footer settings (toggle + per-repo hides)", () => {

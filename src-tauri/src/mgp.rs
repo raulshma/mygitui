@@ -178,6 +178,7 @@ pub const CAPABILITIES: &[&str] = &[
     "streams.progress.v1",
     "streams.logpages.v1",
     "streams.transfer.v1",
+    "streams.aihttp.v1",
     "editor.stream.v1",
     "editor.locks.v1",
     "ai.agentic.v1",

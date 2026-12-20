@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The web app's background custom property (dark scheme; see the
+         dark-scheme tokens in src/app.css and values/colors.xml). -->
+    <color name="window_background">#000000</color>
+</resources>

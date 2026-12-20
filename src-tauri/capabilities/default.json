@@ -29,6 +29,8 @@
     "background:default",
     "files:default",
     "lock:default",
-    "widgets:default"
+    "widgets:default",
+    "lan:default",
+    "shell:default"
   ]
 }

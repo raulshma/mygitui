@@ -399,6 +399,20 @@ fn pem_to_der(pem: &str) -> Vec<u8> {
     unb64(body.trim()).unwrap_or_default()
 }
 
+/// The pin Clients hold for this Host's TLS certificate, once a daemon
+/// has run here and created it. Reads only — nothing is generated — and
+/// a file that is not a certificate yields `None`, not a pin nothing
+/// will ever present.
+pub fn stored_tls_spki_fingerprint() -> Option<String> {
+    let cert_pem =
+        std::fs::read_to_string(host_data_dir().join("identity").join("tls.cert.pem")).ok()?;
+    tls_pin_of_cert_pem(&cert_pem)
+}
+
+fn tls_pin_of_cert_pem(cert_pem: &str) -> Option<String> {
+    (!pem_to_der(cert_pem).is_empty()).then(|| tls_spki_fingerprint(cert_pem))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +463,20 @@ mod tests {
         let sans4 = tls_sans_for(Some("bad name!"), None);
         assert!(sans4.contains(&"localhost".to_string()), "{sans4:?}");
         assert!(!sans4.iter().any(|s| s.contains(' ')), "{sans4:?}");
+    }
+
+    #[test]
+    fn a_stored_certificate_yields_the_pin_clients_compare() {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = params.self_signed(&key_pair).unwrap().pem();
+        assert_eq!(
+            tls_pin_of_cert_pem(&cert_pem).as_deref(),
+            Some(tls_spki_fingerprint(&cert_pem).as_str())
+        );
+        // Not a certificate: no pin, rather than the hash of nothing.
+        assert_eq!(tls_pin_of_cert_pem("not a certificate"), None);
+        assert_eq!(tls_pin_of_cert_pem(""), None);
     }
 
     #[test]

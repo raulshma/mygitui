@@ -147,9 +147,13 @@ pub struct PairingStore {
 
 /// One-time QR pairing challenge (spec 11, Q52): minted Host-side
 /// (Remote Access screen / admin), carried in the Pairing QR payload,
-/// consumed by the first `pair.begin` that presents it. Memory-only:
-/// a daemon restart voids outstanding QR payloads, by design.
-#[derive(Debug, Clone)]
+/// consumed by the first `pair.begin` that presents it. Voided by a
+/// daemon restart, by design: the live copy is in memory, and a
+/// challenge minted by another process (`host admin pair-mint`, the
+/// remote-setup wizard over SSH) is handed over through
+/// `qr-challenge.json` next to `pending.json` — the hash only, same
+/// trust level as the pending pairing's `code_hash`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct QrChallenge {
     hash: String,
     expires_at: u64,
@@ -397,18 +401,56 @@ impl PairingStore {
     /// the daemon's local `pair.mintQrChallenge` op or admin CLI).
     /// Returns the plaintext token for the QR payload; only its hash
     /// is kept, for `PAIR_CODE_TTL_SECS`. Minting replaces any
-    /// outstanding challenge.
+    /// outstanding challenge, and is written to `qr-challenge.json` so
+    /// the daemon process sees a challenge minted by the admin CLI.
     pub fn mint_qr_challenge(&self) -> String {
         let mut buf = [0u8; 16];
         use ring::rand::SecureRandom;
         let _ = ring::rand::SystemRandom::new().fill(&mut buf);
         let token = super::identity::hex(&buf);
-        let mut inner = self.lock_inner();
-        inner.qr_challenge = Some(QrChallenge {
+        let challenge = QrChallenge {
             hash: sha256_hex(token.as_bytes()),
             expires_at: now_secs() + PAIR_CODE_TTL_SECS,
-        });
+        };
+        let mut inner = self.lock_inner();
+        inner.qr_challenge = Some(challenge.clone());
+        if let Ok(v) = serde_json::to_value(&challenge) {
+            let _ = write_json_atomic(&self.qr_challenge_path(), &v, true);
+        }
         token
+    }
+
+    fn qr_challenge_path(&self) -> PathBuf {
+        self.pending_path.with_file_name("qr-challenge.json")
+    }
+
+    /// The outstanding challenge: the newer of the live one and one
+    /// another process minted (not expired). The admin CLI's file is
+    /// read every time, so a challenge minted there after the daemon's
+    /// own replaces it instead of being shadowed by the older one.
+    fn outstanding_challenge(
+        inner: &mut PairingInner,
+        path: &std::path::Path,
+    ) -> Option<QrChallenge> {
+        let from_file = read_json(path)
+            .ok()
+            .and_then(|v| serde_json::from_value::<QrChallenge>(v).ok());
+        let newest = match (inner.qr_challenge.clone(), from_file) {
+            (Some(live), Some(minted_elsewhere)) => {
+                // Mint and expiry are a fixed interval apart, so the
+                // later expiry is the later mint.
+                Some(if minted_elsewhere.expires_at >= live.expires_at {
+                    minted_elsewhere
+                } else {
+                    live
+                })
+            }
+            (live, None) => live,
+            (None, minted_elsewhere) => minted_elsewhere,
+        }
+        .filter(|c| c.expires_at > now_secs());
+        inner.qr_challenge = newest.clone();
+        newest
     }
 
     /// `pair.begin` with a QR challenge: validates + consumes the
@@ -429,14 +471,20 @@ impl PairingStore {
             return Err(PairError::Locked(inner.locked_until - now_secs()));
         }
         let presented_hash = sha256_hex(challenge.as_bytes());
-        let valid = inner
-            .qr_challenge
-            .as_ref()
-            .is_some_and(|c| c.expires_at > now_secs() && c.hash == presented_hash);
+        let valid = Self::outstanding_challenge(&mut inner, &self.qr_challenge_path())
+            .is_some_and(|c| c.hash == presented_hash);
         // Consume on any presentation: a wrong guess burns the
         // outstanding QR too (fail closed; the owner mints a fresh one).
+        // Until the file is gone the challenge is not consumed — a
+        // later begin would read it back — so that outcome is refused
+        // like an invalid one.
         inner.qr_challenge = None;
-        if !valid {
+        let consumed = match std::fs::remove_file(self.qr_challenge_path()) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => !self.qr_challenge_path().exists(),
+        };
+        if !valid || !consumed {
             return Err(PairError::Expired);
         }
         inner.pending = Some(PendingPair {
@@ -602,25 +650,43 @@ pub struct QrPairingPayload {
     pub port: u16,
     pub fingerprint: String,
     pub challenge: String,
+    /// `pin=`: the Host's TLS certificate pin, which Clients dial pinned
+    /// to. Empty for a QR from a Host that does not report it.
+    pub tls_pin: String,
 }
 
 /// Encode the Pairing QR payload (spec Q52): Host address, identity
 /// fingerprint and the single-use challenge — never any credential
 /// beyond the short-lived challenge itself. Opening/scanning this QR
-/// grants nothing by itself; the grant defaults to Viewer.
-pub fn qr_pairing_payload(address: &str, port: u16, fingerprint: &str, challenge: &str) -> String {
-    format!("mygitui://pair?host={address}&port={port}&fp={fingerprint}&challenge={challenge}")
+/// grants nothing by itself; the grant defaults to Viewer. `tls_pin`
+/// (when the Host has a certificate) lets the Client pin its dial, so
+/// the challenge reaches this Host or no one.
+pub fn qr_pairing_payload(
+    address: &str,
+    port: u16,
+    fingerprint: &str,
+    challenge: &str,
+    tls_pin: &str,
+) -> String {
+    let pin = if tls_pin.is_empty() {
+        String::new()
+    } else {
+        format!("&pin={tls_pin}")
+    };
+    format!("mygitui://pair?host={address}&port={port}&fp={fingerprint}&challenge={challenge}{pin}")
 }
 
 /// Parse a payload produced by [`qr_pairing_payload`]; returns `None`
 /// for anything malformed (wrong scheme, missing/blank fields, bad
-/// port) so Clients can reject foreign QR codes safely.
+/// port, a `pin` that is not a certificate pin) so Clients can reject
+/// foreign QR codes safely.
 pub fn parse_qr_pairing_payload(text: &str) -> Option<QrPairingPayload> {
     let rest = text.trim().strip_prefix("mygitui://pair?")?;
     let mut address = None;
     let mut port = None;
     let mut fingerprint = None;
     let mut challenge = None;
+    let mut tls_pin = None;
     for pair in rest.split('&') {
         let (k, v) = pair.split_once('=')?;
         match k {
@@ -628,6 +694,7 @@ pub fn parse_qr_pairing_payload(text: &str) -> Option<QrPairingPayload> {
             "port" => port = v.parse::<u16>().ok(),
             "fp" => fingerprint = Some(v.to_string()),
             "challenge" => challenge = Some(v.to_string()),
+            "pin" => tls_pin = Some(v.to_string()),
             _ => {}
         }
     }
@@ -637,12 +704,22 @@ pub fn parse_qr_pairing_payload(text: &str) -> Option<QrPairingPayload> {
     if address.is_empty() || fingerprint.is_empty() || challenge.is_empty() {
         return None;
     }
+    let tls_pin = tls_pin.unwrap_or_default();
+    if !tls_pin.is_empty() && !is_certificate_pin(&tls_pin) {
+        return None;
+    }
     Some(QrPairingPayload {
         address,
         port: port.unwrap_or(crate::host::remote_access::DEFAULT_REMOTE_PORT),
         fingerprint,
         challenge,
+        tls_pin,
     })
+}
+
+/// SHA-256 hex, as [`super::identity::tls_spki_fingerprint`] writes it.
+fn is_certificate_pin(pin: &str) -> bool {
+    pin.len() == 64 && pin.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Minimal percent-decoding for the `host=` field (addresses are
@@ -868,16 +945,43 @@ mod tests {
 
     #[test]
     fn qr_payload_roundtrip_and_rejects_foreign_text() {
-        let payload = qr_pairing_payload("192.168.1.10", 9410, "AB12-CD34", "tok123");
+        let payload = qr_pairing_payload("192.168.1.10", 9410, "AB12-CD34", "tok123", "");
         let parsed = parse_qr_pairing_payload(&payload).unwrap();
         assert_eq!(parsed.address, "192.168.1.10");
         assert_eq!(parsed.port, 9410);
         assert_eq!(parsed.fingerprint, "AB12-CD34");
         assert_eq!(parsed.challenge, "tok123");
+        assert_eq!(parsed.tls_pin, "");
+        assert!(!payload.contains("pin="));
         assert!(parse_qr_pairing_payload("https://example.com/?host=x").is_none());
         assert!(parse_qr_pairing_payload("mygitui://pair?host=x").is_none());
         assert!(
             parse_qr_pairing_payload("mygitui://pair?host=&port=9410&fp=AB&challenge=t").is_none()
+        );
+    }
+
+    #[test]
+    fn a_qr_carries_the_hosts_certificate_pin_or_none_at_all() {
+        let pin = "ab12".repeat(16);
+        let payload = qr_pairing_payload("192.168.1.10", 9410, "AB12-CD34", "tok123", &pin);
+        let parsed = parse_qr_pairing_payload(&payload).unwrap();
+        assert_eq!(parsed.tls_pin, pin);
+        // A `pin` that is not a certificate pin refuses the whole QR
+        // rather than dropping it and pairing unpinned.
+        assert!(
+            parse_qr_pairing_payload("mygitui://pair?host=h&fp=AB&challenge=t&pin=not-a-pin")
+                .is_none()
+        );
+        assert!(parse_qr_pairing_payload(&format!(
+            "mygitui://pair?host=h&fp=AB&challenge=t&pin={}",
+            &pin[..63]
+        ))
+        .is_none());
+        assert_eq!(
+            parse_qr_pairing_payload("mygitui://pair?host=h&fp=AB&challenge=t")
+                .unwrap()
+                .tls_pin,
+            ""
         );
     }
 
@@ -918,6 +1022,84 @@ mod tests {
         assert!(admin.revoke("phone-1"));
         assert!(!store.is_paired("phone-1"));
         assert!(store.grant_for("phone-1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_challenge_minted_by_another_process_pairs_and_is_single_use() {
+        // The remote-setup wizard mints through the admin CLI while the
+        // daemon (the first store) holds the pairing state.
+        let (store, dir) = test_store("qr-cross-process");
+        let admin = PairingStore::new(&dir);
+        let client = Ed25519Identity::generate().unwrap();
+
+        admin.mint_qr_challenge();
+        let burned = store.begin_with_challenge(
+            "phone-1",
+            "Phone",
+            &client.public_key_b64(),
+            "not-the-token",
+        );
+        assert!(burned.is_err(), "a wrong guess is refused");
+        let replay = store.begin_with_challenge(
+            "phone-1",
+            "Phone",
+            &client.public_key_b64(),
+            "not-the-token",
+        );
+        assert!(replay.is_err(), "and burns the challenge it guessed at");
+
+        let token = admin.mint_qr_challenge();
+        store
+            .begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &token)
+            .unwrap();
+        assert!(
+            !dir.join("pairing/qr-challenge.json").exists(),
+            "the presented challenge is consumed"
+        );
+        let rec = store.confirm("phone-1", &token).unwrap();
+        assert_eq!(rec.grant, Some(AccessGrant::viewer()));
+        assert!(
+            store
+                .begin_with_challenge("phone-2", "Other", &client.public_key_b64(), &token)
+                .is_err(),
+            "a challenge pairs exactly one Client"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_challenge_minted_by_another_process_replaces_the_daemons_own() {
+        // The daemon minted one first (live, in memory); the wizard
+        // mints another through the admin CLI afterwards. Minting
+        // replaces any outstanding challenge, so only the newer one
+        // pairs — the daemon's own must not shadow it.
+        let (store, dir) = test_store("qr-newer-wins");
+        let admin = PairingStore::new(&dir);
+        let client = Ed25519Identity::generate().unwrap();
+
+        let own = store.mint_qr_challenge();
+        let later = admin.mint_qr_challenge();
+        assert!(
+            store
+                .begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &own)
+                .is_err(),
+            "the daemon's older challenge was replaced"
+        );
+        // That presentation burned the outstanding one, as any wrong
+        // guess does.
+        assert!(store
+            .begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &later)
+            .is_err());
+
+        let later = admin.mint_qr_challenge();
+        store
+            .begin_with_challenge("phone-1", "Phone", &client.public_key_b64(), &later)
+            .unwrap();
+        assert_eq!(
+            store.confirm("phone-1", &later).unwrap().grant,
+            Some(AccessGrant::viewer())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

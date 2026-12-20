@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use tauri::{Manager, State};
 
 use crate::host::client::{
-    connect_host, connect_tcp_ws_pinned, load_hosts, remove_host, save_hosts, upsert_host,
-    ClientIdentity, Endpoint, PairedHost, ProtocolConnection, TransportKind,
+    connect_host, connect_tcp_ws_pinned, edit_hosts, load_hosts, remove_host, upsert_host,
+    ClientIdentity, Endpoint, PairedHost, ProtocolConnection, StreamEvent, TransportKind,
 };
 use crate::host::daemon::{ensure_local_daemon, DEFAULT_TCP_PORT};
 use crate::host::identity::load_host_identity;
@@ -47,6 +47,8 @@ pub struct HostConnections {
     /// Sessions known per Host (opened through the proxy / protocol
     /// requests): reattached + resumed on a fresh connection.
     pub host_sessions: std::sync::Arc<Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+    /// The app's long-lived LAN browse (`host_discovery_start`).
+    pub discovery: crate::host::discovery::Discovery,
 }
 
 fn identity(state: &HostConnections) -> Result<Arc<ClientIdentity>, String> {
@@ -433,125 +435,42 @@ pub async fn host_remote_access_set_adb_enabled(
     .await
 }
 
-/// LAN discovery (Milestone 2): browse `_mygitui._tcp` briefly and
-/// return resolved Host candidates (never auto-pairs).
+/// Held across a browse's start or stop *and* the multicast lock change
+/// it implies, so the two always reach the platform in the same order
+/// whatever order the calls arrive in.
+static DISCOVERY_ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Start the long-lived LAN browse (idempotent) and return the current
+/// list. While it runs, events reach the frontend as `host-discovered`
+/// (payload: the Host), `host-lost` (`{host_id}`) and
+/// `host-endpoint-refreshed` (`{host_id, address, port}`) when a paired
+/// Host's TCP endpoint was re-pointed at its announced address. On
+/// Android the browse holds a Wi-Fi multicast lock until
+/// `host_discovery_stop`.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn host_discover_hosts(timeout_secs: Option<u64>) -> Result<Value, String> {
-    let secs = timeout_secs.unwrap_or(3).clamp(1, 10);
-    let hosts = crate::host::client::discover_hosts(std::time::Duration::from_secs(secs)).await;
-    Ok(json!({ "hosts": hosts }))
+pub async fn host_discovery_start(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+) -> Result<Value, String> {
+    let _ordered = DISCOVERY_ORDER.lock().await;
+    let snapshot = state.discovery.start(app_emitter(&app)).await?;
+    if snapshot.watching {
+        crate::plugins::lan::set_multicast_lock(&app, true).await;
+    }
+    serde_json::to_value(snapshot).map_err(|e| e.to_string())
 }
 
-/// Begin pairing over direct TCP (spec 02.5.1): first-contact cert pin is
-/// captured and returned for out-of-band fingerprint comparison.
-/// With `qr_challenge` (scanned Pairing QR), the Host validates and
-/// consumes the one-time challenge instead of minting a 6-digit code.
+/// Stop the LAN browse and clear the list (idempotent). Returns once the
+/// multicast lock is released too, so nothing is left held after it.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn host_pair_begin_tcp(
+pub async fn host_discovery_stop(
+    app: tauri::AppHandle,
     state: State<'_, HostConnections>,
-    address: String,
-    port: Option<u16>,
-    qr_challenge: Option<String>,
 ) -> Result<Value, String> {
-    let identity = identity(&state)?;
-    let stub = PairedHost {
-        host_id: String::new(),
-        display_name: address.clone(),
-        fingerprint: String::new(),
-        endpoints: vec![],
-        host_pubkey_b64: String::new(),
-        tls_spki_pin: None,
-        paired_at: crate::mgp::utc_now_iso(),
-        relay_url: None,
-    };
-    let (conn, pin) = connect_tcp_ws_pinned(
-        &identity,
-        stub,
-        &address,
-        port.unwrap_or(DEFAULT_TCP_PORT),
-        None,
-        "pairing",
-    )
-    .await?;
-    let ack = &conn.hello_ack;
-    let mut begin_params = json!({
-        "clientId": identity.client_id,
-        "clientName": identity.name(),
-        "pubkeyEd25519": identity.public_key_b64(),
-        "transport": "tcp",
-    });
-    if let Some(challenge) = qr_challenge.filter(|s| !s.is_empty()) {
-        begin_params["qrChallenge"] = json!(challenge);
-    }
-    let started = conn.request("pair.begin", None, begin_params).await?;
-    // Keep the connection out of the pool (pairing-mode); confirm reuses
-    // the pending slot over a fresh paired-mode connection below.
-    Ok(json!({
-        "started": started,
-        "host_id": ack.host_id,
-        "fingerprint": ack.fingerprint,
-        "display_name": ack.display_name,
-        "tls_pin": pin,
-    }))
-}
-
-/// Confirm pairing (user typed the Host-displayed code). On success the
-/// Host record (incl. TLS pin) is persisted Client-side (spec 07.2.3).
-#[tauri::command(rename_all = "snake_case")]
-pub async fn host_pair_confirm_tcp(
-    state: State<'_, HostConnections>,
-    address: String,
-    port: Option<u16>,
-    code: String,
-    expected_fingerprint: String,
-    tls_pin: Option<String>,
-) -> Result<Value, String> {
-    let identity = identity(&state)?;
-    let port = port.unwrap_or(DEFAULT_TCP_PORT);
-    let stub = PairedHost {
-        host_id: String::new(),
-        display_name: address.clone(),
-        fingerprint: expected_fingerprint.clone(),
-        endpoints: vec![],
-        host_pubkey_b64: String::new(),
-        tls_spki_pin: tls_pin.clone(),
-        paired_at: crate::mgp::utc_now_iso(),
-        relay_url: None,
-    };
-    let (conn, pin) =
-        connect_tcp_ws_pinned(&identity, stub, &address, port, tls_pin, "pairing").await?;
-    let result = conn
-        .request("pair.confirm", None, json!({"code": code}))
-        .await?;
-    let ack = &conn.hello_ack;
-    if ack.fingerprint != expected_fingerprint {
-        return Err(format!(
-            "fingerprint mismatch: expected {expected_fingerprint}, host presented {}",
-            ack.fingerprint
-        ));
-    }
-    let host = PairedHost {
-        host_id: ack.host_id.clone(),
-        display_name: ack.display_name.clone(),
-        fingerprint: ack.fingerprint.clone(),
-        endpoints: vec![Endpoint {
-            transport: TransportKind::Tcp,
-            address: Some(address),
-            port: Some(port),
-            socket_path: None,
-            ssh_host: None,
-            ssh_user: None,
-            broker_path: None,
-            ssh_alias: None,
-        }],
-        host_pubkey_b64: result["pubkeyB64"].as_str().unwrap_or("").to_string(),
-        tls_spki_pin: pin.or_else(|| result["tlsPin"].as_str().map(str::to_string)),
-        paired_at: crate::mgp::utc_now_iso(),
-        relay_url: None,
-    };
-    upsert_host(host.clone());
-    state.map.lock().remove(&host.host_id);
-    Ok(json!({"paired": true, "host": host}))
+    let _ordered = DISCOVERY_ORDER.lock().await;
+    let snapshot = state.discovery.stop();
+    crate::plugins::lan::set_multicast_lock(&app, false).await;
+    serde_json::to_value(snapshot).map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -716,6 +635,85 @@ pub async fn protocol_request(
             Err(e)
         }
     }
+}
+
+/// Opens a Host stream from the webview. `ai.http` (the assistant's
+/// tunnel to a Host's opencode) is the caller today; the shape carries
+/// any stream kind. Resolves `{stream_id}` once STREAM_OPEN is on the
+/// wire; every STREAM_DATA payload then arrives on `on_event` as
+/// `{"type": "data", …}` and the stream ends with exactly one
+/// `{"type": "close", "reason": "eof" | "cancelled" | "error",
+/// "message"?}`. Cancel with `protocol_stream_close`. A connection drop
+/// mid-stream surfaces as an error close, never a silent stall.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn protocol_stream_open(
+    app: tauri::AppHandle,
+    state: State<'_, HostConnections>,
+    host_id: String,
+    stream_kind: String,
+    params: Value,
+    on_event: tauri::ipc::Channel<Value>,
+) -> Result<Value, String> {
+    let conn = connection_for(&app, &state, &host_id).await?;
+    match conn.open_stream(&stream_kind, params).await {
+        Ok((stream_id, mut events)) => {
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    let closing = matches!(event, StreamEvent::Close { .. });
+                    let message = match event {
+                        StreamEvent::Data(mut payload) => {
+                            match payload.as_object_mut() {
+                                Some(obj) => {
+                                    obj.insert("type".into(), json!("data"));
+                                }
+                                None => {
+                                    payload = json!({"type": "data", "data": payload});
+                                }
+                            }
+                            payload
+                        }
+                        StreamEvent::Close { reason, message } => {
+                            json!({"type": "close", "reason": reason, "message": message})
+                        }
+                    };
+                    if on_event.send(message).is_err() {
+                        // The webview channel is gone (page reloaded, tab
+                        // closed): end the stream on the Host too, or
+                        // whatever it carries — an assistant request, say
+                        // — runs on there with nobody watching it.
+                        conn.close_stream(stream_id).await;
+                        break;
+                    }
+                    if closing {
+                        break;
+                    }
+                }
+            });
+            Ok(json!({"stream_id": stream_id}))
+        }
+        Err(e) => {
+            if is_transport_failure(&e) {
+                evict_connection(&state, &host_id);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Ends a stream opened with `protocol_stream_open` (STREAM_CLOSE; the
+/// daemon sets the stream's cancel token). No-op when the connection is
+/// already gone — the stream died with it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn protocol_stream_close(
+    state: State<'_, HostConnections>,
+    host_id: String,
+    stream_id: u64,
+) -> Result<(), String> {
+    let cached = state.map.lock().get(&host_id).cloned();
+    if let Some(conn) = cached {
+        conn.close_stream(stream_id).await;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,8 +1351,9 @@ async fn device_session(
         .map_err(|e| format!("connect device: {e}"))
 }
 
-/// Assisted-install probe (spec 05.4.1 steps 1–3): OS/arch + the local
-/// binary's SHA-256 for user confirmation before anything is pushed.
+/// Assisted-install probe (spec 05.4.1 steps 1–3): OS/arch, the local
+/// binary's SHA-256 for user confirmation, and what is already on the
+/// Host (nothing, this build, an older one, a running daemon).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn host_assisted_probe(
     app: tauri::AppHandle,
@@ -1366,18 +1365,409 @@ pub async fn host_assisted_probe(
     crate::host::assist::probe(&session).await
 }
 
-/// Assisted install (spec 05.4.1 steps 4–5): push + verify + autostart +
-/// start daemon over the Device's existing SSH session.
+/// How long one TCP dial to a Host may take before it is reported as
+/// unreachable (a firewalled port drops packets instead of refusing).
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The identity a Host must present, known before the dial from a source
+/// that already speaks for the machine: the setup wizard's SSH session,
+/// or the pairing QR its owner displayed. A fingerprint is only a claim
+/// — whatever answers at the address can make it — so it is checked
+/// against the public key, and the TLS pin makes the dial itself refuse
+/// any other machine. All empty: first-contact pairing, where the user
+/// compares what is presented.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExpectedHost<'a> {
+    fingerprint: &'a str,
+    /// Empty when the source does not carry it.
+    pubkey_b64: &'a str,
+    tls_spki_pin: &'a str,
+}
+
+impl<'a> ExpectedHost<'a> {
+    fn pin(&self) -> Option<String> {
+        (!self.tls_spki_pin.is_empty()).then(|| self.tls_spki_pin.to_string())
+    }
+}
+
+/// Refuses a Host presenting a fingerprint other than the expected one,
+/// or one the known public key does not back. Nothing is sent to the
+/// Host before this holds: a pairing challenge is a credential while it
+/// lives, and a wrong machine must not be given one.
+fn check_presented_host(presented: &str, expected: &ExpectedHost<'_>) -> Result<(), String> {
+    use crate::host::identity::{fingerprint_of_pubkey, unb64};
+    if expected.fingerprint.is_empty() {
+        return Ok(());
+    }
+    let name_mismatch = || {
+        format!(
+            "fingerprint mismatch: expected {}, host presented {presented}",
+            expected.fingerprint
+        )
+    };
+    if !crate::host::discovery::fingerprints_match(presented, expected.fingerprint) {
+        return Err(name_mismatch());
+    }
+    if expected.pubkey_b64.is_empty() {
+        return Ok(());
+    }
+    let key = unb64(expected.pubkey_b64)
+        .map_err(|_| "the expected Host identity could not be read".to_string())?;
+    if !crate::host::discovery::fingerprints_match(&fingerprint_of_pubkey(&key), presented) {
+        return Err(name_mismatch());
+    }
+    Ok(())
+}
+
+/// What a Host answered to `pair.confirm`, kept only once shown to come
+/// from the machine it claims to be: the key it declares must be the one
+/// the presented fingerprint names, and must have signed this pairing —
+/// Client and Host ids together, so the signature cannot be replayed
+/// onto another Client. When the key is already known it must be that
+/// one. Returns the Host's public key.
+fn verified_host_pubkey(
+    result: &Value,
+    ack: &crate::mgp::HelloAck,
+    client_id: &str,
+    expected: &ExpectedHost<'_>,
+) -> Result<String, String> {
+    use crate::host::identity::{fingerprint_of_pubkey, unb64, unhex};
+    let refuse = |what: &str| {
+        format!("not paired: the machine's answer to the pairing is not its own ({what})")
+    };
+    let pubkey_b64 = result["pubkeyB64"].as_str().unwrap_or_default();
+    let key = unb64(pubkey_b64).map_err(|_| refuse("no public key"))?;
+    if result["clientId"].as_str() != Some(client_id) {
+        return Err(refuse("it names another Client"));
+    }
+    if result["hostId"].as_str() != Some(ack.host_id.as_str()) {
+        return Err(refuse("it names another Host than the one presented"));
+    }
+    if !crate::host::discovery::fingerprints_match(&fingerprint_of_pubkey(&key), &ack.fingerprint) {
+        return Err(refuse(
+            "its key is not the one the presented fingerprint names",
+        ));
+    }
+    if !expected.pubkey_b64.is_empty() && expected.pubkey_b64 != pubkey_b64 {
+        return Err(refuse("its key is not the one reported for this machine"));
+    }
+    let no_signature = || refuse("no signature");
+    let signature = result["signature"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(no_signature)
+        .and_then(|s| unhex(s).map_err(|_| no_signature()))?;
+    let signed = format!("{client_id}:{}", ack.host_id);
+    if !crate::host::identity::verify(&key, signed.as_bytes(), &signature) {
+        return Err(refuse("its signature does not verify"));
+    }
+    Ok(pubkey_b64.to_string())
+}
+
+/// Dials a Host to pair with it. With `qr_challenge`, `expected` must
+/// name the Host: the challenge is sent only once the machine at the
+/// address has presented that identity (over a pinned connection when
+/// the source carries the pin).
+async fn pair_begin_tcp(
+    state: &HostConnections,
+    address: &str,
+    port: u16,
+    qr_challenge: Option<&str>,
+    expected: ExpectedHost<'_>,
+) -> Result<Value, String> {
+    let identity = identity(state)?;
+    let stub = PairedHost {
+        host_id: String::new(),
+        display_name: address.to_string(),
+        fingerprint: expected.fingerprint.to_string(),
+        endpoints: vec![],
+        host_pubkey_b64: String::new(),
+        tls_spki_pin: None,
+        paired_at: crate::mgp::utc_now_iso(),
+        relay_url: None,
+    };
+    let (conn, pin) = tokio::time::timeout(
+        DIAL_TIMEOUT,
+        connect_tcp_ws_pinned(&identity, stub, address, port, expected.pin(), "pairing"),
+    )
+    .await
+    .map_err(|_| format!("dial {address}:{port} timed out"))??;
+    let ack = &conn.hello_ack;
+    check_presented_host(&ack.fingerprint, &expected)?;
+    let mut begin_params = json!({
+        "clientId": identity.client_id,
+        "clientName": identity.name(),
+        "pubkeyEd25519": identity.public_key_b64(),
+        "transport": "tcp",
+    });
+    if let Some(challenge) = qr_challenge.filter(|s| !s.is_empty()) {
+        begin_params["qrChallenge"] = json!(challenge);
+    }
+    let started = conn.request("pair.begin", None, begin_params).await?;
+    // Keep the connection out of the pool (pairing-mode); confirm reuses
+    // the pending slot over a fresh paired-mode connection below.
+    Ok(json!({
+        "started": started,
+        "host_id": ack.host_id,
+        "fingerprint": ack.fingerprint,
+        "display_name": ack.display_name,
+        "tls_pin": pin,
+    }))
+}
+
+/// `tls_spki_pin` is the certificate the pairing must stick to: the one
+/// captured at begin (first contact), or the one already known for the
+/// machine.
+async fn pair_confirm_tcp(
+    state: &HostConnections,
+    address: &str,
+    port: u16,
+    code: &str,
+    expected: ExpectedHost<'_>,
+) -> Result<Value, String> {
+    let identity = identity(state)?;
+    let stub = PairedHost {
+        host_id: String::new(),
+        display_name: address.to_string(),
+        fingerprint: expected.fingerprint.to_string(),
+        endpoints: vec![],
+        host_pubkey_b64: String::new(),
+        tls_spki_pin: None,
+        paired_at: crate::mgp::utc_now_iso(),
+        relay_url: None,
+    };
+    let (conn, pin) = tokio::time::timeout(
+        DIAL_TIMEOUT,
+        connect_tcp_ws_pinned(&identity, stub, address, port, expected.pin(), "pairing"),
+    )
+    .await
+    .map_err(|_| format!("dial {address}:{port} timed out"))??;
+    let ack = &conn.hello_ack;
+    // Before the code — good for one attempt — leaves this device.
+    check_presented_host(&ack.fingerprint, &expected)?;
+    let result = conn
+        .request("pair.confirm", None, json!({ "code": code }))
+        .await?;
+    let host_pubkey_b64 = verified_host_pubkey(&result, ack, &identity.client_id, &expected)?;
+    let host = PairedHost {
+        host_id: ack.host_id.clone(),
+        display_name: ack.display_name.clone(),
+        fingerprint: ack.fingerprint.clone(),
+        endpoints: vec![Endpoint {
+            transport: TransportKind::Tcp,
+            address: Some(address.to_string()),
+            port: Some(port),
+            socket_path: None,
+            ssh_host: None,
+            ssh_user: None,
+            broker_path: None,
+            ssh_alias: None,
+        }],
+        host_pubkey_b64,
+        tls_spki_pin: pin.or_else(|| result["tlsPin"].as_str().map(str::to_string)),
+        paired_at: crate::mgp::utc_now_iso(),
+        relay_url: None,
+    };
+    upsert_host(host.clone());
+    state.map.lock().remove(&host.host_id);
+    Ok(json!({"paired": true, "host": host }))
+}
+
+/// Begin pairing over direct TCP (spec 02.5.1): the first-contact cert
+/// pin is captured and returned for out-of-band fingerprint comparison.
+/// With `qr_challenge` (a scanned Pairing QR), `expected_fingerprint`
+/// is the fingerprint the QR announces and the Host must present before
+/// the challenge is sent; `expected_tls_pin`, when the QR carries one,
+/// pins the dial as well. The Host validates and consumes the one-time
+/// challenge instead of minting a 6-digit code.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn host_assisted_install(
+pub async fn host_pair_begin_tcp(
+    state: State<'_, HostConnections>,
+    address: String,
+    port: Option<u16>,
+    qr_challenge: Option<String>,
+    expected_fingerprint: Option<String>,
+    expected_tls_pin: Option<String>,
+) -> Result<Value, String> {
+    pair_begin_tcp(
+        &state,
+        &address,
+        port.unwrap_or(DEFAULT_TCP_PORT),
+        qr_challenge.as_deref(),
+        ExpectedHost {
+            fingerprint: expected_fingerprint.as_deref().unwrap_or_default(),
+            pubkey_b64: "",
+            tls_spki_pin: expected_tls_pin.as_deref().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+/// Confirm pairing (user typed the Host-displayed code). On success —
+/// the Host's answer is checked to be its own before anything is kept —
+/// the Host record (incl. TLS pin) is persisted Client-side (spec
+/// 07.2.3).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_pair_confirm_tcp(
+    state: State<'_, HostConnections>,
+    address: String,
+    port: Option<u16>,
+    code: String,
+    expected_fingerprint: String,
+    tls_pin: Option<String>,
+) -> Result<Value, String> {
+    pair_confirm_tcp(
+        &state,
+        &address,
+        port.unwrap_or(DEFAULT_TCP_PORT),
+        &code,
+        ExpectedHost {
+            fingerprint: &expected_fingerprint,
+            pubkey_b64: "",
+            tls_spki_pin: tls_pin.as_deref().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+/// Set a machine up as a Host over its SSH Device session and pair this
+/// device with it (the setup wizard). Installs or upgrades the binary the
+/// user approved by checksum, switches on Remote Access, brings the
+/// daemon up, then pairs over TCP with a challenge minted over SSH — the
+/// machine answering at the SSH address must present the fingerprint the
+/// Host reported over SSH — and, as its owner, raises this Client to
+/// Full. Progress arrives as `host-setup-progress` events
+/// (`{device_id, step, detail}`). When the Host is set up but cannot be
+/// reached over the network, that is reported in `warnings`, not as a
+/// failure: the Host is installed and other devices can pair with it.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn host_setup_remote(
     app: tauri::AppHandle,
     state: State<'_, HostConnections>,
     registry: State<'_, crate::remote::transport::DeviceRegistry>,
     device_id: String,
     expected_sha256: String,
-) -> Result<crate::host::assist::InstallResult, String> {
+    port: Option<u16>,
+    announce_mdns: Option<bool>,
+) -> Result<Value, String> {
+    use crate::host::assist::SetupOptions;
     let session = device_session(&app, &state, &registry, &device_id).await?;
-    crate::host::assist::install(&session, &expected_sha256).await
+    let emitter = app_emitter(&app);
+    let progress_device = device_id.clone();
+    let progress: crate::host::assist::Progress = Arc::new(move |step, detail| {
+        emitter(
+            "host-setup-progress".into(),
+            json!({ "device_id": progress_device, "step": step, "detail": detail }),
+        );
+    });
+    let port = port.unwrap_or(DEFAULT_TCP_PORT);
+    if port == 0 {
+        return Err("Remote Access port must be 1-65535".into());
+    }
+    let opts = SetupOptions {
+        port,
+        announce_mdns: announce_mdns.unwrap_or(true),
+    };
+    let setup = crate::host::assist::setup(&session, &expected_sha256, &opts, &progress).await?;
+    let (address, _) = session.endpoint();
+
+    let mut warnings = Vec::new();
+    let mut host = None;
+    let mut grant = None;
+    let client_id = identity(&state)?.client_id.clone();
+    match pair_with_challenge(&state, &address, setup.port, &setup).await {
+        Ok(paired) => {
+            host = Some(paired);
+            match raise_grant(&session, &setup.install_path, &client_id).await {
+                Ok(level) => grant = Some(level),
+                Err(e) => warnings.push(format!(
+                    "Paired as Viewer only — raising this device's access on the Host failed: {e}"
+                )),
+            }
+        }
+        Err(e) => warnings.push(e),
+    }
+
+    // The pairing challenge is a credential while it lives; it stays here.
+    let mut out = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("challenge");
+        obj.insert("address".into(), json!(address));
+        obj.insert("paired".into(), json!(host.is_some()));
+        obj.insert("host".into(), json!(host));
+        obj.insert("grant".into(), json!(grant));
+        obj.insert("warnings".into(), json!(warnings));
+    }
+    Ok(out)
+}
+
+/// Pair with a Host using a challenge its owner minted, bound to the
+/// identity that owner's SSH session reported for the machine: the dial
+/// is pinned to the Host's certificate, the challenge leaves this device
+/// only once the machine has presented the Host's key, and its answer
+/// must be signed by that key. A Host that reports no key or certificate
+/// is not paired with here — the challenge would go to whichever machine
+/// answers at the address.
+async fn pair_with_challenge(
+    state: &HostConnections,
+    address: &str,
+    port: u16,
+    setup: &crate::host::assist::SetupResult,
+) -> Result<PairedHost, String> {
+    let not_pinned = || {
+        "Not paired: the Host reported no certificate to pin pairing to. \
+         Pair with it from Nearby instead."
+            .to_string()
+    };
+    if setup.tls_spki_pin.is_empty() || setup.pubkey_b64.is_empty() {
+        return Err(not_pinned());
+    }
+    let expected = ExpectedHost {
+        fingerprint: &setup.fingerprint,
+        pubkey_b64: &setup.pubkey_b64,
+        tls_spki_pin: &setup.tls_spki_pin,
+    };
+    let begun = pair_begin_tcp(state, address, port, Some(&setup.challenge), expected)
+        .await
+        .map_err(|e| format!("Not paired with the machine at {address}:{port}: {e}"))?;
+    // The certificate the pinned dial saw is the one confirm must
+    // present again.
+    let pin = begun["tls_pin"].as_str().unwrap_or(&setup.tls_spki_pin);
+    let confirmed = pair_confirm_tcp(
+        state,
+        address,
+        port,
+        &setup.challenge,
+        ExpectedHost {
+            tls_spki_pin: pin,
+            ..expected
+        },
+    )
+    .await?;
+    serde_json::from_value::<PairedHost>(confirmed["host"].clone())
+        .map_err(|e| format!("pairing response: {e}"))
+}
+
+/// Host-owner action over SSH: give this Client Full access on the Host
+/// (QR pairing alone grants Viewer). Returns the level on success.
+async fn raise_grant(
+    session: &Arc<crate::remote::transport::DeviceSession>,
+    bin: &str,
+    client_id: &str,
+) -> Result<String, String> {
+    use crate::remote::quoting::shell_quote;
+    let out = session
+        .exec(
+            &format!(
+                "{} host admin grant {} full",
+                shell_quote(bin),
+                shell_quote(client_id)
+            ),
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
+    out.checked("grant Full access")?;
+    Ok("full".to_string())
 }
 
 /// Map a daemon Session event to the Tauri event the frontend already
@@ -1684,13 +2074,16 @@ pub fn hosts_export_public() -> Result<Value, String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn hosts_import_public(hosts: Value) -> Result<Value, String> {
     let list: Vec<PairedHost> = serde_json::from_value(hosts).map_err(|e| e.to_string())?;
-    let mut existing = load_hosts();
-    for h in list {
-        existing.retain(|e| e.host_id != h.host_id);
-        existing.push(h);
-    }
-    save_hosts(&existing)?;
-    Ok(json!({"imported": existing.len()}))
+    let mut imported = 0;
+    edit_hosts(|existing| {
+        for host in &list {
+            existing.retain(|e| e.host_id != host.host_id);
+            existing.push(host.clone());
+        }
+        imported = existing.len();
+        true
+    })?;
+    Ok(json!({"imported": imported}))
 }
 
 #[cfg(test)]
@@ -2395,5 +2788,171 @@ mod invoke_e2e_tests {
         // Missing ids record nothing rather than panicking.
         record_opened_repo(&state, "host-1", "/tmp/other", &json!({}));
         assert_eq!(state.repo_roots.lock().len(), 1);
+    }
+}
+
+/// What stands between a pairing challenge or a saved Host record and a
+/// machine that merely answers at the address (the setup wizard dials
+/// the address its SSH session reached; only the key and certificate
+/// read over SSH say which machine that is).
+#[cfg(test)]
+mod pairing_identity_tests {
+    use super::*;
+    use crate::host::identity::{fingerprint_of_pubkey, Ed25519Identity};
+
+    fn key() -> Ed25519Identity {
+        Ed25519Identity::generate().unwrap()
+    }
+
+    fn ack_of(host: &Ed25519Identity) -> crate::mgp::HelloAck {
+        serde_json::from_value(json!({
+            "protocol": { "major": 1, "minor": 0 },
+            "host_id": "host-1",
+            "fingerprint": host.fingerprint(),
+            "daemon_version": "0.0.0",
+            "daemon_build": "test",
+            "display_name": "Studio",
+            "capabilities": [],
+        }))
+        .unwrap()
+    }
+
+    /// What a Host answering `pair.confirm` sends, signed by `signer`.
+    fn answer(host: &Ed25519Identity, signer: &Ed25519Identity, client_id: &str) -> Value {
+        let signed = format!("{client_id}:{}", "host-1");
+        json!({
+            "paired": true,
+            "hostId": "host-1",
+            "fingerprint": host.fingerprint(),
+            "pubkeyB64": host.public_key_b64(),
+            "signature": signer.sign_hex(signed.as_bytes()),
+            "clientId": client_id,
+            "grant": "viewer",
+        })
+    }
+
+    #[test]
+    fn a_presented_fingerprint_must_be_backed_by_the_expected_key() {
+        let host = key();
+        let other = key();
+        let expected = ExpectedHost {
+            fingerprint: &host.fingerprint(),
+            pubkey_b64: &host.public_key_b64(),
+            tls_spki_pin: "",
+        };
+        // The same fingerprint, however it is spelled.
+        assert!(check_presented_host(&host.fingerprint(), &expected).is_ok());
+        let bare: String = host
+            .fingerprint()
+            .chars()
+            .filter(|c| *c != '-')
+            .collect::<String>()
+            .to_lowercase();
+        assert!(check_presented_host(&bare, &expected).is_ok());
+        // Another machine's fingerprint.
+        let err = check_presented_host(&other.fingerprint(), &expected).unwrap_err();
+        assert!(err.contains("fingerprint mismatch"), "{err}");
+        // The right fingerprint, but the key known for the machine is
+        // another: the claim is not backed.
+        let mismatched = ExpectedHost {
+            pubkey_b64: &other.public_key_b64(),
+            ..expected
+        };
+        assert!(check_presented_host(&host.fingerprint(), &mismatched).is_err());
+        // A fingerprint alone (no key known) is compared as before.
+        let name_only = ExpectedHost {
+            pubkey_b64: "",
+            ..expected
+        };
+        assert!(check_presented_host(&host.fingerprint(), &name_only).is_ok());
+        assert!(check_presented_host(&other.fingerprint(), &name_only).is_err());
+        // First contact: nothing to check against.
+        assert!(check_presented_host(&other.fingerprint(), &ExpectedHost::default()).is_ok());
+    }
+
+    #[test]
+    fn a_confirm_answer_is_kept_only_when_signed_by_the_presented_host() {
+        let host = key();
+        let attacker = key();
+        let ack = ack_of(&host);
+        let client_id = "client-1";
+
+        let kept = verified_host_pubkey(
+            &answer(&host, &host, client_id),
+            &ack,
+            client_id,
+            &ExpectedHost::default(),
+        )
+        .unwrap();
+        assert_eq!(kept, host.public_key_b64());
+
+        // Declares the attacker's key under the Host's fingerprint.
+        let err = verified_host_pubkey(
+            &answer(&attacker, &attacker, client_id),
+            &ack,
+            client_id,
+            &ExpectedHost::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("presented fingerprint"), "{err}");
+
+        // A signature over another Client's pairing, replayed here.
+        let replayed = {
+            let mut v = answer(&host, &host, "client-2");
+            v["clientId"] = json!(client_id);
+            v
+        };
+        assert!(
+            verified_host_pubkey(&replayed, &ack, client_id, &ExpectedHost::default()).is_err()
+        );
+
+        // Not signed at all.
+        let mut unsigned = answer(&host, &host, client_id);
+        unsigned.as_object_mut().unwrap().remove("signature");
+        let err =
+            verified_host_pubkey(&unsigned, &ack, client_id, &ExpectedHost::default()).unwrap_err();
+        assert!(err.contains("no signature"), "{err}");
+
+        // Names another Host than the one that presented itself.
+        let mut renamed = answer(&host, &host, client_id);
+        renamed["hostId"] = json!("host-2");
+        let err =
+            verified_host_pubkey(&renamed, &ack, client_id, &ExpectedHost::default()).unwrap_err();
+        assert!(err.contains("another Host"), "{err}");
+    }
+
+    #[test]
+    fn a_self_consistent_impostor_is_refused_when_the_hosts_key_is_known() {
+        // A machine with its own key presenting its own fingerprint
+        // throughout: consistent, but not the Host the owner's SSH
+        // session reported.
+        let host = key();
+        let impostor = key();
+        let expected = ExpectedHost {
+            fingerprint: &host.fingerprint(),
+            pubkey_b64: &host.public_key_b64(),
+            tls_spki_pin: "ab12",
+        };
+        assert!(check_presented_host(&impostor.fingerprint(), &expected).is_err());
+        let err = verified_host_pubkey(
+            &answer(&impostor, &impostor, "client-1"),
+            &ack_of(&impostor),
+            "client-1",
+            &expected,
+        )
+        .unwrap_err();
+        assert!(err.contains("reported for this machine"), "{err}");
+    }
+
+    #[test]
+    fn an_expected_key_must_decode() {
+        let host = key();
+        let expected = ExpectedHost {
+            fingerprint: &fingerprint_of_pubkey(host.public_key()),
+            pubkey_b64: "not base64!",
+            tls_spki_pin: "",
+        };
+        let err = check_presented_host(&host.fingerprint(), &expected).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
     }
 }

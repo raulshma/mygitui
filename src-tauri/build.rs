@@ -50,6 +50,18 @@ fn main() {
             InlinedPlugin::new()
                 .commands(&["update_state"])
                 .default_permission(allow_all()),
+        )
+        .plugin(
+            "lan",
+            InlinedPlugin::new()
+                .commands(&["status", "request", "open_settings"])
+                .default_permission(allow_all()),
+        )
+        .plugin(
+            "shell",
+            InlinedPlugin::new()
+                .commands(&["move_to_back"])
+                .default_permission(allow_all()),
         );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
     embed_web_bundle();

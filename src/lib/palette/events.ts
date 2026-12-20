@@ -120,13 +120,35 @@ export interface UiEventMap {
   /**
    * Open the settings hub (App owns the dialog), optionally landing on a
    * section (`general` | `appearance` | `repo` | `git` | `forge` |
-   * `editor` | `terminal` | `openwith` | `ai` | `updates` | `keybinds` |
-   * `performance` | `advanced` — the SettingsDialog `SectionId` union,
+   * `editor` | `terminal` | `openwith` | `machines` | `ai` | `updates` |
+   * `keybinds` | `performance` | `advanced` — the SettingsDialog `SectionId` union,
    * kept a plain string here so this types-only module stays cycle-free).
    */
   "open-settings": { section?: string };
   /** Open the Add-device dialog (App owns it; palette command). */
   "open-add-device": undefined;
+  /**
+   * Open the edit dialog of a registered SSH machine (App owns it):
+   * `deviceId` names the machine. Emitted by the phone's machine detail,
+   * which has no inline edit form.
+   */
+  "open-edit-device": { deviceId: string };
+  /**
+   * Ask to delete a registered SSH machine (App owns the confirmation
+   * dialog): `deviceId` names it.
+   */
+  "remove-device": { deviceId: string };
+  /**
+   * Show the Machine files screen (ADR 0011). The desktop shell has a
+   * title-bar toggle for it; screens without one (the phone shell) emit
+   * this instead.
+   */
+  "open-machine-files": undefined;
+  /**
+   * Open the remote Host setup wizard (App owns it): `deviceId` names
+   * the SSH Device to set up; without it the wizard asks first.
+   */
+  "open-host-setup": { deviceId?: string };
   /**
    * Focus the commit message box: the Status panel's CommitBar moves the
    * caret into its textarea (and the palette first focuses the panel).
