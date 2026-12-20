@@ -1359,6 +1359,7 @@ export const COMMANDS: Command[] = [
       ["editor", "Editor", "files editing view"],
       ["terminal", "Terminal", "shell font"],
       ["openwith", "Open With", "custom apps"],
+      ["machines", "Machines", "hosts discovery network pairing machines"],
       ["ai", "AI", "provider model prompts"],
       ["updates", "Updates", "version upgrade"],
       ["keybinds", "Keyboard Shortcuts", "keybindings rebind hotkeys"],
@@ -1387,6 +1388,13 @@ export const COMMANDS: Command[] = [
     section: "App",
     keywords: ["ssh", "remote", "device", "machine", "connect"],
     run: () => emitUiEvent("open-add-device"),
+  },
+  {
+    id: "app.setup-host",
+    title: "Set up a Host over SSH…",
+    section: "App",
+    keywords: ["host", "install", "ssh", "daemon", "remote access", "pair", "machine"],
+    run: () => emitUiEvent("open-host-setup", {}),
   },
   {
     id: "app.show-quick-targets",

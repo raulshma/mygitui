@@ -9,7 +9,6 @@
   import { onMount } from "svelte";
   import {
     hostCloseSession,
-    hostDiscoverHosts,
     hostEnsureLocal,
     hostLocalStatus,
     hostMintQrChallenge,
@@ -29,7 +28,7 @@
     hostsList,
     parseQrPairingPayload,
     qrPairingPayload,
-    type DiscoveredHost,
+    sameFingerprint,
     type HostSessionsResult,
     type PairedHost,
     type RemoteAccessClient,
@@ -57,12 +56,14 @@
   import { canPickFiles, pickFiles } from "$lib/android/files";
   import { updateWidgetState } from "$lib/android/widgets";
   import { getAppLockEnabled, setAppLockEnabled } from "$lib/android/lock";
+  import { ensureLanAccess } from "$lib/android/lan";
   import { copyText, readClipboardText } from "$lib/clipboard";
   import { isTauri } from "$lib/entry/dragdrop";
   import { toast } from "$lib/toast";
   import { openHostTab } from "$lib/stores/tabs.svelte";
-  import { onUiEvent } from "$lib/palette/events";
+  import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
+  import NearbyHosts from "$lib/components/hosts/NearbyHosts.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
@@ -71,6 +72,7 @@
 
   const iconHost = $derived(appIcon("devices")!);
   const iconRefresh = $derived(appIcon("refresh")!);
+  const iconAdd = $derived(appIcon("add")!);
 
   let hosts = $state<PairedHost[]>([]);
   let localFp = $state("");
@@ -97,8 +99,6 @@
   let raPort = $state("9410");
   let qrPayloadOut = $state("");
   let qrPayloadIn = $state("");
-  let discovered = $state<DiscoveredHost[]>([]);
-  let discovering = $state(false);
 
   async function refreshRemoteAccess(): Promise<void> {
     try {
@@ -193,7 +193,7 @@
     if (!localHostId) return;
     busy = true;
     try {
-      const { challenge } = await hostMintQrChallenge(localHostId);
+      const { challenge, tlsPin } = await hostMintQrChallenge(localHostId);
       const advertised = raStatus?.addresses[0] ?? "";
       let hostname = "mygitui-host.local";
       try {
@@ -201,7 +201,7 @@
       } catch {}
       const port = raStatus?.configuredPort ?? 9410;
       qrPayloadOut = challenge
-        ? qrPairingPayload(hostname, port, raStatus?.fingerprint ?? localFp, challenge)
+        ? qrPairingPayload(hostname, port, raStatus?.fingerprint ?? localFp, challenge, tlsPin)
         : "";
       if (!challenge) toast("Host minted no challenge; try again.", { kind: "error" });
     } catch (err) {
@@ -211,25 +211,16 @@
     }
   }
 
-  async function discoverOnLan(): Promise<void> {
-    discovering = true;
-    try {
-      discovered = await hostDiscoverHosts(3);
-      if (discovered.length === 0) {
-        toast("No Hosts answered discovery — enter an address manually below.");
-      }
-    } catch (err) {
-      toast(describeError(err), { kind: "error" });
-    } finally {
-      discovering = false;
-    }
-  }
-
-  function pickDiscovered(host: DiscoveredHost): void {
-    pairAddress = host.address || pairAddress;
-    pairPort = String(host.port || 9410);
-    pairStep = "idle";
-    toast(`Discovery: ${host.display_name} at ${pairAddress}:${pairPort} — begin pairing to verify.`);
+  /**
+   * Why a pairing dial failed, with the network causes spelled out: a
+   * Host that does not answer on its TCP port is almost always a
+   * firewall or a different network, not a pairing problem.
+   */
+  function dialError(err: unknown): string {
+    const message = describeError(err);
+    return /timed? ?out|unreachable|refused|no route/i.test(message)
+      ? `${message} — check that the Host lets TCP ${pairPort.trim() || "9410"} in (firewall) and that both devices are on the same network.`
+      : message;
   }
 
   async function pairWithQrPayload(): Promise<void> {
@@ -242,10 +233,25 @@
     try {
       pairAddress = parsed.address;
       pairPort = String(parsed.port);
-      const started = await hostPairBeginTcp(parsed.address, parsed.port, parsed.challenge);
+      // Android 17: dialing a LAN address needs the local-network
+      // permission first; the scan itself does not.
+      if (!(await ensureLanAccess())) {
+        toast(
+          "Local-network access is off for this app — allow it to reach Hosts on this network.",
+          { kind: "error" },
+        );
+        return;
+      }
+      // The QR is the out-of-band identity check: the Host side refuses
+      // to send the challenge to a machine presenting another
+      // fingerprint (and pins the dial when the QR carries a pin).
+      const started = await hostPairBeginTcp(parsed.address, parsed.port, parsed.challenge, {
+        fingerprint: parsed.fingerprint,
+        tlsPin: parsed.tlsPin,
+      });
       pairFingerprint = started.fingerprint;
       pairTlsPin = started.tls_pin;
-      if (started.fingerprint !== parsed.fingerprint) {
+      if (!sameFingerprint(started.fingerprint, parsed.fingerprint)) {
         toast("Fingerprint mismatch — refusing to confirm this QR payload.", { kind: "error" });
         return;
       }
@@ -253,14 +259,16 @@
         address: parsed.address,
         port: parsed.port,
         code: parsed.challenge,
-        expectedFingerprint: parsed.fingerprint,
+        // The fingerprint exactly as the Host presented it (the confirm
+        // compares strings; the check above already matched it to the QR).
+        expectedFingerprint: started.fingerprint,
         tlsPin: pairTlsPin ?? undefined,
       });
       pairStep = "done";
       toast("Paired via QR as Viewer — the Host owner can raise the grant in Remote Access.");
       await refresh();
     } catch (err) {
-      toast(describeError(err), { kind: "error" });
+      toast(dialError(err), { kind: "error" });
     } finally {
       busy = false;
     }
@@ -388,16 +396,35 @@
     }
   }
 
-  async function startPairing(): Promise<void> {
+  /**
+   * Begins pairing with the typed address, or with a discovered Host
+   * when called from the Nearby list (its address and port fill the
+   * form, so the confirm step dials the same endpoint).
+   */
+  async function startPairing(address?: string, port?: number): Promise<void> {
+    if (address) {
+      pairAddress = address;
+      pairPort = String(port || 9410);
+    }
+    pairStep = "idle";
     busy = true;
     try {
+      // Android 17: dialing a LAN address needs the local-network
+      // permission first (a no-op everywhere else).
+      if (!(await ensureLanAccess())) {
+        toast(
+          "Local-network access is off for this app — allow it to reach Hosts on this network.",
+          { kind: "error" },
+        );
+        return;
+      }
       const started = await hostPairBeginTcp(pairAddress, Number(pairPort) || undefined);
       pairFingerprint = started.fingerprint;
       pairTlsPin = started.tls_pin;
       pairStep = "await-code";
       toast(`Host ${started.display_name} (${started.fingerprint.slice(0, 9)}…) — read the 6-digit code on the Host and enter it below.`);
     } catch (err) {
-      toast(describeError(err), { kind: "error" });
+      toast(dialError(err), { kind: "error" });
     } finally {
       busy = false;
     }
@@ -417,7 +444,7 @@
       toast("Paired. The Host record is pinned on this Client.");
       await refresh();
     } catch (err) {
-      toast(describeError(err), { kind: "error" });
+      toast(dialError(err), { kind: "error" });
     } finally {
       busy = false;
     }
@@ -1140,19 +1167,34 @@
   {/each}
 
   <div class="flex flex-col gap-2.5 rounded-xl border border-border bg-card/40 px-4 py-3">
-    <h4 class="text-ui-base font-semibold">Pair a Host <span class="font-normal text-muted-foreground">(direct TCP)</span></h4>
+    <div class="flex flex-wrap items-center gap-2">
+      <h4 class="text-ui-base font-semibold">Pair a Host</h4>
+      {#if !isTauriAndroid()}
+        <!-- Desktop only: the wizard installs this app's own binary. -->
+        <Button
+          size="sm"
+          variant="outline"
+          class="ml-auto"
+          disabled={busy}
+          onclick={() => emitUiEvent("open-host-setup", {})}
+        >
+          <Icon icon={iconAdd} size={14} />
+          Set up a Host…
+        </Button>
+      {/if}
+    </div>
     <p class="text-ui-meta text-muted-foreground">
-      The Host must run <code class="font-mono text-ui-micro text-foreground">mygitui host daemon</code>.
-      Compare the fingerprint below with the one printed by
+      Hosts on this network are listed as they are found. Before entering a code, compare the fingerprint with the one
       <code class="font-mono text-ui-micro text-foreground">mygitui host admin fingerprint</code>
-      on the Host before entering its code.
+      prints on the Host.
     </p>
+    <NearbyHosts paired={hosts} busy={busy} onPair={(host) => void startPairing(host.address, host.port)} />
     <div class="flex items-center gap-2">
       <label class="sr-only" for="pair-address">Host address (IP or name)</label>
       <Input
         id="pair-address"
         class="min-w-0 flex-1"
-        placeholder="Host address (IP or name)"
+        placeholder="Or enter the Host address (IP or name)"
         bind:value={pairAddress}
       />
       <label class="sr-only" for="pair-port">Port</label>
@@ -1160,22 +1202,6 @@
       <Button size="sm" class="flex-none" disabled={busy || !pairAddress.trim()} onclick={() => void startPairing()}>
         Begin pairing
       </Button>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <Button size="sm" variant="outline" disabled={busy || discovering} onclick={() => void discoverOnLan()}>
-        {discovering ? "Discovering…" : "Discover on LAN"}
-      </Button>
-      {#each discovered as host (host.host_id)}
-        <button
-          type="button"
-          class="rounded-full border border-border bg-background px-2.5 py-0.5 text-ui-meta hover:bg-accent disabled:opacity-50"
-          disabled={busy}
-          title={`${host.address}:${host.port}`}
-          onclick={() => pickDiscovered(host)}
-        >
-          {host.display_name} · {host.address}:{host.port}
-        </button>
-      {/each}
     </div>
     <div class="flex items-center gap-2">
       {#if qrScannable}
