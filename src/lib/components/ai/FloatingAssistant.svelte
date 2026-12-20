@@ -552,17 +552,21 @@
 	<div
 		bind:this={rootEl}
 		data-floating-assistant="true"
-		class="fixed right-[calc(1rem_+_env(safe-area-inset-right,0px))] bottom-[calc(2.25rem_+_env(safe-area-inset-bottom,0px))] z-[45] flex flex-col items-end {canShow ? '' : 'hidden'}"
+		class="above-dock-fab fixed right-[calc(1rem_+_env(safe-area-inset-right,0px))] z-[45] flex flex-col items-end {canShow ? '' : 'hidden'}"
 		inert={!canShow}
 	>
 		{#if floating.open && boundCtx}
+			<!-- The panel hangs from the trigger's corner above the bottom
+			     dock (`above-dock-fab` sets `--fab-bottom`); its height
+			     leaves that out too, so it ends below the app bar on a
+			     phone. -->
 			<!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
 			<section
 				role="dialog"
 				aria-modal="false"
 				aria-label="AI assistant"
-				class="flex h-[min(600px,calc(100dvh-4.5rem))] w-[min(400px,calc(100vw-1.5rem))] max-w-full flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl max-sm:h-[70dvh] max-sm:w-[calc(100vw-1.5rem)]"
-				onkeydown={onPanelKeydown}
+				class="flex h-[min(600px,calc(100dvh-4.5rem))] w-[min(400px,calc(100vw-1.5rem))] max-w-full flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl max-sm:h-[70dvh] max-sm:w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4.5rem-_var(--fab-bottom,2.25rem))] max-sm:max-h-[calc(100dvh-7rem-_var(--fab-bottom,2.25rem))]"
+			onkeydown={onPanelKeydown}
 			>
 				<div
 					class="flex flex-none items-center gap-1.5 border-b border-border bg-popover px-2.5 py-1.5"

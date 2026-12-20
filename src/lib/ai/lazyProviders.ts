@@ -25,7 +25,8 @@
  */
 
 import type { AiProvider, ProviderSet, Unsubscribe } from "./provider";
-import type { OpenCodeOptions } from "./opencode";
+import { AiError } from "./types";
+import type { OpenCodeOptions, OpencodeRoute } from "./opencode";
 import type { OpenRouterOptions } from "./openrouter";
 
 type OpencodeProvider = InstanceType<(typeof import("./opencode"))["OpenCodeProvider"]>;
@@ -33,33 +34,61 @@ type OpenrouterProvider = InstanceType<
   (typeof import("./openrouter"))["OpenRouterProvider"]
 >;
 
-/** Loads (once) and constructs the real OpenCode provider. */
+/**
+ * Lazy `AiProvider` for opencode, routing each call to the machine the
+ * AI-machine choice names for that call's repository
+ * ({@link OpenCodeOptions.machine}; `null` = this device). One real
+ * provider is built and cached per machine — its server clients, session
+ * ids and cached catalogs belong to that machine's server — while every
+ * machine-specific input stays a live getter on its options. Calls that
+ * carry no session key (probes, the model list) resolve through the
+ * active tab's machine.
+ */
 export function lazyOpenCodeProvider(options: OpenCodeOptions): AiProvider & {
   runAgentic: OpencodeProvider["runAgentic"];
-  deleteAgenticSession: OpencodeProvider["deleteAgenticSession"];
+  deleteAgenticSession: (
+    sessionID: string,
+    machineKey?: string,
+  ) => Promise<void>;
+  listSavedPermissions: OpencodeProvider["listSavedPermissions"];
+  deleteSavedPermission: OpencodeProvider["deleteSavedPermission"];
 } {
-  let inner: OpencodeProvider | null = null;
-  let loading: Promise<OpencodeProvider> | null = null;
+  /** Machine key → (loading) provider; `""` is this device. */
+  const inners = new Map<string, Promise<OpencodeProvider>>();
 
-  const ensure = (): Promise<OpencodeProvider> => {
-    if (inner !== null) return Promise.resolve(inner);
-    loading ??= import("./opencode").then((mod) => {
-      inner = new mod.OpenCodeProvider(options);
-      return inner;
-    });
-    return loading;
+  const load = (routeOptions: OpenCodeOptions): Promise<OpencodeProvider> =>
+    import("./opencode").then((mod) => new mod.OpenCodeProvider(routeOptions));
+
+  const routeFor = (sessionKey?: string): OpencodeRoute | null =>
+    options.machine?.(sessionKey) ?? null;
+
+  /** `machineKey` names the machine directly (a session removal), whatever the current choice. */
+  const ensureFor = (
+    sessionKey?: string,
+    machineKey?: string,
+  ): Promise<OpencodeProvider> => {
+    const route = options.machine?.(sessionKey, machineKey) ?? null;
+    const key = route?.key ?? "";
+    let inner = inners.get(key);
+    if (inner === undefined) {
+      inner = load(route?.options ?? options);
+      inners.set(key, inner);
+      // A failed first load must not pin the rejection: the next call retries.
+      void inner.catch(() => inners.delete(key));
+    }
+    return inner;
   };
 
   return {
     id: "opencode",
-    available: async () => (await ensure()).available(),
+    available: async () => (await ensureFor()).available(),
     check: async (opts) =>
-      (await ensure()).check?.(opts) ?? { status: "down" as const },
-    connection: async () => (await ensure()).connection?.(),
+      (await ensureFor()).check?.(opts) ?? { status: "down" as const },
+    connection: async () => (await ensureFor()).connection?.(),
     subscribeLiveness: (handler) => {
       let unsub: Unsubscribe | null = null;
       let cancelled = false;
-      void ensure()
+      void ensureFor()
         .then((provider) => {
           if (cancelled || !provider.subscribeLiveness) return;
           unsub = provider.subscribeLiveness(handler);
@@ -73,14 +102,29 @@ export function lazyOpenCodeProvider(options: OpenCodeOptions): AiProvider & {
         unsub?.();
       };
     },
-    listModels: async () => (await ensure()).listModels(),
-    generate: async (req) => (await ensure()).generate(req),
-    generateStream: async (req, onDelta) =>
-      (await ensure()).generateStream?.(req, onDelta) ??
-      (await ensure()).generate(req),
-    runAgentic: async (req) => (await ensure()).runAgentic(req),
-    deleteAgenticSession: async (sessionID) =>
-      (await ensure()).deleteAgenticSession(sessionID),
+    listModels: async () => (await ensureFor()).listModels(),
+    generate: async (req) => (await ensureFor(req.sessionKey)).generate(req),
+    generateStream: async (req, onDelta) => {
+      const provider = await ensureFor(req.sessionKey);
+      return provider.generateStream
+        ? provider.generateStream(req, onDelta)
+        : provider.generate(req);
+    },
+    runAgentic: async (req) => {
+      const refusal = routeFor(req.sessionKey)?.refuseAgentic?.(req.sessionKey) ?? null;
+      if (refusal !== null) {
+        throw new AiError("unavailable", refusal, { backend: "opencode" });
+      }
+      return (await ensureFor(req.sessionKey)).runAgentic(req);
+    },
+    /**
+     * Removes a session on the machine whose server owns it (`machineKey`;
+     * unset = the machine serving the active tab's AI).
+     */
+    deleteAgenticSession: async (sessionID: string, machineKey?: string) =>
+      (await ensureFor(undefined, machineKey)).deleteAgenticSession(sessionID),
+    listSavedPermissions: async () => (await ensureFor()).listSavedPermissions(),
+    deleteSavedPermission: async (id) => (await ensureFor()).deleteSavedPermission(id),
   } as ReturnType<typeof lazyOpenCodeProvider>;
 }
 

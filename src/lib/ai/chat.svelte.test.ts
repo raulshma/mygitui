@@ -17,10 +17,12 @@ import {
   CHAT_STORAGE_KEY,
   ChatStore,
   chatPrompt,
+  parseChatHostSessions,
   parseChatSessions,
   parseChatThreads,
 } from "./chat.svelte";
 import type { ChatAgenticRunner, ChatGitClient, ChatStoreDeps } from "./chat.svelte";
+import type { AiMachineKey } from "./aiTargets.svelte";
 import { AiError, isRetryableWithoutTools } from "./types";
 import type { AiResult } from "./types";
 import type { FeatureRouter } from "./features";
@@ -68,6 +70,8 @@ function makeHarness(opts?: {
   withAgentic?: boolean;
   /** The per-repo model override reader. */
   model?: (repoId: string) => string | null;
+  /** Which machine's opencode serves a repo (AI-machine routing). */
+  machine?: (repoId: string) => { key: AiMachineKey; label: string } | null;
 }): Harness {
   const storage = opts?.storage ?? memStorage();
   const jobs = new AiJobStore({ storage: null });
@@ -145,6 +149,7 @@ function makeHarness(opts?: {
   const agentic = opts?.withAgentic === true ? vi.fn() : undefined;
   if (agentic !== undefined) deps.agentic = agentic as never;
   if (opts?.model !== undefined) deps.model = opts.model;
+  if (opts?.machine !== undefined) deps.machine = opts.machine;
   deps.deleteSession = deleteSession;
   const harness: Harness = { store: new ChatStore(deps), jobs, storage, router, git, deleteSession };
   if (agentic !== undefined) harness.agentic = agentic;
@@ -821,6 +826,106 @@ describe("Agentic chat (chunk 3)", () => {
     expect((agentic.mock.calls[0]![0] as ChatAgenticInput).model).toBe("anthropic/claude-opus-4");
   });
 
+  describe("AI-machine routing (sessions are bound per machine)", () => {
+    const HOST = "host:h1" as AiMachineKey;
+    function makeRouted(storage = memStorage()) {
+      let current: AiMachineKey = "local";
+      const h = makeHarness({
+        storage,
+        withAgentic: true,
+        machine: () => ({
+          key: current,
+          label: current === "local" ? "This device" : "Workstation",
+        }),
+      });
+      h.agentic!.mockImplementation(async () => runnerResult("a", `sess-${current}`));
+      return {
+        ...h,
+        storage,
+        use(machine: AiMachineKey) {
+          current = machine;
+        },
+      };
+    }
+
+    it("switching machines starts a fresh session there and keeps the earlier binding", async () => {
+      const h = makeRouted();
+      await h.store.send({ repoId: "r1", root: "/repo", question: "1", context: CONTEXT, agentic: true });
+      h.use(HOST);
+      await h.store.send({ repoId: "r1", root: "/repo", question: "2", context: CONTEXT, agentic: true });
+      // The Host's server never sees this device's session id …
+      expect((h.agentic!.mock.calls[1]![0] as ChatAgenticInput).sessionID).toBeUndefined();
+      expect(h.store.sessionFor("/repo", HOST)).toBe("sess-host:h1");
+      expect(h.store.sessionFor("/repo")).toBe("sess-local");
+      // … and switching back resumes the session that machine created.
+      h.use("local");
+      await h.store.send({ repoId: "r1", root: "/repo", question: "3", context: CONTEXT, agentic: true });
+      expect((h.agentic!.mock.calls[2]![0] as ChatAgenticInput).sessionID).toBe("sess-local");
+    });
+
+    it("the bubble and the job record name the machine that answered", async () => {
+      const h = makeRouted();
+      h.use(HOST);
+      const reply = await h.store.send({
+        repoId: "r1", root: "/repo", question: "q", context: CONTEXT, agentic: true,
+      });
+      expect(reply.machine).toBe("Workstation");
+      expect(h.jobs.history[0]?.machine).toBe("Workstation");
+    });
+
+    it("a single-shot reply names the machine in use when it was sent, not when the turn began", async () => {
+      const h = makeRouted();
+      // The context gather awaits, and the choice changes meanwhile.
+      const repoStatus = vi.mocked(h.git.repoStatus);
+      const status = repoStatus.getMockImplementation()!;
+      repoStatus.mockImplementationOnce(async (repoId) => {
+        h.use(HOST);
+        return status(repoId);
+      });
+      const reply = await h.store.send({ repoId: "r1", root: "/repo", question: "q", context: CONTEXT });
+      expect(reply.mode).toBe("single-shot");
+      expect(reply.machine).toBe("Workstation");
+    });
+
+    it("Host bindings persist apart from this device's and survive a restart", async () => {
+      const storage = memStorage();
+      const h = makeRouted(storage);
+      await h.store.send({ repoId: "r1", root: "/repo", question: "1", context: CONTEXT, agentic: true });
+      h.use(HOST);
+      await h.store.send({ repoId: "r1", root: "/repo", question: "2", context: CONTEXT, agentic: true });
+      // This device's envelope is untouched by the Host binding.
+      expect(JSON.parse(storage.getItem("mygitui.ai.chat.sessions")!)).toMatchObject({ data: { "/repo": "sess-local" } });
+      const restored = new ChatStore({ storage, jobs: new AiJobStore({ storage: null }) });
+      expect(restored.sessionFor("/repo")).toBe("sess-local");
+      expect(restored.sessionFor("/repo", HOST)).toBe("sess-host:h1");
+    });
+
+    it("clear() removes the session of every machine that served the thread", async () => {
+      const h = makeRouted();
+      await h.store.send({ repoId: "r1", root: "/repo", question: "1", context: CONTEXT, agentic: true });
+      h.use(HOST);
+      await h.store.send({ repoId: "r1", root: "/repo", question: "2", context: CONTEXT, agentic: true });
+      h.store.clear("/repo");
+      expect(h.deleteSession).toHaveBeenCalledWith("sess-local", "local");
+      expect(h.deleteSession).toHaveBeenCalledWith("sess-host:h1", HOST);
+      expect(h.store.sessionFor("/repo")).toBeNull();
+      expect(h.store.sessionFor("/repo", HOST)).toBeNull();
+    });
+
+    it("parseChatHostSessions drops junk and keeps well-formed bindings", () => {
+      expect(
+        parseChatHostSessions({
+          "host:h1": { "/repo": "ses_1", "": "ses_x", "/bad": 7 },
+          local: { "/repo": "ses_2" },
+          "host:": { "/repo": "ses_3" },
+          "host:h2": {},
+          "host:h3": "nope",
+        }),
+      ).toEqual({ "host:h1": { "/repo": "ses_1" } });
+      expect(parseChatHostSessions([])).toBeNull();
+    });
+  });
+
   it("clear() fires the session DELETE best-effort and resets the binding", async () => {
     const h = makeAgenticHarness();
     await h.store.send({
@@ -828,7 +933,7 @@ describe("Agentic chat (chunk 3)", () => {
     });
     expect(h.store.sessionFor("/repo")).toBe("sess-9");
     h.store.clear("/repo");
-    expect(h.deleteSession).toHaveBeenCalledWith("sess-9");
+    expect(h.deleteSession).toHaveBeenCalledWith("sess-9", "local");
     expect(h.store.sessionFor("/repo")).toBeNull();
 
     // A dead server must not make thread deletion fail.

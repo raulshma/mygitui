@@ -91,6 +91,8 @@ export interface AiJob {
   streamedText: string | null;
   backend: AiBackend | null;
   model: string | null;
+  /** Name of the machine the run was sent to (AI-machine routing). */
+  machine: string | null;
   usage: AiUsage | null;
   error: string | null;
   /** Live agentic runtime; `null` until the run's session exists. */
@@ -111,6 +113,11 @@ export interface AiJobRecord {
   elapsedMs: number;
   backend: AiBackend | null;
   model: string | null;
+  /**
+   * Name of the machine the run was sent to (AI-machine routing; `null`
+   * on records from before machines were tracked).
+   */
+  machine: string | null;
   usage: AiUsage | null;
   /** Safe failure message when `status === "error"`. */
   error: string | null;
@@ -244,6 +251,7 @@ export function parseJobHistory(data: unknown): AiJobRecord[] | null {
       elapsedMs: r.elapsedMs,
       backend: r.backend === "opencode" || r.backend === "openrouter" ? r.backend : null,
       model: typeof r.model === "string" ? r.model : null,
+      machine: typeof r.machine === "string" && r.machine.length > 0 ? cap(r.machine, 120) : null,
       usage: typeof r.usage === "object" && r.usage !== null ? (r.usage as AiUsage) : null,
       error: typeof r.error === "string" ? r.error : null,
       // Capped at parse too: a payload written before the write-side cap
@@ -355,6 +363,8 @@ export class AiJobStore {
     root?: string | null;
     repoName?: string | null;
     feature: AiFeatureTag;
+    /** Name of the machine the run is sent to (AI-machine routing). */
+    machine?: string | null;
   }): AiJobTicket {
     const id = this.#mintId();
     const job: AiJob = {
@@ -369,6 +379,7 @@ export class AiJobStore {
       streamedText: null,
       backend: null,
       model: null,
+      machine: init.machine ?? null,
       usage: null,
       error: null,
       agentic: null,
@@ -625,6 +636,7 @@ export class AiJobStore {
       elapsedMs: Math.max(0, fields.elapsedMs),
       backend: fields.backend,
       model: fields.model,
+      machine: job.machine,
       usage: fields.usage,
       error: fields.error,
       // Capped on EVERY terminal path: cancelled/failed records carry the
