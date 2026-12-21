@@ -52,6 +52,53 @@ function urlLoader(): LoadImageFn {
   return vi.fn(async () => `blob:mock-${++created}`);
 }
 
+describe("ImageCompare chrome gating", () => {
+  it("hides the controls bar and bottom captions while images load (init)", async () => {
+    const pending = vi.fn(
+      () =>
+        new Promise<string | null>(() => {}),
+    ) as unknown as LoadImageFn;
+    render(ImageCompare, {
+      props: { file: imageFile(), onLoadImage: pending },
+    });
+
+    expect(await screen.findByText("Loading old image…")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Image compare mode" })).toBeNull();
+    expect(screen.queryByText("Old — assets/old.png")).toBeNull();
+    expect(screen.queryByText("New — assets/logo.png")).toBeNull();
+  });
+
+  it("hides the bottom captions and controls when both images fail to load", async () => {
+    const reject = vi.fn(async () => {
+      throw new Error("blob missing");
+    });
+    render(ImageCompare, {
+      props: { file: imageFile(), onLoadImage: reject },
+    });
+
+    await screen.findByText("Old image unavailable");
+    await screen.findByText("New image unavailable");
+    expect(screen.queryByText("Old — assets/old.png")).toBeNull();
+    expect(screen.queryByText("New — assets/logo.png")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Image compare mode" })).toBeNull();
+  });
+
+  it("shows controls and captions once at least one image loads", async () => {
+    const mixed = vi.fn(async (_path: string, old: boolean) =>
+      old ? "blob:mock-old" : null,
+    ) as unknown as LoadImageFn;
+    render(ImageCompare, {
+      props: { file: imageFile(), onLoadImage: mixed },
+    });
+
+    await screen.findByText("New image unavailable");
+    expect(screen.getByRole("group", { name: "Image compare mode" })).toBeTruthy();
+    expect(screen.getByText("Old — assets/old.png")).toBeTruthy();
+    // The failed side keeps its placeholder only — no bottom caption.
+    expect(screen.queryByText("New — assets/logo.png")).toBeNull();
+  });
+});
+
 describe("ImageCompare placeholders", () => {
   it("shows both placeholders when no onLoadImage is passed", async () => {
     render(ImageCompare, { props: { file: imageFile() } });

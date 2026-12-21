@@ -85,6 +85,11 @@
 </script>
 
 <div class="imgcmp flex h-full min-h-0 flex-col gap-2 px-3 py-2 box-border">
+  <!-- Controls are content chrome: hidden while the images load at
+       init, and when both sides failed (nothing to compare). The
+       `overlay` term keeps the way back to side-by-side reachable if
+       a file switch lands both-failed while overlay is active. -->
+  {#if !loading && (oldUrl || newUrl || overlay)}
   <div class="controls flex shrink-0 items-center gap-3">
     <div class="seg flex overflow-hidden rounded-full border border-border" role="group" aria-label="Image compare mode">
       <Toggle
@@ -119,6 +124,7 @@
       onPressedChange={(next) => (blink = next)}
     >Blink</Toggle>
   </div>
+  {/if}
 
   {#if overlay}
     <div class="stage stack relative grid min-h-0 flex-1 place-items-center">
@@ -143,7 +149,7 @@
         {:else}
           <div class="placeholder grid h-full w-full min-h-12 place-items-center rounded border border-dashed border-border bg-muted text-xs text-muted-foreground">{loading ? "Loading old image…" : "Old image unavailable"}</div>
         {/if}
-        <figcaption class="shrink-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro text-muted-foreground">Old — {file.old_path ?? file.path}</figcaption>
+        {#if oldUrl}<figcaption class="shrink-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro text-muted-foreground">Old — {file.old_path ?? file.path}</figcaption>{/if}
       </figure>
       <figure class="panel m-0 flex min-w-0 flex-1 flex-col gap-1">
         {#if newUrl}
@@ -151,7 +157,7 @@
         {:else}
           <div class="placeholder grid h-full w-full min-h-12 place-items-center rounded border border-dashed border-border bg-muted text-xs text-muted-foreground">{loading ? "Loading new image…" : "New image unavailable"}</div>
         {/if}
-        <figcaption class="shrink-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro text-muted-foreground">New — {file.path}</figcaption>
+        {#if newUrl}<figcaption class="shrink-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-ui-micro text-muted-foreground">New — {file.path}</figcaption>{/if}
       </figure>
     </div>
   {/if}

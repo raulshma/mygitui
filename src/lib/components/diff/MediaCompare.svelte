@@ -139,20 +139,25 @@
 </script>
 
 <div class="media-compare flex h-full min-h-0 min-w-0 flex-col bg-card text-foreground" role="group" aria-label="Compare preview for {file.path}">
-  <div class="meta flex shrink-0 flex-wrap items-center gap-x-ui-4 gap-y-1 border-b border-border px-3 py-1 font-mono text-ui-micro text-muted-foreground">
-    <span class="font-sans font-medium tracking-wide uppercase">{fileKindLabel(change)}</span>
-    {#if file.old_mode != null || file.new_mode != null}
-      <span>{file.old_mode != null ? formatGitMode(file.old_mode) : "—"} → {file.new_mode != null ? formatGitMode(file.new_mode) : "—"}</span>
-    {/if}
-    {#if file.old_size != null || file.new_size != null}
-      <span>{file.old_size != null ? formatBytes(file.old_size) : "—"} → {file.new_size != null ? formatBytes(file.new_size) : "—"}</span>
-    {/if}
-    {#if shortOid(file.old_oid) || shortOid(file.new_oid)}
-      <span>{shortOid(file.old_oid) ?? "—"} → {shortOid(file.new_oid) ?? "—"}</span>
-    {/if}
-    {#if infoOld}<span>Old: {kindLabel(infoOld.kind)}{infoOld.mime ? ` · ${infoOld.mime}` : ""}</span>{/if}
-    {#if infoNew}<span>New: {kindLabel(infoNew.kind)}{infoNew.mime ? ` · ${infoNew.mime}` : ""}</span>{/if}
-  </div>
+  <!-- Metadata strip is content chrome: only once a compare branch is
+       actually rendering — never over the init loading state or the
+       both-sides-unavailable error below. -->
+  {#if phase === "ready" && (infoOld !== null || infoNew !== null)}
+    <div class="meta flex shrink-0 flex-wrap items-center gap-x-ui-4 gap-y-1 border-b border-border px-3 py-1 font-mono text-ui-micro text-muted-foreground">
+      <span class="font-sans font-medium tracking-wide uppercase">{fileKindLabel(change)}</span>
+      {#if file.old_mode != null || file.new_mode != null}
+        <span>{file.old_mode != null ? formatGitMode(file.old_mode) : "—"} → {file.new_mode != null ? formatGitMode(file.new_mode) : "—"}</span>
+      {/if}
+      {#if file.old_size != null || file.new_size != null}
+        <span>{file.old_size != null ? formatBytes(file.old_size) : "—"} → {file.new_size != null ? formatBytes(file.new_size) : "—"}</span>
+      {/if}
+      {#if shortOid(file.old_oid) || shortOid(file.new_oid)}
+        <span>{shortOid(file.old_oid) ?? "—"} → {shortOid(file.new_oid) ?? "—"}</span>
+      {/if}
+      {#if infoOld}<span>Old: {kindLabel(infoOld.kind)}{infoOld.mime ? ` · ${infoOld.mime}` : ""}</span>{/if}
+      {#if infoNew}<span>New: {kindLabel(infoNew.kind)}{infoNew.mime ? ` · ${infoNew.mime}` : ""}</span>{/if}
+    </div>
+  {/if}
 
   {#if phase === "loading"}
     <p class="state m-auto inline-flex items-center gap-ui-4 text-ui-base text-muted-foreground" role="status"><Spinner class="size-3" role="presentation" aria-hidden="true" /> Loading preview…</p>
