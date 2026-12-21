@@ -38,6 +38,8 @@
   import { fileChangeKind, fileKindLabel, fileKindLetter } from "$lib/components/diff/rowModel";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
   import { createTextLoader } from "$lib/components/diff/textLoad";
+  import { repoDiffSources } from "$lib/preview/sources";
+  import { worktreeOpenAction } from "$lib/preview/actions";
   import BlameView from "$lib/components/panels/BlameView.svelte";
   import type { CompareResult } from "$lib/components/panels/compare";
   import { openPanelPopout } from "$lib/layout/popout";
@@ -388,6 +390,35 @@
         })
       : undefined,
   );
+
+  /** ADR 0020 preview sources mirroring the loaders above. */
+  const detailSources = $derived(
+    info
+      ? repoDiffSources(repoId, {
+          old: { commit: diffOldCommit },
+          new: { commit: info.sha },
+        })
+      : undefined,
+  );
+  const compareSources = $derived(
+    compare
+      ? repoDiffSources(repoId, {
+          old: compare.sides?.old ?? { commit: compare.base },
+          new: compare.sides?.new ?? { commit: compare.target },
+        })
+      : undefined,
+  );
+
+  /** "Open with system app" when a compare side is this machine's worktree. */
+  function compareOpenWith(file: FileDiff, side: "old" | "new"): (() => void) | null {
+    const wanted = side === "old" ? compare?.sides?.old : compare?.sides?.new;
+    return worktreeOpenAction({
+      root,
+      repoId,
+      path: file.path,
+      isWorktreeSide: wanted === "worktree",
+    });
+  }
 
   // -- describe line (decorative) ---------------------------------------------
 
@@ -1149,7 +1180,7 @@
           {/if}
         </div>
         <div class="dtabbody flex min-h-0 flex-1 flex-col">
-          <DiffViewer files={compare.files} onLoadImage={compareImageLoader} onLoadText={compareTextLoader} containerNarrow={panel.narrow} />
+          <DiffViewer files={compare.files} onLoadImage={compareImageLoader} onLoadText={compareTextLoader} sources={compareSources} onOpenWithSystemApp={compareOpenWith} containerNarrow={panel.narrow} />
         </div>
       {:else if detailError}
         <div class="dstate m-auto flex flex-col items-center gap-2 text-ui-base text-muted-foreground">
@@ -1230,6 +1261,7 @@
             files={detailFiles}
             onLoadImage={detailImageLoader}
             onLoadText={detailTextLoader}
+            sources={detailSources}
             containerNarrow={panel.narrow}
           />
         </div>
@@ -1367,6 +1399,7 @@
                 files={detailFiles!}
                 onLoadImage={detailImageLoader}
                 onLoadText={detailTextLoader}
+                sources={detailSources}
                 containerNarrow={panel.narrow}
               />
             </div>

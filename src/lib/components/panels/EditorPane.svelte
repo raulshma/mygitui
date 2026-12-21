@@ -29,6 +29,8 @@
   import { fileForDiffTab, type DiffTab } from "$lib/components/panels/diffTabs";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
   import { createTextLoader } from "$lib/components/diff/textLoad";
+  import { repoDiffSources } from "$lib/preview/sources";
+  import { worktreeOpenAction } from "$lib/preview/actions";
   import Icon from "$lib/components/icons/Icon.svelte";
   import EmptyState from "../layout/EmptyState.svelte";
   import UnifiedTabStrip from "$lib/components/layout/UnifiedTabStrip.svelte";
@@ -316,6 +318,23 @@
     const { oldSide, newSide } = diffScopeSides(diffScope);
     return createTextLoader(repoId, { old: oldSide, new: newSide });
   });
+
+  /** ADR 0020 preview sources for the working-copy diff's media bodies. */
+  const previewSources = $derived.by(() => {
+    const { oldSide, newSide } = diffScopeSides(diffScope);
+    return repoDiffSources(repoId, { old: oldSide, new: newSide });
+  });
+
+  /** "Open with system app" for the worktree side, desktop-local lanes only. */
+  function openWithFor(file: FileDiff, side: "old" | "new"): (() => void) | null {
+    const { newSide } = diffScopeSides(diffScope);
+    return worktreeOpenAction({
+      root,
+      repoId,
+      path: file.path,
+      isWorktreeSide: side === "new" && newSide === "worktree",
+    });
+  }
 
   /**
    * The scope the empty state can offer instead (`null` when the shown side
@@ -871,6 +890,8 @@
                 {onMutated}
                 onLoadImage={imageLoader}
                 onLoadText={textLoader}
+                sources={previewSources}
+                onOpenWithSystemApp={openWithFor}
                 initialScrollTop={diffInitialScroll ?? undefined}
                 initialRow={diffInitialRow ?? undefined}
                 onScrollChange={onDiffScroll}

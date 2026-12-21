@@ -34,7 +34,8 @@
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { fileChangeKind, type DiffMode } from "./rowModel";
-  import type { LoadTextFn } from "./markdownPath";
+  import type { LoadImageBytesFn, LoadTextFn } from "./markdownPath";
+  import { rewriteMarkdownImages } from "$lib/preview/markdownImages";
   import type { MarkdownDiffResult } from "./markdownDiffModel";
   import type { MdFence } from "$lib/components/files/markdownModel";
 
@@ -42,12 +43,15 @@
     file,
     mode,
     onLoadText = undefined,
+    onLoadImageBytes = undefined,
     onSwitchToSource = undefined,
     onMeasure = undefined,
   }: {
     file: FileDiff;
     mode: DiffMode;
     onLoadText?: LoadTextFn;
+    /** Side-relative image bytes (ADR 0020); absent = images stay authored. */
+    onLoadImageBytes?: LoadImageBytesFn;
     onSwitchToSource?: () => void;
     onMeasure?: (heightPx: number) => void;
   } = $props();
@@ -113,7 +117,9 @@
     const oldPath = currentFile.old_path ?? currentFile.path;
 
     Promise.all([
-      kind === "added" ? Promise.resolve("") : loader(oldPath, true),
+      kind === "added" || kind === "untracked"
+        ? Promise.resolve("")
+        : loader(oldPath, true),
       kind === "deleted" ? Promise.resolve("") : loader(currentFile.path, false),
       import("./markdownDiffModel"),
     ])
@@ -174,6 +180,51 @@
 
     return () => {
       cancelled = true;
+    };
+  });
+
+  // Side-relative images (ADR 0020): after each render (or expand),
+  // resolve `<img>` sources through the side's loader — split panes per
+  // side (`data-md-side`), unified against the new side with an old-side
+  // fallback for deleted-only images. Blob URLs revoke on re-run/unmount.
+  $effect(() => {
+    void diff;
+    void expandedIds;
+    void expandAll;
+    void mode;
+    const el = rootEl;
+    const load = onLoadImageBytes;
+    const currentFile = file;
+    if (!el || !diff || !load) return;
+    let alive = true;
+    const revokes: Array<() => void> = [];
+    void (async () => {
+      if (mode === "split") {
+        for (const side of ["old", "new"] as const) {
+          const base =
+            side === "old" ? (currentFile.old_path ?? currentFile.path) : currentFile.path;
+          for (const cell of el.querySelectorAll(`[data-md-side="${side}"]`)) {
+            revokes.push(
+              await rewriteMarkdownImages(cell, base, (rel) =>
+                load(rel, side === "old"),
+              ),
+            );
+            if (!alive) break;
+          }
+          if (!alive) break;
+        }
+      } else {
+        revokes.push(
+          await rewriteMarkdownImages(el, currentFile.path, async (rel) =>
+            (await load(rel, false)) ?? (await load(rel, true)),
+          ),
+        );
+      }
+      if (!alive) for (const revoke of revokes) revoke();
+    })();
+    return () => {
+      alive = false;
+      for (const revoke of revokes) revoke();
     };
   });
 
@@ -303,6 +354,7 @@
             {/if}
           {:else}
             <div
+              data-md-side="old"
               class={`md border-t border-r border-[var(--diff-divider)] px-5 py-2 text-sm leading-[1.65] [overflow-wrap:break-word] ${
                 item.leftHtml === null
                   ? "bg-muted/25"
@@ -316,6 +368,7 @@
               {/if}
             </div>
             <div
+              data-md-side="new"
               class={`md border-t border-[var(--diff-divider)] px-5 py-2 text-sm leading-[1.65] [overflow-wrap:break-word] ${
                 item.rightHtml === null
                   ? "bg-muted/25"

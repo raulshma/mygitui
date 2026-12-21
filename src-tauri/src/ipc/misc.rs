@@ -213,3 +213,24 @@ pub async fn export_text(destination: String, contents: String) -> Result<(), St
     .await
     .map_err(|e| format!("export_text task failed: {e}"))?
 }
+
+/// Writes `content_b64` (decoded) to `destination`: the save-dialog twin
+/// of [`export_text`] for a file's raw bytes ("Save a copy…", ADR 0020).
+/// Accepts at most a preview cap's worth of bytes — it saves what a viewer
+/// loaded, it is not a copy pipeline.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_bytes(destination: String, content_b64: String) -> Result<(), String> {
+    if !crate::maintenance::cli_arg_ok(&destination) {
+        return Err("invalid destination path".into());
+    }
+    let bytes = crate::host::identity::unb64(&content_b64)
+        .map_err(|e| format!("content_b64 is not base64: {e}"))?;
+    if bytes.len() as u64 > crate::filekind::PREVIEW_MAX_BYTES {
+        return Err("content exceeds the 32 MiB preview cap".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&destination, bytes).map_err(|e| format!("writing `{destination}`: {e}"))
+    })
+    .await
+    .map_err(|e| format!("export_bytes task failed: {e}"))?
+}

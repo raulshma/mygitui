@@ -12,26 +12,8 @@
  */
 import { readBlob, readFile } from "$lib/ipc/client";
 import type { DiffSide } from "$lib/ipc/types";
+import { sniffImageMime } from "$lib/preview/kind";
 import type { LoadImageFn } from "$lib/components/diff/rowModel";
-
-/** Content types for the extensions the backend flags `is_image`. */
-const IMAGE_MIME: Record<string, string> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  bmp: "image/bmp",
-  svg: "image/svg+xml",
-  ico: "image/x-icon",
-  avif: "image/avif",
-};
-
-function imageMime(path: string): string {
-  const dot = path.lastIndexOf(".");
-  const ext = dot === -1 ? "" : path.slice(dot + 1).toLowerCase();
-  return IMAGE_MIME[ext] ?? "application/octet-stream";
-}
 
 /**
  * Builds a `LoadImageFn` for one diff sides pair: `old` resolves through
@@ -51,6 +33,6 @@ export function createImageLoader(
         ? await readFile(repoId, path)
         : await readBlob(repoId, side, path);
     if (bytes.length === 0) return null;
-    return URL.createObjectURL(new Blob([bytes], { type: imageMime(path) }));
+    return URL.createObjectURL(new Blob([bytes], { type: sniffImageMime(bytes) }));
   };
 }

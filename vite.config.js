@@ -11,6 +11,12 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig({
   plugins: [tailwindcss(), svelte()],
 
+  // The pdf.js viewer worker (ADR 0020) is an ES module worker fed via
+  // `workerPort`; the default bundle format would not load it as one.
+  worker: {
+    format: "es",
+  },
+
   build: {
     // Tauri ships its own evergreen webview (WebView2 / WKWebView /
     // WebKitGTK): esnext output skips esbuild's downleveling — smaller

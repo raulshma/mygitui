@@ -955,9 +955,9 @@ rule as discard/repo_clean).
 
 | Command | Args | Returns | Notes |
 |---|---|---|---|
-| `repo_read_file` | `repo_id, path` | raw bytes (`tauri::ipc::Response` — the webview receives an `ArrayBuffer`, not a JSON number array) | Raw bytes of one workdir file; backs the conflict editor's marker preview and file/workspace previews. Path validated like every workspace command; a missing file resolves to empty content ("no preview written"); a non-regular file rejects; files above the 32 MB IPC cap reject with a "larger than the 32 MB read limit" error instead of freezing the bridge. |
+| `repo_read_file` | `repo_id, path` | raw bytes (`tauri::ipc::Response` — the webview receives an `ArrayBuffer`, not a JSON number array) | Raw bytes of one workdir file; backs the conflict editor's marker preview and file/workspace previews. Path validated like every workspace command; a missing file resolves to empty content ("no preview written"); a non-regular file rejects; files above the 32 MiB preview cap reject instead of freezing the bridge. On the Host-daemon lane a whole read above the 8 MiB single-response budget rejects with error code `too_large`; the FE then assembles the same content (≤ the cap) from `repo_read_range` chunks. |
 | `repo_list_dir` | `repo_id, path, include_ignored: bool` | `DirListing` | One directory level. Bounded (`ignore::WalkBuilder` max_depth 1), gitignore-aware (`.gitignore` chain + `.git/info/exclude` + global excludes; the `include_ignored` toggle turns every filter off), dirs-first natural sort, `.git` never listed. Directories that are gitlink entries in the index surface as `kind: "submodule"`. Capped at 5000 entries with `truncated: true` (error-free truncation). |
-| `repo_stat_file` | `repo_id, path` | `FileMeta` | Size, content classification (`text` / `image` by extension list mirroring the diff engine / `binary` by NUL sniff of the first 8 KiB), `readonly`, and `mtime_ms` (epoch millis) — the FE decides how to open a file before transferring bytes, and the editor's save compares mtimes. |
+| `repo_stat_file` | `repo_id, path` | `FileMeta` | Size, content classification (ADR 0020: the shared content-first `FileKind` classifier — magic bytes first, then content sniffers, extension as hint only; see the ADR 0020 section), `readonly`, `mtime_ms` (epoch millis), `mime`, and for symlinks `link_target` + `target_path` (set only when the whole chain resolves inside the workdir) — the FE decides how to open a file before transferring bytes, and the editor's save compares mtimes. |
 | `repo_write_file` | `repo_id, path, content_b64: string (base64), expected_mtime: number \| null` | `FileMeta` | The editor's save. `content_b64` is base64 (STANDARD, with padding): the FE encodes the bytes once and the bridge carries a compact string instead of a JSON number array (~7-8 bytes per byte of file). `expected_mtime` guard: when set, it must equal the file's current mtime (or the file must be missing with `0` = create), otherwise a "changed on disk" conflict error rejects the write and the FE offers reload/overwrite. Writes are atomic (temp file + rename in the same dir), parent dirs created on demand. `null` overwrites unconditionally (tooling only — the editor always sends an mtime). |
 | `repo_create_entry` | `repo_id, path, kind: "file"\|"dir"` | `void` | Creates with parent dirs; errors when the path exists. |
 | `repo_rename_entry` | `repo_id, path, new_path` | `void` | Renames/moves within the worktree; errors when source is missing or target exists. |
@@ -968,8 +968,11 @@ rule as discard/repo_clean).
 DirEntryKind   = "file" | "dir" | "symlink" | "submodule"
 DirEntryInfo   = { name, path, kind: DirEntryKind, size: number | null }
 DirListing     = { path, entries: DirEntryInfo[], truncated: bool }
-FileContentKind = "text" | "image" | "binary"
-FileMeta       = { path, size, kind: FileContentKind, readonly: bool, mtime_ms }
+FileKind       = "text" | "markdown" | "image" | "svg" | "pdf" | "audio" | "video"
+                 | "font" | "archive" | "symlink" | "binary" | "other"   (ADR 0020)
+FileMeta       = { path, size, kind: FileKind, readonly: bool, mtime_ms,
+                   mime?: string | null, link_target?: string | null,
+                   target_path?: string | null }
 FileIndexEntry = { path, is_dir, size: number | null }   // size always null in V1
 FileIndex      = { entries: FileIndexEntry[], truncated: bool }
 NewEntryKind   = "file" | "dir"
@@ -1040,6 +1043,7 @@ Arbitrary-absolute-path filesystem operations backing the Machine files screen (
 | `machine_list_dir` | `target, path` | `MachineDirListing` | One level; dirs-first; entries carry size/mtime/mode/owner/group/link_target/readonly (symlinks reported, not followed) |
 | `machine_stat` | `target, path` | `MachineEntryInfo` | `symlink_metadata` semantics (link itself stat'd) |
 | `machine_read_file` | `target, path` | raw bytes | Editor/preview reads; regular files only, 32 MiB cap |
+| `machine_read_range` | `target, path, offset: u64, length (≤ 4 MiB, clamped)` | raw bytes | Bounded slice of a Machine file at any offset (the hex fallback's page unit and the only read for over-cap content); empty at/past EOF. On the Host lane the same bytes come from the sessionless `host.readFileChunk` op (≤ 1 MiB a call) |
 | `machine_write_file` | `target, path, content_b64, expected_mtime_ms: number\|null, mode: number\|null` | `MachineEntryInfo` | Atomic temp-sibling + rename; mtime guard (`0` = create-only, `null` = unconditional); mode preserved/applied where supported |
 | `machine_create_entry` | `target, path, kind: "file"\|"dir"` | `void` | Parents created; existing path errors |
 | `machine_rename_entry` | `target, path, new_path, overwrite: bool` | `void` | Folder destinations never overwritten; cross-filesystem errors surface (Client falls back to copy+delete) |
@@ -1562,3 +1566,73 @@ each other's registration. Both are removed when the daemon stops
 for nothing — it is read only while it names a live process that is one
 of our daemons — and is replaced by the next start. An untagged
 `daemon.lock` from an older build is still read.
+
+## ADR 0020 — unified File kinds, previews, and diff change metadata (2026-12)
+
+One content-first classifier (`src-tauri/src/filekind.rs`) feeds every
+lane — workspace stat/read, local + SSH diffs, Host-daemon reads,
+Machine-file stats, and PR blob reads. Verdict order: magic bytes,
+then targeted content sniffers (SVG source, font containers, BOM-aware
+text — UTF-16 only with a BOM, strict UTF-8 otherwise), then the
+extension as a hint (`md|markdown|mdown|mkd|mdx` → Markdown for text).
+Above the 32 MiB preview cap only the name is trusted (the shared
+over-cap rule), so a huge `.log` never claims editable text it cannot
+ship. Unknown kinds serialize as `other` (forward-compatible).
+
+Caps (one set, every lane): preview **32 MiB**; editor **20 MiB**
+(FE-side — bigger text gets the Fallback preview with an
+"exceeds editor limit" reason); hex pages of 16 KiB to at most 1 MiB
+loaded; hex compare only when both sides are ≤ 64 KiB; rendered
+Markdown diffs refuse sides over 512 KiB. No streaming in this cut:
+media plays from the bounded whole read, and over-cap content is
+metadata + a range-read hex prefix + save-a-copy (desktop) /
+open-with-system-app (desktop-local lanes only).
+
+| Command | Args | Returns | Notes |
+|---|---|---|---|
+| `repo_blob_info` | `repo_id, side: DiffSide, path` | `BlobInfo` | The classifier's verdict for one diff side, asked lazily on expand (`{ size, kind: FileKind, mime, link_target? }`); rejects when the side has no such path. A symlink reports itself. |
+| `repo_read_range` | `repo_id, side, path, offset: u64, length: u64 (≤ 4 MiB)` | bytes + total size (lane-shaped) | Bounded slice of any-size content (hex paging, Host-lane whole-read assembly). Worktree/Machine/Host sides seek; stored (index/tree) sides stream the slice out of `git cat-file` (the child is killed after the slice — no whole-blob inflate at any size; the capped whole read is the fallback when `git` is unavailable) |
+| `export_bytes` | `destination, content_b64` | `void` | The bytes twin of `export_text`: "Save a copy…" for previewed content from any lane (≤ cap). |
+| `forge_pr_refs` | `repo_id, number` | `ForgePrRefs` | `{ base_sha, head_sha, merge_base_sha }` — the REST file list is a three-dot diff, so the old side reads at the **merge base**, not the base tip. |
+| `forge_pr_blob` | `repo_id, path, previous_path?, base_sha, head_sha, sides?` | `ForgePrBlob` | Both sides of one PR file via `gh api` (`{ oid, size, kind, mime, content_b64 \| null }` per side, `null` = path absent at that ref); content capped at 32 MiB in-process, metadata-only above one MGP frame (5 MiB a side) on the Host lane — those sides read through `forge_pr_blob_range` instead. A symlink side is named by its tree entry mode (walked via the REST trees API for target-sized blobs), kind `symlink`, content = the stored target text. Paths travel as JSON variables, never URL segments. GitLab PR diffs remain unsupported. |
+| `forge_pr_blob_range` | `repo_id, path, previous_path?, base_sha, head_sha, side: "base" \| "head", offset: u64, length: u64 (≤ 4 MiB, clamped)` | `ForgePrBlobSide \| null` | One side of one PR file sliced to `[offset, offset + length)` (`size` stays the blob total; `null` = path absent at that ref). The blobs API downloads whole server-side up to 100 MiB, past which the side reports metadata only. Lets the Host lane assemble up to the 32 MiB preview cap from chunks |
+
+`FileDiff` gains additive change-kind metadata (all optional with
+serde defaults; a missing `status` keeps the FE's legacy hunk-shape
+inference): `status?: ChangeKind`, `old_mode`/`new_mode` (raw git
+modes), `old_size`/`new_size`, `old_oid`/`new_oid` (hex, zero =
+untracked), `old_link_target`/`link_target`, and
+`submodule?: { old_commit, new_commit }`. `MachineEntryInfo` gains
+`file_kind?`/`mime?` (stat and single-entry writes; listings omit
+them), `StashInfo` gains `base_sha?` (the stash diff's old side), and
+`ForgePrFile` gains `previous_filename?`/`sha?`.
+
+FE renderer contract: `$lib/preview/` (`kind` caps/predicates,
+`sources` per-surface loaders, `machineSource`, `actions`, `text`,
+`markdownImages`) + `$lib/components/preview/` (`SidePreview`,
+`FallbackPreview`, `HexView`, `SymlinkCard`, `PdfPreview`,
+`FontPreview`). `DiffViewer` takes an optional `sources` prop
+(`repoDiffSources` / `prDiffSources`); every host passes one (working
+copy, commit detail, compare, overview, popout, stash, remote
+compare, PR). Symlinks are never auto-followed: stat/read refuse
+targets resolving outside the workdir (every link in the chain,
+linked parent directories included, on local, Host, and SSH lanes).
+PR sides above the Host lane's one-frame pair budget read and
+assemble through `forge_pr_blob_range` slices instead. Markdown previews resolve
+side-relative images through the same loaders; worktree-relative
+links in a preview open in the File workspace (the editor's inline
+preview keeps its click-jump handling). Editable text is strict
+UTF-8; UTF-16 BOM text decodes read-only; invalid non-UTF-8 bytes are
+`binary`, never lossy-decoded into an editor.
+
+CSP: `media-src 'self' blob:`, `font-src 'self' blob:`, and
+`worker-src 'self'` (the bundled pdf.js module worker) in Tauri; the
+Host-served Browser Client serves the same policy with the document's
+inline boot script hashed in. pdf.js runs its *legacy* build
+(scripting has no surface there — no annotation layer is mounted, no
+URL fetching: bytes in, canvas out) plus a two-polyfill compat shim
+(`Promise.withResolvers`, `Array.prototype.toSpliced`). Recorded
+limitations: pdf.js CMap/standard-font/wasm data packs are not
+bundled (some CJK/vertical-text PDFs degrade), and HEIC/TIFF/office
+documents and archive contents render through the Fallback preview
+only.

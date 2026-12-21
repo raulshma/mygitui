@@ -5,7 +5,9 @@
 //! whole-hunk JSON up front. `repo_read_file` / `repo_blob` ship raw bytes
 //! as `tauri::ipc::Response` ArrayBuffers (the conflict editor and image
 //! diffs), both bounded by [`READ_FILE_MAX_BYTES`] — the cap the blame
-//! engine shares.
+//! engine shares. `repo_blob_info` names a blob's kind/MIME/size from a
+//! bounded head read and `repo_read_range` pages bytes for the hex
+//! fallback preview (ADR 0020).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use tauri::State;
 
 use crate::engine::git_engine::{EngineError, GitEngine};
 use crate::engine::types::{
-    BlameLine, BlameQuery, DiffQuery, DiffRenderOptions, DiffSide, FileDiff, RepoId,
+    BlameLine, BlameQuery, BlobInfo, DiffQuery, DiffRenderOptions, DiffSide, FileDiff, RepoId,
 };
 use crate::repo::{RepoHandle, RepoManager, StreamHandle, StreamKind};
 
@@ -335,28 +337,17 @@ pub async fn repo_read_file(
 }
 
 /// Largest file `repo_read_file` will ship over IPC. Anything bigger fails
-/// with a clear error instead of freezing the bridge (and the editor) on a
-/// multi-GB read; real source files are orders of magnitude smaller.
-/// Shared with the blame engine, which materializes the same file (see
-/// `engine::libgit2::blame`).
-pub(crate) const READ_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// with a clear error instead of freezing the bridge (and the editor) on
+/// a multi-GB read; real source files are orders of magnitude smaller.
+/// One preview cap for every lane (ADR 0020), defined by the classifier's
+/// module; shared with the blame engine, which materializes the same file
+/// (see `engine::libgit2::blame`).
+pub(crate) const READ_FILE_MAX_BYTES: u64 = crate::filekind::PREVIEW_MAX_BYTES;
 
-/// Synchronous body of [`repo_read_file`] (validation + disk read). Path
-/// validation is shared with the workspace file-browser commands
-/// (`workspace::validate_rel_path`).
+/// Synchronous body of [`repo_read_file`]: the shared guarded read
+/// (`workspace::read_file_impl`), with a missing file as empty content.
 fn read_workdir_file(root: &Path, path: &str) -> Result<Vec<u8>, String> {
-    let full = crate::workspace::validate_rel_path(root, path)?;
-    match std::fs::metadata(&full) {
-        // Missing file → empty content (documented "no preview written").
-        Err(_) => Ok(Vec::new()),
-        Ok(meta) if !meta.is_file() => Err(format!("`{path}` is not a regular file")),
-        Ok(meta) if meta.len() > READ_FILE_MAX_BYTES => Err(format!(
-            "`{path}` is {} MB — larger than the {} MB read limit",
-            meta.len() / (1024 * 1024),
-            READ_FILE_MAX_BYTES / (1024 * 1024)
-        )),
-        Ok(_) => std::fs::read(&full).map_err(|e| format!("reading `{path}` failed: {e}")),
-    }
+    crate::workspace::read_file_impl(root, path, READ_FILE_MAX_BYTES).map(Option::unwrap_or_default)
 }
 
 /// Raw bytes of one blob at `path` on diff `side` (`repo_blob`): image
@@ -400,6 +391,93 @@ pub async fn repo_blob(
         finish_op(enqueue_read(&handle, &repo, "blob", move |_ctx, repo| {
             engine.blob(repo, &side, &path)
         }))
+        .await?
+    };
+    Ok(tauri::ipc::Response::new(content))
+}
+
+/// Kind, MIME and size of the blob at `path` on diff `side`
+/// (`repo_blob_info`, ADR 0020): a bounded head read, cheap for any file
+/// size, and how a diff host learns which renderer a file needs when it
+/// is expanded. Rejects like [`repo_blob`] for missing paths and
+/// traversal/absolute paths; a submodule entry rejects as "not a file".
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_blob_info(
+    repo_id: RepoId,
+    side: DiffSide,
+    path: String,
+    state: State<'_, RepoManager>,
+) -> Result<BlobInfo, String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_read(
+            &handle,
+            remote,
+            "blob_info",
+            move |git, ws| {
+                if matches!(side, DiffSide::Worktree) {
+                    ws.blob_info(&path)
+                } else {
+                    git.blob_info(&side, &path)
+                }
+            },
+        ))
+        .await;
+    }
+    let engine = handle.engine();
+    let repo = handle.repo()?;
+    finish_op(enqueue_read(
+        &handle,
+        &repo,
+        "blob_info",
+        move |_ctx, repo| engine.blob_info(repo, &side, &path),
+    ))
+    .await
+}
+
+/// At most `length` bytes of the blob at `path` on diff `side` starting
+/// at `offset` (`repo_read_range`, ADR 0020): the bounded probe behind
+/// the hex fallback preview's first page and its "Load more" steps, and
+/// the chunk a whole-file read is assembled from on the Host-daemon lane.
+/// One call returns at most `READ_RANGE_MAX_BYTES`; an offset at or past
+/// the end yields empty bytes. A file-backed side (the worktree) pages
+/// through a file of any size; a blob stored in the object database has
+/// no partial read on the local engine, so one over the preview cap
+/// rejects like [`repo_blob`]. Returns a raw IPC response (`ArrayBuffer`)
+/// like [`repo_read_file`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_read_range(
+    repo_id: RepoId,
+    side: DiffSide,
+    path: String,
+    offset: u64,
+    length: usize,
+    state: State<'_, RepoManager>,
+) -> Result<tauri::ipc::Response, String> {
+    let handle = get_handle(&state, &repo_id)?;
+    let content = if let Some(remote) = handle.remote() {
+        finish_op(enqueue_remote_read(
+            &handle,
+            remote,
+            "read_range",
+            move |git, ws| {
+                if matches!(side, DiffSide::Worktree) {
+                    ws.read_range(&path, offset, length)
+                } else {
+                    git.blob_range(&side, &path, offset, length)
+                }
+            },
+        ))
+        .await?
+    } else {
+        let engine = handle.engine();
+        let repo = handle.repo()?;
+        finish_op(enqueue_read(
+            &handle,
+            &repo,
+            "read_range",
+            move |_ctx, repo| engine.blob_range(repo, &side, &path, offset, length),
+        ))
         .await?
     };
     Ok(tauri::ipc::Response::new(content))

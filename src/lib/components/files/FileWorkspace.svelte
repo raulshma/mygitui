@@ -9,8 +9,9 @@
     middle-click closes, click activates.
   - All open files stay MOUNTED (inactive panes are display:none) so
     scroll position / undo history / dirty buffers survive tab switches.
-  - Text files render FileEditor (CodeMirror, lazy-loaded); images render
-    FilePreview inline; binaries and >20MB files get the preview card.
+  - Editable UTF-8 text and Markdown render FileEditor (CodeMirror,
+    lazy-loaded); every other File kind renders FilePreview (the shared
+    ADR 0020 renderer set); UTF-16 text previews read-only.
   - Closing a dirty tab asks Save / Don't save / Esc-cancel first; Save
     delegates to that editor's exported `save()`.
   - Header actions live OUTSIDE the scrolling strip (pinned at the right
@@ -40,6 +41,7 @@
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { machineKey, machineRefForTab } from "$lib/machines/types";
   import { isMarkdownPath } from "./markdownPath";
+  import { isEditableText } from "$lib/preview/kind";
   import { toast } from "$lib/toast";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import EmptyState from "../layout/EmptyState.svelte";
@@ -115,8 +117,11 @@
     onOpenDiff?: (path: string) => void;
   } = $props();
 
-  /** Files above this size open as the preview card instead of CM. */
-  const LARGE_FILE_LIMIT = 20 * 1024 * 1024;
+  /**
+   * Files the preview's "Edit source" forced into the editor (SVG):
+   * per-path opt-in layered over {@link usesEditor}'s kind rules.
+   */
+  let forcedEditor = $state<Record<string, boolean>>({});
 
   const iconClose = $derived(appIcon("close")!);
   const iconDiff = $derived(appIcon("difference")!);
@@ -291,8 +296,13 @@
     return idx === -1 ? path : path.slice(idx + 1);
   }
 
+  /**
+   * Editable text only (ADR 0020): UTF-8 text/Markdown up to the editor
+   * limit. UTF-16 BOM text decodes read-only in the preview instead of
+   * editing (and lossily re-encoding) here.
+   */
   function usesEditor(meta: FileMeta): boolean {
-    return meta.kind === "text" && meta.size <= LARGE_FILE_LIMIT;
+    return isEditableText({ kind: meta.kind, mime: meta.mime ?? "", size: meta.size });
   }
 
   const activeFile = $derived(
@@ -555,7 +565,7 @@
       <div class="pane min-h-0 flex-1 [&>*]:h-full" class:hidden={file.path !== active}>
         {#if file.meta === null}
           <p class="state m-auto inline-flex items-center gap-ui-4 text-ui-base text-muted-foreground" role="status"><Spinner class="size-3" role="presentation" aria-hidden="true" /> Reading {file.path}…</p>
-        {:else if usesEditor(file.meta)}
+        {:else if usesEditor(file.meta) || forcedEditor[file.path]}
           <FileEditor
             bind:this={editorRefs[file.path]}
             {repoId}
@@ -571,9 +581,20 @@
             onScroll={(top) => onScroll?.(file.path, top)}
           />
         {:else}
-          <!-- Image/binary previews render centered cards in an overflow-auto
-               pane; their (rare) scroll offset is not worth persisting. -->
-          <FilePreview {repoId} {root} path={file.path} meta={file.meta} />
+          <!-- Non-editor previews (media, fallback, read-only text) render
+               in place; their scroll offset is not worth persisting. The
+               symlink target opens only when that file is already a tab. -->
+          {@const targetOpen = file.meta?.target_path != null && openFiles.some((f) => f.path === file.meta?.target_path)}
+          <FilePreview
+            {repoId}
+            {root}
+            path={file.path}
+            meta={file.meta}
+            onOpenFile={targetOpen ? (p) => onActivate(p) : undefined}
+            onEdit={() => {
+              forcedEditor = { ...forcedEditor, [file.path]: true };
+            }}
+          />
         {/if}
       </div>
     {/each}

@@ -59,6 +59,7 @@
   import * as Select from "$lib/components/ui/select/index.js";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
+  import { repoDiffSources } from "$lib/preview/sources";
   import { remoteBranchDelete } from "$lib/git/branchOps.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
 
@@ -564,6 +565,16 @@
   let compareKey = $state<string | null>(null);
   let compareFiles = $state.raw<FileDiff[] | null>(null);
   let compareLoading = $state(false);
+  /** ADR 0020 preview sources for the open compare (HEAD → remote branch). */
+  const compareSources = $derived(
+    compareKey
+      ? repoDiffSources(repoId, {
+          old: { commit: "HEAD" },
+          new: { commit: compareKey },
+        })
+      : undefined,
+  );
+
   /** Guards the compare against stale responses (another row opened, or the
    *  repo switched, mid-flight — the same token pattern as FilesPanel's list
    *  and CommitDetail's diff). */
@@ -1010,7 +1021,7 @@
                             <p class="rb-compare-state mb-0 mt-1 text-ui-meta text-muted-foreground">No differences.</p>
                           {:else if compareFiles}
                             <div class="rb-compare-diff mt-1 max-h-72 overflow-auto">
-                              <DiffViewer files={compareFiles} />
+                              <DiffViewer files={compareFiles} sources={compareSources} />
                             </div>
                           {/if}
                         </li>

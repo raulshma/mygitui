@@ -36,6 +36,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::engine::types::LINK_MODE;
+use crate::filekind::{self, FileKind};
 use crate::remote::quoting::{shell_quote, shell_quote_all};
 use crate::remote::transport::DeviceSession;
 
@@ -2961,18 +2963,358 @@ pub struct ForgeSnapshot {
     pub error: Option<ForgeError>,
 }
 
-/// One file of a PR's diff (`forge_pr_files`; REST `pulls/<n>/files`).
+/// One file of a PR's diff (`forge_pr_files`; REST `pulls/<n>/files`). The
+/// last two fields arrived with ADR 0020 and stay optional on the wire.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
 #[ts(export)]
 pub struct ForgePrFile {
     pub path: String,
     /// GitHub's file status (`added` | `removed` | `modified` | `renamed` |
-    /// `changed`; verbatim REST value).
+    /// `copied` | `changed` | `unchanged`; verbatim REST value).
     pub status: String,
     pub additions: u64,
     pub deletions: u64,
     /// Unified patch (REST omits it above its size cap / for binaries).
     pub patch: Option<String>,
+    /// Rename/copy source path (REST `previous_filename`) — the old side's
+    /// path of a `forge_pr_blob` read.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub previous_filename: Option<String>,
+    /// Blob oid of the file at the PR head (REST `sha`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub sha: Option<String>,
+}
+
+/// Where a PR diff's two sides are read (`forge_pr_refs`, ADR 0020). The
+/// REST file list is a three-dot diff, so the old side is the **merge base**,
+/// not the base branch tip.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct ForgePrRefs {
+    /// Base branch tip (`base.sha`).
+    pub base_sha: String,
+    /// PR head (`head.sha`).
+    pub head_sha: String,
+    /// `merge_base_commit.sha` of `compare/{base}...{head}`; the base tip
+    /// when the compare read names none.
+    pub merge_base_sha: String,
+}
+
+/// One side of a PR diff file's content (`forge_pr_blob`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct ForgePrBlobSide {
+    pub oid: String,
+    pub size: u64,
+    /// The unified classifier's verdict — over the content cap, from the
+    /// extension hint alone (the shared over-cap rule).
+    pub kind: FileKind,
+    pub mime: String,
+    /// The bytes, base64; `None` when `size` exceeds the lane's content cap.
+    pub content_b64: Option<String>,
+}
+
+/// Both sides of one PR diff file at fixed refs (`forge_pr_blob`). A side
+/// whose path does not exist at its ref (an added or removed file) is
+/// `None`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct ForgePrBlob {
+    pub base: Option<ForgePrBlobSide>,
+    pub head: Option<ForgePrBlobSide>,
+}
+
+/// Which sides of a [`ForgePrBlob`] carry content (`forge_pr_blob`'s
+/// `sides`); both sides' oid and size always come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobSides {
+    Both,
+    Head,
+    Base,
+}
+
+impl BlobSides {
+    pub fn parse(sides: Option<&str>) -> Result<Self, ForgeError> {
+        match sides.map(str::trim) {
+            None | Some("") | Some("both") => Ok(Self::Both),
+            Some("head") => Ok(Self::Head),
+            Some("base") => Ok(Self::Base),
+            Some(other) => Err(ForgeError::other(format!(
+                "unknown sides `{other}` (expected both, head or base)"
+            ))),
+        }
+    }
+    /// Whether the `head` side (`true`) or the base side (`false`) downloads.
+    pub fn wants(self, head: bool) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Head => head,
+            Self::Base => !head,
+        }
+    }
+}
+
+/// The GraphQL read behind [`pr_blob_oids_args`]: names both sides' blobs
+/// in one call — sizes arrive with the oids, so an over-cap side is known
+/// before anything downloads.
+pub const PR_BLOB_QUERY: &str =
+    "query($owner: String!, $name: String!, $base: String!, $head: String!) \
+{ repository(owner: $owner, name: $name) { base: object(expression: $base) { ... on Blob \
+{ oid byteSize } } head: object(expression: $head) { ... on Blob { oid byteSize } } } }";
+
+/// An oid as the REST API spells it: 40 (SHA-1) or 64 (SHA-256) hex digits —
+/// the only values ever spliced into an API path.
+pub fn is_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A repo-relative path for a GraphQL `expression` (`<oid>:<path>`): not
+/// empty, no leading `/`, no `.`/`..` segment, no control characters.
+pub fn is_rev_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('/')
+        && s.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && !s.chars().any(char::is_control)
+}
+
+/// Arguments of the PR refs read (REST via `gh api`): `pulls/<n>` carries
+/// `base.sha` and `head.sha`.
+pub fn pr_refs_args(slug: &str, number: u64) -> Vec<String> {
+    vec!["api".to_string(), format!("repos/{slug}/pulls/{number}")]
+}
+
+/// Arguments of the merge-base read: `compare/{base}...{head}` names
+/// `merge_base_commit`. Both refs are validated oids ([`is_oid`]).
+pub fn pr_merge_base_args(slug: &str, base_sha: &str, head_sha: &str) -> Vec<String> {
+    vec![
+        "api".to_string(),
+        format!("repos/{slug}/compare/{base_sha}...{head_sha}"),
+    ]
+}
+
+/// Arguments of the blob-oid lookup (GraphQL via `gh api`). Paths travel as
+/// JSON variables, never as URL segments.
+pub fn pr_blob_oids_args(owner: &str, name: &str, base_expr: &str, head_expr: &str) -> Vec<String> {
+    let field = |key: &str, value: &str| vec!["--raw-field".to_string(), format!("{key}={value}")];
+    [
+        vec![String::from("api"), String::from("graphql")],
+        field("query", PR_BLOB_QUERY),
+        field("owner", owner),
+        field("name", name),
+        field("base", base_expr),
+        field("head", head_expr),
+    ]
+    .concat()
+}
+
+/// Arguments of the blob content read (REST `git/blobs/<oid>`: base64 JSON,
+/// the API's own 100 MiB ceiling — the content cap stops far below it).
+pub fn pr_blob_args(slug: &str, oid: &str) -> Vec<String> {
+    vec!["api".to_string(), format!("repos/{slug}/git/blobs/{oid}")]
+}
+
+/// Largest slice one `forge_pr_blob_range` answer carries (the FE's
+/// 4 MiB assembly chunk): base64 of it fits one 16 MiB MGP frame on the
+/// Host lane with room to spare.
+pub const PR_BLOB_RANGE_MAX: u64 = 4 * 1024 * 1024;
+
+/// Largest blob a range read downloads whole before slicing (the blobs
+/// API is whole-blob only; past this the side reports metadata only).
+pub const PR_BLOB_FETCH_MAX: u64 = 100 * 1024 * 1024;
+
+/// A symlink's blob is its target path — never longer than a path can be.
+const SYMLINK_PROBE_MAX: u64 = 4096;
+
+/// Arguments of the commit read that names a commit's tree (REST
+/// `git/commits/<sha>`), first step of the entry-mode walk.
+pub fn pr_commit_args(slug: &str, commit_sha: &str) -> Vec<String> {
+    vec![
+        "api".to_string(),
+        format!("repos/{slug}/git/commits/{commit_sha}"),
+    ]
+}
+
+/// Arguments of one tree listing (REST `git/trees/<sha>`, non-recursive:
+/// the mode walk descends one level per path segment).
+pub fn pr_tree_args(slug: &str, tree_sha: &str) -> Vec<String> {
+    vec![
+        "api".to_string(),
+        format!("repos/{slug}/git/trees/{tree_sha}"),
+    ]
+}
+
+/// `tree.sha` of a `git/commits/<sha>` payload.
+pub fn parse_tree_sha_json(payload: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    value
+        .get("tree")
+        .and_then(|tree| tree.get("sha"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|sha| is_oid(sha))
+        .map(str::to_owned)
+}
+
+/// One `git/trees/<sha>` entry: name, octal mode string, type, sha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntryLite {
+    pub name: String,
+    pub mode: String,
+    pub entry_type: String,
+    pub sha: String,
+}
+
+/// The `tree` array of a `git/trees/<sha>` payload (entries missing a
+/// field are dropped, never guessed).
+pub fn parse_tree_entries_json(payload: &str) -> Option<Vec<TreeEntryLite>> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let tree = value.get("tree")?.as_array()?;
+    Some(
+        tree.iter()
+            .filter_map(|entry| {
+                let field = |key: &str| {
+                    entry
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                Some(TreeEntryLite {
+                    name: field("path")?,
+                    mode: field("mode")?,
+                    entry_type: field("type")?,
+                    sha: field("sha")?,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The entry named `segment` in one tree level.
+pub fn tree_entry_for<'a>(
+    entries: &'a [TreeEntryLite],
+    segment: &str,
+) -> Option<&'a TreeEntryLite> {
+    entries.iter().find(|entry| entry.name == segment)
+}
+
+/// The git mode of `path` at `commit_sha`, walked tree by tree (the
+/// GraphQL blob lookup carries no mode, and only the mode separates a
+/// symlink blob from a tiny text file). Best-effort: any failed read
+/// yields `None` and the caller falls back to classifying the content.
+fn pr_entry_mode(repo: &ForgeRepo, slug: &str, commit_sha: &str, path: &str) -> Option<u32> {
+    let stdout = run_gh_part(repo, pr_commit_args(slug, commit_sha), LIST_TIMEOUT).ok()?;
+    let mut tree_sha = parse_tree_sha_json(&stdout)?;
+    let segments: Vec<&str> = path.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let stdout = run_gh_part(repo, pr_tree_args(slug, &tree_sha), LIST_TIMEOUT).ok()?;
+        let entries = parse_tree_entries_json(&stdout)?;
+        let entry = tree_entry_for(&entries, segment)?;
+        if index + 1 == segments.len() {
+            return u32::from_str_radix(entry.mode.trim(), 8).ok();
+        }
+        if entry.entry_type != "tree" || !is_oid(&entry.sha) {
+            return None;
+        }
+        tree_sha = entry.sha.clone();
+    }
+    None
+}
+
+/// A revision expression for the blob lookup: `<oid>:<path>`.
+fn rev_expression(oid: &str, path: &str) -> String {
+    format!("{oid}:{path}")
+}
+
+/// `base.sha` + `head.sha` of a `pulls/<n>` payload (`None` unless both
+/// are oids).
+pub fn parse_pr_refs_json(payload: &str) -> Option<(String, String)> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let sha = |key: &str| {
+        value
+            .get(key)
+            .and_then(|side| side.get("sha"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|sha| is_oid(sha))
+            .map(str::to_owned)
+    };
+    Some((sha("base")?, sha("head")?))
+}
+
+/// `merge_base_commit.sha` of a compare payload (`None` when absent or not
+/// an oid).
+pub fn parse_merge_base_json(payload: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    value
+        .get("merge_base_commit")
+        .and_then(|commit| commit.get("sha"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|sha| is_oid(sha))
+        .map(str::to_owned)
+}
+
+/// One side's blob as the GraphQL lookup names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobOid {
+    pub oid: String,
+    pub size: u64,
+}
+
+/// Both sides of a [`pr_blob_oids_args`] response, `(base, head)`. A path
+/// that is no blob at its ref (missing file, directory) is `None`; a
+/// response without `data` (GraphQL `errors`) is `Err`.
+pub fn parse_blob_oids_json(payload: &str) -> Result<(Option<BlobOid>, Option<BlobOid>), String> {
+    let value = serde_json::from_str::<serde_json::Value>(payload)
+        .map_err(|e| format!("blob lookup is not JSON: {e}"))?;
+    let repository = value
+        .get("data")
+        .and_then(|data| data.get("repository"))
+        .ok_or_else(|| "blob lookup returned no repository".to_string())?;
+    let side = |key: &str| -> Option<BlobOid> {
+        let blob = repository.get(key)?;
+        let oid = blob.get("oid").and_then(serde_json::Value::as_str)?;
+        if !is_oid(oid) {
+            return None;
+        }
+        Some(BlobOid {
+            oid: oid.to_owned(),
+            size: blob
+                .get("byteSize")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        })
+    };
+    Ok((side("base"), side("head")))
+}
+
+/// The fields of a `git/blobs/<oid>` payload that matter (streamed — a
+/// 32 MiB blob is a 43 MiB `content` string, never a JSON tree).
+#[derive(Deserialize)]
+struct RawBlob {
+    content: String,
+    encoding: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Decode a `git/blobs/<oid>` payload: `None` unless it is base64 of
+/// exactly `size` bytes (GitHub wraps `content` every 60 columns).
+pub fn parse_blob_json(payload: &str) -> Option<Vec<u8>> {
+    let blob: RawBlob = serde_json::from_str(payload).ok()?;
+    if blob.encoding != "base64" {
+        return None;
+    }
+    let compact: Vec<u8> = blob
+        .content
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    (bytes.len() as u64 == blob.size).then_some(bytes)
 }
 
 /// One review comment of a PR (`forge_pr_review_threads`; REST
@@ -3103,6 +3445,12 @@ pub fn parse_pr_files_json(payload: &str) -> Vec<ForgePrFile> {
             if path.is_empty() {
                 return None;
             }
+            let option_string = |key: &str| {
+                item.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
             Some(ForgePrFile {
                 path,
                 status: item
@@ -3122,6 +3470,8 @@ pub fn parse_pr_files_json(payload: &str) -> Vec<ForgePrFile> {
                     .get("patch")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
+                previous_filename: option_string("previous_filename"),
+                sha: option_string("sha"),
             })
         })
         .collect()
@@ -3684,6 +4034,239 @@ pub fn forge_pr_files_sync(repo: &ForgeRepo, number: u64) -> Result<Vec<ForgePrF
     }
     let combined = format!("{}\n{}", outcome.stderr, outcome.stdout);
     Err(ForgeError::other(trim_message(&combined)))
+}
+
+/// Budget for one `git/blobs/<oid>` content download (the 32 MiB preview
+/// cap is the largest thing ever fetched).
+pub const BLOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Body of `forge_pr_refs`: where a PR diff's two sides are read. Two REST
+/// reads — `pulls/<n>` for base/head, `compare` for the merge base the old
+/// side needs (the file list is a three-dot diff). A compare read that
+/// fails or names no merge base degrades to the base tip instead of failing
+/// the lookup: the viewer's fallback for a mismatched old side is the REST
+/// patch it already has.
+pub fn forge_pr_refs_sync(repo: &ForgeRepo, number: u64) -> Result<ForgePrRefs, ForgeError> {
+    let resolved = resolve_remote(repo, None)?;
+    let slug = format!("{}/{}", resolved.owner, resolved.repo);
+    let stdout = run_gh_part(repo, pr_refs_args(&slug, number), LIST_TIMEOUT)?;
+    let (base_sha, head_sha) = parse_pr_refs_json(&stdout).ok_or_else(|| {
+        ForgeError::other(format!(
+            "PR #{number} on {slug} reports no base/head commit sha"
+        ))
+    })?;
+    let merge_base_sha = run_gh_part(
+        repo,
+        pr_merge_base_args(&slug, &base_sha, &head_sha),
+        LIST_TIMEOUT,
+    )
+    .ok()
+    .and_then(|stdout| parse_merge_base_json(&stdout))
+    .unwrap_or_else(|| base_sha.clone());
+    Ok(ForgePrRefs {
+        base_sha,
+        head_sha,
+        merge_base_sha,
+    })
+}
+
+/// Shared request validation of the PR blob reads: paths are
+/// repo-relative (a rename's old path defaults to `path`) and both refs
+/// are full commit shas. Returns the old side's path.
+fn validate_pr_blob_paths(
+    path: &str,
+    previous_path: Option<&str>,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<String, ForgeError> {
+    let old_path = previous_path.filter(|p| !p.is_empty()).unwrap_or(path);
+    if !is_rev_path(path) || !is_rev_path(old_path) {
+        return Err(ForgeError::other(
+            "`path` and `previous_path` must be repository-relative file paths",
+        ));
+    }
+    if !is_oid(base_sha) || !is_oid(head_sha) {
+        return Err(ForgeError::other(
+            "`base_sha` and `head_sha` must be full commit shas",
+        ));
+    }
+    Ok(old_path.to_string())
+}
+
+/// Body of `forge_pr_blob`: both sides of one PR diff file at `base_sha`
+/// (the merge base) and `head_sha` — lazy, called only when the viewer needs
+/// side content (media, binaries, patch-less text), never for hunks the REST
+/// patch covers. `content_cap` is the lane's byte cap per side: the in-process
+/// command passes the 32 MiB preview cap, the Host daemon one MGP frame's
+/// worth; an over-cap side still reports oid, size and an extension-hinted
+/// kind, with no content.
+pub fn forge_pr_blob_sync(
+    repo: &ForgeRepo,
+    path: &str,
+    previous_path: Option<&str>,
+    base_sha: &str,
+    head_sha: &str,
+    sides: Option<&str>,
+    content_cap: u64,
+) -> Result<ForgePrBlob, ForgeError> {
+    let sides = BlobSides::parse(sides)?;
+    use base64::Engine;
+    let old_path = validate_pr_blob_paths(path, previous_path, base_sha, head_sha)?;
+    let old_path = old_path.as_str();
+    let resolved = resolve_remote(repo, None)?;
+    let slug = format!("{}/{}", resolved.owner, resolved.repo);
+    let stdout = run_gh_part(
+        repo,
+        pr_blob_oids_args(
+            &resolved.owner,
+            &resolved.repo,
+            &rev_expression(base_sha, old_path),
+            &rev_expression(head_sha, path),
+        ),
+        LIST_TIMEOUT,
+    )?;
+    let (base, head) = parse_blob_oids_json(&stdout).map_err(ForgeError::other)?;
+
+    let side = |is_head: bool, blob: Option<BlobOid>, at: &str| {
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let at = Path::new(at);
+        if blob.size > content_cap || !sides.wants(is_head) {
+            // Nothing downloads: the kind is the extension hint alone.
+            let hinted = filekind::classify_unreadable(at);
+            return Ok(Some(ForgePrBlobSide {
+                oid: blob.oid,
+                size: blob.size,
+                kind: hinted.kind,
+                mime: hinted.mime.to_owned(),
+                content_b64: None,
+            }));
+        }
+        let stdout = run_gh_part(repo, pr_blob_args(&slug, &blob.oid), BLOB_TIMEOUT)?;
+        let bytes = parse_blob_json(&stdout).ok_or_else(|| {
+            ForgeError::other(format!(
+                "blob {} is not base64 of {} bytes as documented",
+                blob.oid, blob.size
+            ))
+        })?;
+        // A symlink blob is its target text; only the tree entry's mode
+        // separates it from a tiny text file, and only a plausible
+        // target length is probed.
+        let symlink = blob.size <= SYMLINK_PROBE_MAX
+            && pr_entry_mode(
+                repo,
+                &slug,
+                if is_head { head_sha } else { base_sha },
+                if is_head { path } else { old_path },
+            ) == Some(LINK_MODE);
+        let classified = filekind::classify(&bytes, true, at);
+        let (kind, mime) = if symlink {
+            (FileKind::Symlink, filekind::SYMLINK_MIME)
+        } else {
+            (classified.kind, classified.mime)
+        };
+        Ok(Some(ForgePrBlobSide {
+            content_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            oid: blob.oid,
+            size: blob.size,
+            kind,
+            mime: mime.to_owned(),
+        }))
+    };
+    Ok(ForgePrBlob {
+        base: side(false, base, old_path)?,
+        head: side(true, head, path)?,
+    })
+}
+
+/// Body of `forge_pr_blob_range`: one side (`base` or `head`) of one PR
+/// diff file, sliced to `[offset, offset + length)` (length clamped to
+/// [`PR_BLOB_RANGE_MAX`]). The blobs API downloads whole server-side up
+/// to [`PR_BLOB_FETCH_MAX`]; past that the side reports oid/size/kind
+/// with `content_b64: None`. `size` is always the blob's total size and
+/// the path at that ref may not exist (`Ok(None)`), exactly like
+/// [`forge_pr_blob_sync`]'s sides. This is the lane that lets the FE
+/// assemble up to the 32 MiB preview cap on the Host daemon, where one
+/// `forge_pr_blob` answer fits a single MGP frame (5 MiB a side).
+#[allow(clippy::too_many_arguments)]
+pub fn forge_pr_blob_range_sync(
+    repo: &ForgeRepo,
+    path: &str,
+    previous_path: Option<&str>,
+    base_sha: &str,
+    head_sha: &str,
+    side: &str,
+    offset: u64,
+    length: u64,
+) -> Result<Option<ForgePrBlobSide>, ForgeError> {
+    use base64::Engine;
+    let old_path = validate_pr_blob_paths(path, previous_path, base_sha, head_sha)?;
+    let (is_head, at_path, at_sha) = match side.trim() {
+        "head" => (true, path, head_sha),
+        "base" => (false, old_path.as_str(), base_sha),
+        other => {
+            return Err(ForgeError::other(format!(
+                "unknown side `{other}` (expected base or head)"
+            )));
+        }
+    };
+    let resolved = resolve_remote(repo, None)?;
+    let slug = format!("{}/{}", resolved.owner, resolved.repo);
+    let stdout = run_gh_part(
+        repo,
+        pr_blob_oids_args(
+            &resolved.owner,
+            &resolved.repo,
+            &rev_expression(base_sha, &old_path),
+            &rev_expression(head_sha, path),
+        ),
+        LIST_TIMEOUT,
+    )?;
+    let (base, head) = parse_blob_oids_json(&stdout).map_err(ForgeError::other)?;
+    let Some(blob) = (if is_head { head } else { base }) else {
+        return Ok(None);
+    };
+    let at = Path::new(at_path);
+    if blob.size > PR_BLOB_FETCH_MAX {
+        let hinted = filekind::classify_unreadable(at);
+        return Ok(Some(ForgePrBlobSide {
+            oid: blob.oid,
+            size: blob.size,
+            kind: hinted.kind,
+            mime: hinted.mime.to_owned(),
+            content_b64: None,
+        }));
+    }
+    let stdout = run_gh_part(repo, pr_blob_args(&slug, &blob.oid), BLOB_TIMEOUT)?;
+    let bytes = parse_blob_json(&stdout).ok_or_else(|| {
+        ForgeError::other(format!(
+            "blob {} is not base64 of {} bytes as documented",
+            blob.oid, blob.size
+        ))
+    })?;
+    let length = length.min(PR_BLOB_RANGE_MAX);
+    let start = (offset.min(bytes.len() as u64)) as usize;
+    let end = start.saturating_add(length as usize).min(bytes.len());
+    let slice = &bytes[start..end];
+    // Symlink verdicts need the mode and the whole (tiny) blob in view.
+    let whole = start == 0 && end == bytes.len();
+    let symlink = whole
+        && blob.size <= SYMLINK_PROBE_MAX
+        && pr_entry_mode(repo, &slug, at_sha, at_path) == Some(LINK_MODE);
+    let classified = filekind::classify(slice, end == bytes.len(), at);
+    let (kind, mime) = if symlink {
+        (FileKind::Symlink, filekind::SYMLINK_MIME)
+    } else {
+        (classified.kind, classified.mime)
+    };
+    Ok(Some(ForgePrBlobSide {
+        oid: blob.oid,
+        size: blob.size,
+        kind,
+        mime: mime.to_owned(),
+        content_b64: Some(base64::engine::general_purpose::STANDARD.encode(slice)),
+    }))
 }
 
 /// Body of `forge_pr_review_threads`: the PR's review threads, read-only

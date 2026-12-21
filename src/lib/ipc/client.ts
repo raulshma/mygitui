@@ -69,6 +69,7 @@ import type {
   EndpointRefreshed,
   EditorApp,
   FetchOptions,
+  BlobInfo,
   FileDiff,
   FileIndex,
   FileMeta,
@@ -156,7 +157,10 @@ import type {
   MachineArchiveEntry,
   MachineAclEntry,
   MachineTarget,
+  ForgePrBlob,
+  ForgePrBlobSide,
   ForgePrFile,
+  ForgePrRefs,
   ForgeReviewThread,
   ForgeSnapshot,
   GpuMode,
@@ -356,6 +360,8 @@ const GITHUB_COMMANDS: Record<string, GithubCommandGate> = {
   forge_snapshot: "snapshot",
   forge_commit_checks: "pullRequests",
   forge_pr_files: "pullRequests",
+  forge_pr_refs: "pullRequests",
+  forge_pr_blob: "pullRequests",
   forge_pr_review_threads: "pullRequests",
   pr_create: "pullRequests",
   pr_list: "pullRequests",
@@ -488,6 +494,8 @@ const LOCAL_ONLY_COMMANDS = new Set([
   "cli_args_initial",
   "os_accent_color",
   "export_text",
+  // "Save a copy…" writes bytes to a native save-dialog path (ADR 0020).
+  "export_bytes",
   "remote_repo_open",
   "remote_poll_set_paused",
   // Editor launches are Client-machine actions (the editor binary and its
@@ -569,6 +577,20 @@ const deviceRepoIds = new Set<string>();
 /** True when `repoId` belongs to a repository opened on a legacy Device. */
 export function isDeviceRepoId(repoId: string): boolean {
   return deviceRepoIds.has(repoId);
+}
+
+/**
+ * Whether `repoId`'s files live on this desktop's own filesystem — the
+ * lane check behind "Open with system app" (ADR 0020). `false` for a
+ * legacy Device repo (the in-process engine reads it over SSH) and for a
+ * tab attached to a paired Host's Session (the files are on that Host);
+ * `true` for the in-process and Local-Host lanes.
+ */
+export function repoFilesAreLocal(repoId: string): boolean {
+  return (
+    !isDeviceRepoId(repoId) &&
+    remoteRouteFor("repo_stat_file", { repo_id: repoId }) === null
+  );
 }
 
 function targetsDeviceRepo(args?: Record<string, unknown>): boolean {
@@ -1474,6 +1496,21 @@ export function exportText(
   return invokeTauri("export_text", { destination, contents });
 }
 
+/**
+ * "Save a copy…" (ADR 0020): writes `bytes` to a native save-dialog
+ * destination — the bytes twin of `exportText`, for content a viewer
+ * loaded from any lane (≤ the 32 MiB preview cap).
+ */
+export function exportBytes(
+  destination: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  return invokeTauri("export_bytes", {
+    destination,
+    content_b64: bytesToBase64(bytes),
+  });
+}
+
 // ---------- M11: repo health / maintenance / sparse / LFS / archive ----------
 
 /** Health snapshot (fs-only sizes + object counts). */
@@ -2289,10 +2326,11 @@ export async function guardCheckpoint(
  */
 /**
  * Coerce a file-bytes wire payload to bytes. Three shapes exist:
- * `ArrayBuffer` (direct Tauri raw response), `number[]` (daemon
+ * `ArrayBuffer` (direct Tauri raw response), `number[]` (older daemons'
  * `repo_blob` envelope / test transports), and `{ contentB64 }` (the
- * Local-Host daemon's `repo_read_file` JSON envelope, also used by paired
- * hosts). Anything else is a transport bug — throwing here beats
+ * Host-daemon read envelopes — `repo_read_file`, `repo_blob` since
+ * `files.kinds.v1`, `repo_read_range` — also used by paired hosts).
+ * Anything else is a transport bug — throwing here beats
  * `Uint8Array.from` silently coercing a non-iterable object to empty
  * bytes, which is exactly how the conflict editor went blank and then
  * wrote the empty buffer back as a "resolution" (QA2-#9).
@@ -2347,6 +2385,69 @@ export async function readBlob(
     path,
   });
   return payloadToBytes(payload);
+}
+
+/**
+ * Kind, MIME and size of one diff side's content (`repo_blob_info`): the
+ * content-first classifier's verdict, asked for when a viewer expands a
+ * file — a diff page never classifies up front. Rejects like `readBlob`
+ * for a side without the path; a symlink reports itself (`kind: "symlink"`,
+ * `link_target` set).
+ */
+export function blobInfo(
+  repoId: string,
+  side: DiffSide,
+  path: string,
+): Promise<BlobInfo> {
+  return call<BlobInfo>("repo_blob_info", { repo_id: repoId, side, path });
+}
+
+/** One `readRange` slice: the bytes and, when the lane reports it, the
+ * side's total size (`null` on the in-process raw-response lane — ask
+ * `blobInfo`/`statFile` for the size there). */
+export interface RangeSlice {
+  bytes: Uint8Array<ArrayBuffer>;
+  size: number | null;
+}
+
+/**
+ * At most `length` bytes of one side's content from `offset`
+ * (`repo_read_range`): the hex fallback's page unit (16 KiB) and the chunk
+ * whole-file reads are assembled from on the Host lane (≤ 4 MiB a call).
+ * A file-backed side (the worktree) pages a file of any size; a stored
+ * blob pages by streaming the slice out of the object database.
+ */
+export async function readRange(
+  repoId: string,
+  side: DiffSide,
+  path: string,
+  offset: number,
+  length: number,
+): Promise<RangeSlice> {
+  const payload = await invokeTauri<unknown>("repo_read_range", {
+    repo_id: repoId,
+    side,
+    path,
+    offset,
+    length,
+  });
+  if (payload instanceof ArrayBuffer) {
+    return { bytes: new Uint8Array(payload), size: null };
+  }
+  const size = (payload as { size?: unknown }).size;
+  return {
+    bytes: payloadToBytes(payload),
+    size: typeof size === "number" ? size : null,
+  };
+}
+
+/**
+ * The Host-daemon lane answers a whole-file read (`readFile`, `readBlob`)
+ * with the code `too_large` above its single-response budget; the content
+ * then arrives through `readRange` chunks.
+ */
+export function isTooLargeError(err: unknown): boolean {
+  return err instanceof IpcError && err.code === "too_large";
 }
 
 /** Base64 (STANDARD) of `bytes` — the file-save wire format. Prefers the
@@ -2854,6 +2955,26 @@ export function machineReadFile(
   path: string,
 ): Promise<ArrayBuffer> {
   return call<ArrayBuffer>("machine_read_file", { target, path });
+}
+
+/**
+ * At most `length` bytes of a Machine file from `offset`
+ * (`machine_read_range`): the hex fallback's page unit, and the only read
+ * for content over the read cap. The offset is not limited; `length` is
+ * clamped to the backend's chunk cap.
+ */
+export function machineReadRange(
+  target: MachineTarget,
+  path: string,
+  offset: number,
+  length: number,
+): Promise<ArrayBuffer> {
+  return call<ArrayBuffer>("machine_read_range", {
+    target,
+    path,
+    offset,
+    length,
+  });
 }
 
 /** Atomic editor-style write with the mtime guard (see contracts). */
@@ -3620,6 +3741,76 @@ export function forgePrFiles(
   number: number,
 ): Promise<ForgePrFile[]> {
   return call<ForgePrFile[]>("forge_pr_files", { repo_id: repoId, number });
+}
+
+/**
+ * Where a PR diff's two sides are read (ADR 0020): base/head shas plus the
+ * merge base the old side is read at (the REST file list is a three-dot
+ * diff). Lazy — a PR view calls it once, when its first file needs side
+ * content.
+ */
+export function forgePrRefs(
+  repoId: RepoId,
+  number: number,
+): Promise<ForgePrRefs> {
+  return call<ForgePrRefs>("forge_pr_refs", { repo_id: repoId, number });
+}
+
+/** `sides` of {@link forgePrBlob}: which sides download content. */
+export type ForgeBlobSides = "both" | "head" | "base";
+
+/**
+ * Both sides of one PR diff file at the refs `forgePrRefs` named, fetched
+ * lazily through `gh api`: oid, size and the classifier's kind per side,
+ * content up to the lane's cap (32 MiB in-process; a Host daemon answers
+ * metadata only above one frame's worth). `previousPath` is a rename's
+ * old path; a side whose path does not exist at its ref comes back `null`.
+ */
+export function forgePrBlob(
+  repoId: RepoId,
+  path: string,
+  opts: { previousPath?: string | null; baseSha: string; headSha: string; sides?: ForgeBlobSides },
+): Promise<ForgePrBlob> {
+  const args: Record<string, unknown> = {
+    repo_id: repoId,
+    path,
+    base_sha: opts.baseSha,
+    head_sha: opts.headSha,
+    previous_path: opts.previousPath ?? null,
+    sides: opts.sides ?? null,
+  };
+  return call<ForgePrBlob>("forge_pr_blob", args);
+}
+
+/**
+ * One side of one PR diff file sliced to `[offset, offset + length)`
+ * (length clamped server-side to 4 MiB): the range lane under
+ * {@link forgePrBlob}'s pair read, so the Host daemon can serve content
+ * past one frame's worth in chunks. `size` is the blob's total size;
+ * a side whose path is absent at its ref resolves `null`.
+ */
+export function forgePrBlobRange(
+  repoId: RepoId,
+  path: string,
+  opts: {
+    previousPath?: string | null;
+    baseSha: string;
+    headSha: string;
+    side: "base" | "head";
+    offset: number;
+    length: number;
+  },
+): Promise<ForgePrBlobSide | null> {
+  return call<ForgePrBlobSide | null>("forge_pr_blob_range", {
+    repo_id: repoId,
+    path,
+    previous_path: opts.previousPath ?? null,
+    base_sha: opts.baseSha,
+    head_sha: opts.headSha,
+    side: opts.side,
+    offset: opts.offset,
+    length: opts.length,
+  });
 }
 
 /** The PR's review threads, read-only (E2's review-thread panel). */

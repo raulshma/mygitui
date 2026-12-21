@@ -13,6 +13,9 @@
   import { onRepoChange } from "$lib/events/repoEvents";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
   import { createTextLoader } from "$lib/components/diff/textLoad";
+  import { repoDiffSources } from "$lib/preview/sources";
+  import { worktreeOpenAction } from "$lib/preview/actions";
+  import { repoRootFor } from "$lib/stores/tabs.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { describeError } from "$lib/errors";
   import { diffPrefs } from "$lib/diff/diffPrefs.svelte";
@@ -21,6 +24,11 @@
 
   const textLoader = $derived(
     createTextLoader(repoId, { old: "head", new: "worktree" }),
+  );
+
+  /** ADR 0020 preview sources (head → worktree, the streamed pair). */
+  const previewSources = $derived(
+    repoDiffSources(repoId, { old: "head", new: "worktree" }),
   );
 
   let files = $state<FileDiff[]>([]);
@@ -161,7 +169,7 @@
     </p>
   {:else}
     <div class="viewer flex min-h-0 flex-1 flex-col [&>*]:min-h-0 [&>*]:flex-1">
-      <DiffViewer {files} onLoadText={textLoader} />
+      <DiffViewer {files} onLoadText={textLoader} sources={previewSources} onOpenWithSystemApp={(file, diffSide) => worktreeOpenAction({ root: repoRootFor(repoId), repoId, path: file.path, isWorktreeSide: diffSide === "new" })} />
     </div>
   {/if}
 </section>

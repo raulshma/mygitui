@@ -141,6 +141,85 @@ pub async fn forge_pr_files(
         .map_err(|e| ForgeError::other(format!("forge_pr_files task failed: {e}")))?
 }
 
+/// Where a PR diff's two sides are read (ADR 0020): base/head shas plus the
+/// merge base the old side is read at. Lazy — the PR view calls it once,
+/// when its first file needs side content.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn forge_pr_refs(
+    repo_id: RepoId,
+    number: u64,
+    state: State<'_, RepoManager>,
+) -> Result<forge::ForgePrRefs, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
+    tauri::async_runtime::spawn_blocking(move || forge::forge_pr_refs_sync(&repo, number))
+        .await
+        .map_err(|e| ForgeError::other(format!("forge_pr_refs task failed: {e}")))?
+}
+
+/// Both sides of one PR diff file at the refs `forge_pr_refs` named, lazily:
+/// oid, size and the classifier's kind per side, content up to the 32 MiB
+/// preview cap. `previous_path` is a rename's old path; `sides` (`both`, the
+/// default, `head` or `base`) limits which sides download.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn forge_pr_blob(
+    repo_id: RepoId,
+    path: String,
+    previous_path: Option<String>,
+    base_sha: String,
+    head_sha: String,
+    sides: Option<String>,
+    state: State<'_, RepoManager>,
+) -> Result<forge::ForgePrBlob, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        forge::forge_pr_blob_sync(
+            &repo,
+            &path,
+            previous_path.as_deref(),
+            &base_sha,
+            &head_sha,
+            sides.as_deref(),
+            crate::filekind::PREVIEW_MAX_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| ForgeError::other(format!("forge_pr_blob task failed: {e}")))?
+}
+
+/// One side of one PR diff file sliced to `[offset, offset + length)`
+/// at the refs `forge_pr_refs` named — the range lane under
+/// `forge_pr_blob`'s pair read (the Host daemon assembles up to the
+/// preview cap from these slices where one pair answer fits a frame).
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn forge_pr_blob_range(
+    repo_id: RepoId,
+    path: String,
+    previous_path: Option<String>,
+    base_sha: String,
+    head_sha: String,
+    side: String,
+    offset: u64,
+    length: u64,
+    state: State<'_, RepoManager>,
+) -> Result<Option<forge::ForgePrBlobSide>, ForgeError> {
+    let repo = forge_repo_of(&get_handle(&state, &repo_id).map_err(ForgeError::other)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        forge::forge_pr_blob_range_sync(
+            &repo,
+            &path,
+            previous_path.as_deref(),
+            &base_sha,
+            &head_sha,
+            &side,
+            offset,
+            length,
+        )
+    })
+    .await
+    .map_err(|e| ForgeError::other(format!("forge_pr_blob_range task failed: {e}")))?
+}
+
 /// The PR's review threads, read-only (E2's review-thread panel).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn forge_pr_review_threads(

@@ -6,39 +6,37 @@
 //!
 //! Path discipline: every FE-supplied path is repository-relative POSIX and
 //! validated by [`validate_rel_posix`] (no absolute form, no `..`, no `.git`
-//! for mutations — same rules as the local `validate_rel_path`).
+//! for mutations — same rules as the local `validate_rel_path`). Symlinks
+//! are their own File kind and never auto-followed (ADR 0020): a read that
+//! would follow a link out of the workdir is refused, exactly like the
+//! local lane. What a file *is* comes from the one classifier in
+//! [`crate::filekind`].
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
+use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 
 use super::quoting::shell_quote;
 use super::transport::{DeviceSession, DEFAULT_EXEC_TIMEOUT};
+use crate::engine::types::BlobInfo;
+use crate::filekind::{self, FileKind};
 use crate::workspace::{
-    DirEntryInfo, DirEntryKind, DirListing, FileContentKind, FileIndex, FileIndexEntry, FileMeta,
-    NewEntryKind,
+    DirEntryInfo, DirEntryKind, DirListing, FileIndex, FileIndexEntry, FileMeta, NewEntryKind,
 };
 
 /// `repo_list_dir` cap (matches contracts.md).
 pub const MAX_LIST_ENTRIES: usize = 5000;
 /// `repo_file_index` cap.
 pub const MAX_INDEX_ENTRIES: usize = 50_000;
-/// Leading bytes sniffed for NUL when classifying binary content.
-const BINARY_SNIFF_LEN: usize = 8192;
-/// Single-file read cap.
-pub const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
-
-/// Image extensions (mirrors the other copies so every layer agrees).
-const IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-];
-
-pub fn is_image_path(path: &str) -> bool {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    path.contains('.') && IMAGE_EXTENSIONS.contains(&ext.as_str())
-}
+/// Single-file read cap — the one preview cap every lane shares.
+pub const MAX_READ_BYTES: usize = filekind::PREVIEW_MAX_BYTES as usize;
+/// Most bytes one range read returns (the hex fallback's page unit); the
+/// worktree lane's `workspace::READ_RANGE_MAX_BYTES` twin.
+pub const MAX_RANGE_BYTES: usize = crate::workspace::READ_RANGE_MAX_BYTES;
 
 /// Validate a repo-relative POSIX path: not absolute, no `..` components,
 /// no backslashes. Empty input is the workdir root (`""`). Returns the
@@ -69,7 +67,7 @@ pub fn validate_rel_posix(path: &str) -> Result<String, String> {
     Ok(clean.join("/"))
 }
 
-fn join_abs(root: &str, rel: &str) -> String {
+pub(super) fn join_abs(root: &str, rel: &str) -> String {
     if rel.is_empty() {
         root.to_string()
     } else {
@@ -123,14 +121,145 @@ fn meta_mtime_ms(meta: &russh_sftp::client::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn classify_content_kind(rel: &str, head: &[u8]) -> FileContentKind {
-    if is_image_path(rel) {
-        FileContentKind::Image
-    } else if head.contains(&0) {
-        FileContentKind::Binary
+/// `real` relative to the workdir `root` (POSIX), or `None` when it is not
+/// under `root` — on component boundaries, so `/r/x` is not inside `/r/xy`.
+fn inside_rel(root: &str, real: &str) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let rel = if real == root {
+        String::new()
     } else {
-        FileContentKind::Text
+        real.strip_prefix(root)?.strip_prefix('/')?.to_string()
+    };
+    // An unnormalized climb (`..`) is never a containment proof.
+    if rel.split('/').any(|component| component == "..") {
+        return None;
     }
+    Some(rel)
+}
+
+/// Resolve `.` and `..` lexically in an absolute POSIX path (`..` past
+/// the root stays at the root).
+fn normalize_posix(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// Where the symlink at `abs` points, relative to the workdir `root` —
+/// the SFTP twin of `engine::paths::symlink_target_rel`: `Some` only when
+/// the whole chain resolves inside; a broken link resolves lexically
+/// against its real parent directory.
+async fn symlink_target_rel(
+    sftp: &SftpSession,
+    root: &str,
+    abs: &str,
+) -> Result<Option<String>, SftpOpError> {
+    let target = sftp
+        .read_link(abs)
+        .await
+        .map_err(|e| SftpOpError::from_sftp(&format!("readlink {abs}"), e))?;
+    if let (Ok(root), Ok(real)) = tokio::join!(sftp.canonicalize(root), sftp.canonicalize(abs)) {
+        return Ok(inside_rel(&root, &real));
+    }
+    let parent = abs.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+    let (Ok(root), Ok(parent)) = tokio::join!(sftp.canonicalize(root), sftp.canonicalize(parent))
+    else {
+        return Ok(None);
+    };
+    let joined = if target.starts_with('/') {
+        target
+    } else {
+        format!("{parent}/{target}")
+    };
+    Ok(inside_rel(&root, &normalize_posix(&joined)))
+}
+
+/// Cumulative absolute paths of `rel`'s components under `root`
+/// (`rel = a/b` → `[root/a, root/a/b]`): the prefixes a workdir read
+/// walks when judging symlink components one by one.
+fn symlink_component_paths(root: &str, rel: &str) -> Vec<String> {
+    let root = root.trim_end_matches('/');
+    let mut out = Vec::new();
+    let mut current = root.to_string();
+    for component in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        current = format!("{current}/{component}");
+        out.push(current.clone());
+    }
+    out
+}
+
+/// Symlink containment for a workdir read: every link in the chain — a
+/// linked parent directory included — must resolve inside the workdir,
+/// and one that escapes is refused instead of followed. An existing
+/// path is judged by the server's canonicalization of the whole chain;
+/// a broken or missing tail falls back to judging each symlink
+/// component on its own.
+async fn guard_symlink_read(
+    sftp: &SftpSession,
+    root: &str,
+    abs: &str,
+    rel: &str,
+) -> Result<(), SftpOpError> {
+    let refuse = || {
+        SftpOpError::Protocol(format!(
+            "`{rel}` is a symlink to a target outside the workdir"
+        ))
+    };
+    if let (Ok(real_root), Ok(real)) = tokio::join!(sftp.canonicalize(root), sftp.canonicalize(abs))
+    {
+        return if inside_rel(&real_root, &real).is_some() {
+            Ok(())
+        } else {
+            Err(refuse())
+        };
+    }
+    for current in symlink_component_paths(root, rel) {
+        let is_link = match sftp.symlink_metadata(&current).await {
+            Ok(meta) => meta.file_type().is_symlink(),
+            // Missing component: nothing under it exists either, and the
+            // caller's own open/read reports the miss.
+            Err(e) if is_sftp_protocol_error(&e) => break,
+            Err(e) => {
+                return Err(SftpOpError::from_sftp(&format!("stat {rel}"), e));
+            }
+        };
+        if is_link && symlink_target_rel(sftp, root, &current).await?.is_none() {
+            return Err(refuse());
+        }
+    }
+    Ok(())
+}
+
+/// Read at most `length` bytes of an SFTP file starting at `offset` — the
+/// one device-side range read, shared by the repo and Machine lanes. SFTP
+/// reads name their offset, so the seek moves nothing on the wire; an
+/// offset past the end yields an empty buffer, not an error.
+pub async fn sftp_read_range(
+    file: &mut russh_sftp::client::fs::File,
+    offset: u64,
+    length: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut buf = vec![0u8; length];
+    let mut read = 0usize;
+    while read < length {
+        let n = file.read(&mut buf[read..]).await?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    buf.truncate(read);
+    Ok(buf)
 }
 
 /// Unquote a git C-quoted path (surrounded by `"..."`) when control characters
@@ -350,34 +479,86 @@ impl RemoteWorkspace {
     pub fn stat_file(&self, path: &str) -> Result<FileMeta, String> {
         let rel = validate_rel_posix(path)?;
         let abs = join_abs(&self.root, &rel);
+        // lstat, not stat: a link is reported as itself, never followed.
         let meta = self.sftp_op(async {
-            self.session
-                .sftp()
-                .await
-                .map_err(SftpOpError::Transport)?
-                .metadata(&abs)
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            sftp.symlink_metadata(&abs)
                 .await
                 .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))
         })?;
-        let is_dir = meta.file_type().is_dir();
+        if meta.file_type().is_symlink() {
+            let link_target = self.sftp_op(async {
+                let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+                sftp.read_link(&abs)
+                    .await
+                    .map_err(|e| SftpOpError::from_sftp(&format!("readlink {rel}"), e))
+            })?;
+            let target_path = self.sftp_op(async {
+                let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+                symlink_target_rel(&sftp, &self.root, &abs).await
+            })?;
+            return Ok(FileMeta {
+                path: rel,
+                size: meta.len(),
+                kind: FileKind::Symlink,
+                readonly: true,
+                mtime_ms: meta_mtime_ms(&meta),
+                mime: Some(filekind::SYMLINK_MIME.to_string()),
+                link_target: Some(link_target),
+                target_path,
+            });
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!("`{rel}` is not a regular file"));
+        }
         let size = meta.len();
-        let readonly = meta.permissions().is_readonly();
-        let mtime_ms = meta_mtime_ms(&meta);
-        let kind = if is_dir {
-            FileContentKind::Binary
-        } else if is_image_path(&rel) {
-            FileContentKind::Image
+        // Over the preview cap nothing is read: the extension is the verdict.
+        let head = if size > filekind::PREVIEW_MAX_BYTES {
+            Vec::new()
         } else {
-            // Sniff the head for NUL bytes (binary indicator), same as local.
-            let head = self.read_head(&rel, BINARY_SNIFF_LEN)?;
-            classify_content_kind(&rel, &head)
+            self.read_head(&rel, filekind::SNIFF_LEN)?
         };
+        let classified = filekind::classify_sized(&head, size, Path::new(&rel));
         Ok(FileMeta {
             path: rel,
             size,
-            kind,
-            readonly,
-            mtime_ms,
+            kind: classified.kind,
+            readonly: meta.permissions().is_readonly(),
+            mtime_ms: meta_mtime_ms(&meta),
+            mime: Some(classified.mime.to_string()),
+            link_target: None,
+            target_path: None,
+        })
+    }
+
+    /// Device twin of the worktree side of `repo_blob_info`: kind, MIME
+    /// and size from a bounded head read; a link reports itself.
+    pub fn blob_info(&self, path: &str) -> Result<BlobInfo, String> {
+        let meta = self.stat_file(path)?;
+        Ok(BlobInfo {
+            size: meta.size,
+            kind: meta.kind,
+            mime: meta.mime.unwrap_or_default(),
+            link_target: meta.link_target,
+        })
+    }
+
+    /// Device twin of the worktree side of `repo_read_range`: a bounded
+    /// slice for the hex fallback, anywhere in the file. `length` is
+    /// clamped to [`MAX_RANGE_BYTES`]; an offset past the end reads empty.
+    pub fn read_range(&self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+        let rel = validate_rel_posix(path)?;
+        let abs = join_abs(&self.root, &rel);
+        self.sftp_op(async {
+            let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            guard_symlink_read(&sftp, &self.root, &abs, &rel).await?;
+            let mut file = sftp
+                .open(&abs)
+                .await
+                .map_err(|e| SftpOpError::from_sftp(&format!("open {rel}"), e))?;
+            sftp_read_range(&mut file, offset, length.min(MAX_RANGE_BYTES))
+                .await
+                .map_err(|e| SftpOpError::from_io(&format!("read {rel}"), e))
         })
     }
 
@@ -405,6 +586,7 @@ impl RemoteWorkspace {
         let abs = join_abs(&self.root, &rel);
         self.sftp_op(async {
             let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            guard_symlink_read(&sftp, &self.root, &abs, &rel).await?;
             let mut file = sftp
                 .open(&abs)
                 .await
@@ -466,6 +648,15 @@ impl RemoteWorkspace {
         let abs = join_abs(&self.root, &rel);
         let post_meta = self.sftp_op(async {
             let sftp = self.session.sftp().await.map_err(SftpOpError::Transport)?;
+            // Never write through a link (ADR 0020): the browser opens the
+            // target instead, so a link path here is a stale editor tab.
+            if let Ok(meta) = sftp.symlink_metadata(&abs).await {
+                if meta.file_type().is_symlink() {
+                    return Err(SftpOpError::Protocol(format!(
+                        "`{rel}` is a symlink; open its target instead of writing through the link"
+                    )));
+                }
+            }
             // mtime guard (optimistic concurrency like the local editor save):
             // stat directly via metadata instead of stat_file (avoids reading 8 KiB).
             if let Some(expected) = expected_mtime {
@@ -503,15 +694,17 @@ impl RemoteWorkspace {
                 .await
                 .map_err(|e| SftpOpError::from_sftp(&format!("stat {rel}"), e))
         })?;
-        // Sniff FileContentKind from in-memory content instead of re-reading over SFTP.
-        let sniff_len = content.len().min(BINARY_SNIFF_LEN);
-        let kind = classify_content_kind(&rel, &content[..sniff_len]);
+        // Classify the bytes just written instead of re-reading over SFTP.
+        let classified = filekind::classify(content, true, Path::new(&rel));
         Ok(FileMeta {
             path: rel,
             size: post_meta.len(),
-            kind,
+            kind: classified.kind,
             readonly: post_meta.permissions().is_readonly(),
             mtime_ms: meta_mtime_ms(&post_meta),
+            mime: Some(classified.mime.to_string()),
+            link_target: None,
+            target_path: None,
         })
     }
 
@@ -806,9 +999,9 @@ mod tests {
     }
 
     #[test]
-    fn image_detection() {
-        assert!(is_image_path("x/logo.PNG"));
-        assert!(!is_image_path("README.md"));
+    fn image_extension_hint_matches_every_lane() {
+        assert!(filekind::has_image_extension("x/logo.PNG"));
+        assert!(!filekind::has_image_extension("README.md"));
     }
 
     #[test]
@@ -878,18 +1071,66 @@ mod tests {
     }
 
     #[test]
-    fn classify_content_kind_in_memory() {
+    fn symlink_targets_resolve_only_inside_the_root() {
+        let root = "/home/u/repo";
         assert_eq!(
-            classify_content_kind("img/a.png", b"\x89PNG\0\0"),
-            FileContentKind::Image
+            inside_rel(root, "/home/u/repo/src/a.rs"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(inside_rel(root, "/home/u/repo"), Some(String::new()));
+        // Component boundaries: a sibling with the same prefix is outside.
+        assert_eq!(inside_rel(root, "/home/u/repo2/a.rs"), None);
+        assert_eq!(inside_rel(root, "/home/u/a.rs"), None);
+        assert_eq!(inside_rel(root, "/home/u/repo/../a.rs"), None);
+        assert_eq!(inside_rel("/", "/x/y"), Some("x/y".into()));
+    }
+
+    #[test]
+    fn symlink_component_paths_walk_every_prefix() {
+        assert_eq!(
+            symlink_component_paths("/home/u/repo", "linkdir/sub/file.txt"),
+            [
+                "/home/u/repo/linkdir",
+                "/home/u/repo/linkdir/sub",
+                "/home/u/repo/linkdir/sub/file.txt"
+            ]
         );
         assert_eq!(
-            classify_content_kind("bin/a.dat", b"abc\0def"),
-            FileContentKind::Binary
+            symlink_component_paths("/home/u/repo/", "a.txt"),
+            ["/home/u/repo/a.txt"]
+        );
+        assert!(symlink_component_paths("/home/u/repo", "").is_empty());
+    }
+
+    #[test]
+    fn posix_normalization_resolves_dots_and_clamps_at_the_root() {
+        assert_eq!(normalize_posix("/a/./b/../c"), "/a/c");
+        assert_eq!(normalize_posix("/../a"), "/a");
+        assert_eq!(normalize_posix("//a//b/"), "/a/b");
+        assert_eq!(normalize_posix("/"), "/");
+        // A broken link that climbs out of the root lands outside it…
+        assert_eq!(inside_rel("/r", &normalize_posix("/r/sub/../../x")), None);
+        // …and one that climbs within the root stays inside.
+        assert_eq!(
+            inside_rel("/r", &normalize_posix("/r/sub/../x")),
+            Some("x".into())
+        );
+    }
+
+    #[test]
+    fn content_classification_comes_from_the_shared_classifier() {
+        use crate::filekind::{classify, FileKind};
+        assert_eq!(
+            classify(b"\x89PNG\0\0", true, Path::new("img/a.png")).kind,
+            FileKind::Image
         );
         assert_eq!(
-            classify_content_kind("src/a.rs", b"fn main() {}\n"),
-            FileContentKind::Text
+            classify(b"abc\0def", true, Path::new("bin/a.dat")).kind,
+            FileKind::Binary
+        );
+        assert_eq!(
+            classify(b"fn main() {}\n", true, Path::new("src/a.rs")).kind,
+            FileKind::Text
         );
     }
 

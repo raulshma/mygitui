@@ -48,6 +48,7 @@
     "codemirror": "^6.0.2",
     "dompurify": "^3.4.17",
     "markdown-it": "^15.0.3",
+    "pdfjs-dist": "^6.5.438",
     "shiki": "^4.5.0"
   },
   "devDependencies": {

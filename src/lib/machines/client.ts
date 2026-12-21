@@ -18,6 +18,7 @@
  */
 
 import { tempDir } from "@tauri-apps/api/path";
+import { bytesFromBase64 as decodeB64, bytesToBase64 as encodeB64 } from "$lib/base64";
 import { isTauri } from "$lib/entry/dragdrop";
 import {
   hostRelayExport,
@@ -38,6 +39,7 @@ import {
   machineHomeDir as machineHomeLocal,
   machineListDir as machineListLocal,
   machineReadFile as machineReadLocal,
+  machineReadRange as machineReadRangeLocal,
   machineRenameEntry as machineRenameLocal,
   machineSetReadonly as machineSetReadonlyLocal,
   machineStat as machineStatLocal,
@@ -95,22 +97,6 @@ function targetOf(ref: MachineRef): MachineTarget {
 // end to end) — no FE-side field mapping anywhere in this layer.
 
 // -- base64 helpers (chunk-safe) ----------------------------------------------
-
-function encodeB64(bytes: Uint8Array): string {
-  let out = "";
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    out += btoa(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
-  }
-  return out;
-}
-
-function decodeB64(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
 
 // -- Host capability gate --------------------------------------------------------
 
@@ -234,6 +220,32 @@ export async function machineRead(ref: MachineRef, path: string): Promise<Uint8A
     return out;
   }
   return new Uint8Array(await machineReadLocal(targetOf(ref), path));
+}
+
+/**
+ * At most `length` bytes of one Machine file from `offset`
+ * (`machine_read_range`, ADR 0020): the hex fallback's page, and the only
+ * read for content over the read cap. `length` is clamped by the lane
+ * (1 MiB on a Host); an offset at or past the end yields empty bytes.
+ */
+export async function machineReadRange(
+  ref: MachineRef,
+  path: string,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  assertDesktop(ref);
+  if (ref.kind === "host") {
+    const result = (await hostOp(ref.hostId, "host.readFileChunk", {
+      path,
+      offset,
+      length: Math.min(Math.max(0, length), HOST_CHUNK),
+    })) as { contentB64: string; size: number } | null;
+    return decodeB64(result?.contentB64 ?? "");
+  }
+  return new Uint8Array(
+    await machineReadRangeLocal(targetOf(ref), path, offset, length),
+  );
 }
 
 /**

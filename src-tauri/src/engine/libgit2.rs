@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use git2::{
-    BlameOptions, Branch, Commit, Delta, Diff, DiffFindOptions, DiffOptions, ObjectType, Oid,
-    Patch, Reference, Repository, Signature, StatusOptions,
+    BlameOptions, Branch, Commit, Delta, Diff, DiffFindOptions, DiffOptions, FileMode, ObjectType,
+    Oid, Patch, Reference, Repository, Signature, StatusOptions,
 };
 use imara_diff::{Algorithm, Diff as WordDiff, InternedInput, TokenSource};
 use parking_lot::Mutex;
@@ -19,13 +19,15 @@ use parking_lot::Mutex;
 use super::git_engine::{
     CheckoutProgress, EngineError, EngineResult, FetchProgress, GitEngine, PushProgress,
 };
-use super::paths::validate_workdir_path;
+use super::paths::{refuse_outside_symlink, validate_workdir_path};
 use super::types::{
-    BlameLine, BlameQuery, BranchInfo, ChangeKind, CommitInfo, CommitOptions, DiffHunk, DiffLine,
-    DiffRenderOptions, DiffSide, FetchOptions, FileCounts, FileDiff, GitSignature, HookInfo,
-    LogFilter, MergeMode, NetStats, PullOptions, PushOptions, RemoteBranchInfo, RemoteInfo,
-    RepoStatus, SigningInfo, StageRequest, StageTarget, StatusEntry, TagInfo,
+    BlameLine, BlameQuery, BlobInfo, BranchInfo, ChangeKind, CommitInfo, CommitOptions, DiffHunk,
+    DiffLine, DiffRenderOptions, DiffSide, FetchOptions, FileCounts, FileDiff, GitSignature,
+    HookInfo, LogFilter, MergeMode, NetStats, PullOptions, PushOptions, RemoteBranchInfo,
+    RemoteInfo, RepoStatus, SigningInfo, StageRequest, StageTarget, StatusEntry, SubmoduleChange,
+    TagInfo, GITLINK_MODE, LINK_MODE,
 };
+use crate::filekind::{self, FileKind};
 // Shared IPC read cap (`repo_read_file`): blame materializes the same file.
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
 
@@ -58,11 +60,6 @@ fn log_cancelled(cancel: Option<&dyn Fn() -> bool>) -> bool {
 /// ~40 MB at the limit).
 const LOG_ORDER_CACHE_MAX_COMMITS: usize = 2_000_000;
 
-/// File extensions treated as images for diff rendering.
-const IMAGE_EXTENSIONS: [&str; 9] = [
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-];
-
 /// Clear rejection for a file above the shared repo_read_file IPC cap
 /// (`crate::ipc::diff::READ_FILE_MAX_BYTES`): blame materializes the
 /// whole final file, and a multi-GB blob must fail instead of freezing
@@ -74,6 +71,63 @@ fn blame_too_large(path: &str, bytes: u64) -> EngineError {
         bytes / (1024 * 1024),
         crate::ipc::diff::READ_FILE_MAX_BYTES / (1024 * 1024)
     ))
+}
+
+/// Stream `[offset, offset + length)` of blob `id` (`total` bytes) out
+/// of `git cat-file`: drain `offset` bytes, take `length`, kill the
+/// child so a small slice of a huge blob never inflates the rest.
+/// `expected` is derived from `total`, so a short read means the child
+/// failed rather than the blob simply ending.
+fn blob_slice_via_cat_file(
+    repo: &Repository,
+    id: git2::Oid,
+    total: u64,
+    offset: u64,
+    length: usize,
+) -> EngineResult<Vec<u8>> {
+    use std::io::Read;
+    if offset >= total || length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut child = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["cat-file", "blob", &id.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| EngineError::Invalid(format!("spawning `git cat-file`: {e}")))?;
+    let mut pipe = child.stdout.take().expect("stdout piped above");
+    let read_fail =
+        |e: std::io::Error| EngineError::Invalid(format!("reading `git cat-file` output: {e}"));
+    let mut remaining_skip = offset;
+    let mut scratch = [0u8; 8192];
+    while remaining_skip > 0 {
+        let want = remaining_skip.min(scratch.len() as u64) as usize;
+        match pipe.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => remaining_skip -= n as u64,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(read_fail(e));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let take_result = pipe.by_ref().take(length as u64).read_to_end(&mut out);
+    let _ = child.kill();
+    let _ = child.wait();
+    take_result.map_err(read_fail)?;
+    let expected = (total.saturating_sub(offset)).min(length as u64) as usize;
+    if out.len() < expected {
+        return Err(EngineError::Invalid(format!(
+            "`git cat-file blob {id}` yielded {} of {expected} bytes",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Same rejection for `blob` (image diffs): both diff sides materialize
@@ -516,14 +570,6 @@ fn short_ref_name(full: &str) -> Option<&str> {
         .find_map(|prefix| full.strip_prefix(prefix))
 }
 
-fn is_image_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
 /// Component-wise prefix match: `src` matches `src` and `src/main.py`
 /// but not `srcx/file.py`.
 fn path_matches(path: &str, filter: &str) -> bool {
@@ -563,6 +609,32 @@ fn resolve_commit<'r>(repo: &'r Repository, spec: &str) -> EngineResult<Commit<'
 /// detail diffs a root commit against it; it is a *tree* object, not a
 /// commit, and may not exist in a given repo's object database yet.
 const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// `(blob id, raw mode)` of `path` on a stored side (index or tree);
+/// the side→entry resolution `blob_info` and `blob_range` share.
+fn side_entry_id(repo: &Repository, side: &DiffSide, path: &str) -> EngineResult<(git2::Oid, u32)> {
+    match side {
+        DiffSide::Worktree => Err(EngineError::Invalid(
+            "worktree side has no stored entry".into(),
+        )),
+        DiffSide::Index => {
+            let index = repo.index()?;
+            let entry = index
+                .get_path(Path::new(path), 0)
+                .ok_or_else(|| EngineError::Invalid(format!("`{path}` not found in the index")))?;
+            Ok((entry.id, entry.mode))
+        }
+        DiffSide::Head | DiffSide::Commit(_) => {
+            let tree = side_tree(repo, side)?.ok_or_else(|| {
+                EngineError::Invalid(format!("`{path}` not found: side has no tree"))
+            })?;
+            let entry = tree.get_path(Path::new(path)).map_err(|e| {
+                EngineError::Invalid(format!("`{path}` not found in `{side:?}`: {e}"))
+            })?;
+            Ok((entry.id(), entry.filemode() as u32))
+        }
+    }
+}
 
 /// Resolve a diff side to a tree. `None` means "empty tree" (unborn HEAD).
 fn side_tree<'r>(repo: &'r Repository, side: &DiffSide) -> EngineResult<Option<git2::Tree<'r>>> {
@@ -998,6 +1070,9 @@ fn diff_opts(new: &DiffSide, render: DiffRenderOptions) -> DiffOptions {
     if matches!(new, DiffSide::Worktree) {
         opts.include_untracked(true).recurse_untracked_dirs(true);
     }
+    // A file ↔ symlink ↔ gitlink change is one `T` row, as git reports it
+    // (ADR 0020); without this libgit2 splits it into a delete + add pair.
+    opts.include_typechange(true);
     render.apply_to(&mut opts);
     opts
 }
@@ -1090,24 +1165,26 @@ fn build_diff<'r>(
 }
 
 /// Untracked files carry no patch from libgit2; build an "all added" hunk by
-/// reading the workdir file. Returns `Err(())`-style `None` with `binary`
-/// reported for files with NUL bytes, and skips files larger than 1 MiB.
+/// reading the workdir file — text only: anything the classifier says is
+/// not text (image, PDF, binary, …) gets no line hunks and is rendered by
+/// its File kind instead, and a link is never followed. Returns `None`
+/// and skips files larger than 1 MiB (rendered by kind as well).
 const UNTRACKED_SYNTH_LIMIT: u64 = 1024 * 1024;
 
 fn untracked_file_hunk(repo: &Repository, path: &str) -> Option<(bool, Vec<DiffHunk>, u32)> {
     let workdir = repo.workdir()?;
     let file_path = workdir.join(path);
-    let Ok(meta) = std::fs::metadata(&file_path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
         return None;
     };
-    if meta.len() > UNTRACKED_SYNTH_LIMIT {
+    if meta.file_type().is_symlink() || meta.len() > UNTRACKED_SYNTH_LIMIT {
         return None;
     }
     let Ok(bytes) = std::fs::read(&file_path) else {
         return None;
     };
-    if bytes.contains(&0) {
-        return Some((true, Vec::new(), 0)); // binary
+    if !untracked_is_text(&bytes, path) {
+        return Some((true, Vec::new(), 0)); // rendered by kind
     }
     let text = String::from_utf8_lossy(&bytes);
     let mut split: Vec<&str> = text.split('\n').collect();
@@ -1133,20 +1210,125 @@ fn untracked_file_hunk(repo: &Repository, path: &str) -> Option<(bool, Vec<DiffH
     Some((false, hunks, additions))
 }
 
+/// Whether an untracked file gets line hunks: valid UTF-8 text per the one
+/// classifier (so a non-UTF-8 file is never shown as lossy text). Shared
+/// with the remote engine's untracked synthesis.
+pub(crate) fn untracked_is_text(bytes: &[u8], path: &str) -> bool {
+    use crate::filekind::FileKind;
+    matches!(
+        crate::filekind::classify(bytes, true, Path::new(path)).kind,
+        FileKind::Text | FileKind::Markdown
+    )
+}
+
+/// Change-kind metadata for one delta (ADR 0020): what git already knows
+/// without reading content — status, modes, blob ids and sizes (from the
+/// ODB header, never the body) — plus the stored link text and gitlink
+/// commits where the modes say so.
+struct DeltaChange {
+    status: ChangeKind,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    old_size: Option<u64>,
+    new_size: Option<u64>,
+    old_oid: Option<String>,
+    new_oid: Option<String>,
+    old_link_target: Option<String>,
+    link_target: Option<String>,
+    submodule: Option<SubmoduleChange>,
+}
+
+/// Git file mode as the raw bits (`0o100644`), `None` for a side that
+/// does not exist (libgit2 reports mode 0 there).
+fn delta_mode(file: &git2::DiffFile<'_>) -> Option<u32> {
+    match file.mode() {
+        FileMode::Unreadable => None,
+        mode => Some(u32::from(mode)),
+    }
+}
+
+/// Content size of one side: the ODB header for a known blob (a worktree
+/// file's id may name an object that was never written), else the file
+/// on disk, else unknown.
+fn delta_size(repo: &Repository, file: &git2::DiffFile<'_>) -> Option<u64> {
+    // Mode 0 (Unreadable) is a side that does not exist — e.g. the old
+    // side of an untracked delta, whose path still names a worktree file.
+    if file.mode() == FileMode::Unreadable {
+        return None;
+    }
+    // A gitlink names a commit; its "size" is not a file size.
+    if file.mode() == FileMode::Commit {
+        return None;
+    }
+    let id = file.id();
+    if !id.is_zero() {
+        if let Ok((size, _)) = repo.odb().and_then(|odb| odb.read_header(id)) {
+            return Some(size as u64);
+        }
+    }
+    let path = file.path()?;
+    let workdir = repo.workdir()?;
+    std::fs::symlink_metadata(workdir.join(path))
+        .ok()
+        .map(|meta| meta.len())
+}
+
+/// Stored link text for a symlink side: the blob when it has one (link
+/// blobs are a few bytes), the link itself for a worktree-side link.
+fn delta_link_target(repo: &Repository, file: &git2::DiffFile<'_>) -> Option<String> {
+    let id = file.id();
+    if !id.is_zero() {
+        if let Ok(blob) = repo.find_blob(id) {
+            return Some(String::from_utf8_lossy(blob.content()).into_owned());
+        }
+    }
+    let path = file.path()?;
+    let workdir = repo.workdir()?;
+    std::fs::read_link(workdir.join(path))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn delta_oid(file: &git2::DiffFile<'_>) -> Option<String> {
+    let id = file.id();
+    (!id.is_zero()).then(|| id.to_string())
+}
+
+fn delta_change(repo: &Repository, delta: &git2::DiffDelta<'_>) -> DeltaChange {
+    let (old, new) = (delta.old_file(), delta.new_file());
+    let link = |file: &git2::DiffFile<'_>| file.mode() == FileMode::Link;
+    let gitlink = |file: &git2::DiffFile<'_>| file.mode() == FileMode::Commit;
+    DeltaChange {
+        status: kind_from_status(delta.status()),
+        old_mode: delta_mode(&old),
+        new_mode: delta_mode(&new),
+        old_size: delta_size(repo, &old),
+        new_size: delta_size(repo, &new),
+        old_oid: delta_oid(&old),
+        new_oid: delta_oid(&new),
+        old_link_target: link(&old).then(|| delta_link_target(repo, &old)).flatten(),
+        link_target: link(&new).then(|| delta_link_target(repo, &new)).flatten(),
+        submodule: (gitlink(&old) || gitlink(&new)).then_some(SubmoduleChange {
+            old_commit: gitlink(&old).then(|| old.id().to_string()),
+            new_commit: gitlink(&new).then(|| new.id().to_string()),
+        }),
+    }
+}
+
 /// Count-only twin of [`untracked_file_hunk`] for `status_counts`: same
-/// size guard and NUL-binary check, but no `Vec<DiffLine>` build — the
+/// size guard and text verdict, but no `Vec<DiffLine>` build — the
 /// caller discards the hunks anyway. Line count = `'\n'` count plus a
 /// trailing partial line (empty file = 0), mirroring the split semantics
 /// above (a trailing newline does not invent an extra line).
 fn untracked_file_count(repo: &Repository, path: &str) -> Option<(bool, u32)> {
     let workdir = repo.workdir()?;
     let file_path = workdir.join(path);
-    let meta = std::fs::metadata(&file_path).ok()?;
-    if meta.len() > UNTRACKED_SYNTH_LIMIT {
+    let meta = std::fs::symlink_metadata(&file_path).ok()?;
+    if meta.file_type().is_symlink() || meta.len() > UNTRACKED_SYNTH_LIMIT {
         return None;
     }
     let bytes = std::fs::read(&file_path).ok()?;
-    if bytes.contains(&0) {
+    if !untracked_is_text(&bytes, path) {
         return Some((true, 0));
     }
     if bytes.is_empty() {
@@ -1275,7 +1457,7 @@ pub(crate) fn file_from_delta(
     // the BINARY flag while loading the patch content.
     let patch = Patch::from_diff(diff, idx)?;
     let mut binary = delta.flags().contains(git2::DiffFlags::BINARY);
-    let is_image = is_image_path(&path);
+    let is_image = crate::filekind::has_image_extension(&path);
     let mut hunks = Vec::new();
     let mut additions = 0u32;
     let mut deletions = 0u32;
@@ -1329,6 +1511,18 @@ pub(crate) fn file_from_delta(
         }
     }
 
+    let DeltaChange {
+        status,
+        old_mode,
+        new_mode,
+        old_size,
+        new_size,
+        old_oid,
+        new_oid,
+        old_link_target,
+        link_target,
+        submodule,
+    } = delta_change(repo, &delta);
     Ok(Some(FileDiff {
         path,
         old_path,
@@ -1337,6 +1531,16 @@ pub(crate) fn file_from_delta(
         additions,
         deletions,
         hunks,
+        status: Some(status),
+        old_mode,
+        new_mode,
+        old_size,
+        new_size,
+        old_oid,
+        new_oid,
+        old_link_target,
+        link_target,
+        submodule,
     }))
 }
 
@@ -3063,6 +3267,9 @@ impl GitEngine for Libgit2Engine {
         match side {
             DiffSide::Worktree => {
                 let full = workdir.join(Path::new(path));
+                // A link out of the workdir is refused, not followed
+                // (ADR 0020); one that stays inside reads its target.
+                refuse_outside_symlink(workdir, &full, path).map_err(EngineError::Invalid)?;
                 let meta = std::fs::metadata(&full).map_err(|_| {
                     EngineError::Invalid(format!("`{path}` not found in the working tree"))
                 })?;
@@ -3117,6 +3324,86 @@ impl GitEngine for Libgit2Engine {
                     .map(|b| b.content().to_vec())
                     .map_err(Into::into)
             }
+        }
+    }
+
+    /// Worktree sides go through the workspace primitives (bounded head
+    /// read, symlink containment); tree/index sides classify the blob.
+    fn blob_info(&self, repo: &Repository, side: &DiffSide, path: &str) -> EngineResult<BlobInfo> {
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
+        validate_workdir_path(workdir, path)?;
+        if matches!(side, DiffSide::Worktree) {
+            return crate::workspace::worktree_blob_info(workdir, path)
+                .map_err(EngineError::Invalid);
+        }
+        let (id, mode) = side_entry_id(repo, side, path)?;
+        if mode == GITLINK_MODE {
+            return Err(EngineError::Invalid(format!(
+                "`{path}` is a submodule (gitlink), not a file"
+            )));
+        }
+        // Size from the ODB header, then the shared size rule: a blob over
+        // the preview cap is never inflated just to name it.
+        let len = repo.odb()?.read_header(id)?.0 as u64;
+        if mode == LINK_MODE {
+            let target = repo.find_blob(id)?.content().to_vec();
+            return Ok(BlobInfo {
+                size: len,
+                kind: FileKind::Symlink,
+                mime: filekind::SYMLINK_MIME.to_string(),
+                link_target: Some(String::from_utf8_lossy(&target).into_owned()),
+            });
+        }
+        let head = if len > READ_FILE_MAX_BYTES {
+            Vec::new()
+        } else {
+            repo.find_blob(id)?.content().to_vec()
+        };
+        let classified = filekind::classify_sized(&head, len, Path::new(path));
+        Ok(BlobInfo {
+            size: len,
+            kind: classified.kind,
+            mime: classified.mime.to_string(),
+            link_target: None,
+        })
+    }
+
+    /// A stored blob has no libgit2 seek — a packed object inflates only
+    /// whole — so the slice streams out of `git cat-file` instead: the
+    /// pipe is drained for `offset` bytes, `length` bytes are taken, and
+    /// the child is killed, whatever the blob's size (the hex prefix of
+    /// an over-cap packed blob included). `git` missing or failing falls
+    /// back to the capped whole read, which refuses over the cap.
+    fn blob_range(
+        &self,
+        repo: &Repository,
+        side: &DiffSide,
+        path: &str,
+        offset: u64,
+        length: usize,
+    ) -> EngineResult<Vec<u8>> {
+        if matches!(side, DiffSide::Worktree) {
+            let workdir = repo
+                .workdir()
+                .ok_or_else(|| EngineError::Invalid("bare repository has no workdir".into()))?;
+            validate_workdir_path(workdir, path)?;
+            return crate::workspace::read_range_impl(workdir, path, offset, length)
+                .map(|(slice, _)| slice)
+                .map_err(EngineError::Invalid);
+        }
+        let (id, _mode) = side_entry_id(repo, side, path)?;
+        let total = repo.odb()?.read_header(id)?.0 as u64;
+        match blob_slice_via_cat_file(repo, id, total, offset, length) {
+            Ok(slice) => Ok(slice),
+            Err(_) if total <= READ_FILE_MAX_BYTES => {
+                let content = repo.find_blob(id)?.content().to_vec();
+                let start = offset.min(content.len() as u64) as usize;
+                let end = start.saturating_add(length).min(content.len());
+                Ok(content[start..end].to_vec())
+            }
+            Err(e) => Err(e),
         }
     }
 

@@ -2402,9 +2402,10 @@ async fn dispatch(
         }
         "host.machineStat" => {
             let raw = sp(p, "path");
+            // The content kind rides along (ADR 0020): one bounded head read.
             match run_blocking(move || {
                 let path = crate::machine_files::normalize_absolute(&raw)?;
-                crate::machine_files::local_entry_info(&path)
+                crate::machine_files::local_stat_info(&path)
             }) {
                 Ok(info) => match serde_json::to_value(&info) {
                     Ok(v) => Response::ok(v),
@@ -2908,6 +2909,9 @@ fn is_mutating_op(op: &str) -> bool {
             | "forge_context"
             | "forge_snapshot"
             | "forge_pr_files"
+            | "forge_pr_refs"
+            | "forge_pr_blob"
+            | "forge_pr_blob_range"
             | "forge_commit_checks"
             | "forge_pr_review_threads"
             | "repo_log"
@@ -2915,6 +2919,8 @@ fn is_mutating_op(op: &str) -> bool {
             | "repo_file_history"
             | "repo_diff_stream"
             | "repo_blob"
+            | "repo_blob_info"
+            | "repo_read_range"
             | "repo_health"
             | "repo_commit_message"
             | "sparse_info"
@@ -3338,6 +3344,42 @@ where
     })
 }
 
+/// Most bytes `repo_read_file` / `repo_blob` put in one daemon response
+/// (ADR 0020). Base64 turns it into ~10.7 MiB of JSON — inside the
+/// 16 MiB MGP frame with room for the envelope. A bigger file is read in
+/// `repo_read_range` chunks instead, up to the shared preview cap, so a
+/// Host read no longer fails where the old one-shot envelope ended.
+const REPO_READ_ONESHOT_MAX: u64 = 8 * 1024 * 1024;
+
+/// Per-side content cap of a `forge_pr_blob` response: two sides of this
+/// size base64 to ~13.4 MiB of JSON, under the 16 MiB response frame. A
+/// larger side answers with oid/size/kind and no content (the viewer falls
+/// back to the REST patch); the in-process command keeps the 32 MiB cap —
+/// a gh download cannot be chunked without a Host-side cache.
+const FORGE_BLOB_SIDE_MAX: u64 = 5 * 1024 * 1024;
+
+/// What a daemon single-response file read answers: the bytes, or the
+/// size of a file that has to come in `repo_read_range` chunks instead.
+enum RepoRead {
+    Bytes(Vec<u8>),
+    TooLarge { size: u64 },
+}
+
+impl RepoRead {
+    fn into_response(self) -> Response {
+        match self {
+            RepoRead::Bytes(bytes) => Response::ok(json!({ "contentB64": b64(&bytes) })),
+            RepoRead::TooLarge { size } => Response::err(
+                "too_large",
+                format!(
+                    "{size} bytes exceed the {} MiB single-response limit; read it in repo_read_range chunks",
+                    REPO_READ_ONESHOT_MAX / (1024 * 1024)
+                ),
+            ),
+        }
+    }
+}
+
 /// Run `f` under the repo lock as a mutation (generation bump after, like
 /// the desktop op queue).
 fn mut_with_repo<T, F>(handle: &Arc<crate::repo::RepoHandle>, f: F) -> Result<T, String>
@@ -3443,6 +3485,7 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "machine_list_dir",
     "machine_stat",
     "machine_read_file",
+    "machine_read_range",
     "machine_write_file",
     "machine_create_entry",
     "machine_rename_entry",
@@ -3472,6 +3515,7 @@ pub(crate) const CLIENT_LOCAL_OPS: &[&str] = &[
     "secrets_delete",
     "github_configure",
     "export_text",
+    "export_bytes",
     "hosts_list",
     "host_local_status",
     "host_ensure_local",
@@ -4209,13 +4253,92 @@ async fn dispatch_engine_op2(
                 match read_with_repo(
                     &handle,
                     move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
-                        h.engine().blob(repo, &side, &path)
+                        // Size from the ODB header first: a blob past the
+                        // single-response limit is refused before it is
+                        // inflated — the Client reads it in chunks instead.
+                        let size = h.engine().blob_info(repo, &side, &path)?.size;
+                        if size > REPO_READ_ONESHOT_MAX {
+                            return Ok(RepoRead::TooLarge { size });
+                        }
+                        Ok(RepoRead::Bytes(h.engine().blob(repo, &side, &path)?))
                     },
                 ) {
-                    Ok(bytes) => Response::ok(json!(bytes)),
+                    Ok(read) => read.into_response(),
                     Err(e) => Response::err("engine", e),
                 },
             )
+        }
+        // Kind, MIME and size of a blob on a diff side (ADR 0020). The
+        // worktree side is a Host filesystem read — no repo lock needed;
+        // the stored sides classify through the engine.
+        "repo_blob_info" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let side: crate::engine::types::DiffSide =
+                match serde_json::from_value(p["side"].clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Response::err("invalid", e.to_string())),
+                };
+            let path = sp(p, "path");
+            if matches!(side, crate::engine::types::DiffSide::Worktree) {
+                let root = handle.root.clone();
+                return Some(
+                    match run_blocking(move || LocalWorkspaceService::new(root).blob_info(&path)) {
+                        Ok(info) => Response::ok(json!(info)),
+                        Err(e) => Response::err("io", e),
+                    },
+                );
+            }
+            Some(
+                match read_with_repo(&handle, move |h, repo| {
+                    h.engine().blob_info(repo, &side, &path)
+                }) {
+                    Ok(info) => Response::ok(json!(info)),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        // Bounded slice of a blob on a diff side (ADR 0020): the hex
+        // fallback's page, and the chunk a whole file is assembled from.
+        // Each call is capped by the workspace range limit, so the base64
+        // envelope stays far inside an MGP frame at any offset.
+        "repo_read_range" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let side: crate::engine::types::DiffSide =
+                match serde_json::from_value(p["side"].clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Response::err("invalid", e.to_string())),
+                };
+            let path = sp(p, "path");
+            let offset = uparam(p, "offset", 0);
+            let length = usize::try_from(uparam(p, "length", 0)).unwrap_or(usize::MAX);
+            let (bytes, size) = if matches!(side, crate::engine::types::DiffSide::Worktree) {
+                let root = handle.root.clone();
+                match run_blocking(move || {
+                    LocalWorkspaceService::new(root).read_range(&path, offset, length)
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Response::err("io", e)),
+                }
+            } else {
+                match read_with_repo(&handle, move |h, repo| {
+                    let size = h.engine().blob_info(repo, &side, &path)?.size;
+                    let bytes = h.engine().blob_range(repo, &side, &path, offset, length)?;
+                    Ok((bytes, size))
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Response::err("engine", e)),
+                }
+            };
+            Some(Response::ok(json!({
+                "contentB64": b64(&bytes),
+                "size": size,
+            })))
         }
         "repo_status_counts" => {
             let handle = match repo_handle(daemon, p) {
@@ -4778,6 +4901,91 @@ async fn dispatch_engine_op2(
             let number = uparam(p, "number", 0);
             Some(
                 match forge_blocking(move || crate::forge::forge_pr_files_sync(&repo, number)) {
+                    Ok(v) => Response::ok(json!(v)),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
+                },
+            )
+        }
+        "forge_pr_refs" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let (repo, _) = forge_repo(p, &handle);
+            let number = uparam(p, "number", 0);
+            Some(
+                match forge_blocking(move || crate::forge::forge_pr_refs_sync(&repo, number)) {
+                    Ok(v) => Response::ok(json!(v)),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
+                },
+            )
+        }
+        "forge_pr_blob" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let (repo, _) = forge_repo(p, &handle);
+            let path = sp(p, "path");
+            let previous_path = sp_opt(p, "previous_path");
+            let base_sha = sp(p, "base_sha");
+            let head_sha = sp(p, "head_sha");
+            let sides = sp_opt(p, "sides");
+            Some(
+                match forge_blocking(move || {
+                    crate::forge::forge_pr_blob_sync(
+                        &repo,
+                        &path,
+                        previous_path.as_deref(),
+                        &base_sha,
+                        &head_sha,
+                        sides.as_deref(),
+                        FORGE_BLOB_SIDE_MAX,
+                    )
+                }) {
+                    Ok(v) => Response::ok(json!(v)),
+                    Err(e) => Response::err_detail(
+                        "forge",
+                        e.to_string(),
+                        serde_json::to_value(&e).unwrap_or(serde_json::Value::Null),
+                    ),
+                },
+            )
+        }
+        "forge_pr_blob_range" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let (repo, _) = forge_repo(p, &handle);
+            let path = sp(p, "path");
+            let previous_path = sp_opt(p, "previous_path");
+            let base_sha = sp(p, "base_sha");
+            let head_sha = sp(p, "head_sha");
+            let side = sp(p, "side");
+            let offset = uparam(p, "offset", 0);
+            let length = uparam(p, "length", 0);
+            Some(
+                match forge_blocking(move || {
+                    crate::forge::forge_pr_blob_range_sync(
+                        &repo,
+                        &path,
+                        previous_path.as_deref(),
+                        &base_sha,
+                        &head_sha,
+                        &side,
+                        offset,
+                        length,
+                    )
+                }) {
                     Ok(v) => Response::ok(json!(v)),
                     Err(e) => Response::err_detail(
                         "forge",
@@ -7846,14 +8054,27 @@ async fn dispatch_engine_op(
             }
         }
         "repo_read_file" => {
-            let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return r,
+            };
             let path = p["path"].as_str().unwrap_or("").to_string();
             let root = handle.root.clone();
             match run_blocking(move || {
                 let ws = LocalWorkspaceService::new(root);
-                ws.read_file_or_empty(&path, 8 * 1024 * 1024).map_err(|e| e.to_string())
+                // The size comes from metadata alone: a file past the
+                // single-response limit is a labelled refusal, never a
+                // read that is then thrown away. A missing path has no
+                // range and reads as the documented empty content.
+                let size = ws.read_range(&path, 0, 0).map_or(0, |(_, size)| size);
+                if size > REPO_READ_ONESHOT_MAX {
+                    return Ok(RepoRead::TooLarge { size });
+                }
+                Ok(RepoRead::Bytes(
+                    ws.read_file_or_empty(&path, REPO_READ_ONESHOT_MAX as usize)?,
+                ))
             }) {
-                Ok(bytes) => Response::ok(json!({"contentB64": b64(&bytes)})),
+                Ok(read) => read.into_response(),
                 Err(e) => Response::err("io", e),
             }
         }
@@ -9719,7 +9940,14 @@ where
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         if let Some(bytes) = embedded_web_file(rel) {
-            let header = static_response_header(200, content_type_for(rel), bytes.len(), rel);
+            let content_type = content_type_for(rel);
+            let header = static_response_header(
+                200,
+                content_type,
+                bytes.len(),
+                rel,
+                &document_headers(content_type, &bytes),
+            );
             stream
                 .write_all(header.as_bytes())
                 .await
@@ -9756,7 +9984,13 @@ where
             br#"{"error":"web bundle not installed on this Host (see spec 05.5)"}"#.to_vec(),
         ),
     };
-    let header = static_response_header(status, content_type, body.len(), rel);
+    let header = static_response_header(
+        status,
+        content_type,
+        body.len(),
+        rel,
+        &document_headers(content_type, &body),
+    );
     stream
         .write_all(header.as_bytes())
         .await
@@ -9793,15 +10027,87 @@ fn service_worker_header(rel: &str) -> &'static str {
     }
 }
 
-/// Full response header block for a served bundle file. The blank
-/// line terminating the headers appears exactly once, at the very
-/// end, for every file kind (shell, worker, hashed asset, errors).
-fn static_response_header(status: u16, content_type: &str, len: usize, rel: &str) -> String {
+/// Full response header block for a served bundle file. `extra` carries
+/// the per-file-kind headers (the document's CSP) and must be empty or
+/// CRLF-terminated lines. The blank line terminating the headers appears
+/// exactly once, at the very end, for every file kind (shell, worker,
+/// hashed asset, errors).
+fn static_response_header(
+    status: u16,
+    content_type: &str,
+    len: usize,
+    rel: &str,
+    extra: &str,
+) -> String {
     format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: {}\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: {}\r\n{}{}Connection: close\r\n\r\n",
         static_cache_control(rel),
         service_worker_header(rel),
+        extra,
     )
+}
+
+/// Headers only an HTML document carries: its Content-Security-Policy.
+/// Scripts, styles and the service worker get none — a policy on those
+/// responses would constrain the worker's own fetches, not the page.
+fn document_headers(content_type: &str, body: &[u8]) -> String {
+    if content_type.starts_with("text/html") {
+        format!("Content-Security-Policy: {}\r\n", browser_csp(body))
+    } else {
+        String::new()
+    }
+}
+
+/// The Browser Client's Content-Security-Policy (ADR 0020): the desktop
+/// webview's `tauri.conf.json` policy, plus the blob media/font sources
+/// and the same-origin worker the preview renderers need. Tauri rewrites
+/// its policy per document to admit inline scripts; nothing does that
+/// here, so the hashes of the document's own inline scripts — its
+/// pre-paint boot script — are computed into `script-src` instead.
+fn browser_csp(html: &[u8]) -> String {
+    let mut script_src = String::from("'self'");
+    for hash in inline_script_hashes(html) {
+        script_src.push(' ');
+        script_src.push_str(&hash);
+    }
+    script_src.push_str(" 'wasm-unsafe-eval'");
+    format!(
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' blob:; media-src 'self' blob:; worker-src 'self'; connect-src 'self' https://openrouter.ai http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'"
+    )
+}
+
+/// `'sha256-…'` source expressions for every inline `<script>` block of
+/// an HTML document, in document order. A browser hashes the exact text
+/// between the tags, whitespace included; a script with a `src` loads a
+/// file and has nothing inline to admit.
+fn inline_script_hashes(html: &[u8]) -> Vec<String> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(start) = find_subslice(rest, b"<script") {
+        let after_name = &rest[start + b"<script".len()..];
+        let Some(open_end) = find_subslice(after_name, b">") else {
+            break;
+        };
+        let tag = &after_name[..open_end];
+        let body = &after_name[open_end + 1..];
+        let Some(close) = find_subslice(body, b"</script>") else {
+            break;
+        };
+        let has_src = tag
+            .windows(b"src=".len())
+            .any(|window| window.eq_ignore_ascii_case(b"src="));
+        if !has_src {
+            let digest = Sha256::digest(&body[..close]);
+            out.push(format!(
+                "'sha256-{}'",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            ));
+        }
+        rest = &body[close + b"</script>".len()..];
+    }
+    out
 }
 
 fn content_type_for(path: &str) -> &'static str {
@@ -9896,7 +10202,7 @@ mod static_serving_tests {
             ("assets/index-abc123.js", false),
             ("sw.js", true),
         ] {
-            let header = static_response_header(200, "text/plain", 42, rel);
+            let header = static_response_header(200, "text/plain", 42, rel, "");
             assert_eq!(
                 header.matches("\r\n\r\n").count(),
                 1,
@@ -9917,9 +10223,64 @@ mod static_serving_tests {
             );
         }
         // Error responses frame identically.
-        let header = static_response_header(404, "text/plain", 9, "index.html");
+        let header = static_response_header(404, "text/plain", 9, "index.html", "");
         assert!(header.starts_with("HTTP/1.1 404 X\r\n"), "{header:?}");
         assert_eq!(header.matches("\r\n\r\n").count(), 1, "{header:?}");
+    }
+
+    /// The Browser Client's policy (ADR 0020): the document's inline boot
+    /// script is admitted by hash — nothing rewrites this policy per
+    /// document the way Tauri does — a `src` script adds nothing, and the
+    /// only relaxations over the desktop policy are the preview's.
+    #[test]
+    fn document_csp_admits_its_inline_scripts_by_hash() {
+        let html = b"<html><head><script>boot();</script>\
+            <script type=\"module\" src=\"/assets/a.js\"></script>\
+            <SCRIPT defer SRC=\"/x.js\"></SCRIPT>\
+            <script>second()</script></head></html>";
+        let csp = browser_csp(html);
+        // sha256("boot();"), as a browser computes it over the tag's text.
+        assert!(
+            csp.contains("'sha256-BoYdILVZAmAQfhxvCgsBo5rtKe9f5WOaIkiGVKr7Y94='"),
+            "{csp}"
+        );
+        assert_eq!(csp.matches("'sha256-").count(), 2, "{csp}");
+        for directive in [
+            "default-src 'self'",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob: https:",
+            "font-src 'self' blob:",
+            "media-src 'self' blob:",
+            "worker-src 'self'",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+        ] {
+            assert!(csp.contains(directive), "{directive} missing from {csp}");
+        }
+        // Scripts stay hash-pinned: no blanket inline or eval (the wasm
+        // opt-in is not either of those).
+        let script_src = csp.split("; ").nth(1).unwrap();
+        assert!(script_src.starts_with("script-src 'self'"), "{script_src}");
+        assert!(!script_src.contains("'unsafe-inline'"), "{script_src}");
+        assert!(!script_src.contains("'unsafe-eval'"), "{script_src}");
+        assert!(script_src.ends_with("'wasm-unsafe-eval'"), "{script_src}");
+        // Only scripts load scripts: a `src` tag contributes no hash.
+        assert!(inline_script_hashes(b"<script src=\"/a.js\"></script>").is_empty());
+
+        // The header rides on HTML responses alone.
+        let doc = document_headers("text/html; charset=utf-8", html);
+        assert!(
+            doc.starts_with("Content-Security-Policy: default-src 'self'; "),
+            "{doc}"
+        );
+        assert!(doc.ends_with("\r\n"));
+        assert_eq!(document_headers("text/javascript; charset=utf-8", html), "");
+        assert_eq!(document_headers("application/javascript", html), "");
+        // With it, the response still has exactly one header terminator.
+        let header = static_response_header(200, "text/html", 42, "index.html", &doc);
+        assert_eq!(header.matches("\r\n\r\n").count(), 1, "{header:?}");
+        assert!(header.contains("Content-Security-Policy: "), "{header:?}");
     }
 
     #[test]
@@ -11702,6 +12063,217 @@ mod e2e_tests {
         let _ = std::fs::remove_dir_all(&source);
     }
 
+    /// ADR 0020 on the Host lane: stat and blob-info name the content
+    /// kind, every read answers the base64 envelope, a file past the
+    /// one-shot limit is a labelled `too_large` that the range op then
+    /// pages through, and the workdir symlink guard holds here too.
+    #[tokio::test]
+    async fn repo_file_kind_ops_over_mgp() {
+        let base = std::env::temp_dir().join(format!(
+            "mygitui-filekind-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = base.join("repo");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let data: Vec<u8> = (0u8..=99).collect();
+        {
+            let repo = git2::Repository::init(&repo_dir).unwrap();
+            let mut cfg = repo.config().unwrap();
+            cfg.set_str("user.name", "E2E").unwrap();
+            cfg.set_str("user.email", "e2e@example.com").unwrap();
+            std::fs::write(repo_dir.join("notes.md"), b"# hi").unwrap();
+            std::fs::write(
+                repo_dir.join("logo.png"),
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            )
+            .unwrap();
+            std::fs::write(repo_dir.join("data.bin"), &data).unwrap();
+            let mut index = repo.index().unwrap();
+            for path in ["notes.md", "logo.png", "data.bin"] {
+                index.add_path(std::path::Path::new(path)).unwrap();
+            }
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let sig = repo.signature().unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        // Uncommitted worktree files: a draft, and a file past the limit.
+        std::fs::write(repo_dir.join("draft.txt"), b"draft").unwrap();
+        let big: Vec<u8> = (0..REPO_READ_ONESHOT_MAX as usize + 1000)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(repo_dir.join("big.bin"), &big).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(base.join("outside.txt"), b"secret").unwrap();
+            std::os::unix::fs::symlink("../outside.txt", repo_dir.join("escape")).unwrap();
+        }
+
+        let daemon = Daemon::new(&DaemonConfig {
+            data_dir: data_dir.clone(),
+            tcp_port: 0,
+            announce_mdns: false,
+            relay_url: None,
+        })
+        .unwrap();
+        let mut client = connect_client(&daemon, "filekind-1", "local").await;
+
+        let resp = client.request("host.info", json!({})).await;
+        let caps = resp.result.unwrap()["capabilities"].clone();
+        assert!(
+            caps.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "files.kinds.v1"),
+            "files.kinds.v1 not advertised: {caps}"
+        );
+
+        let resp = client
+            .request("session.open", json!({"path": repo_dir.to_string_lossy()}))
+            .await;
+        assert!(resp.ok, "session.open failed: {:?}", resp.error);
+        let repo_id = resp.result.unwrap()["repoInfo"]["repo_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        /// `request` with the session's repo attached to the params.
+        async fn ask(
+            client: &mut TestClient,
+            repo_id: &str,
+            op: &str,
+            mut params: Value,
+        ) -> Response {
+            params["repo_id"] = json!(repo_id);
+            client.request(op, params).await
+        }
+        let unb64 = |body: &Value| {
+            crate::host::identity::unb64(body["contentB64"].as_str().unwrap()).unwrap()
+        };
+
+        // Stat names the kind from content, on the worktree file.
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_stat_file",
+            json!({"path": "draft.txt"}),
+        )
+        .await;
+        assert!(resp.ok, "repo_stat_file failed: {:?}", resp.error);
+        let meta = resp.result.unwrap();
+        assert_eq!(meta["kind"], json!("text"));
+        assert_eq!(meta["mime"], json!("text/plain"));
+
+        // Blob info on both a worktree and a stored side.
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_blob_info",
+            json!({"side": "worktree", "path": "draft.txt"}),
+        )
+        .await;
+        assert!(resp.ok, "repo_blob_info failed: {:?}", resp.error);
+        assert_eq!(
+            resp.result.unwrap(),
+            json!({"size": 5, "kind": "text", "mime": "text/plain", "link_target": null})
+        );
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_blob_info",
+            json!({"side": "head", "path": "logo.png"}),
+        )
+        .await;
+        assert!(resp.ok, "repo_blob_info failed: {:?}", resp.error);
+        let info = resp.result.unwrap();
+        assert_eq!(
+            (info["kind"].clone(), info["mime"].clone()),
+            (json!("image"), json!("image/png"))
+        );
+
+        // One-shot reads answer the base64 envelope on every side.
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_read_file",
+            json!({"path": "notes.md"}),
+        )
+        .await;
+        assert!(resp.ok, "repo_read_file failed: {:?}", resp.error);
+        assert_eq!(unb64(&resp.result.unwrap()), b"# hi");
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_blob",
+            json!({"side": "head", "path": "data.bin"}),
+        )
+        .await;
+        assert!(resp.ok, "repo_blob failed: {:?}", resp.error);
+        let body = resp.result.unwrap();
+        assert!(body.get("contentB64").is_some(), "blob envelope: {body}");
+        assert_eq!(unb64(&body), data);
+
+        // A range names the total size beside its slice.
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_read_range",
+            json!({"side": "head", "path": "data.bin", "offset": 10, "length": 5}),
+        )
+        .await;
+        assert!(resp.ok, "repo_read_range failed: {:?}", resp.error);
+        let body = resp.result.unwrap();
+        assert_eq!(body["size"], json!(100));
+        assert_eq!(unb64(&body), data[10..15]);
+
+        // Past the one-shot limit: labelled, then paged in chunks.
+        let resp = ask(
+            &mut client,
+            &repo_id,
+            "repo_read_file",
+            json!({"path": "big.bin"}),
+        )
+        .await;
+        assert!(!resp.ok, "an oversized one-shot must be refused");
+        assert_eq!(resp.error.unwrap().code, "too_large");
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let resp = ask(
+                &mut client,
+                &repo_id,
+                "repo_read_range",
+                json!({"side": "worktree", "path": "big.bin", "offset": offset, "length": 1 << 22}),
+            )
+            .await;
+            assert!(resp.ok, "chunk at {offset} failed: {:?}", resp.error);
+            let body = resp.result.unwrap();
+            assert_eq!(body["size"], json!(big.len()));
+            let chunk = unb64(&body);
+            if chunk.is_empty() {
+                break;
+            }
+            assembled.extend_from_slice(&chunk);
+            offset += chunk.len() as u64;
+        }
+        assert_eq!(assembled, big);
+
+        // The workdir symlink guard holds on the daemon lane.
+        #[cfg(unix)]
+        for op in ["repo_read_file", "repo_read_range"] {
+            let mut params = json!({"path": "escape", "offset": 0, "length": 16});
+            if op == "repo_read_range" {
+                params["side"] = json!("worktree");
+            }
+            let resp = ask(&mut client, &repo_id, op, params).await;
+            assert!(!resp.ok, "{op} must refuse a link that escapes the workdir");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Spawn one in-process daemon connection and complete Hello;
     /// returns the ready TestClient (shared plumbing for the relay
     /// round-trip below).
@@ -11961,6 +12533,11 @@ mod e2e_tests {
         assert!(resp.ok, "machineStat failed: {:?}", resp.error);
         let stat = resp.result.unwrap();
         assert_eq!(stat["size"], json!(4));
+        // ADR 0020: stat names the content kind from the file's bytes;
+        // a listing never reads entry content, so its kinds stay null.
+        assert_eq!(stat["file_kind"], json!("text"));
+        assert_eq!(stat["mime"], json!("text/plain"));
+        assert!(entries.iter().all(|e| e["file_kind"].is_null()));
         let mtime = stat["modified_ms"].as_u64().unwrap();
         let resp = client
             .request("host.machineHash", json!({"path": b_path}))

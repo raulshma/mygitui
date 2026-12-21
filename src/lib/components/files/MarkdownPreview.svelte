@@ -26,6 +26,10 @@
     type LineAnchor,
     type MdFence,
   } from "./markdownModel";
+  import {
+    resolveMarkdownImagePath,
+    rewriteMarkdownImages,
+  } from "$lib/preview/markdownImages";
 
   let {
     path,
@@ -33,9 +37,15 @@
     version,
     docLength,
     onJumpToLine = undefined,
+    resolveImage = undefined,
+    onOpenFile = undefined,
   }: {
-    /** Workdir-relative path (context for future resolvers/images). */
+    /** Workdir-relative path (the base side-relative images resolve against). */
     path: string;
+    /** Loads a side-relative image's bytes (preview sources); absent = unresolved. */
+    resolveImage?: (relPath: string) => Promise<Uint8Array<ArrayBuffer> | null>;
+    /** Worktree-relative link target (ADR 0020): opens in the File workspace. */
+    onOpenFile?: (relPath: string) => void;
     /** Current editor text (reads the CM doc — untracked by design). */
     getDoc: () => string;
     /** Bumped by the editor on every doc change. */
@@ -117,13 +127,32 @@
       if (debounceTimer !== null) clearTimeout(debounceTimer);
       cancelIdle();
       fenceQueue = [];
+      revokeImages?.();
+      revokeImages = null;
     };
   });
+
+  /** Revokes the previous render's image blob URLs (null = none live). */
+  let revokeImages: (() => void) | null = null;
 
   async function renderNow(gen: number): Promise<void> {
     const { html, fences } = renderMarkdown(getDoc());
     if (gen !== generation) return;
     if (host) host.innerHTML = html;
+    // Side-relative images (ADR 0020): resolve through the host loader
+    // and swap in blob URLs; stale generations revoke on arrival.
+    revokeImages?.();
+    revokeImages = null;
+    if (resolveImage && host) {
+      const load = resolveImage;
+      void rewriteMarkdownImages(host, path, load).then((revoke) => {
+        if (gen !== generation) {
+          revoke();
+          return;
+        }
+        revokeImages = revoke;
+      });
+    }
     const pending: MdFence[] = [];
     for (const fence of fences) {
       const cached = getCachedFenceHighlight(fence.lang, fence.code);
@@ -193,7 +222,14 @@
     if (link) {
       event.preventDefault();
       const href = link.getAttribute("href") ?? "";
-      if (/^https?:/i.test(href)) void openUrl(href).catch(() => {});
+      if (/^https?:/i.test(href)) {
+        void openUrl(href).catch(() => {});
+      } else if (onOpenFile) {
+        // Worktree-relative link (ADR 0020): open the target file in the
+        // File workspace instead of navigating the webview nowhere.
+        const rel = resolveMarkdownImagePath(path, href);
+        if (rel !== null) onOpenFile(rel);
+      }
       return;
     }
     const block = target?.closest<HTMLElement>("[data-source-line]");

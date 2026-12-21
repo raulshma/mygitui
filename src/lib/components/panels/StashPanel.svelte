@@ -30,6 +30,7 @@
   import EmptyState from "../layout/EmptyState.svelte";
   import DialogShell from "$lib/components/safety/DialogShell.svelte";
   import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
+  import { repoDiffSources } from "$lib/preview/sources";
   import StashMessageButton from "$lib/components/ai/StashMessageButton.svelte";
   import { showMenuAtElement } from "$lib/components/menu/contextMenuStore.svelte";
   import Icon from "$lib/components/icons/Icon.svelte";
@@ -339,6 +340,22 @@
    * (base commit vs stash commit) as `FileDiff[]`, rendered by the same
    * DiffViewer as every other diff.
    */
+  /**
+   * ADR 0020 preview sources for the open stash preview: the base the
+   * stash was taken on (`base_sha`) → the stash commit itself, the
+   * same pair `stash_show` diffs. Absent on pre-`base_sha` payloads.
+   */
+  const previewSources = $derived.by(() => {
+    const open = preview;
+    if (!open) return undefined;
+    const base = open.info.base_sha;
+    if (!base) return undefined;
+    return repoDiffSources(repoId, {
+      old: { commit: base },
+      new: { commit: open.info.sha },
+    });
+  });
+
   async function onPreview(info: StashInfo): Promise<void> {
     preview = { info, files: null, error: null };
     try {
@@ -605,7 +622,7 @@
           {:else if p.files.length === 0}
             <p class="p-3 text-ui-base text-muted-foreground">This stash has no tracked-file changes.</p>
           {:else}
-            <DiffViewer files={p.files} />
+            <DiffViewer files={p.files} sources={previewSources} />
           {/if}
         </div>
       {/if}

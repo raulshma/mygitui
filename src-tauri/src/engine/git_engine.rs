@@ -11,10 +11,10 @@
 use git2::Repository;
 
 use super::types::{
-    BlameLine, BlameQuery, BranchInfo, CommitInfo, CommitOptions, DiffRenderOptions, DiffSide,
-    ErrCode, FetchOptions, FileDiff, HookInfo, IpcErrorEnvelope, LogFilter, NetStats, PullOptions,
-    PushOptions, RemoteBranchInfo, RemoteInfo, RepoStatus, SigningInfo, StageRequest, StageTarget,
-    TagInfo, WhitespaceMode,
+    BlameLine, BlameQuery, BlobInfo, BranchInfo, CommitInfo, CommitOptions, DiffRenderOptions,
+    DiffSide, ErrCode, FetchOptions, FileDiff, HookInfo, IpcErrorEnvelope, LogFilter, NetStats,
+    PullOptions, PushOptions, RemoteBranchInfo, RemoteInfo, RepoStatus, SigningInfo, StageRequest,
+    StageTarget, TagInfo, WhitespaceMode,
 };
 
 pub type EngineResult<T> = Result<T, EngineError>;
@@ -238,6 +238,32 @@ pub trait GitEngine: Send + Sync {
     /// IPC cap is an error — the caller renders a placeholder.
     fn blob(&self, _repo: &Repository, _side: &DiffSide, _path: &str) -> EngineResult<Vec<u8>> {
         Err(EngineError::Unsupported("blob".into()))
+    }
+
+    /// Kind, MIME and size of one blob on diff `side` (`repo_blob_info`,
+    /// ADR 0020) from a bounded read: the Diff viewer classifies a file
+    /// when it is expanded, never a whole page up front.
+    fn blob_info(
+        &self,
+        _repo: &Repository,
+        _side: &DiffSide,
+        _path: &str,
+    ) -> EngineResult<BlobInfo> {
+        Err(EngineError::Unsupported("blob_info".into()))
+    }
+
+    /// At most `length` bytes of one blob starting at `offset`
+    /// (`repo_read_range`): the bounded probe behind the hex fallback
+    /// preview. A blob over the preview cap is an error, like [`Self::blob`].
+    fn blob_range(
+        &self,
+        _repo: &Repository,
+        _side: &DiffSide,
+        _path: &str,
+        _offset: u64,
+        _length: usize,
+    ) -> EngineResult<Vec<u8>> {
+        Err(EngineError::Unsupported("blob_range".into()))
     }
 
     /// List local + remote branches and tags with their target shas

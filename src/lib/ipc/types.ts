@@ -43,6 +43,12 @@ export type { WhitespaceMode } from "./gen/WhitespaceMode";
 export type { DiffLine } from "./gen/DiffLine";
 export type { DiffHunk } from "./gen/DiffHunk";
 export type { FileDiff } from "./gen/FileDiff";
+/** ADR 0020: one content classifier feeds every preview and diff viewer. */
+export type { FileKind } from "./gen/FileKind";
+/** Gitlink (submodule) commits on each diff side (`FileDiff.submodule`). */
+export type { SubmoduleChange } from "./gen/SubmoduleChange";
+/** Kind/MIME/size of one diff side (`repo_blob_info`, asked for on expand). */
+export type { BlobInfo } from "./gen/BlobInfo";
 export type { GitSignature } from "./gen/GitSignature";
 export type { CommitInfo } from "./gen/CommitInfo";
 export type { LogFilter } from "./gen/LogFilter";
@@ -149,6 +155,10 @@ export type { ForgeSnapshot } from "./gen/ForgeSnapshot";
 export type { ForgeSnapshotHashes } from "./gen/ForgeSnapshotHashes";
 /** E2 inputs (defined + implemented with the snapshot; consumed in E2). */
 export type { ForgePrFile } from "./gen/ForgePrFile";
+/** ADR 0020: PR diff sides read lazily via `gh api` (refs, then blobs). */
+export type { ForgePrRefs } from "./gen/ForgePrRefs";
+export type { ForgePrBlob } from "./gen/ForgePrBlob";
+export type { ForgePrBlobSide } from "./gen/ForgePrBlobSide";
 export type { ForgeReviewThread } from "./gen/ForgeReviewThread";
 export type { ForgeReviewComment } from "./gen/ForgeReviewComment";
 
@@ -273,7 +283,6 @@ export type { RepoDiagnostics } from "./gen/RepoDiagnostics";
 export type { DirEntryKind } from "./gen/DirEntryKind";
 export type { DirEntryInfo } from "./gen/DirEntryInfo";
 export type { DirListing } from "./gen/DirListing";
-export type { FileContentKind } from "./gen/FileContentKind";
 export type { FileMeta } from "./gen/FileMeta";
 export type { FileIndexEntry } from "./gen/FileIndexEntry";
 export type { FileIndex } from "./gen/FileIndex";

@@ -66,6 +66,9 @@ sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
 zip = { version = "4", default-features = false, features = ["deflate"] }
+# Magic-byte table behind the one File kind classifier (filekind.rs,
+# ADR 0020); already in Cargo.lock transitively.
+infer = "0.22"
 snow = { version = "0.10", features = ["ring-accelerated", "use-aes-gcm", "use-sha2", "use-curve25519"] }
 curve25519-dalek = "5"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }

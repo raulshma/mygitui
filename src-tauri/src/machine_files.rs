@@ -26,12 +26,15 @@ use tauri::{AppHandle, State};
 use tokio::io::AsyncReadExt as _;
 use ts_rs::TS;
 
+use crate::filekind::{self, FileKind};
 use crate::remote::commands::{device_store, host_key_store};
 use crate::remote::transport::{DeviceRegistry, DeviceSession};
+use crate::remote::workspace::MAX_RANGE_BYTES;
 use crate::workspace::NewEntryKind;
 
-/// Single-file read cap for editor/preview lanes.
-pub const MACHINE_READ_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Single-file read cap for editor/preview lanes — the one preview cap
+/// every lane shares (`filekind::PREVIEW_MAX_BYTES`).
+pub const MACHINE_READ_MAX_BYTES: usize = filekind::PREVIEW_MAX_BYTES as usize;
 
 // -- IPC types ---------------------------------------------------------------
 
@@ -78,6 +81,16 @@ pub struct MachineEntryInfo {
     /// Symlink target text when `kind` is `symlink`.
     pub link_target: Option<String>,
     pub readonly: bool,
+    /// Content kind from the shared classifier (ADR 0020). `None` in
+    /// directory listings, which never read entry content; stat and the
+    /// single-entry write results fill it in. A symlink is its own kind.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub file_kind: Option<FileKind>,
+    /// MIME type of the content when `file_kind` is set.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mime: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -227,7 +240,51 @@ pub(crate) fn local_entry_info(path: &Path) -> Result<MachineEntryInfo, String> 
         group,
         link_target,
         readonly: meta.permissions().readonly(),
+        file_kind: None,
+        mime: None,
     })
+}
+
+/// [`local_entry_info`] plus the content kind — what a preview needs, for
+/// the price of one bounded head read. A symlink reports itself; a file
+/// whose head cannot be read keeps `None` rather than failing the stat.
+pub(crate) fn local_stat_info(path: &Path) -> Result<MachineEntryInfo, String> {
+    let mut info = local_entry_info(path)?;
+    match info.kind {
+        MachineEntryKind::Symlink => {
+            info.file_kind = Some(FileKind::Symlink);
+            info.mime = Some(filekind::SYMLINK_MIME.to_string());
+        }
+        MachineEntryKind::File => {
+            if let Ok((classified, _)) = filekind::classify_file(path) {
+                info.file_kind = Some(classified.kind);
+                info.mime = Some(classified.mime.to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(info)
+}
+
+/// Bounded slice of a local file for the hex fallback of a file that is
+/// not previewed whole. `length` is clamped to [`MAX_RANGE_BYTES`]; an
+/// offset past the end reads empty, never an error.
+pub(crate) fn local_read_range(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    use std::io::Seek;
+    let shown = display_path(path);
+    let mut file = fs::File::open(path).map_err(|e| format!("open {shown}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("stat {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let start = offset.min(meta.len());
+    let want = (meta.len() - start).min(length.min(MAX_RANGE_BYTES) as u64);
+    file.seek(std::io::SeekFrom::Start(start))
+        .map_err(|e| format!("seek {shown}: {e}"))?;
+    let mut buf = vec![0u8; want as usize];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read {shown}: {e}"))?;
+    Ok(buf)
 }
 
 pub(crate) fn local_list(dir: &Path) -> Result<MachineDirListing, String> {
@@ -475,7 +532,7 @@ fn local_write_atomic(
         return Err(e);
     }
     rename_replace(&tmp, path)?;
-    local_entry_info(path)
+    local_stat_info(path)
 }
 
 pub(crate) fn local_hash(path: &Path) -> Result<String, String> {
@@ -592,6 +649,8 @@ fn device_entry_info(
             .or_else(|| attrs.gid.map(|u| u.to_string())),
         link_target: None, // filled by caller for symlinks (extra SFTP call)
         readonly: attrs.permissions().is_readonly(),
+        file_kind: None, // filled by caller for stat (one head read)
+        mime: None,
     }
 }
 
@@ -661,6 +720,9 @@ async fn device_list(
     })
 }
 
+/// Device twin of [`local_stat_info`]: the entry plus its content kind
+/// from one bounded head read. A symlink reports itself; a file whose
+/// head cannot be read keeps `None` rather than failing the stat.
 async fn device_stat(session: &Arc<DeviceSession>, path: &str) -> Result<MachineEntryInfo, String> {
     let abs = device_resolve_home(session, path).await?;
     let sftp = session.sftp().await?;
@@ -671,8 +733,40 @@ async fn device_stat(session: &Arc<DeviceSession>, path: &str) -> Result<Machine
     let mut info = device_entry_info(&abs, &attrs);
     if info.kind == MachineEntryKind::Symlink {
         info.link_target = sftp.read_link(&abs).await.ok();
+        info.file_kind = Some(FileKind::Symlink);
+        info.mime = Some(filekind::SYMLINK_MIME.to_string());
+    } else if info.kind == MachineEntryKind::File {
+        let size = info.size.unwrap_or(u64::MAX);
+        // Over the cap nothing crosses the wire but the verdict.
+        let head = if size > filekind::PREVIEW_MAX_BYTES {
+            Ok(Vec::new())
+        } else {
+            device_read_range(&sftp, &abs, 0, filekind::SNIFF_LEN).await
+        };
+        if let Ok(head) = head {
+            let classified = filekind::classify_sized(&head, size, Path::new(&abs));
+            info.file_kind = Some(classified.kind);
+            info.mime = Some(classified.mime.to_string());
+        }
     }
     Ok(info)
+}
+
+/// Bounded slice of a device file — the one device-side range read
+/// behind `machine_read_range` and the stat's head read.
+async fn device_read_range(
+    sftp: &russh_sftp::client::SftpSession,
+    abs: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    let mut file = sftp
+        .open(abs)
+        .await
+        .map_err(|e| format!("open {abs}: {e}"))?;
+    crate::remote::workspace::sftp_read_range(&mut file, offset, length)
+        .await
+        .map_err(|e| format!("read {abs}: {e}"))
 }
 
 async fn device_ensure_parent(
@@ -1122,7 +1216,7 @@ pub async fn machine_stat(
     match target {
         MachineTarget::Local => {
             let p = resolve_local(&path)?;
-            tauri::async_runtime::spawn_blocking(move || local_entry_info(&p))
+            tauri::async_runtime::spawn_blocking(move || local_stat_info(&p))
                 .await
                 .map_err(|e| format!("stat failed: {e}"))?
         }
@@ -1131,6 +1225,43 @@ pub async fn machine_stat(
             device_stat(&session, &path).await
         }
     }
+}
+
+/// Bounded slice of a Machine file — the hex fallback's page unit for
+/// content that is not previewed whole (binary, or over the read cap on
+/// a file of any size). The offset is not limited; `length` is clamped.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn machine_read_range(
+    target: MachineTarget,
+    path: String,
+    offset: u64,
+    length: usize,
+    app: AppHandle,
+    registry: State<'_, DeviceRegistry>,
+) -> Result<tauri::ipc::Response, String> {
+    let length = length.min(MAX_RANGE_BYTES);
+    let bytes = match target {
+        MachineTarget::Local => {
+            let p = resolve_local(&path)?;
+            tauri::async_runtime::spawn_blocking(move || local_read_range(&p, offset, length))
+                .await
+                .map_err(|e| format!("read failed: {e}"))??
+        }
+        MachineTarget::Device { device_id } => {
+            let session = device_session(&app, &registry, &device_id).await?;
+            let abs = device_resolve_home(&session, &path).await?;
+            let sftp = session.sftp().await?;
+            let meta = sftp
+                .symlink_metadata(&abs)
+                .await
+                .map_err(|e| format!("stat {abs}: {e}"))?;
+            if meta.file_type().is_dir() {
+                return Err(format!("{abs} is a folder"));
+            }
+            device_read_range(&sftp, &abs, offset, length).await?
+        }
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2653,6 +2784,72 @@ mod tests {
             local_hash(&file).unwrap(),
             "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_names_the_content_kind_but_listings_do_not() {
+        let dir = scratch("stat-kind");
+        fs::write(
+            dir.join("photo.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.md"), b"# notes").unwrap();
+        fs::write(dir.join("data.bin"), [0u8, 159, 146, 150]).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+
+        // A listing reports entry facts only: no per-entry head read.
+        for entry in local_list(&dir).unwrap().entries {
+            assert_eq!((entry.file_kind, entry.mime), (None, None));
+        }
+
+        let image = local_stat_info(&dir.join("photo.png")).unwrap();
+        assert_eq!(
+            (image.file_kind, image.mime.as_deref()),
+            (Some(FileKind::Image), Some("image/png"))
+        );
+        let md = local_stat_info(&dir.join("notes.md")).unwrap();
+        assert_eq!(
+            (md.file_kind, md.mime.as_deref()),
+            (Some(FileKind::Markdown), Some("text/markdown"))
+        );
+        let bin = local_stat_info(&dir.join("data.bin")).unwrap();
+        assert_eq!(bin.file_kind, Some(FileKind::Binary));
+        // A folder has no content kind.
+        let folder = local_stat_info(&dir.join("sub")).unwrap();
+        assert_eq!((folder.file_kind, folder.mime), (None, None));
+
+        // The write result is a stat, so a saved file keeps its verdict.
+        let saved = local_write_atomic(&dir.join("saved.md"), b"# new", Some(0), None).unwrap();
+        assert_eq!(saved.file_kind, Some(FileKind::Markdown));
+
+        // A link is its own kind; its target is never classified for it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("notes.md", dir.join("link.md")).unwrap();
+            let link = local_stat_info(&dir.join("link.md")).unwrap();
+            assert_eq!(link.file_kind, Some(FileKind::Symlink));
+            assert_eq!(link.mime.as_deref(), Some(filekind::SYMLINK_MIME));
+            assert_eq!(link.link_target.as_deref(), Some("notes.md"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_returns_bounded_slices_and_short_tails() {
+        let dir = scratch("range");
+        let file = dir.join("blob.bin");
+        let body: Vec<u8> = (0u8..=99).collect();
+        fs::write(&file, &body).unwrap();
+        assert_eq!(local_read_range(&file, 10, 5).unwrap(), body[10..15]);
+        // Past the end is empty; straddling it is a short tail.
+        assert!(local_read_range(&file, 100, 16).unwrap().is_empty());
+        assert_eq!(local_read_range(&file, 97, 16).unwrap(), body[97..]);
+        // Any offset is fine, and the page size is clamped to the file.
+        assert!(local_read_range(&file, u64::MAX, 16).unwrap().is_empty());
+        assert_eq!(local_read_range(&file, 0, usize::MAX).unwrap(), body);
+        assert!(local_read_range(&dir, 0, 16).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

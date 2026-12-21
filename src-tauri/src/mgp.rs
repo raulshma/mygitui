@@ -191,6 +191,11 @@ pub const CAPABILITIES: &[&str] = &[
     "host.resources.v1",
     "host.fileRelay.v1",
     "host.machineFiles.v1",
+    // The content-kind contract (ADR 0020): kind + MIME on file stat,
+    // `repo_blob_info` / `repo_read_range`, change metadata on diff rows.
+    // A Client that meets a Host without it falls back to the plain
+    // preview instead of calling ops the Host does not serve.
+    "files.kinds.v1",
 ];
 
 /// Acceptance window: peer major ∈ {local, local−1} (spec 02.1). Minor is

@@ -1332,18 +1332,354 @@ fn check_run_state_maps_rest_conclusions() {
 fn pr_files_json_parses_tolerantly() {
     use crate::forge::parse_pr_files_json;
     let payload = r#"[
-        {"filename": "src/app.ts", "status": "modified", "additions": 12, "deletions": 3, "patch": "@@ -1 +1 @@"},
-        {"filename": "bin/asset.png", "status": "added", "additions": 0, "deletions": 0, "patch": null},
+        {"filename": "src/app.ts", "status": "modified", "additions": 12, "deletions": 3,
+         "patch": "@@ -1 +1 @@", "sha": "1111111111111111111111111111111111111111"},
+        {"filename": "bin/asset.png", "status": "renamed", "additions": 0, "deletions": 0,
+         "patch": null, "previous_filename": "bin/old.png", "sha": "2222222222222222222222222222222222222222"},
+        {"filename": "docs/x.md", "status": "added", "additions": 1, "deletions": 0,
+         "patch": "@@ -0,0 +1 @@", "previous_filename": "", "sha": null},
         {"no filename": true}
     ]"#;
     let files = parse_pr_files_json(payload);
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 3);
     assert_eq!(files[0].path, "src/app.ts");
     assert_eq!(files[0].status, "modified");
     assert_eq!(files[0].additions, 12);
     assert_eq!(files[0].patch.as_deref(), Some("@@ -1 +1 @@"));
+    assert_eq!(
+        files[0].sha.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    // A rename carries its old path (the old side's blob lookup); absent or
+    // empty REST values are `None`, never `Some("")`.
+    assert_eq!(files[0].previous_filename, None);
+    assert_eq!(
+        (
+            files[1].previous_filename.as_deref(),
+            files[1].sha.as_deref()
+        ),
+        (
+            Some("bin/old.png"),
+            Some("2222222222222222222222222222222222222222")
+        )
+    );
     assert!(files[1].patch.is_none());
+    assert_eq!(
+        (
+            files[2].previous_filename.as_deref(),
+            files[2].sha.as_deref()
+        ),
+        (None, None)
+    );
     assert!(parse_pr_files_json("garbage").is_empty());
+}
+
+#[test]
+fn pr_refs_and_merge_base_json_parse() {
+    use crate::forge::{parse_merge_base_json, parse_pr_refs_json};
+    const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+    const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    const MERGE_BASE: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    let pull = serde_json::json!({
+        "number": 7,
+        "base": { "ref": "main", "sha": BASE },
+        "head": { "ref": "pr", "sha": HEAD },
+    })
+    .to_string();
+    assert_eq!(parse_pr_refs_json(&pull), Some((BASE.into(), HEAD.into())));
+    // Truncated or missing shas are not refs to read at.
+    assert_eq!(
+        parse_pr_refs_json(
+            &serde_json::json!({"base": {"sha": "abc"}, "head": {"sha": "def"}}).to_string()
+        ),
+        None
+    );
+    assert_eq!(
+        parse_pr_refs_json(
+            &serde_json::json!({"base": {"sha": null}, "head": {"sha": null}}).to_string()
+        ),
+        None
+    );
+    assert_eq!(parse_pr_refs_json("not json"), None);
+    // SHA-256 repos spell 64 hex digits.
+    let long = "a".repeat(64);
+    assert!(parse_pr_refs_json(
+        &serde_json::json!({"base": {"sha": long}, "head": {"sha": long}}).to_string()
+    )
+    .is_some());
+
+    let compare = serde_json::json!({
+        "status": "diverged",
+        "ahead_by": 2,
+        "behind_by": 0,
+        "merge_base_commit": {"sha": MERGE_BASE, "commit": {"message": "x"}},
+        "base_commit": {"sha": BASE},
+        "commits": [],
+        "files": [],
+    })
+    .to_string();
+    assert_eq!(parse_merge_base_json(&compare), Some(MERGE_BASE.into()));
+    // A non-oid (or an absent entry) is ignored.
+    assert_eq!(
+        parse_merge_base_json(&serde_json::json!({"merge_base_commit": null}).to_string()),
+        None
+    );
+    assert_eq!(
+        parse_merge_base_json(&serde_json::json!({"merge_base_commit": {"sha": "zz"}}).to_string()),
+        None
+    );
+    assert_eq!(parse_merge_base_json("[]"), None);
+}
+
+#[test]
+fn pr_blob_oids_lookup_parses_both_sides() {
+    use crate::forge::{parse_blob_oids_json, BlobOid};
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let repository = serde_json::json!({
+        "base": { "oid": A, "byteSize": 2048 },
+        "head": { "oid": B, "byteSize": 40 },
+    });
+    assert_eq!(
+        parse_blob_oids_json(&serde_json::json!({"data": {"repository": repository}}).to_string())
+            .unwrap(),
+        (
+            Some(BlobOid {
+                oid: A.into(),
+                size: 2048
+            }),
+            Some(BlobOid {
+                oid: B.into(),
+                size: 40
+            })
+        )
+    );
+    // An added file has no old side.
+    let partial = serde_json::json!({
+        "data": {"repository": {"base": null, "head": {"oid": B, "byteSize": 1}}}
+    });
+    let (base, head) = parse_blob_oids_json(&partial.to_string()).unwrap();
+    assert_eq!(base, None);
+    assert_eq!(head.unwrap().size, 1);
+    // A directory at the expression is a Tree: the Blob fragment yields
+    // nothing, which reads as "no such side" — never a blob with no oid.
+    let tree = serde_json::json!({"data": {"repository": {"base": {}, "head": {}}}});
+    assert_eq!(
+        parse_blob_oids_json(&tree.to_string()).unwrap(),
+        (None, None)
+    );
+    // GraphQL failures answer without `data`: an error, not "no such file".
+    let errors = serde_json::json!({
+        "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a Repository."}]
+    });
+    assert!(parse_blob_oids_json(&errors.to_string()).is_err());
+    assert!(parse_blob_oids_json("garbage").is_err());
+}
+
+#[test]
+fn blob_json_decodes_wrapped_base64() {
+    use crate::forge::parse_blob_json;
+    use base64::Engine;
+    let bytes: Vec<u8> = (0u8..=255).cycle().take(3000).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    // GitHub wraps `content` every 60 columns with `\n`.
+    let wrapped = encoded
+        .as_bytes()
+        .chunks(60)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wrapped.contains('\n') && !wrapped.contains(' '),
+        "fixture is wrapped"
+    );
+    let blob = |content: &str, encoding: &str, size: u64| {
+        serde_json::json!({
+            "sha": "a".repeat(40),
+            "node_id": "x",
+            "size": size,
+            "url": "https://example.invalid/blob",
+            "content": content,
+            "encoding": encoding,
+        })
+        .to_string()
+    };
+    assert_eq!(
+        parse_blob_json(&blob(&wrapped, "base64", 3000)).unwrap(),
+        bytes
+    );
+    // A size that does not match the decoded bytes is a corrupt read.
+    assert_eq!(parse_blob_json(&blob(&wrapped, "base64", 2999)), None);
+    assert_eq!(parse_blob_json(&blob(&wrapped, "base64", 3001)), None);
+    assert_eq!(parse_blob_json(&blob(&wrapped, "utf-8", 3000)), None);
+    assert_eq!(parse_blob_json(&blob("!!!!", "base64", 0)), None);
+    assert_eq!(
+        parse_blob_json(&serde_json::json!({"size": 3}).to_string()),
+        None
+    );
+    assert_eq!(parse_blob_json("not json"), None);
+}
+
+#[test]
+fn pr_entry_mode_walk_parses_trees_and_modes() {
+    use crate::forge::{
+        parse_tree_entries_json, parse_tree_sha_json, pr_commit_args, pr_tree_args, tree_entry_for,
+    };
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TREE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SUBTREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const BLOB: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    assert_eq!(
+        pr_commit_args("acme/widget", COMMIT),
+        vec![
+            "api".to_string(),
+            format!("repos/acme/widget/git/commits/{COMMIT}")
+        ]
+    );
+    assert_eq!(
+        pr_tree_args("acme/widget", TREE),
+        vec![
+            "api".to_string(),
+            format!("repos/acme/widget/git/trees/{TREE}")
+        ]
+    );
+    let commit = serde_json::json!({ "sha": COMMIT, "tree": { "sha": TREE } });
+    assert_eq!(
+        parse_tree_sha_json(&commit.to_string()).as_deref(),
+        Some(TREE)
+    );
+    assert_eq!(parse_tree_sha_json("garbage"), None);
+    assert_eq!(
+        parse_tree_sha_json(&serde_json::json!({ "tree": { "sha": "nope" } }).to_string()),
+        None
+    );
+
+    let listing = serde_json::json!({
+        "tree": [
+            { "path": "docs", "mode": "040000", "type": "tree", "sha": SUBTREE },
+            { "path": "link", "mode": "120000", "type": "blob", "sha": BLOB },
+            { "path": "file.txt", "mode": "100644", "type": "blob", "sha": BLOB },
+            { "path": "broken", "type": "blob" },
+        ]
+    });
+    let entries = parse_tree_entries_json(&listing.to_string()).expect("tree parses");
+    // The malformed entry is dropped, never guessed.
+    assert_eq!(entries.len(), 3);
+    let link = tree_entry_for(&entries, "link").expect("link entry");
+    assert_eq!(u32::from_str_radix(&link.mode, 8).ok(), Some(0o120000));
+    assert_eq!(
+        tree_entry_for(&entries, "docs").map(|e| e.sha.as_str()),
+        Some(SUBTREE)
+    );
+    assert!(tree_entry_for(&entries, "missing").is_none());
+    assert_eq!(parse_tree_entries_json("garbage"), None);
+}
+
+#[test]
+fn pr_blob_reads_are_argv_only_and_oid_scoped() {
+    use crate::forge::{
+        is_oid, is_rev_path, pr_blob_args, pr_blob_oids_args, pr_merge_base_args, pr_refs_args,
+        BlobSides, PR_BLOB_QUERY,
+    };
+    const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+    const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    const BLOB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(
+        pr_refs_args("acme/widget", 7),
+        vec!["api".to_string(), "repos/acme/widget/pulls/7".to_string()]
+    );
+    assert_eq!(
+        pr_merge_base_args("acme/widget", BASE, HEAD),
+        vec![
+            "api".to_string(),
+            format!("repos/acme/widget/compare/{BASE}...{HEAD}")
+        ]
+    );
+    assert_eq!(
+        pr_blob_args("acme/widget", BLOB),
+        vec![
+            "api".to_string(),
+            format!("repos/acme/widget/git/blobs/{BLOB}")
+        ]
+    );
+    // The lookup is one GraphQL call for both sides; the paths ride as
+    // variables (`--raw-field key=value` argv pairs, no shell).
+    let args = pr_blob_oids_args(
+        "acme",
+        "widget",
+        &format!("{BASE}:docs/old name.png"),
+        &format!("{HEAD}:docs/new#1.png"),
+    );
+    assert_eq!(&args[..2], ["api", "graphql"]);
+    assert!(PR_BLOB_QUERY.contains("object(expression: $base)"));
+    assert!(PR_BLOB_QUERY.contains("object(expression: $head)"));
+    assert!(PR_BLOB_QUERY.contains("oid byteSize"));
+    let fields: Vec<String> = args[2..]
+        .chunks(2)
+        .map(|pair| {
+            assert_eq!(pair[0], "--raw-field", "every odd position is the flag");
+            pair[1].clone()
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            format!("query={PR_BLOB_QUERY}"),
+            "owner=acme".to_string(),
+            "name=widget".to_string(),
+            format!("base={BASE}:docs/old name.png"),
+            format!("head={HEAD}:docs/new#1.png"),
+        ]
+    );
+
+    assert!(is_oid(BASE) && is_oid(&"a".repeat(64)));
+    assert!(!is_oid("abc"));
+    assert!(!is_oid(BASE.trim_end_matches('7')));
+    assert!(!is_oid(&BASE.replace('0', "z")));
+    assert!(!is_oid(""));
+
+    assert!(is_rev_path("src/main.rs"));
+    assert!(is_rev_path("a b/c#d.png"));
+    assert!(!is_rev_path(""));
+    assert!(!is_rev_path("/abs"));
+    assert!(!is_rev_path("src//main.rs"));
+    assert!(!is_rev_path("./main.rs"));
+    assert!(!is_rev_path("../outside"));
+    assert!(!is_rev_path("src/\u{0}x"));
+
+    assert_eq!(BlobSides::parse(None), Ok(BlobSides::Both));
+    assert_eq!(BlobSides::parse(Some(" head ")), Ok(BlobSides::Head));
+    assert_eq!(BlobSides::parse(Some("base")), Ok(BlobSides::Base));
+    assert!(BlobSides::parse(Some("all")).is_err());
+    assert!(BlobSides::Both.wants(true) && BlobSides::Both.wants(false));
+    assert!(BlobSides::Head.wants(true) && !BlobSides::Head.wants(false));
+    assert!(!BlobSides::Base.wants(true) && BlobSides::Base.wants(false));
+}
+
+#[test]
+fn pr_blob_sync_rejects_bad_refs_before_any_gh_call() {
+    use crate::forge::forge_pr_blob_sync;
+    const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+    const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    // No repository at all: a valid request would fail resolving the
+    // remote, an invalid one fails its own validation first.
+    let repo = crate::forge::ForgeRepo::local(std::path::Path::new("/nonexistent/pr-blob"));
+    let run = |path: &str, previous: Option<&str>, base: &str, head: &str| {
+        forge_pr_blob_sync(&repo, path, previous, base, head, None, 1 << 20)
+            .unwrap_err()
+            .message
+    };
+    let not_a_repo = run("src/a.png", None, BASE, HEAD);
+    assert!(not_a_repo.contains("not a repository"), "{not_a_repo}");
+    assert!(run("", None, BASE, HEAD).contains("repository-relative"));
+    assert!(run("../etc/passwd", None, BASE, HEAD).contains("repository-relative"));
+    assert!(run("ok.png", Some("/abs"), BASE, HEAD).contains("repository-relative"));
+    assert!(run("ok.png", None, "HEAD~1", HEAD).contains("full commit shas"));
+    assert!(run("ok.png", None, BASE, "abc").contains("full commit shas"));
+    let sides = forge_pr_blob_sync(&repo, "ok.png", None, BASE, HEAD, Some("all"), 1 << 20)
+        .unwrap_err()
+        .message;
+    assert!(sides.contains("unknown sides"), "{sides}");
 }
 
 #[test]

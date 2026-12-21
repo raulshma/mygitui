@@ -4,7 +4,9 @@
    *
    * Contract: `{ files: FileDiff[]; mode?: "split" | "unified" }` (mode is
    * additionally bindable; the shared DiffToolbar flips it). Additive
-   * optional props: `onLoadImage` supplies real URLs for image diffs,
+   * optional props: `sources` supplies the ADR 0020 preview sources
+   * (media compare / fallback bodies read each side's kind lazily);
+   * `onLoadImage` supplies real URLs for image diffs,
    * `containerNarrow` feeds the narrow-container defaults (§7.5: under
    * 700px the viewer auto-selects Unified and turns wrap off; a user
    * override sticks for the session, in memory only — the persisted prefs
@@ -48,10 +50,17 @@
     ROW_HEIGHTS,
     setAllCollapsed,
     type DiffMode,
+    type DiffRow as DiffRowModel,
     type FindSpan,
     type LoadImageFn,
   } from "$lib/components/diff/rowModel";
-  import type { LoadTextFn } from "$lib/components/diff/markdownPath";
+  import type {
+    LoadImageBytesFn,
+    LoadTextFn,
+  } from "$lib/components/diff/markdownPath";
+  import { sideImageBytes, type DiffSources } from "$lib/preview/sources";
+  import { MAX_MARKDOWN_DIFF_BYTES } from "$lib/preview/kind";
+  import { decodeText } from "$lib/preview/text";
   import {
     buildLayout,
     firstVisibleRow,
@@ -101,6 +110,8 @@
     wrap = $bindable(readWrapPref()),
     onLoadImage,
     onLoadText = undefined,
+    sources = undefined,
+    onOpenWithSystemApp = undefined,
     repoId = undefined,
     /** Hunk-level actions: `stage` = stage hunks, `unstage` = unstage hunks. */
     hunkStaging = undefined,
@@ -121,6 +132,15 @@
     wrap?: boolean;
     onLoadImage?: LoadImageFn;
     onLoadText?: LoadTextFn;
+    /**
+     * ADR 0020 preview sources (old/new): binary-flagged entries render
+     * as media compare / hex / fallback through them instead of the
+     * legacy placeholders, and the markdown preview loader is derived
+     * from them when `onLoadText` is absent.
+     */
+    sources?: DiffSources;
+    /** System-app opener for one media side (desktop-local lanes only). */
+    onOpenWithSystemApp?: (file: FileDiff, side: "old" | "new") => (() => void) | null;
     /** Required for hunk actions (targets the IPC by repo id). */
     repoId?: string;
     hunkStaging?: "stage" | "unstage";
@@ -226,8 +246,47 @@
       ignoreWhitespaceFiles: diffPrefs.ignoreWs,
       hideWhitespaceRows: diffPrefs.hideWs,
       markdownPreviewPaths: markdownPreviewSet,
+      previewSources: sources !== undefined,
     }),
   );
+
+  /**
+   * The markdown preview loader rows see: the host's `onLoadText` when
+   * given, else one synthesized from the preview sources (whole-side
+   * read + the shared 512 KiB preview-diff cap). Identity tracks
+   * `sources`, which is what `MarkdownDiffCompare` caches on.
+   */
+  const effectiveLoadText = $derived.by<LoadTextFn | undefined>(() => {
+    if (onLoadText) return onLoadText;
+    if (!sources) return undefined;
+    const srcs = sources;
+    return async (path: string, old: boolean): Promise<string | null> => {
+      const source = old ? srcs.old : srcs.new;
+      const bytes = await source.read(path);
+      if (bytes.length > MAX_MARKDOWN_DIFF_BYTES) {
+        throw new Error("Markdown file is too large for preview diff (> 512 KB).");
+      }
+      // Strict decode (ADR 0020): invalid UTF-8 is not Markdown text; the
+      // throw surfaces as the preview's error state, never lossy text.
+      const info = await source.info(path).catch(() => null);
+      return decodeText(bytes, info?.mime ?? "");
+    };
+  });
+
+  /**
+   * Side-relative Markdown image loader synthesized from the preview
+   * sources (ADR 0020): kind-checked (image/SVG only) and capped, so a
+   * preview never pulls a huge or non-image blob into an `<img>`.
+   */
+  const effectiveLoadImageBytes = $derived.by<LoadImageBytesFn | undefined>(() => {
+    if (!sources) return undefined;
+    const srcs = sources;
+    return async (
+      path: string,
+      old: boolean,
+    ): Promise<Uint8Array<ArrayBuffer> | null> =>
+      sideImageBytes(old ? srcs.old : srcs.new, path);
+  });
 
   /**
    * Task 1.11 picker list: the files actually RENDERED (file-header rows
@@ -662,6 +721,8 @@
       row.kind !== "file-header" &&
       row.kind !== "binary" &&
       row.kind !== "image" &&
+      row.kind !== "media" &&
+      row.kind !== "change-note" &&
       row.kind !== "markdown-preview"
     ) {
       const file = files[row.fileIndex];
@@ -1117,6 +1178,13 @@
       return false;
     }
     return selectedIndices.has(lineIndex);
+  }
+
+  /** Selection count for a row: only hunk-header rows carry one. */
+  function selectionCountForRow(row: DiffRowModel): number {
+    return row.kind === "hunk-header"
+      ? selectionCountFor(row.fileIndex, row.hunkIndex)
+      : 0;
   }
 
   function selectionCountFor(fileIndex: number, hunkIndex: number): number {
@@ -1846,7 +1914,10 @@
                 onMeasureMarkdown={measureMarkdown}
                 onToggleCollapse={toggleCollapse}
                 {onLoadImage}
-                {onLoadText}
+                onLoadText={effectiveLoadText}
+                onLoadImageBytes={effectiveLoadImageBytes}
+                {sources}
+                {onOpenWithSystemApp}
                 markdownPreview={row.kind === "file-header"
                   ? markdownPreviewSet.has(row.file.path)
                   : false}
@@ -1875,9 +1946,7 @@
                 stageAllLabel={hunkStaging === "unstage"
                   ? "Unstage all hunks"
                   : "Stage all hunks"}
-                selectionCount={row.kind === "hunk-header"
-                  ? selectionCountFor(row.fileIndex, row.hunkIndex)
-                  : 0}
+                selectionCount={selectionCountForRow(row)}
                 selectionStageLabel={hunkStaging === "unstage"
                   ? "Unstage selected"
                   : "Stage selected"}

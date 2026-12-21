@@ -28,6 +28,10 @@ export const ROW_HEIGHTS = {
   line: 20,
   binary: 56,
   image: 384,
+  /** Media compare / fallback body (ADR 0020): toolbar + stage per side. */
+  media: 512,
+  /** Change-kind note body (ADR 0020): submodule / symlink / mode lines. */
+  changeNote: 160,
   markdownPreview: 240,
 } as const;
 

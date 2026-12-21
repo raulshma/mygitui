@@ -24,9 +24,17 @@
 //! `read_workdir_file` has always enforced). Mutating ops additionally
 //! refuse paths inside `.git` (V1 safety: the metadata store is not
 //! user-editable) and deleting a submodule checkout (a dir with its own
-//! `.git`) — open the submodule as a repo instead.
+//! `.git`) — open the submodule as a repo instead. Symlinks are their own
+//! File kind and are never auto-followed (ADR 0020): stat reports the
+//! link, and reads/writes refuse a link whose target resolves outside the
+//! workdir (`engine::paths::refuse_outside_symlink`).
+//!
+//! What a file *is* — its [`FileKind`] and MIME — comes from the one
+//! content-first classifier in [`crate::filekind`]; nothing here keeps an
+//! extension table.
 
 use std::cmp::Ordering;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -36,21 +44,20 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use ts_rs::TS;
 
-use crate::engine::types::RepoId;
+use crate::engine::paths;
+use crate::engine::types::{BlobInfo, RepoId};
+use crate::filekind::{self, FileKind};
 use crate::repo::{RepoHandle, RepoManager};
 
 /// Entries per `repo_list_dir` response (contracts.md).
 const MAX_LIST_ENTRIES: usize = 5000;
 /// Entries per `repo_file_index` response (contracts.md).
 const MAX_INDEX_ENTRIES: usize = 50_000;
-/// Leading bytes sniffed for NUL when classifying binary content.
-const BINARY_SNIFF_LEN: usize = 8192;
-
-/// File extensions treated as images (mirrors `IMAGE_EXTENSIONS` in the
-/// diff engine so the browser and the diff viewer agree).
-const IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-];
+/// Most bytes one `repo_read_range` returns: the chunk a whole-file read
+/// is assembled from on the Host-daemon lane (4 MiB raw → ~5.6 MiB of
+/// base64, inside the 16 MiB MGP frame — ADR 0020). The hex fallback
+/// simply asks for 16 KiB pages of it.
+pub(crate) const READ_RANGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 // -- IPC types (contracts.md "Commands (workspace files)") --------------------
 
@@ -89,27 +96,39 @@ pub struct DirListing {
     pub truncated: bool,
 }
 
-/// Content classification for one file (`repo_stat_file`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "snake_case")]
-pub enum FileContentKind {
-    Text,
-    Image,
-    Binary,
-}
-
+/// Size, File kind, MIME and flags for one file (`repo_stat_file`). The
+/// kind comes from the content-first classifier ([`crate::filekind`]),
+/// decided from the file's leading bytes — so it costs the same for any
+/// file size, and a text verdict on a file longer than the sniff covers
+/// only what was examined (the Client's text decoder is strict, so a
+/// binary tail can still never be edited lossily).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FileMeta {
     pub path: String,
     /// Size in bytes.
     pub size: u64,
-    pub kind: FileContentKind,
+    pub kind: FileKind,
     pub readonly: bool,
     /// Modification time, milliseconds since the UNIX epoch (0 when the
     /// mtime predates the epoch — saves compare this against their copy).
     pub mtime_ms: u128,
+    /// Truthful MIME type of the content (`text/plain`, `image/png`, …);
+    /// UTF-16 text carries its charset as a parameter. `None` only on a
+    /// payload from a peer that predates it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mime: Option<String>,
+    /// For `kind == "symlink"`: the stored link text, verbatim.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub link_target: Option<String>,
+    /// For `kind == "symlink"`: the target as a workdir-relative path,
+    /// set only when the whole link chain resolves inside the workdir —
+    /// the browser offers "Open target" exactly then.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub target_path: Option<String>,
 }
 
 /// One row of the quick-open index (gitignore-respecting walk).
@@ -248,54 +267,6 @@ pub(crate) fn compare_entries(a: &DirEntryInfo, b: &DirEntryInfo) -> Ordering {
 
 // -- Reads -----------------------------------------------------------------------
 
-fn is_image_extension(path: &Path) -> bool {
-    path.extension()
-        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().to_string_lossy().as_ref()))
-        .unwrap_or(false)
-}
-
-/// Classify file content from bytes already in memory: image by extension,
-/// binary by a NUL byte in the first [`BINARY_SNIFF_LEN`] bytes, text otherwise.
-pub(crate) fn classify_bytes(path: &Path, content: &[u8]) -> FileContentKind {
-    if is_image_extension(path) {
-        return FileContentKind::Image;
-    }
-    let sniff_len = content.len().min(BINARY_SNIFF_LEN);
-    if content[..sniff_len].contains(&0) {
-        FileContentKind::Binary
-    } else {
-        FileContentKind::Text
-    }
-}
-
-/// Classify file content: image by extension, binary by a NUL byte in the
-/// first [`BINARY_SNIFF_LEN`] bytes, text otherwise.
-fn classify(path: &Path) -> FileContentKind {
-    if is_image_extension(path) {
-        return FileContentKind::Image;
-    }
-    if let Ok(mut file) = std::fs::File::open(path) {
-        use std::io::Read;
-        let mut buf = [0u8; BINARY_SNIFF_LEN];
-        let mut read = 0usize;
-        loop {
-            match file.read(&mut buf[read..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    read += n;
-                    if read >= BINARY_SNIFF_LEN {
-                        break;
-                    }
-                }
-            }
-        }
-        if buf[..read].contains(&0) {
-            return FileContentKind::Binary;
-        }
-    }
-    FileContentKind::Text
-}
-
 fn mtime_ms_from_meta(meta: &std::fs::Metadata) -> u128 {
     meta.modified()
         .ok()
@@ -313,20 +284,142 @@ pub(crate) fn mtime_ms_of(path: &Path) -> u128 {
         .unwrap_or(0)
 }
 
-/// Synchronous body of [`repo_stat_file`].
-pub(crate) fn stat_file_impl(root: &Path, path: &str) -> Result<FileMeta, String> {
-    let full = validate_rel_path(root, path)?;
-    let meta = std::fs::metadata(&full).map_err(|e| format!("`{path}`: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("`{path}` is not a regular file"));
-    }
+/// Stored text of the symlink at `full`, lossy-decoded for display.
+fn read_link_target(full: &Path, path: &str) -> Result<String, String> {
+    std::fs::read_link(full)
+        .map(|target| target.to_string_lossy().into_owned())
+        .map_err(|e| format!("reading link `{path}`: {e}"))
+}
+
+/// [`FileMeta`] for a symlink: its own kind, never followed. The target
+/// is named as stored, and `target_path` is set only when it resolves
+/// inside the workdir.
+fn symlink_meta(
+    root: &Path,
+    full: &Path,
+    path: &str,
+    meta: &std::fs::Metadata,
+) -> Result<FileMeta, String> {
+    let link_target = read_link_target(full, path)?;
+    let target_path = paths::symlink_target_rel(root, full)?;
     Ok(FileMeta {
         path: path.to_string(),
         size: meta.len(),
-        kind: classify(&full),
+        kind: FileKind::Symlink,
+        // Never edited through the link: "Open target" leads to the file.
+        readonly: true,
+        mtime_ms: mtime_ms_from_meta(meta),
+        mime: Some(filekind::SYMLINK_MIME.to_string()),
+        link_target: Some(link_target),
+        target_path,
+    })
+}
+
+/// Synchronous body of [`repo_stat_file`].
+pub(crate) fn stat_file_impl(root: &Path, path: &str) -> Result<FileMeta, String> {
+    let full = validate_rel_path(root, path)?;
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("`{path}`: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return symlink_meta(root, &full, path, &meta);
+    }
+    if !meta.is_file() {
+        return Err(format!("`{path}` is not a regular file"));
+    }
+    let (classified, _) =
+        filekind::classify_file(&full).map_err(|e| format!("reading `{path}`: {e}"))?;
+    Ok(FileMeta {
+        path: path.to_string(),
+        size: meta.len(),
+        kind: classified.kind,
         readonly: meta.permissions().readonly(),
         mtime_ms: mtime_ms_from_meta(&meta),
+        mime: Some(classified.mime.to_string()),
+        link_target: None,
+        target_path: None,
     })
+}
+
+/// Synchronous body of the worktree side of `repo_blob_info` (ADR 0020):
+/// kind, MIME and size from a bounded head read, so a multi-GB file costs
+/// the same as a one-line script. A symlink reports itself, never its
+/// target.
+pub(crate) fn worktree_blob_info(root: &Path, path: &str) -> Result<BlobInfo, String> {
+    let full = validate_rel_path(root, path)?;
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("`{path}`: {e}"))?;
+    if meta.file_type().is_symlink() {
+        let link_target = read_link_target(&full, path)?;
+        return Ok(BlobInfo {
+            size: meta.len(),
+            kind: FileKind::Symlink,
+            mime: filekind::SYMLINK_MIME.to_string(),
+            link_target: Some(link_target),
+        });
+    }
+    if !meta.is_file() {
+        return Err(format!("`{path}` is not a regular file"));
+    }
+    let (classified, _) =
+        filekind::classify_file(&full).map_err(|e| format!("reading `{path}`: {e}"))?;
+    Ok(BlobInfo {
+        size: meta.len(),
+        kind: classified.kind,
+        mime: classified.mime.to_string(),
+        link_target: None,
+    })
+}
+
+/// Synchronous whole-file read behind `repo_read_file` on every
+/// in-process lane: validated path, the symlink guard, the preview cap.
+/// A missing file is `Ok(None)` — the documented "no preview written"
+/// case, which the caller turns into empty bytes.
+pub(crate) fn read_file_impl(root: &Path, path: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
+    let full = validate_rel_path(root, path)?;
+    // A link is followed only while its chain stays inside the workdir
+    // (ADR 0020); one that escapes is refused, never read.
+    paths::refuse_outside_symlink(root, &full, path)?;
+    match std::fs::metadata(&full) {
+        Err(_) => Ok(None),
+        Ok(meta) if !meta.is_file() => Err(format!("`{path}` is not a regular file")),
+        Ok(meta) if meta.len() > cap => Err(format!(
+            "`{path}` is {} MB — larger than the {} MB read limit",
+            meta.len() / (1024 * 1024),
+            cap / (1024 * 1024)
+        )),
+        Ok(_) => std::fs::read(&full)
+            .map(Some)
+            .map_err(|e| format!("reading `{path}` failed: {e}")),
+    }
+}
+
+/// Synchronous body of the worktree side of `repo_read_range`: at most
+/// [`READ_RANGE_MAX_BYTES`] starting at `offset`, by seek — the bounded
+/// probe that lets the hex fallback preview page through a file of any
+/// size, and the unit a chunked whole-file read is assembled from.
+/// Returns the slice and the file's total size; past the end reads empty.
+pub(crate) fn read_range_impl(
+    root: &Path,
+    path: &str,
+    offset: u64,
+    length: usize,
+) -> Result<(Vec<u8>, u64), String> {
+    let full = validate_rel_path(root, path)?;
+    paths::refuse_outside_symlink(root, &full, path)?;
+    let meta =
+        std::fs::metadata(&full).map_err(|_| format!("`{path}` not found in the working tree"))?;
+    if !meta.is_file() {
+        return Err(format!("`{path}` is not a regular file"));
+    }
+    let want =
+        (length.min(READ_RANGE_MAX_BYTES) as u64).min(meta.len().saturating_sub(offset)) as usize;
+    let mut file = std::fs::File::open(&full).map_err(|e| format!("opening `{path}`: {e}"))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seeking `{path}`: {e}"))?;
+    }
+    let mut buf = vec![0u8; want];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("reading `{path}`: {e}"))?;
+    Ok((buf, meta.len()))
 }
 
 /// Synchronous body of [`repo_list_dir`]: one bounded, gitignore-aware
@@ -539,6 +632,16 @@ pub(crate) fn write_file_impl(
         return Err(format!("refusing to write inside `.git`: `{path}`"));
     }
     let full = validate_rel_path(root, path)?;
+    // Never write through a link: the file browser opens the target
+    // instead (ADR 0020), so a link path here is a stale editor tab.
+    if std::fs::symlink_metadata(&full)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "`{path}` is a symlink; open its target instead of writing through the link"
+        ));
+    }
     if let Some(expected) = expected_mtime {
         let conflict = match std::fs::metadata(&full) {
             Ok(meta) if meta.is_file() => mtime_ms_from_meta(&meta) != expected,
@@ -565,12 +668,16 @@ pub(crate) fn write_file_impl(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("saving `{path}`: {err}"));
     }
+    let classified = filekind::classify(content, true, &full);
     Ok(FileMeta {
         path: path.to_string(),
         size: content.len() as u64,
-        kind: classify_bytes(&full, content),
+        kind: classified.kind,
         readonly: false,
         mtime_ms: mtime_ms_of(&full),
+        mime: Some(classified.mime.to_string()),
+        link_target: None,
+        target_path: None,
     })
 }
 
@@ -1068,31 +1175,52 @@ mod r14_tests {
     }
 
     #[test]
-    fn classify_bytes_matches_disk_classification_and_write_meta() {
-        assert_eq!(
-            classify_bytes(Path::new("photo.PNG"), b"\x00\x01"),
-            FileContentKind::Image
-        );
-        assert_eq!(
-            classify_bytes(Path::new("data.bin"), b"abc\x00def"),
-            FileContentKind::Binary
-        );
-        // NUL byte strictly beyond BINARY_SNIFF_LEN is classified as text.
-        let mut late_nul = vec![b'a'; BINARY_SNIFF_LEN + 1];
-        late_nul[BINARY_SNIFF_LEN] = 0;
-        assert_eq!(
-            classify_bytes(Path::new("big.txt"), &late_nul),
-            FileContentKind::Text
-        );
+    fn stat_and_write_agree_on_the_shared_classifier() {
+        use crate::filekind::FileKind;
 
         let dir = temp_dir("classify-write");
-        let written = write_file_impl(&dir, "bin.dat", b"hi\x00there", Some(0)).unwrap();
-        assert_eq!(written.kind, FileContentKind::Binary);
-        assert_eq!(written.size, 8);
-        let statted = stat_file_impl(&dir, "bin.dat").unwrap();
-        assert_eq!(statted.kind, FileContentKind::Binary);
+        let written = write_file_impl(&dir, "notes.md", b"# hi", Some(0)).unwrap();
+        assert_eq!(written.kind, FileKind::Markdown);
+        assert_eq!(written.mime.as_deref(), Some("text/markdown"));
+        assert_eq!(written.size, 4);
+        let statted = stat_file_impl(&dir, "notes.md").unwrap();
+        assert_eq!(statted.kind, FileKind::Markdown);
+        assert_eq!(statted.mime, written.mime);
         assert_eq!(statted.mtime_ms, written.mtime_ms);
 
+        // A magic number outranks a misleading extension, on disk as on write.
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x00, 0x00, 0x00];
+        let written = write_file_impl(&dir, "photo.txt", &jpeg, Some(0)).unwrap();
+        assert_eq!(written.kind, FileKind::Image);
+        assert_eq!(
+            stat_file_impl(&dir, "photo.txt").unwrap().kind,
+            FileKind::Image
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_its_own_kind_and_never_written_through() {
+        use crate::filekind::FileKind;
+
+        let dir = temp_dir("symlink-kind");
+        std::fs::write(dir.join("real.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.join("link.txt")).unwrap();
+
+        let meta = stat_file_impl(&dir, "link.txt").unwrap();
+        assert_eq!(meta.kind, FileKind::Symlink);
+        assert!(meta.readonly);
+        assert_eq!(meta.link_target.as_deref(), Some("real.txt"));
+        assert_eq!(meta.target_path.as_deref(), Some("real.txt"));
+
+        // Writing through the link is refused; the target stays as it was.
+        assert!(write_file_impl(&dir, "link.txt", b"x", Some(0)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("real.txt")).unwrap(),
+            "hello"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

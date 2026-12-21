@@ -12,6 +12,23 @@
     }
     return mdComparePromise;
   }
+
+  // MediaCompare pulls the whole preview renderer set (pdf.js loads
+  // lazily inside it); keep it out of the diff chunk until a media row
+  // actually mounts, like the markdown compare above.
+  type MediaCompareComponent = typeof import("./MediaCompare.svelte").default;
+  let cachedMediaCompare: MediaCompareComponent | null = null;
+  let mediaComparePromise: Promise<MediaCompareComponent> | null = null;
+
+  function loadMediaCompare(): Promise<MediaCompareComponent> {
+    if (!mediaComparePromise) {
+      mediaComparePromise = import("./MediaCompare.svelte").then((m) => {
+        cachedMediaCompare = m.default;
+        return m.default;
+      });
+    }
+    return mediaComparePromise;
+  }
 </script>
 
 <script lang="ts">
@@ -27,7 +44,8 @@
    *   single   [ line# | sign | text ]  (one-sided file, full width)
    *   unified  [ old# | new# | sign | text ]
    */
-  import type { DiffLine } from "$lib/ipc/types";
+  import type { DiffLine, FileDiff } from "$lib/ipc/types";
+  import type { DiffSources } from "$lib/preview/sources";
   import { applyHighlights } from "$lib/components/diff/bytes";
   import {
     fileChangeKind,
@@ -51,8 +69,13 @@
     type TokenSpan,
   } from "$lib/diff/highlight";
   import { observeRowMeasure } from "$lib/components/diff/rowMeasure";
+  import ChangeNote from "$lib/components/diff/ChangeNote.svelte";
   import ImageCompare from "$lib/components/diff/ImageCompare.svelte";
-  import { isMarkdownPath, type LoadTextFn } from "$lib/components/diff/markdownPath";
+  import {
+    isMarkdownPath,
+    type LoadImageBytesFn,
+    type LoadTextFn,
+  } from "$lib/components/diff/markdownPath";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
 
   /**
@@ -79,6 +102,12 @@
     onToggleCollapse,
     onLoadImage,
     onLoadText = undefined,
+    /** ADR 0020 preview sources: `media` rows render through them. */
+    sources = undefined,
+    /** Side-relative Markdown image bytes (ADR 0020), from sources. */
+    onLoadImageBytes = undefined,
+    /** Per-file/side "Open with system app" for media rows (desktop-local). */
+    onOpenWithSystemApp = undefined,
     markdownPreview = false,
     onToggleMarkdownPreview = undefined,
     onMeasureMarkdown = undefined,
@@ -144,6 +173,12 @@
     onToggleCollapse?: (path: string) => void;
     onLoadImage?: LoadImageFn;
     onLoadText?: LoadTextFn;
+    /** Preview sources for `media` rows (ADR 0020); absent = legacy rows. */
+    sources?: DiffSources;
+    /** Markdown image byte loader for preview rows (ADR 0020). */
+    onLoadImageBytes?: LoadImageBytesFn;
+    /** Resolves the system-app opener for one media side, when local. */
+    onOpenWithSystemApp?: (file: FileDiff, side: "old" | "new") => (() => void) | null;
     markdownPreview?: boolean;
     onToggleMarkdownPreview?: (path: string) => void;
     onMeasureMarkdown?: (path: string, mode: "split" | "unified", heightPx: number) => void;
@@ -317,6 +352,14 @@
       });
     }
   });
+  let mediaCompare = $state<MediaCompareComponent | null>(cachedMediaCompare);
+  $effect(() => {
+    if (row.kind === "media" && !mediaCompare) {
+      void loadMediaCompare().then((c) => {
+        mediaCompare = c;
+      });
+    }
+  });
 </script>
 
 <!-- Line text: find-match spans win over everything (they must stay
@@ -356,11 +399,13 @@
           class={`fkind fk-${change} inline-flex h-[1.05rem] w-[1.05rem] shrink-0 items-center justify-center rounded-[3px] font-mono text-ui-micro leading-none font-bold ${
             change === "added"
               ? "text-[var(--app-added)] bg-[var(--app-added-bg)]"
-              : change === "deleted"
+              : change === "deleted" || change === "conflicted"
                 ? "text-[var(--app-deleted)] bg-[var(--app-deleted-bg)]"
-                : change === "renamed"
+                : change === "renamed" || change === "copied"
                   ? "text-[var(--app-renamed)] bg-[var(--app-renamed-bg)]"
-                  : "text-[var(--app-modified)] bg-[var(--app-modified-bg)]"
+                  : change === "untracked"
+                    ? "text-muted-foreground bg-muted"
+                    : "text-[var(--app-modified)] bg-[var(--app-modified-bg)]"
           }`}
           aria-label={fileKindLabel(change)}
         >{fileKindLetter(change)}</span>
@@ -689,6 +734,27 @@
     <span class="binary-note text-ui-base text-muted-foreground">Binary file — changes not shown</span>
   </div>
 
+{:else if row.kind === "media"}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="row media block w-full" style:height={`${rowHeight(row)}px`} oncontextmenu={(e) => onRowMenu?.(e, row)}>
+    {#if sources && mediaCompare}
+      {@const MediaCmp = mediaCompare}
+      <MediaCmp
+        file={row.file}
+        {sources}
+        onOpenWithSystemApp={(side) => onOpenWithSystemApp?.(row.file, side) ?? null}
+      />
+    {:else}
+      <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading preview…</div>
+    {/if}
+  </div>
+
+{:else if row.kind === "change-note"}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="row change-note block w-full border-b border-[var(--diff-divider)]" style:height={`${rowHeight(row)}px`} oncontextmenu={(e) => onRowMenu?.(e, row)}>
+    <ChangeNote file={row.file} />
+  </div>
+
 {:else if row.kind === "image"}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="row image block w-full" style:height={`${rowHeight(row)}px`} oncontextmenu={(e) => onRowMenu?.(e, row)}>
@@ -704,6 +770,7 @@
         file={row.file}
         mode={row.mode}
         {onLoadText}
+        {onLoadImageBytes}
         onSwitchToSource={() => onToggleMarkdownPreview?.(row.file.path)}
         onMeasure={(h) => {
           onMeasureMarkdown?.(row.file.path, row.mode, h);

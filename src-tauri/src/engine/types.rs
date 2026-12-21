@@ -20,6 +20,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::filekind::FileKind;
+
 // ---------- IPC error envelope (see docs/contracts.md, "Errors") ----------
 
 /// Machine-readable error class of [`IpcErrorEnvelope`]. `EngineError`
@@ -405,16 +407,97 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// A gitlink (submodule) change: the commit the superproject records on
+/// each side of the diff, `None` where that side is not a gitlink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SubmoduleChange {
+    pub old_commit: Option<String>,
+    pub new_commit: Option<String>,
+}
+
+/// Git mode bits of a symlink entry (its blob is the link text).
+pub const LINK_MODE: u32 = 0o120000;
+/// Git mode bits of a submodule (gitlink) entry: the oid names a commit.
+pub const GITLINK_MODE: u32 = 0o160000;
+/// The file-type mask of a git mode (`mode & REGULAR_FILE_MODE_MASK`).
+pub const REGULAR_FILE_MODE_MASK: u32 = 0o170000;
+/// The file-type bits of a regular-file git mode.
+pub const REGULAR_FILE_MODE: u32 = 0o100000;
+
+/// One file of a diff. The first seven fields predate ADR 0020; the rest
+/// are the git **change kind** metadata the Diff viewer used to infer
+/// from hunk shape. All are `#[serde(default)]` + `#[ts(optional =
+/// nullable)]` so older payloads (and the test literals that mirror
+/// them) stay valid: a missing `status` means "infer from `hunks`",
+/// exactly what every host did before.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
     pub binary: bool,
+    /// Extension hint kept for callers that exclude images without
+    /// classifying content; `repo_blob_info`'s kind is the truth.
     pub is_image: bool,
     pub additions: u32,
     pub deletions: u32,
     pub hunks: Vec<DiffHunk>,
+    /// Git status letter (`added`, `deleted`, `modified`, `renamed`,
+    /// `copied`, `typechanged`, `untracked`, …).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub status: Option<ChangeKind>,
+    /// Raw git file modes (`0o100644` = `33188`); `None` where the side
+    /// does not exist.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub old_mode: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub new_mode: Option<u32>,
+    /// Byte sizes of each side's content (`None` when unknown).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub old_size: Option<u64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub new_size: Option<u64>,
+    /// Hex blob oids as git recorded them (zero for untracked files).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub old_oid: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub new_oid: Option<String>,
+    /// Stored link text on each side when that side is a symlink.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub old_link_target: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub link_target: Option<String>,
+    /// Present when either side is a gitlink.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub submodule: Option<SubmoduleChange>,
+}
+
+/// Kind, MIME and size of one diff side's content (`repo_blob_info`):
+/// the bounded companion to [`FileDiff`]'s change metadata. A diff page
+/// never classifies content up front; the Diff viewer asks for this when
+/// a file is expanded, so the cost scales with what the user opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BlobInfo {
+    /// Total size in bytes (the whole content, not what was examined).
+    pub size: u64,
+    pub kind: FileKind,
+    pub mime: String,
+    /// Stored link text when `kind` is `symlink`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub link_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1229,6 +1312,13 @@ pub struct StashInfo {
     pub sha: String,
     pub message: String,
     pub author: GitSignature,
+    /// First parent of the stash commit: the base the stash was taken on,
+    /// i.e. the old side of `stash show` (the new side is `sha`). Lets the
+    /// Diff viewer load either side's content (ADR 0020). `None` on a
+    /// payload from a peer that predates it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub base_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

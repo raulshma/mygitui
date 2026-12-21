@@ -63,6 +63,7 @@
   } from "$lib/forge/mergeMethodPref";
   import CreatePrDialog from "./CreatePrDialog.svelte";
   import { prFilesToFileDiffs } from "./prDiffModel";
+  import { prDiffSources } from "$lib/preview/sources";
   import { fileChangeKind, fileKindLetter } from "$lib/components/diff/rowModel";
   import type { FileDiff } from "$lib/ipc/types";
   import {
@@ -236,6 +237,20 @@
   let prDiffViewer = $state<ReturnType<typeof DiffViewer> | null>(null);
   /** Panel-width tracker — the diff follows the Workstream C grammar. */
   const diffTracker = createWidthTracker();
+
+  /**
+   * ADR 0020 preview sources for the open PR's diff (merge base → head,
+   * read lazily per file through `gh api`). Derived at panel level —
+   * not in the snippet — so its identity (and the per-file blob cache
+   * inside it) survives re-renders; the snippet's `viewerFiles` come
+   * from the same memoized conversion of the same store array.
+   */
+  const openPrSources = $derived.by(() => {
+    if (filesNumber === null) return undefined;
+    const files = forgeStore.prFilesFor(repoId, filesNumber);
+    if (files === null || files.length === 0) return undefined;
+    return prDiffSources(repoId, filesNumber, prFilesToFileDiffs(files));
+  });
 
   $effect(() => {
     const mask = `${+prsEnabled}${+actionsEnabled}${+notificationsEnabled}`;
@@ -1223,6 +1238,7 @@
               <DiffViewer
                 bind:this={prDiffViewer}
                 files={viewerFiles}
+                sources={openPrSources}
                 containerNarrow={diffTracker.narrow}
               />
             </div>
@@ -1259,6 +1275,7 @@
               <DiffViewer
                 bind:this={prDiffViewer}
                 files={viewerFiles}
+                sources={openPrSources}
                 containerNarrow={diffTracker.narrow}
               />
             </div>

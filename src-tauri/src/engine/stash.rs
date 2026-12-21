@@ -656,9 +656,13 @@ impl Libgit2Engine {
             let oid = entry.id_new();
             // Author comes from the stash commit; fall back to the reflog
             // entry's committer if the object is unreachable.
-            let author = match repo.find_commit(oid) {
-                Ok(commit) => sig_to_model(commit.author()),
-                Err(_) => sig_to_model(entry.committer()),
+            let (author, base_sha) = match repo.find_commit(oid) {
+                Ok(commit) => (
+                    sig_to_model(commit.author()),
+                    // The base commit `stash show` diffs against (ADR 0020).
+                    commit.parent_id(0).ok().map(|p| p.to_string()),
+                ),
+                Err(_) => (sig_to_model(entry.committer()), None),
             };
             out.push(StashInfo {
                 index: index as u32,
@@ -666,6 +670,7 @@ impl Libgit2Engine {
                 // Kept verbatim (e.g. "WIP on main: 1a2b3c4 subject").
                 message: entry.message()?.unwrap_or_default().to_owned(),
                 author,
+                base_sha,
             });
         }
         Ok(out)

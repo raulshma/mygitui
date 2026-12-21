@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::engine::types::BlobInfo;
 use crate::forge::ForgeRepo;
 use crate::workspace;
 use crate::workspace::{DirListing, FileIndex, FileMeta, NewEntryKind};
@@ -31,6 +32,14 @@ pub trait WorkspaceService: Send + Sync {
     /// Missing file → empty bytes (mirrors `repo_read_file`'s documented
     /// "no preview written" behavior in the in-process engine).
     fn read_file_or_empty(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String>;
+    /// Bounded slice of a workdir file plus its total size — the worktree
+    /// side of `repo_read_range` (ADR 0020): the chunk whole-file reads
+    /// are assembled from on this lane, and the hex fallback's page unit.
+    fn read_range(&self, path: &str, offset: u64, length: usize) -> Result<(Vec<u8>, u64), String>;
+    /// Kind, MIME and size of a workdir file from one bounded head read —
+    /// the worktree side of `repo_blob_info` (ADR 0020). A symlink reports
+    /// itself.
+    fn blob_info(&self, path: &str) -> Result<BlobInfo, String>;
     fn write_file(
         &self,
         path: &str,
@@ -72,22 +81,19 @@ impl WorkspaceService for LocalWorkspaceService {
         workspace::stat_file_impl(&self.root, path)
     }
     fn read_file(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String> {
-        let full = self.full(path)?;
-        let meta = std::fs::metadata(&full).map_err(|e| format!("stat `{path}`: {e}"))?;
-        if (meta.len() as usize) > cap_bytes {
-            return Err(format!(
-                "`{path}` is {} bytes (cap {cap_bytes})",
-                meta.len()
-            ));
-        }
-        std::fs::read(&full).map_err(|e| format!("read `{path}`: {e}"))
+        // The same guarded read as the in-process `repo_read_file`: path
+        // validation, the workdir symlink guard, the cap.
+        workspace::read_file_impl(&self.root, path, cap_bytes as u64)?
+            .ok_or_else(|| format!("`{path}` not found in the working tree"))
     }
     fn read_file_or_empty(&self, path: &str, cap_bytes: usize) -> Result<Vec<u8>, String> {
-        let full = self.full(path)?;
-        if !full.exists() {
-            return Ok(Vec::new());
-        }
-        self.read_file(path, cap_bytes)
+        workspace::read_file_impl(&self.root, path, cap_bytes as u64).map(Option::unwrap_or_default)
+    }
+    fn read_range(&self, path: &str, offset: u64, length: usize) -> Result<(Vec<u8>, u64), String> {
+        workspace::read_range_impl(&self.root, path, offset, length)
+    }
+    fn blob_info(&self, path: &str) -> Result<BlobInfo, String> {
+        workspace::worktree_blob_info(&self.root, path)
     }
     fn write_file(
         &self,
@@ -246,6 +252,58 @@ mod tests {
         assert!(picked
             .iter()
             .any(|(p, is_dir)| p.ends_with("sub") && *is_dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_service_reads_share_the_in_process_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-svc-read-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let body: Vec<u8> = (0u8..=99).collect();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/blob.bin"), &body).unwrap();
+        let svc = LocalWorkspaceService::new(dir.clone());
+
+        assert_eq!(svc.read_file("sub/blob.bin", 1 << 20).unwrap(), body);
+        // The cap is the caller's, as on the in-process `repo_read_file`.
+        assert!(svc.read_file("sub/blob.bin", 10).is_err());
+        // Missing: an error for `read_file`, the documented empty content
+        // for the conflict-editor read.
+        assert!(svc.read_file("nope.txt", 1 << 20).is_err());
+        assert!(svc
+            .read_file_or_empty("nope.txt", 1 << 20)
+            .unwrap()
+            .is_empty());
+
+        let (tail, size) = svc.read_range("sub/blob.bin", 90, 1 << 20).unwrap();
+        assert_eq!((tail, size), (body[90..].to_vec(), 100));
+        // A zero-length range is the metadata-only size probe the daemon
+        // uses before a one-shot read.
+        assert_eq!(
+            svc.read_range("sub/blob.bin", 0, 0).unwrap(),
+            (Vec::new(), 100)
+        );
+        assert_eq!(svc.blob_info("sub/blob.bin").unwrap().size, 100);
+
+        // Path discipline holds on every read.
+        assert!(svc.read_file("../outside.txt", 1 << 20).is_err());
+        assert!(svc.read_range("../outside.txt", 0, 16).is_err());
+        assert!(svc.blob_info("../outside.txt").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside.txt", dir.join("escape")).unwrap();
+            assert!(svc.read_file("escape", 1 << 20).is_err());
+            assert!(svc.read_range("escape", 0, 16).is_err());
+            // The link itself is reported as a symlink, never followed.
+            assert_eq!(
+                svc.blob_info("escape").unwrap().kind,
+                crate::filekind::FileKind::Symlink
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

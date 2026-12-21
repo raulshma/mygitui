@@ -20,7 +20,7 @@
  *   image        old/new image compare block
  */
 
-import type { DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
+import type { ChangeKind, DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
 import { visualColumns } from "$lib/components/diff/textWidth";
 import { ROW_HEIGHTS } from "$lib/components/diff/metrics";
 import { isMarkdownPath } from "$lib/components/diff/markdownPath";
@@ -102,6 +102,27 @@ export interface RowPair {
 export interface RowBinary {
   kind: "binary";
 }
+/**
+ * Media compare / fallback body (ADR 0020): the file is binary-flagged
+ * or an image and the host supplied preview sources, so the body asks
+ * `repo_blob_info` (via the source) what each side actually is and
+ * renders it — media compare, hex compare, or the fallback preview —
+ * instead of the legacy binary/image placeholders.
+ */
+export interface RowMedia {
+  kind: "media";
+  file: FileDiff;
+}
+/**
+ * Change-kind note body (ADR 0020): submodule moves, symlink and
+ * typechange entries, and hunk-less changes (mode-only, rename-only,
+ * empty adds) render from the `FileDiff` change metadata — no content
+ * read needed.
+ */
+export interface RowChangeNote {
+  kind: "change-note";
+  file: FileDiff;
+}
 export interface RowImage {
   kind: "image";
   file: FileDiff;
@@ -121,6 +142,8 @@ export type DiffRow =
   | RowPair
   | RowBinary
   | RowImage
+  | RowMedia
+  | RowChangeNote
   | RowMarkdownPreview;
 
 export interface RowModel {
@@ -178,6 +201,12 @@ export interface RowModelOptions {
   hideWhitespaceRows?: boolean;
   /** File paths currently toggled to rendered markdown preview diff. */
   markdownPreviewPaths?: ReadonlySet<string>;
+  /**
+   * The host supplied preview sources (ADR 0020): binary/image files
+   * render a `media` row (the component asks each side's kind) instead
+   * of the legacy `binary`/`image` placeholders.
+   */
+  previewSources?: boolean;
 }
 
 /**
@@ -215,15 +244,100 @@ export function whitespaceHiddenLines(lines: readonly DiffLine[]): boolean[] {
 }
 
 /** Change kind shown on a file header badge. */
-export type FileChangeKind = "added" | "deleted" | "modified" | "renamed";
+export type FileChangeKind =
+  | "added"
+  | "deleted"
+  | "modified"
+  | "renamed"
+  | "copied"
+  | "typechanged"
+  | "untracked"
+  | "conflicted";
+
+/** Git mode type bits (`mode & 0o170000`): symlink / gitlink detection. */
+export const MODE_TYPE_MASK = 0o170000;
+export const MODE_SYMLINK = 0o120000;
+export const MODE_GITLINK = 0o160000;
+
+/** True when a raw git mode is a symbolic link. */
+export function isSymlinkMode(mode: number | null | undefined): boolean {
+  return mode !== null && mode !== undefined && (mode & MODE_TYPE_MASK) === MODE_SYMLINK;
+}
+
+/** True when a raw git mode is a gitlink (submodule). */
+export function isGitlinkMode(mode: number | null | undefined): boolean {
+  return mode !== null && mode !== undefined && (mode & MODE_TYPE_MASK) === MODE_GITLINK;
+}
 
 /**
- * Best-effort change kind for a file header badge.
+ * True when either side of the change is a symlink — from the stored
+ * link targets when the payload carries them, else from the modes.
+ * Payloads from peers that predate the change metadata report neither
+ * and fall through to the hunk rendering.
+ */
+export function isSymlinkChange(file: FileDiff): boolean {
+  return (
+    file.old_link_target != null ||
+    file.link_target != null ||
+    isSymlinkMode(file.old_mode) ||
+    isSymlinkMode(file.new_mode)
+  );
+}
+
+/** A raw git mode as six octal digits (`0o100644` → `"100644"`). */
+export function formatGitMode(mode: number): string {
+  return mode.toString(8).padStart(6, "0");
+}
+
+/** Human label of a raw git mode's type (`"symbolic link"`, …); `null` for no mode. */
+export function modeTypeLabel(mode: number | null | undefined): string | null {
+  if (mode === null || mode === undefined) return null;
+  if (isSymlinkMode(mode)) return "symbolic link";
+  if (isGitlinkMode(mode)) return "submodule";
+  switch (mode & MODE_TYPE_MASK) {
+    case 0o100000:
+      return "regular file";
+    case 0o040000:
+      return "tree";
+    default:
+      return null;
+  }
+}
+
+/** The wire `status` mapped to a header badge kind (`null` = infer). */
+function badgeKindFromStatus(status: ChangeKind): FileChangeKind | null {
+  switch (status) {
+    case "added":
+      return "added";
+    case "deleted":
+      return "deleted";
+    case "renamed":
+      return "renamed";
+    case "copied":
+      return "copied";
+    case "typechanged":
+      return "typechanged";
+    case "untracked":
+      return "untracked";
+    case "conflicted":
+      return "conflicted";
+    case "modified":
+      return "modified";
+    // `unmodified`/`ignored` entries should not reach a diff; the
+    // hunk-shape inference below reads them as modified.
+    default:
+      return null;
+  }
+}
+
+/**
+ * Change kind for a file header badge.
  *
- * `FileDiff` carries no status field, so infer from what the diff contains:
- * a differing `old_path` means a rename/copy; all hunks with zero old lines
- * means the file was added; all hunks with zero new lines means deleted.
- * Files without hunks (binary/empty) fall back to the +/- counters.
+ * The payload's `status` (ADR 0020) wins when present; older payloads
+ * without one infer from what the diff contains: a differing `old_path`
+ * means a rename/copy; all hunks with zero old lines means the file was
+ * added; all hunks with zero new lines means deleted. Files without
+ * hunks (binary/empty) fall back to the +/- counters.
  *
  * Memoized by `FileDiff` identity: diff payloads are replaced wholesale when
  * a new diff arrives (never mutated in place), and the header re-renders on
@@ -241,6 +355,13 @@ export function fileChangeKind(file: FileDiff): FileChangeKind {
 }
 
 function computeFileChangeKind(file: FileDiff): FileChangeKind {
+  // ADR 0020: the payload's git status is the truth when it carries one
+  // (copies and typechanges are indistinguishable from hunks alone);
+  // older payloads keep the hunk-shape inference below.
+  if (file.status != null) {
+    const fromStatus = badgeKindFromStatus(file.status);
+    if (fromStatus !== null) return fromStatus;
+  }
   if (file.old_path !== null && file.old_path !== file.path) return "renamed";
   let oldLines = 0;
   let newLines = 0;
@@ -267,6 +388,14 @@ export function fileKindLetter(kind: FileChangeKind): string {
       return "D";
     case "renamed":
       return "R";
+    case "copied":
+      return "C";
+    case "typechanged":
+      return "T";
+    case "untracked":
+      return "U";
+    case "conflicted":
+      return "!";
     default:
       return "M";
   }
@@ -281,6 +410,14 @@ export function fileKindLabel(kind: FileChangeKind): string {
       return "Deleted";
     case "renamed":
       return "Renamed";
+    case "copied":
+      return "Copied";
+    case "typechanged":
+      return "Type changed";
+    case "untracked":
+      return "Untracked";
+    case "conflicted":
+      return "Conflicted";
     default:
       return "Modified";
   }
@@ -318,6 +455,10 @@ export function rowHeight(row: DiffRow, textScale = 1): number {
       return ROW_HEIGHTS.binary;
     case "image":
       return ROW_HEIGHTS.image;
+    case "media":
+      return ROW_HEIGHTS.media;
+    case "change-note":
+      return ROW_HEIGHTS.changeNote;
     case "markdown-preview":
       return ROW_HEIGHTS.markdownPreview;
   }
@@ -453,11 +594,16 @@ export function buildRowModel(
     // Ignore-whitespace: ws-only deltas arrive as zero-hunk file entries
     // (binary/image placeholders always render). Dropped files keep their
     // original `fileIndex` — the indexes stay aligned with the input list.
+    // Change-metadata entries (status/submodule/symlink — mode-only,
+    // rename-only, submodule moves) are not whitespace deltas and stay.
     if (
       ignoreWsFiles &&
       file.hunks.length === 0 &&
       !file.binary &&
-      !file.is_image
+      !file.is_image &&
+      file.status == null &&
+      file.submodule == null &&
+      !isSymlinkChange(file)
     ) {
       continue;
     }
@@ -505,6 +651,22 @@ export function buildRowModel(
     fileIndexes.push(fileIndex);
     if (collapsed) continue;
 
+    // ADR 0020 change-kind bodies, from the payload metadata alone:
+    // submodule moves and symlink/typechange entries carry no line
+    // hunks worth rendering (a typechange's sides are different types).
+    if (file.submodule != null || isSymlinkChange(file)) {
+      rows.push({ kind: "change-note", file });
+      fileIndexes.push(fileIndex);
+      continue;
+    }
+    // Binary-flagged or image files: with preview sources the body asks
+    // each side's kind (media compare / hex / fallback); without them
+    // the legacy placeholders stand.
+    if (options.previewSources === true && (file.binary || file.is_image)) {
+      rows.push({ kind: "media", file });
+      fileIndexes.push(fileIndex);
+      continue;
+    }
     if (file.is_image) {
       rows.push({ kind: "image", file });
       fileIndexes.push(fileIndex);
@@ -515,6 +677,13 @@ export function buildRowModel(
       fileIndexes.push(fileIndex);
       continue;
     }
+    // Hunk-less non-binary changes (mode-only, rename/copy-only, empty
+    // adds) still say what changed instead of an empty expansion.
+    if (file.hunks.length === 0) {
+      rows.push({ kind: "change-note", file });
+      fileIndexes.push(fileIndex);
+      continue;
+    }
     if (options.markdownPreviewPaths?.has(file.path) && isMarkdownPath(file.path)) {
       rows.push({ kind: "markdown-preview", file, mode });
       fileIndexes.push(fileIndex);
@@ -522,9 +691,14 @@ export function buildRowModel(
     }
     // Added/deleted files have no content on one side: render them inline
     // (full-width gutter + text) instead of a half paired with a blank filler.
+    // Untracked files are added-shaped (no old side exists).
     const change = mode === "split" ? fileChangeKind(file) : null;
     const singleSide =
-      change === "added" ? "new" : change === "deleted" ? "old" : null;
+      change === "added" || change === "untracked"
+        ? "new"
+        : change === "deleted"
+          ? "old"
+          : null;
     for (let hunkIndex = 0; hunkIndex < file.hunks.length; hunkIndex++) {
       const hunk = file.hunks[hunkIndex];
       const hidden = hiddenPerHunk?.[hunkIndex];
@@ -625,7 +799,7 @@ function patchSign(origin: DiffLine["origin"]): string {
 export function filePatchText(file: FileDiff): string {
   const parts = [`diff --git a/${file.old_path ?? file.path} b/${file.path}`];
   parts.push(
-    fileChangeKind(file) === "added"
+    fileChangeKind(file) === "added" || fileChangeKind(file) === "untracked"
       ? "--- /dev/null"
       : `--- a/${file.old_path ?? file.path}`,
   );

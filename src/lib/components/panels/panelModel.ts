@@ -6,6 +6,7 @@
  * formatting/bucketing rule each, so the Svelte components stay declarative.
  */
 
+import { baseName } from "$lib/preview/kind";
 import type {
   BranchInfo,
   ConflictFile,
@@ -25,10 +26,7 @@ export function shortSha(sha: string): string {
 }
 
 /** Final path segment on `/` or `\` (worktree / repo display names). */
-export function baseName(path: string): string {
-  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return cut === -1 ? path : path.slice(cut + 1);
-}
+export { baseName };
 
 /**
  * Coarse relative age for a unix-seconds timestamp ("just now", "5m ago",

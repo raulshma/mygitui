@@ -7,18 +7,38 @@
  * narrow-container defaults).
  *
  * The REST patch carries bare `@@` hunks (no `diff --git`/`---`/`+++`
- * headers; GitHub omits `rename from/to` lines), so rename detection in
- * the viewer's header badge falls back to the +/- counters — `ForgePrFile`
- * has no `previous_filename`. `\ No newline at end of file` markers ride
+ * headers; GitHub omits `rename from/to` lines), so the old path and
+ * change kind come from `previous_filename` / `status` (ADR 0020) —
+ * the old side's content is read at the merge base through the PR
+ * preview sources, not from the patch. `\ No newline at end of file` markers ride
  * as context ("=") lines.
  */
 
 import type {
+  ChangeKind,
   DiffHunk,
   DiffLine,
   FileDiff,
   ForgePrFile,
 } from "$lib/ipc/types";
+
+/** GitHub REST file status → wire change kind (`changed` reads modified). */
+function prStatus(status: string): ChangeKind {
+  switch (status) {
+    case "added":
+      return "added";
+    case "removed":
+      return "deleted";
+    case "renamed":
+      return "renamed";
+    case "copied":
+      return "copied";
+    case "unchanged":
+      return "unmodified";
+    default:
+      return "modified";
+  }
+}
 
 /** `@@ -oldStart[,oldCount] +newStart[,newCount] @@ …` (counts default 1). */
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -144,16 +164,29 @@ export function parsePrPatch(patch: string): DiffHunk[] {
 /**
  * Converts the REST files payload to viewer-ready `FileDiff[]`. Files
  * without a patch (binary / over the size cap) become binary entries with
- * no hunks — the viewer renders its binary placeholder from the counters.
+ * no hunks — with preview sources the viewer asks each side's kind and
+ * renders truthfully (media compare or the fallback preview).
+ *
+ * Memoized by the payload array's identity: the store hands back the
+ * same array until a reload lands a new one, and stable `FileDiff`
+ * objects keep the viewer's row models and the PR sources' per-file
+ * blob cache valid across re-renders.
  */
+const convertedCache = new WeakMap<ForgePrFile[], FileDiff[]>();
+
 export function prFilesToFileDiffs(files: ForgePrFile[]): FileDiff[] {
-  return files.map((file) => ({
+  const cached = convertedCache.get(files);
+  if (cached) return cached;
+  const converted = files.map((file) => ({
     path: file.path,
-    old_path: null,
+    old_path: file.previous_filename ?? null,
     binary: file.patch === null,
     is_image: false,
     additions: file.additions,
     deletions: file.deletions,
     hunks: file.patch === null ? [] : parsePrPatch(file.patch),
+    status: prStatus(file.status),
   }));
+  convertedCache.set(files, converted);
+  return converted;
 }

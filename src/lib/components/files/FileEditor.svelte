@@ -194,6 +194,8 @@
   import { untrack } from "svelte";
   import type { FileMeta } from "$lib/ipc/types";
   import { checkpointCreate, readFile, writeFile } from "$lib/ipc/client";
+  import { repoSideSource, sideImageBytes } from "$lib/preview/sources";
+  import { emitUiEvent } from "$lib/palette/events";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { toast } from "$lib/toast";
@@ -304,6 +306,21 @@
   let docLength = $state(0);
 
   const showPreview = $derived(previewMode !== "off" && status === "ready");
+
+  /**
+   * Markdown-preview image loader (ADR 0020): side-relative images load
+   * through the shared worktree preview source (kind-checked, capped).
+   * The machine-files IO seam reads one bound file only, so sibling
+   * images stay unresolved there.
+   */
+  const worktreeSource = $derived(io ? null : repoSideSource(repoId, "worktree"));
+  async function resolvePreviewImage(
+    relPath: string,
+  ): Promise<Uint8Array<ArrayBuffer> | null> {
+    const src = worktreeSource;
+    if (!src) return null;
+    return sideImageBytes(src, relPath);
+  }
   /** In "preview" mode the editor column hides but CM stays mounted. */
   const editorHidden = $derived(previewMode === "preview");
 
@@ -838,6 +855,10 @@
           version={docVersion}
           docLength={docLength}
           onJumpToLine={jumpToLine}
+          resolveImage={io ? undefined : resolvePreviewImage}
+          onOpenFile={io
+            ? undefined
+            : (rel) => emitUiEvent("files-open-path", { repoId, path: rel })}
         />
       {/await}
     </div>

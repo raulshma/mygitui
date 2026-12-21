@@ -84,6 +84,36 @@ _Avoid_: hidden repo, removed checkout (the Checkout still exists on its Host)
 The footer chip + popover implementing adb_helper's mini mode natively over this machine's adb daemon and Android targets: daemon lifecycle (Start / Restart / Kill), the device list with a persisted active target, state-gated quick actions (scrcpy, logcat and install-&-launch streamed through the action runner, TCP/IP, reboot, Prompt RSA), wireless connect + pair, and the last-command history footer. It polls the daemon only while open (2 s wire snapshot, no process spawn) and exists on the desktop Client only; Ctrl/Cmd+Shift+M toggles it.
 _Avoid_: mini-mode window (no OS window resizing — the popover is the mini surface), ADB panel as the dialog title
 
+### Files and diffs
+
+**File kind**:
+The content-detected type of a file — text, image, PDF, audio, video, font, archive, binary, … — shared across Clients, Hosts, and surfaces; it selects which **File preview** or **Diff viewer** rendering applies.
+_Avoid_: extension type, MIME type alone
+
+**Change kind**:
+How a file changed in git — added, deleted, modified, renamed, copied, typechanged, untracked, conflicted, ignored — including non-content changes such as mode-only, symlink retarget, and submodule commit move.
+_Avoid_: status letter, file state
+
+**File workspace**:
+The tabbed center-pane surface in a **Repository** where opened files live: **File previews** for every **File kind**, and the text editor for text files.
+_Avoid_: editor pane, file viewer window
+
+**File preview**:
+A read-only rendering of a file's content by its **File kind** in a **File workspace** or Machine files; kinds without a renderer use a **Fallback preview** rather than an editable surface.
+_Avoid_: inline view, quick view
+
+**Fallback preview**:
+The metadata card plus bounded hex view shown by a **File preview** or **Diff viewer** when a **File kind** has no renderer, content fails to load or decode, or the file exceeds the preview cap; it offers save-a-copy and, on desktop local lanes only, open-with-system-app.
+_Avoid_: binary notice, unsupported-file card
+
+**Media compare**:
+The old/new rendering of a non-text, previewable **File kind** (image, PDF, audio, video, font) in the **Diff viewer**, using the same renderers as its **File preview** instead of text hunks.
+_Avoid_: binary diff, image diff (only the image case)
+
+**Diff viewer**:
+The shared read-only surface that renders a file's change — text diff, **Media compare**, or **Fallback preview** — chosen from its **File kind** and **Change kind**, used by every diff host (Changes, commit detail, PR, stash, compare, overview, popout).
+_Avoid_: patch panel, diff window
+
 ### Multi-machine
 
 **Host**:

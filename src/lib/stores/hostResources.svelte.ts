@@ -29,7 +29,10 @@ import type {
   PressureKind,
   PressureLevel,
 } from "$lib/ipc/hosts";
+import { formatBytes } from "$lib/preview/kind";
 import { isTauri } from "$lib/entry/dragdrop";
+
+export { formatBytes };
 import { pollScheduler, PollScheduler } from "$lib/stores/pollScheduler.svelte";
 import { describeError } from "$lib/errors";
 
@@ -109,20 +112,6 @@ export function resolveHostTarget(input: {
 }
 
 // -- formatting (pure) ---------------------------------------------------------
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  if (unit === 0) return `${Math.round(value)} B`;
-  const text = value >= 100 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "");
-  return `${text} ${units[unit]}`;
-}
 
 export function formatCpuPercent(cpuPercent: number | null): string {
   if (cpuPercent === null || !Number.isFinite(cpuPercent)) return "—";

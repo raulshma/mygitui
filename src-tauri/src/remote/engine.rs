@@ -20,28 +20,31 @@ use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
 use super::parsers::{
-    is_image_path, parse_bisect_log, parse_blame, parse_branches, parse_count_objects,
-    parse_fsck_dangling, parse_log_records, parse_numstat, parse_rebase_todo, parse_ref_pairs,
-    parse_reflog, parse_remote_branches, parse_stash_list, parse_status, parse_submodule_status,
-    parse_tags, parse_transfer_line, parse_updated_refs, parse_worktrees, split_patch,
-    StatusHeader, TransferProgress,
+    parse_batch_bodies, parse_batch_check, parse_bisect_log, parse_blame, parse_branches,
+    parse_count_objects, parse_fsck_dangling, parse_index_entry, parse_log_records, parse_numstat,
+    parse_raw, parse_rebase_todo, parse_ref_pairs, parse_reflog, parse_remote_branches,
+    parse_stash_list, parse_status, parse_submodule_status, parse_tags, parse_transfer_line,
+    parse_tree_entry, parse_updated_refs, parse_worktrees, split_patch, RawRow, StatusHeader,
+    TransferProgress,
 };
 use super::quoting::{shell_quote, shell_quote_all};
 use super::transport::{DeviceSession, ExecOutput, DEFAULT_EXEC_TIMEOUT, LONG_EXEC_TIMEOUT};
 use crate::engine::git_engine::{FetchProgress, PushProgress};
 use crate::engine::stats::{Contributor, DayCount};
-// Shared IPC read cap (`repo_read_file`): image-diff blobs read the same
-// whole files over the wire.
 use crate::engine::types::{
-    BisectLogEntry, BisectMark, BisectState, BlameLine, BlameQuery, BranchInfo, BranchTrashEntry,
-    CheckpointInfo, CommitInfo, CommitOptions, CommitSignature, ConflictFile, ConflictResolution,
-    DiffHunk, DiffLine, DiffRenderOptions, DiffSide, FetchOptions, FileDiff, HookInfo, LfsLock,
-    LfsStatus, LogFilter, MergeFavor, MergeMode, MergeOptions, MergeOutcome, MergeResult, NetStats,
-    NoteInfo, PreviewFile, PreviewInfo, PullOptions, PushOptions, RebaseState, RebaseStep,
-    ReflogEntry, RemoteBranchInfo, RemoteInfo, RepoHealth, RepoStatus, ResetKind, SigningInfo,
-    SparseInfo, StageRequest, StageTarget, StashInfo, SubmoduleInfo, TagInfo, WorktreeInfo,
+    BisectLogEntry, BisectMark, BisectState, BlameLine, BlameQuery, BlobInfo, BranchInfo,
+    BranchTrashEntry, ChangeKind, CheckpointInfo, CommitInfo, CommitOptions, CommitSignature,
+    ConflictFile, ConflictResolution, DiffHunk, DiffLine, DiffRenderOptions, DiffSide,
+    FetchOptions, FileDiff, HookInfo, LfsLock, LfsStatus, LogFilter, MergeFavor, MergeMode,
+    MergeOptions, MergeOutcome, MergeResult, NetStats, NoteInfo, PreviewFile, PreviewInfo,
+    PullOptions, PushOptions, RebaseState, RebaseStep, ReflogEntry, RemoteBranchInfo, RemoteInfo,
+    RepoHealth, RepoStatus, ResetKind, SigningInfo, SparseInfo, StageRequest, StageTarget,
+    StashInfo, SubmoduleChange, SubmoduleInfo, TagInfo, WorktreeInfo, GITLINK_MODE, LINK_MODE,
+    REGULAR_FILE_MODE, REGULAR_FILE_MODE_MASK,
 };
+use crate::filekind::{self, has_image_extension};
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
+use crate::workspace::READ_RANGE_MAX_BYTES;
 
 /// Hook kinds surfaced by the hooks panel (mirrors `engine/mutations.rs`).
 const KNOWN_HOOKS: [&str; 5] = [
@@ -66,6 +69,36 @@ const ARCHIVE_CAP: usize = 512 * 1024 * 1024;
 /// Untracked-file diff synthesis cap (mirrors the local engine's
 /// `UNTRACKED_SYNTH_LIMIT`): bigger files show no hunks.
 const UNTRACKED_SYNTH_LIMIT: usize = 1024 * 1024;
+
+/// Mutable `(mode, size, link target)` slots of one side of a diff row.
+fn side_slots_mut(
+    file: &mut FileDiff,
+    is_new: bool,
+) -> (&mut Option<u32>, &mut Option<u64>, &mut Option<String>) {
+    if is_new {
+        (
+            &mut file.new_mode,
+            &mut file.new_size,
+            &mut file.link_target,
+        )
+    } else {
+        (
+            &mut file.old_mode,
+            &mut file.old_size,
+            &mut file.old_link_target,
+        )
+    }
+}
+
+/// One worktree-side `lstat` of a diff path, for the metadata that raw
+/// records do not carry (git never writes worktree blobs).
+struct WorktreeStat {
+    len: u64,
+    is_link: bool,
+    executable: bool,
+    /// Stored link text, for a symlink.
+    link_text: Option<String>,
+}
 
 /// The engine for one open remote repo: a live device session + the repo's
 /// absolute POSIX path on that device.
@@ -457,22 +490,27 @@ impl RemoteGitEngine {
         Ok(lines)
     }
 
-    /// Raw bytes of one blob on a tree-ish diff side (`repo_blob`; image
-    /// diffs). Worktree reads ride the workspace's SFTP reader in the
-    /// command's closure, so this covers index/HEAD/commit sides only:
-    /// `cat-file -s` guards the shared repo_read_file IPC cap first, then
-    /// `cat-file blob` ships the bytes (binary-safe stdout, long timeout).
-    pub fn blob(&self, side: &DiffSide, path: &str) -> Result<Vec<u8>, String> {
+    /// `<rev>:<path>` (unquoted) naming one blob on a tree-ish diff side;
+    /// worktree blobs are read over the workspace instead.
+    fn side_spec(side: &DiffSide, path: &str) -> Result<String, String> {
         let rel = crate::remote::workspace::validate_rel_posix(path)?;
-        let spec = match side {
+        Ok(match side {
             DiffSide::Worktree => {
                 return Err(format!("`{path}`: worktree blobs read over the workspace"));
             }
             DiffSide::Index => format!(":0:{rel}"),
             DiffSide::Head => format!("HEAD:{rel}"),
             DiffSide::Commit(at) => format!("{at}:{rel}"),
-        };
-        let spec = shell_quote(&spec);
+        })
+    }
+
+    /// Raw bytes of one blob on a tree-ish diff side (`repo_blob`; image
+    /// diffs). Worktree reads ride the workspace's SFTP reader in the
+    /// command's closure, so this covers index/HEAD/commit sides only:
+    /// `cat-file -s` guards the shared repo_read_file IPC cap first, then
+    /// `cat-file blob` ships the bytes (binary-safe stdout, long timeout).
+    pub fn blob(&self, side: &DiffSide, path: &str) -> Result<Vec<u8>, String> {
+        let spec = shell_quote(&Self::side_spec(side, path)?);
         let cmd = format!(
             "s=$({}) || exit $?; \
              if [ \"$s\" -gt {READ_FILE_MAX_BYTES} ]; then printf '%s\\n' \"$s\" >&2; exit 66; fi; \
@@ -494,6 +532,290 @@ impl RemoteGitEngine {
             ));
         }
         Ok(out.checked("cat-file blob")?.stdout)
+    }
+
+    /// `(mode bits, oid)` of a path on a tree-ish side — `ls-files -s` for
+    /// the index, `ls-tree` for HEAD/commit — or `None` when absent. Paths
+    /// are matched literally, never as pathspec globs.
+    fn tree_entry(&self, side: &DiffSide, path: &str) -> Result<Option<(u32, String)>, String> {
+        let rel = crate::remote::workspace::validate_rel_posix(path)?;
+        let quoted = shell_quote(&rel);
+        let (args, parse) = match side {
+            DiffSide::Worktree => {
+                return Err(format!("`{path}`: worktree blobs read over the workspace"));
+            }
+            DiffSide::Index => (
+                format!("--literal-pathspecs ls-files -s -z -- {quoted}"),
+                parse_index_entry as fn(&str) -> Option<(u32, String)>,
+            ),
+            DiffSide::Head => (
+                format!("--literal-pathspecs ls-tree -z HEAD -- {quoted}"),
+                parse_tree_entry as fn(&str) -> Option<(u32, String)>,
+            ),
+            DiffSide::Commit(at) => (
+                format!(
+                    "--literal-pathspecs ls-tree -z {} -- {quoted}",
+                    shell_quote(at)
+                ),
+                parse_tree_entry as fn(&str) -> Option<(u32, String)>,
+            ),
+        };
+        let raw = self.git_out(&args)?;
+        Ok(parse(&raw))
+    }
+
+    /// Device twin of the tree side of `repo_blob_info` (ADR 0020): size,
+    /// kind and MIME of a blob on a tree-ish side. `cat-file -s` names an
+    /// over-cap blob without inflating it; the head alone is read for a
+    /// regular blob, the whole (few-byte) body for a link.
+    pub fn blob_info(&self, side: &DiffSide, path: &str) -> Result<BlobInfo, String> {
+        let (mode, _oid) = self
+            .tree_entry(side, path)?
+            .ok_or_else(|| format!("`{path}` not found in `{side:?}`"))?;
+        if mode == GITLINK_MODE {
+            return Err(format!("`{path}` is a submodule (gitlink), not a file"));
+        }
+        if mode & REGULAR_FILE_MODE_MASK != REGULAR_FILE_MODE && mode != LINK_MODE {
+            return Err(format!("`{path}` is not a file"));
+        }
+        let spec = shell_quote(&Self::side_spec(side, path)?);
+        let size = self
+            .git_out(&format!("cat-file -s {spec}"))?
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("blob size for `{path}`: {e}"))?;
+        if mode == LINK_MODE {
+            let target = self.blob(side, path)?;
+            return Ok(BlobInfo {
+                size,
+                kind: filekind::FileKind::Symlink,
+                mime: filekind::SYMLINK_MIME.to_string(),
+                link_target: Some(String::from_utf8_lossy(&target).into_owned()),
+            });
+        }
+        // Over the cap nothing crosses the wire but the verdict; otherwise
+        // only the head does.
+        let head = if size > filekind::PREVIEW_MAX_BYTES {
+            Vec::new()
+        } else {
+            self.git_checked(
+                &format!(
+                    "cat-file blob {spec} | head -c {SNIFF}",
+                    SNIFF = filekind::SNIFF_LEN
+                ),
+                "cat-file blob",
+            )?
+            .stdout
+        };
+        let classified = filekind::classify_sized(&head, size, std::path::Path::new(path));
+        Ok(BlobInfo {
+            size,
+            kind: classified.kind,
+            mime: classified.mime.to_string(),
+            link_target: None,
+        })
+    }
+
+    /// Device twin of the tree side of `repo_read_range`: `tail`/`head`
+    /// slice the blob on the device so a hex page never ships a whole
+    /// file. Each call is bounded by [`READ_RANGE_MAX_BYTES`], so an
+    /// over-cap blob still gets its hex prefix here.
+    pub fn blob_range(
+        &self,
+        side: &DiffSide,
+        path: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, String> {
+        let length = length.min(READ_RANGE_MAX_BYTES);
+        let spec = shell_quote(&Self::side_spec(side, path)?);
+        let size = self
+            .git_out(&format!("cat-file -s {spec}"))?
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("blob size for `{path}`: {e}"))?;
+        if offset >= size {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .git_checked(
+                &format!(
+                    "cat-file blob {spec} | tail -c +{} | head -c {length}",
+                    offset + 1
+                ),
+                "cat-file blob",
+            )?
+            .stdout)
+    }
+
+    /// Sizes of the named objects from one `git cat-file --batch-check`
+    /// (nothing is inflated); objects the repo lacks are absent.
+    fn object_sizes(&self, oids: &[String]) -> Result<HashMap<String, u64>, String> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stdin = oids.join("\n");
+        stdin.push('\n');
+        let out = self.git_stdin(
+            "cat-file --batch-check='%(objectname) %(objectsize)'",
+            stdin.into_bytes(),
+            "cat-file --batch-check",
+        )?;
+        Ok(parse_batch_check(&out.stdout_str()))
+    }
+
+    /// Content of a few small objects from one `git cat-file --batch`
+    /// (binary-safe stdout), keyed by oid.
+    fn object_bodies(&self, oids: &[String]) -> Result<HashMap<String, Vec<u8>>, String> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stdin = oids.join("\n");
+        stdin.push('\n');
+        let out = self.git_stdin("cat-file --batch", stdin.into_bytes(), "cat-file --batch")?;
+        Ok(parse_batch_bodies(&out.stdout))
+    }
+
+    /// Complete the change metadata that raw records only name (ADR
+    /// 0020): content sizes, symlink targets and submodule commits per
+    /// side. Tree sides read the object database — one `--batch-check`
+    /// for every size, one `--batch` for the few link blobs — while the
+    /// worktree side reads the device filesystem over SFTP, since git
+    /// never writes those blobs.
+    fn fill_diff_meta(
+        &self,
+        files: &mut [FileDiff],
+        old: &DiffSide,
+        new: &DiffSide,
+    ) -> Result<(), String> {
+        // (row, is_new, oid, mode) per tree side; (row, is_new, path)
+        // per worktree side.
+        let mut tree_sides: Vec<(usize, bool, String, u32)> = Vec::new();
+        let mut worktree_sides: Vec<(usize, bool, String)> = Vec::new();
+        for (idx, f) in files.iter().enumerate() {
+            if f.old_mode == Some(GITLINK_MODE) || f.new_mode == Some(GITLINK_MODE) {
+                // A gitlink names a commit; its "size" is no file size.
+                continue;
+            }
+            for (is_new, mode, oid) in [
+                (false, f.old_mode, f.old_oid.as_deref()),
+                (true, f.new_mode, f.new_oid.as_deref()),
+            ] {
+                // A reversed range puts the worktree on the old side, where
+                // a rename's worktree path is `old_path`.
+                let path = if is_new {
+                    f.path.as_str()
+                } else {
+                    f.old_path.as_deref().unwrap_or(f.path.as_str())
+                };
+                if matches!(if is_new { new } else { old }, DiffSide::Worktree) {
+                    worktree_sides.push((idx, is_new, path.to_string()));
+                } else if let (Some(mode), Some(oid)) = (mode, oid) {
+                    tree_sides.push((idx, is_new, oid.to_string(), mode));
+                }
+            }
+        }
+
+        let oids: Vec<String> = {
+            let mut seen: Vec<String> = Vec::new();
+            for (_, _, oid, _) in &tree_sides {
+                if !seen.contains(oid) {
+                    seen.push(oid.clone());
+                }
+            }
+            seen
+        };
+        let sizes = self.object_sizes(&oids)?;
+        // Link blobs are a few bytes; only those under the range cap are read.
+        let link_oids: Vec<String> = tree_sides
+            .iter()
+            .filter(|(_, _, oid, mode)| {
+                *mode == LINK_MODE
+                    && sizes
+                        .get(oid)
+                        .is_some_and(|s| *s <= READ_RANGE_MAX_BYTES as u64)
+            })
+            .map(|(_, _, oid, _)| oid.clone())
+            .collect();
+        let bodies = self.object_bodies(&link_oids)?;
+
+        let root = self.root.clone();
+        let stats: Vec<Option<WorktreeStat>> = self.block(async {
+            let Ok(sftp) = self.session.sftp().await else {
+                return (0..worktree_sides.len()).map(|_| None).collect();
+            };
+            stream::iter(worktree_sides.clone())
+                .map(move |(_, _, rel)| {
+                    let sftp = sftp.clone();
+                    let root = root.clone();
+                    async move {
+                        let abs = format!("{root}/{rel}");
+                        let meta = sftp.symlink_metadata(&abs).await.ok()?;
+                        let is_link = meta.file_type().is_symlink();
+                        let link_text = if is_link {
+                            sftp.read_link(&abs).await.ok()
+                        } else {
+                            None
+                        };
+                        Some(WorktreeStat {
+                            len: meta.len(),
+                            is_link,
+                            executable: meta.permissions().owner_exec,
+                            link_text,
+                        })
+                    }
+                })
+                .buffered(16)
+                .collect()
+                .await
+        });
+
+        for ((idx, is_new, _), stat) in worktree_sides.iter().zip(stats) {
+            let Some(stat) = stat else {
+                continue;
+            };
+            let f = &mut files[*idx];
+            let (mode, size, link) = side_slots_mut(f, *is_new);
+            // Synthesized untracked rows carry no raw record: name the
+            // mode from the filesystem.
+            if mode.is_none() {
+                *mode = Some(if stat.is_link {
+                    LINK_MODE
+                } else if stat.executable {
+                    0o100755
+                } else {
+                    0o100644
+                });
+            }
+            *size = Some(stat.len);
+            if stat.is_link {
+                *link = stat.link_text;
+            }
+        }
+        for (idx, is_new, oid, mode) in tree_sides {
+            let f = &mut files[idx];
+            let (_, size, link) = side_slots_mut(f, is_new);
+            *size = sizes.get(&oid).copied();
+            if mode == LINK_MODE {
+                *link = bodies
+                    .get(&oid)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_string);
+            }
+        }
+        for f in files.iter_mut() {
+            if f.old_mode == Some(GITLINK_MODE) || f.new_mode == Some(GITLINK_MODE) {
+                f.submodule = Some(SubmoduleChange {
+                    old_commit: (f.old_mode == Some(GITLINK_MODE))
+                        .then(|| f.old_oid.clone())
+                        .flatten(),
+                    new_commit: (f.new_mode == Some(GITLINK_MODE))
+                        .then(|| f.new_oid.clone())
+                        .flatten(),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn diff(
@@ -524,6 +846,15 @@ impl RemoteGitEngine {
         let patches = split_patch(&patch_raw);
         let patch_by_path: HashMap<&str, _> =
             patches.iter().map(|p| (p.path.as_str(), p)).collect();
+        // 3) change metadata via raw (ADR 0020): status letter, modes and
+        // blob oids. Same rename detection as numstat, so records pair up
+        // by path; the similarity score is dropped.
+        let mut meta_by_path: HashMap<String, RawRow> =
+            parse_raw(&self.git_out(&format!(
+                "-c core.quotePath=false diff{ws} --find-renames --find-copies --raw -z --abbrev=40 --no-color --no-ext-diff {range}{pathspec}"
+            ))?)
+            .into_iter()
+            .collect();
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut hunks = Vec::new();
@@ -534,14 +865,21 @@ impl RemoteGitEngine {
                     }
                 }
             }
+            let meta = meta_by_path.remove(&row.path).unwrap_or_default();
             out.push(FileDiff {
                 path: row.path.clone(),
                 old_path: row.old_path.clone(),
                 binary: row.binary,
-                is_image: is_image_path(&row.path),
+                is_image: has_image_extension(&row.path),
                 additions: row.additions,
                 deletions: row.deletions,
                 hunks,
+                status: meta.status,
+                old_mode: meta.old_mode,
+                new_mode: meta.new_mode,
+                old_oid: meta.old_oid,
+                new_oid: meta.new_oid,
+                ..Default::default()
             });
         }
         // `git diff` never emits untracked files; the local engine includes
@@ -549,6 +887,7 @@ impl RemoteGitEngine {
         if matches!(new, DiffSide::Worktree) {
             self.append_untracked_diffs(&mut out, paths)?;
         }
+        self.fill_diff_meta(&mut out, old, new)?;
         Ok(out)
     }
 
@@ -583,6 +922,16 @@ impl RemoteGitEngine {
                     let sftp = sftp.clone();
                     let abs = format!("{root}/{rel}");
                     async move {
+                        // A link is never followed (ADR 0020): it is
+                        // rendered by its kind, not as hunks of its target.
+                        let is_link = sftp
+                            .symlink_metadata(&abs)
+                            .await
+                            .map(|meta| meta.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if is_link {
+                            return (rel, None);
+                        }
                         let bytes = async {
                             let mut file = sftp.open(&abs).await.ok()?;
                             let mut buf = Vec::new();
@@ -1345,14 +1694,16 @@ impl RemoteGitEngine {
     // ---------- stash ----------
 
     pub fn stash_list(&self) -> Result<Vec<StashInfo>, String> {
-        let raw = self.git_out("stash list --format='%gd%x09%H%x09%an%x09%ae%x09%at%x09%gs'")?;
+        let raw =
+            self.git_out("stash list --format='%gd%x09%H%x09%P%x09%an%x09%ae%x09%at%x09%gs'")?;
         Ok(parse_stash_list(&raw)
             .into_iter()
-            .map(|(index, sha, message, author)| StashInfo {
+            .map(|(index, sha, base_sha, message, author)| StashInfo {
                 index,
                 sha,
                 message,
                 author,
+                base_sha,
             })
             .collect())
     }
@@ -3035,17 +3386,15 @@ pub fn internal_ref_exclude_args() -> String {
     args
 }
 
-/// All-added hunks from an untracked device file, mirroring the local engine's
-/// `untracked_file_hunk`: binary detection by NUL byte, 1 MiB cap.
+/// All-added hunks from an untracked device file, mirroring the local
+/// engine's `untracked_file_hunk`: the one classifier decides what gets
+/// line hunks, anything else is rendered by its File kind; 1 MiB cap.
 fn synthesize_untracked_diff(path: &str, bytes: Option<Vec<u8>>) -> FileDiff {
     let mut file = FileDiff {
         path: path.to_string(),
-        old_path: None,
-        binary: false,
-        is_image: is_image_path(path),
-        additions: 0,
-        deletions: 0,
-        hunks: Vec::new(),
+        is_image: has_image_extension(path),
+        status: Some(ChangeKind::Untracked),
+        ..Default::default()
     };
     let Some(bytes) = bytes else {
         return file;
@@ -3053,7 +3402,7 @@ fn synthesize_untracked_diff(path: &str, bytes: Option<Vec<u8>>) -> FileDiff {
     if bytes.len() > UNTRACKED_SYNTH_LIMIT {
         return file;
     }
-    if bytes.contains(&0) {
+    if !crate::engine::libgit2::untracked_is_text(&bytes, path) {
         file.binary = true;
         return file;
     }

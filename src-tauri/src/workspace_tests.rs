@@ -5,10 +5,12 @@
 use std::fs;
 use std::path::Path;
 
+use crate::filekind::FileKind;
 use crate::workspace::{
     compare_entries, create_entry_impl, delete_entry_impl, file_index_impl,
-    file_index_impl_with_cap, list_dir_impl, natural_cmp, rename_entry_impl, stat_file_impl,
-    validate_rel_path, write_file_impl, DirEntryInfo, DirEntryKind, FileContentKind, NewEntryKind,
+    file_index_impl_with_cap, list_dir_impl, natural_cmp, read_file_impl, read_range_impl,
+    rename_entry_impl, stat_file_impl, validate_rel_path, worktree_blob_info, write_file_impl,
+    DirEntryInfo, DirEntryKind, NewEntryKind, READ_RANGE_MAX_BYTES,
 };
 
 /// Fresh, empty temp workdir with a `.git` marker dir (so helpers that
@@ -204,24 +206,55 @@ fn list_dir_rejects_files_and_bad_paths() {
 
 #[test]
 fn stat_file_classifies_image_binary_text() {
+    // The one classifier (ADR 0020): magic bytes first, then text
+    // validity, the extension only refines a text file's MIME.
     let root = temp_root("stat-kinds");
-    touch(&root, "pic.png", b"not really png");
+    touch(&root, "pic.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
     touch(&root, "blob.bin", &[0u8, 1, 2, 0]);
     touch(&root, "code.rs", b"fn main() {}\n");
     touch(&root, "nullless.bin", b"plain bytes");
+    touch(&root, "notes.markdown", b"# title\n");
 
     let png = stat_file_impl(&root, "pic.png").unwrap();
-    assert_eq!(png.kind, FileContentKind::Image);
+    assert_eq!(png.kind, FileKind::Image);
+    assert_eq!(png.mime.as_deref(), Some("image/png"));
     let blob = stat_file_impl(&root, "blob.bin").unwrap();
-    assert_eq!(blob.kind, FileContentKind::Binary);
+    assert_eq!(blob.kind, FileKind::Binary);
     let code = stat_file_impl(&root, "code.rs").unwrap();
-    assert_eq!(code.kind, FileContentKind::Text);
+    assert_eq!(code.kind, FileKind::Text);
     assert_eq!(code.size, 13);
     assert!(!code.readonly);
     assert!(code.mtime_ms > 0);
     // No NUL in the sniff window → text despite the .bin extension.
     let nullless = stat_file_impl(&root, "nullless.bin").unwrap();
-    assert_eq!(nullless.kind, FileContentKind::Text);
+    assert_eq!(nullless.kind, FileKind::Text);
+    // The unified Markdown extension list (md, markdown, mdown, mkd, mdx).
+    let notes = stat_file_impl(&root, "notes.markdown").unwrap();
+    assert_eq!(notes.kind, FileKind::Markdown);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_file_reports_a_symlink_as_itself() {
+    let root = temp_root("stat-symlink");
+    touch(&root, "real.txt", b"target bytes");
+    fs::write(root.join("outside.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink("real.txt", root.join("inside")).unwrap();
+    std::os::unix::fs::symlink("../outside.txt", root.join("escape")).unwrap();
+
+    let inside = stat_file_impl(&root, "inside").unwrap();
+    assert_eq!(inside.kind, FileKind::Symlink);
+    assert!(inside.readonly);
+    assert_eq!(inside.link_target.as_deref(), Some("real.txt"));
+    // The target resolves inside the workdir: "Open target" is offered.
+    assert_eq!(inside.target_path.as_deref(), Some("real.txt"));
+
+    let escape = stat_file_impl(&root, "escape").unwrap();
+    assert_eq!(escape.kind, FileKind::Symlink);
+    assert_eq!(escape.link_target.as_deref(), Some("../outside.txt"));
+    // Resolves outside the workdir: reported, but not openable.
+    assert_eq!(escape.target_path, None);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -243,7 +276,8 @@ fn write_file_creates_and_reports_meta() {
     let meta = write_file_impl(&root, "deep/dir/file.txt", b"hello", Some(0)).unwrap();
     assert_eq!(fs::read(root.join("deep/dir/file.txt")).unwrap(), b"hello");
     assert_eq!(meta.size, 5);
-    assert_eq!(meta.kind, FileContentKind::Text);
+    assert_eq!(meta.kind, FileKind::Text);
+    assert_eq!(meta.mime.as_deref(), Some("text/plain"));
     assert!(meta.mtime_ms > 0);
     let _ = fs::remove_dir_all(&root);
 }
@@ -274,6 +308,110 @@ fn write_file_refuses_git_paths() {
     let root = temp_root("write-git");
     assert!(write_file_impl(&root, ".git/config", b"x", None).is_err());
     assert!(write_file_impl(&root, ".git/hooks/h", b"x", None).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+// -- range read + blob info -------------------------------------------------------
+
+#[test]
+fn read_range_returns_bounded_slices_and_short_tails() {
+    let root = temp_root("range");
+    touch(&root, "data.bin", &(0u8..200).collect::<Vec<u8>>());
+
+    let (head, size) = read_range_impl(&root, "data.bin", 0, 16).unwrap();
+    assert_eq!(head, (0u8..16).collect::<Vec<u8>>());
+    // The total size rides along: a caller knows when to stop asking.
+    assert_eq!(size, 200);
+    let (mid, _) = read_range_impl(&root, "data.bin", 190, 16).unwrap();
+    assert_eq!(mid, (190u8..200).collect::<Vec<u8>>());
+    // At or past the end: empty, not an error.
+    assert!(read_range_impl(&root, "data.bin", 200, 16)
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(read_range_impl(&root, "data.bin", 10_000, 16)
+        .unwrap()
+        .0
+        .is_empty());
+    // Escapes are refused.
+    assert!(read_range_impl(&root, "../etc/passwd", 0, 16).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_range_clamps_a_page_to_the_chunk_cap() {
+    // The bound that keeps one Host-daemon response inside an MGP frame.
+    let root = temp_root("range-clamp");
+    let big = vec![7u8; READ_RANGE_MAX_BYTES + 1000];
+    touch(&root, "big.bin", &big);
+    let (page, size) = read_range_impl(&root, "big.bin", 0, usize::MAX).unwrap();
+    assert_eq!(size, big.len() as u64);
+    assert_eq!(page.len(), READ_RANGE_MAX_BYTES);
+    let (tail, _) =
+        read_range_impl(&root, "big.bin", READ_RANGE_MAX_BYTES as u64, usize::MAX).unwrap();
+    assert_eq!(tail.len(), 1000);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_file_is_the_guarded_whole_read() {
+    let root = temp_root("read-file");
+    touch(&root, "a.txt", b"hello");
+    assert_eq!(
+        read_file_impl(&root, "a.txt", 1024).unwrap(),
+        Some(b"hello".to_vec())
+    );
+    // Missing is `None` (the caller's "no preview written" empty bytes);
+    // a folder and a traversal are errors; the cap is the caller's.
+    assert_eq!(read_file_impl(&root, "missing.txt", 1024).unwrap(), None);
+    assert!(read_file_impl(&root, ".git", 1024).is_err());
+    assert!(read_file_impl(&root, "../elsewhere.txt", 1024).is_err());
+    assert!(read_file_impl(&root, "a.txt", 4).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn worktree_blob_info_matches_stat() {
+    let root = temp_root("blob-info");
+    touch(&root, "a.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    touch(&root, "b.txt", b"hello");
+    let png = worktree_blob_info(&root, "a.png").unwrap();
+    assert_eq!(png.size, 16);
+    assert_eq!(png.kind, FileKind::Image);
+    assert_eq!(png.mime, "image/png");
+    assert_eq!(png.link_target, None);
+    let txt = worktree_blob_info(&root, "b.txt").unwrap();
+    assert_eq!((txt.size, txt.kind), (5, FileKind::Text));
+    assert!(worktree_blob_info(&root, "missing.txt").is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn range_reads_refuse_a_link_that_escapes_the_workdir() {
+    let root = temp_root("range-symlink");
+    touch(&root, "inside.txt", b"in");
+    fs::write(root.join("outside.bin"), b"out").unwrap();
+    std::os::unix::fs::symlink("inside.txt", root.join("in-link")).unwrap();
+    std::os::unix::fs::symlink("../outside.bin", root.join("out-link")).unwrap();
+
+    // A link whose chain stays inside reads its target.
+    assert_eq!(
+        read_range_impl(&root, "in-link", 0, 16).unwrap(),
+        (b"in".to_vec(), 2)
+    );
+    // One that escapes is refused, never followed — by the range read
+    // and by the whole-file read behind `repo_read_file` alike.
+    assert!(read_range_impl(&root, "out-link", 0, 16).is_err());
+    assert_eq!(
+        read_file_impl(&root, "in-link", 1024).unwrap(),
+        Some(b"in".to_vec())
+    );
+    assert!(read_file_impl(&root, "out-link", 1024).is_err());
+    // The link itself is still reported, with its stored text.
+    let link = worktree_blob_info(&root, "out-link").unwrap();
+    assert_eq!(link.kind, FileKind::Symlink);
+    assert_eq!(link.link_target.as_deref(), Some("../outside.bin"));
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -3420,6 +3420,7 @@ dependencies = [
  "ignore",
  "imara-diff",
  "include_dir",
+ "infer",
  "keyring",
  "keyring-core",
  "mdns-sd",

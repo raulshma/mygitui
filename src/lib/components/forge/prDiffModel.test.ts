@@ -153,4 +153,30 @@ describe("prFilesToFileDiffs", () => {
     expect(diffs[0]!.binary).toBe(true);
     expect(diffs[0]!.hunks).toEqual([]);
   });
+
+  it("maps previous_filename and the REST status onto the change metadata (ADR 0020)", () => {
+    const diffs = prFilesToFileDiffs([
+      prFile({
+        path: "new name.ts",
+        status: "renamed",
+        previous_filename: "old name.ts",
+        additions: 0,
+        deletions: 0,
+      }),
+      prFile({ path: "gone.ts", status: "removed" }),
+      prFile({ path: "copy.ts", status: "copied", previous_filename: "src.ts" }),
+      prFile({ path: "fresh.ts", status: "added" }),
+    ]);
+    expect(diffs[0]).toMatchObject({ old_path: "old name.ts", status: "renamed" });
+    expect(diffs[1]).toMatchObject({ old_path: null, status: "deleted" });
+    expect(diffs[2]).toMatchObject({ old_path: "src.ts", status: "copied" });
+    expect(diffs[3]).toMatchObject({ status: "added" });
+  });
+
+  it("memoizes by payload identity so viewer rows stay stable across renders", () => {
+    const files = [prFile({ path: "a.ts", patch: "@@ -1 +1 @@\n-x\n+y" })];
+    const first = prFilesToFileDiffs(files);
+    expect(prFilesToFileDiffs(files)).toBe(first);
+    expect(prFilesToFileDiffs([...files])).not.toBe(first);
+  });
 });

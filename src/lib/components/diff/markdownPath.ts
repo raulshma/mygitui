@@ -1,18 +1,12 @@
 /**
- * Lightweight markdown-path detection and text-loader contract for DiffViewer.
- * Kept free of markdown-it / DOMPurify so DiffViewer and DiffRow never pull
- * the markdown bundle into the main chunk.
+ * Markdown-path detection and the text-loader contract for DiffViewer.
+ * The extension list is the one shared list (ADR 0020:
+ * `$lib/preview/kind` — `md`, `markdown`, `mdown`, `mkd`, `mdx`),
+ * re-exported here so DiffViewer/DiffRow keep their import path and
+ * never pull the markdown bundle into the main chunk.
  */
 
-const MARKDOWN_EXT_RE = /\.(md|mdx|markdown)$/i;
-
-/** Maximum byte size for markdown preview diff (512 KB). */
-export const MAX_MARKDOWN_DIFF_BYTES = 512 * 1024;
-
-/** True when `path` is a markdown file eligible for preview diff. */
-export function isMarkdownPath(path: string): boolean {
-  return MARKDOWN_EXT_RE.test(path);
-}
+export { isMarkdownPath, MAX_MARKDOWN_DIFF_BYTES } from "$lib/preview/kind";
 
 /**
  * Text resolver for markdown preview diff. `old` selects the pre-image
@@ -20,3 +14,14 @@ export function isMarkdownPath(path: string): boolean {
  * (e.g. added/deleted file). Rejections signal a load/size failure.
  */
 export type LoadTextFn = (path: string, old: boolean) => Promise<string | null>;
+
+/**
+ * Byte loader for side-relative Markdown images (ADR 0020): resolves a
+ * repo-relative image path on one diff side to its bytes (`null` when
+ * the side has no such image). DiffViewer synthesizes it from the
+ * preview sources when the host passes none.
+ */
+export type LoadImageBytesFn = (
+  path: string,
+  old: boolean,
+) => Promise<Uint8Array<ArrayBuffer> | null>;

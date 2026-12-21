@@ -24,6 +24,8 @@ mod diffcore;
 mod editors;
 mod file_clipboard;
 mod file_transfer;
+// One content-first File kind classifier for every file surface (ADR 0020).
+mod filekind;
 mod forge;
 #[cfg(test)]
 mod forge_tests;
@@ -340,6 +342,7 @@ pub fn run() {
             ipc::misc::os_accent_color,
             ipc::misc::staging_cleanup_dir,
             ipc::misc::export_text,
+            ipc::misc::export_bytes,
             ipc::status::repo_close,
             ipc::status::repo_status,
             ipc::status::repo_status_counts,
@@ -448,6 +451,8 @@ pub fn run() {
             ipc::log::reflog,
             ipc::diff::repo_read_file,
             ipc::diff::repo_blob,
+            ipc::diff::repo_blob_info,
+            ipc::diff::repo_read_range,
             workspace::repo_list_dir,
             workspace::repo_stat_file,
             workspace::repo_write_file,
@@ -459,6 +464,7 @@ pub fn run() {
             machine_files::machine_list_dir,
             machine_files::machine_stat,
             machine_files::machine_read_file,
+            machine_files::machine_read_range,
             machine_files::machine_write_file,
             machine_files::machine_create_entry,
             machine_files::machine_rename_entry,
@@ -511,6 +517,9 @@ pub fn run() {
             ipc::forge::forge_snapshot,
             ipc::forge::forge_commit_checks,
             ipc::forge::forge_pr_files,
+            ipc::forge::forge_pr_refs,
+            ipc::forge::forge_pr_blob,
+            ipc::forge::forge_pr_blob_range,
             ipc::forge::forge_pr_review_threads,
             ipc::forge::pr_create,
             ipc::forge::pr_list,

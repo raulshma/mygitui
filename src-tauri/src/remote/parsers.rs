@@ -10,19 +10,6 @@ use crate::engine::types::{
     BlameLine, BranchInfo, ChangeKind, CommitInfo, GitSignature, StatusEntry, TagInfo, WorktreeInfo,
 };
 
-/// File extensions treated as images (mirrors the duplicated constant in
-/// `engine/libgit2.rs` and `workspace.rs` so every layer agrees).
-pub const IMAGE_EXTENSIONS: [&str; 9] = [
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-];
-
-pub fn is_image_path(path: &str) -> bool {
-    let ext = path.rsplit('.').next().unwrap_or("");
-    let ext = ext.to_ascii_lowercase();
-    // "tar.gz"-style tails and extensionless files never match an image ext.
-    path.contains('.') && IMAGE_EXTENSIONS.contains(&ext.as_str())
-}
-
 // ---------- status (porcelain v2 -z --branch) ----------
 
 /// Header fields from the `# branch.*` records.
@@ -225,7 +212,128 @@ pub fn parse_numstat(raw: &str) -> Vec<NumStatRow> {
     rows
 }
 
-/// One file's patch: the leading headers + its `@@` hunks as raw text.
+/// One `git diff --raw -z` record's change metadata (ADR 0020), keyed by
+/// the entry's new path. Modes are git's raw bits (`0o100644`); `None`
+/// marks a side that does not exist (mode `000000` / all-zero oid).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawRow {
+    pub status: Option<ChangeKind>,
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+}
+
+/// Parse `git diff --raw -z --abbrev=40` output into `(path, row)` pairs.
+///
+/// Records are `:<oldmode> <newmode> <oldoid> <newoid> <status>\0path\0`.
+/// Renames and copies carry a similarity score in the status field
+/// (`R100`, `C75`) and name both paths: `…\0old\0new\0` — the score and
+/// the old path are left to numstat (the UI shows `old → new`, never a
+/// percentage); this parser keys on the new path.
+pub fn parse_raw(raw: &str) -> Vec<(String, RawRow)> {
+    let fields: Vec<&str> = raw.split('\0').collect();
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        let meta = fields[i];
+        i += 1;
+        if meta.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = meta.split(' ').collect();
+        if parts.len() < 5 || !parts[0].starts_with(':') {
+            continue;
+        }
+        let mode = |s: &str| u32::from_str_radix(s, 8).ok().filter(|m| *m != 0);
+        let oid = |s: &str| (!s.is_empty() && !s.bytes().all(|b| b == b'0')).then(|| s.to_string());
+        let (status, two_paths) = match parts[4].as_bytes().first() {
+            Some(&letter) => (
+                change_kind(letter as char),
+                letter == b'R' || letter == b'C',
+            ),
+            None => (None, false),
+        };
+        // `old\0new\0` for renames/copies, plain `path\0` otherwise.
+        if two_paths {
+            i += 1;
+        }
+        let path = fields.get(i).copied().unwrap_or("");
+        i += 1;
+        rows.push((
+            path.to_string(),
+            RawRow {
+                status,
+                old_mode: mode(parts[0].trim_start_matches(':')),
+                new_mode: mode(parts[1]),
+                old_oid: oid(parts[2]),
+                new_oid: oid(parts[3]),
+            },
+        ));
+    }
+    rows
+}
+
+/// Parse `git cat-file --batch-check='%(objectname) %(objectsize)'`
+/// output into oid → size. A line for an object the repo lacks
+/// (`<input> missing`) carries no size and is skipped.
+pub fn parse_batch_check(raw: &str) -> std::collections::HashMap<String, u64> {
+    raw.lines()
+        .filter_map(|line| {
+            let (oid, rest) = line.split_once(' ')?;
+            Some((oid.to_string(), rest.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// Parse `git cat-file --batch` stdout into oid → content. Each object is
+/// `<oid> <type> <size>\n<content>\n`; an object the repo lacks answers
+/// `<input> missing\n` and yields no entry.
+pub fn parse_batch_bodies(raw: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
+    let mut out = std::collections::HashMap::new();
+    let mut rest = raw;
+    while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+        rest = &rest[nl + 1..];
+        // `missing` carries no size.
+        let Some(size) = header
+            .split(' ')
+            .nth(2)
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(body) = rest.get(..size) else {
+            break;
+        };
+        if let Some(oid) = header.split(' ').next() {
+            out.insert(oid.to_string(), body.to_vec());
+        }
+        // Content, then the LF git prints after every object.
+        rest = rest.get(size + 1..).unwrap_or(&[]);
+    }
+    out
+}
+
+/// `(mode bits, oid)` of the first record of `git ls-tree -z` output
+/// (`<mode> <type> <oid>\t<path>\0`), or `None` for an empty result.
+pub fn parse_tree_entry(raw: &str) -> Option<(u32, String)> {
+    let (meta, _) = raw.split('\0').next()?.split_once('\t')?;
+    let mut fields = meta.split(' ');
+    let mode = u32::from_str_radix(fields.next()?, 8).ok()?;
+    let oid = fields.nth(1)?.to_string();
+    Some((mode, oid))
+}
+
+/// `(mode bits, oid)` of the first record of `git ls-files -s -z` output
+/// (`<mode> <oid> <stage>\t<path>\0`), or `None` for an empty result.
+pub fn parse_index_entry(raw: &str) -> Option<(u32, String)> {
+    let (meta, _) = raw.split('\0').next()?.split_once('\t')?;
+    let mut fields = meta.split(' ');
+    let mode = u32::from_str_radix(fields.next()?, 8).ok()?;
+    let oid = fields.next()?.to_string();
+    Some((mode, oid))
+}
 #[derive(Debug, Clone, Default)]
 pub struct PatchFile {
     /// `diff --git …` through `+++ …` headers.
@@ -624,8 +732,10 @@ pub fn parse_tags(raw: &str) -> Vec<TagInfo> {
 
 // ---------- stash ----------
 
-/// `git stash list --format=%gd%x09%H%x09%an%x09%ae%x09%at%x09%gs`.
-pub fn parse_stash_list(raw: &str) -> Vec<(u32, String, String, GitSignature)> {
+/// `git stash list --format=%gd%x09%H%x09%P%x09%an%x09%ae%x09%at%x09%gs`
+/// as `(index, stash sha, base sha, message, author)`. The base — first
+/// parent of the stash commit — is the old side of `stash show` (ADR 0020).
+pub fn parse_stash_list(raw: &str) -> Vec<(u32, String, Option<String>, String, GitSignature)> {
     raw.lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|line| {
@@ -637,6 +747,12 @@ pub fn parse_stash_list(raw: &str) -> Vec<(u32, String, String, GitSignature)> {
                 .parse()
                 .ok()?;
             let sha = f.next()?.to_string();
+            // `%P` lists every parent, space-separated; the first is the base.
+            let base_sha = f
+                .next()
+                .and_then(|parents| parents.split(' ').next())
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_string);
             let name = f.next().unwrap_or("").to_string();
             let email = f.next().unwrap_or("").to_string();
             let time: i64 = f.next().unwrap_or("0").parse().unwrap_or(0);
@@ -644,6 +760,7 @@ pub fn parse_stash_list(raw: &str) -> Vec<(u32, String, String, GitSignature)> {
             Some((
                 index,
                 sha,
+                base_sha,
                 message,
                 GitSignature {
                     name,
@@ -1005,6 +1122,8 @@ pub fn parse_updated_refs(stderr: &str) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::engine::types::{DiffHunk, DiffLine, FileDiff};
+    use crate::filekind::has_image_extension;
+    use std::collections::HashMap;
 
     #[test]
     fn prompt_ish_lines_are_redacted() {
@@ -1111,6 +1230,118 @@ u UU UUU 0 0 0 0 0 0 conflicted.txt\u{0}\
     }
 
     #[test]
+    fn raw_records_carry_change_metadata() {
+        let hex = |c: char| c.to_string().repeat(40);
+        let raw = format!(
+            ":100644 100755 {a} {b} M\u{0}src/main.rs\u{0}\
+             :000000 100644 {z} {c} A\u{0}docs/new.md\u{0}\
+             :100644 000000 {d} {z} D\u{0}gone.txt\u{0}\
+             :100644 100644 {e} {f} R86\u{0}old.rs\u{0}new.rs\u{0}\
+             :100644 120000 {a} {c} T\u{0}link\u{0}\
+             :160000 160000 {e} {f} M\u{0}sub\u{0}\
+             :000000 000000 {z} {z} U\u{0}conflicted.txt\u{0}",
+            a = hex('a'),
+            b = hex('b'),
+            c = hex('c'),
+            d = hex('d'),
+            e = hex('e'),
+            f = hex('f'),
+            z = hex('0'),
+        );
+        let rows = parse_raw(&raw);
+        let by_path: HashMap<&str, &RawRow> = rows.iter().map(|(p, r)| (p.as_str(), r)).collect();
+        let modified = by_path["src/main.rs"];
+        assert_eq!(modified.status, Some(ChangeKind::Modified));
+        assert_eq!(modified.old_mode, Some(0o100644));
+        assert_eq!(modified.new_mode, Some(0o100755));
+        assert_eq!(modified.old_oid.as_deref(), Some(hex('a').as_str()));
+
+        let added = by_path["docs/new.md"];
+        assert_eq!(added.status, Some(ChangeKind::Added));
+        assert_eq!((added.old_mode, added.old_oid.as_deref()), (None, None));
+        assert_eq!(added.new_oid.as_deref(), Some(hex('c').as_str()));
+
+        let deleted = by_path["gone.txt"];
+        assert_eq!(deleted.status, Some(ChangeKind::Deleted));
+        assert_eq!((deleted.new_mode, deleted.new_oid.as_deref()), (None, None));
+
+        // Rename records name both paths; the entry is keyed by the new one.
+        assert!(by_path.contains_key("new.rs"));
+        assert!(!by_path.contains_key("old.rs"));
+        assert_eq!(by_path["new.rs"].status, Some(ChangeKind::Renamed));
+
+        let link = by_path["link"];
+        assert_eq!(link.status, Some(ChangeKind::Typechanged));
+        assert_eq!(link.new_mode, Some(0o120000));
+        let sub = by_path["sub"];
+        assert_eq!(sub.old_mode, Some(0o160000));
+        assert_eq!(sub.old_oid.as_deref(), Some(hex('e').as_str()));
+
+        let conflict = by_path["conflicted.txt"];
+        assert_eq!(conflict.status, Some(ChangeKind::Conflicted));
+        assert_eq!(conflict.new_oid, None);
+    }
+
+    #[test]
+    fn batch_check_maps_oids_to_sizes_and_skips_missing() {
+        let sizes = parse_batch_check(
+            "0123456789012345678901234567890123456789 4096\n\
+             89abcdef012345678901234567890123456789 7\n\
+             fedcba9876543210fedcba9876543210fedcba98 missing\n",
+        );
+        assert_eq!(
+            sizes.get("0123456789012345678901234567890123456789"),
+            Some(&4096)
+        );
+        assert_eq!(
+            sizes.get("89abcdef012345678901234567890123456789"),
+            Some(&7)
+        );
+        assert!(!sizes.contains_key("fedcba9876543210fedcba9876543210fedcba98"));
+        assert!(parse_batch_check("").is_empty());
+    }
+
+    #[test]
+    fn batch_bodies_split_headers_from_binary_content() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "89abcdef012345678901234567890123456789";
+        let missing = "fedcba9876543210fedcba9876543210fedcba98";
+        // A blob that embeds record delimiters, then a plain one, then a
+        // missing object: the parser must key off the size, not the bytes.
+        let body = [0x00, 0x0a, b'"', b'}'];
+        let raw: Vec<u8> = [
+            format!("{a} blob 4\n").as_bytes(),
+            &body,
+            b"\n",
+            format!("{b} blob 2\n").as_bytes(),
+            b"hi\n",
+            format!("{missing} missing\n").as_bytes(),
+        ]
+        .concat();
+        let bodies = parse_batch_bodies(&raw);
+        assert_eq!(bodies.get(a).map(Vec::as_slice), Some(body.as_slice()));
+        assert_eq!(bodies.get(b).map(Vec::as_slice), Some(b"hi".as_slice()));
+        assert!(!bodies.contains_key(missing));
+        assert!(parse_batch_bodies(b"").is_empty());
+    }
+
+    #[test]
+    fn tree_and_index_records_yield_mode_and_oid() {
+        let oid = "0123456789012345678901234567890123456789";
+        let tree = format!("120000 blob {oid}\tlink\0");
+        assert_eq!(parse_tree_entry(&tree), Some((0o120000, oid.to_string())));
+        let index = format!("100755 {oid} 0\tscript.sh\0");
+        assert_eq!(parse_index_entry(&index), Some((0o100755, oid.to_string())));
+        assert_eq!(parse_tree_entry(""), None);
+        assert_eq!(parse_index_entry(""), None);
+        // A directory entry parses like any other; callers reject its mode.
+        assert_eq!(
+            parse_tree_entry("040000 tree abc\tdir\0"),
+            Some((0o040000, "abc".into()))
+        );
+    }
+
+    #[test]
     fn split_patch_extracts_headers_and_hunks() {
         let raw = "diff --git a/a.txt b/a.txt\n\
 index 111..222 100644\n\
@@ -1204,10 +1435,11 @@ diff --git a/b.txt b/b.txt\n\
             path: patch.path.clone(),
             old_path: None,
             binary: false,
-            is_image: is_image_path(&patch.path),
+            is_image: has_image_extension(&patch.path),
             additions: 1,
             deletions: 1,
             hunks,
+            ..Default::default()
         };
         assert_eq!(fd.hunks[0].lines.len(), 3);
         assert_eq!(fd.hunks[0].lines[0].text, "keep");
@@ -1389,19 +1621,25 @@ local\t2222222222222222222222222222222222222222\t \t\t\n";
 
     #[test]
     fn image_paths() {
-        assert!(is_image_path("a/b.PNG"));
-        assert!(is_image_path("x.svg"));
-        assert!(!is_image_path("a.txt"));
-        assert!(!is_image_path("noext"));
-        assert!(!is_image_path("a.tar.gz"));
+        // The one shared extension hint (filekind.rs) — no per-lane list.
+        assert!(has_image_extension("a/b.PNG"));
+        assert!(has_image_extension("x.svg"));
+        assert!(!has_image_extension("a.txt"));
+        assert!(!has_image_extension("noext"));
+        assert!(!has_image_extension("a.tar.gz"));
     }
 
     #[test]
     fn stash_and_submodules() {
-        let stashes = parse_stash_list("stash@{0}\t0123456789012345678901234567890123456789\tAnn\ta@x\t1700000000\tWIP on main: abc msg\n");
+        let stashes = parse_stash_list("stash@{0}\t0123456789012345678901234567890123456789\t89abcdef012345678901234567890123456789 1111111111111111111111111111111111111111\tAnn\ta@x\t1700000000\tWIP on main: abc msg\n");
         assert_eq!(stashes.len(), 1);
         assert_eq!(stashes[0].0, 0);
-        assert_eq!(stashes[0].2, "WIP on main: abc msg");
+        assert_eq!(stashes[0].3, "WIP on main: abc msg");
+        // First parent only: the base the stash was taken on.
+        assert_eq!(
+            stashes[0].2.as_deref(),
+            Some("89abcdef012345678901234567890123456789")
+        );
         let subs = parse_submodule_status(" 0123456789012345678901234567890123456789 libs/goog (heads/main)\n-1111111111111111111111111111111111111111 libs/missing\n");
         assert_eq!(subs[0].2, "libs/goog");
         assert_eq!(subs[1].0, '-');

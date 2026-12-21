@@ -11,8 +11,9 @@ use super::libgit2::Libgit2Engine;
 // Shared repo_read_file IPC cap (the blob oversize test reads the same bound).
 use super::types::{
     BlameQuery, ChangeKind, CommitOptions, DiffRenderOptions, DiffSide, GitSignature, LineRange,
-    LogFilter, StageRequest, StageTarget, WhitespaceMode,
+    LogFilter, StageRequest, StageTarget, SubmoduleChange, WhitespaceMode, GITLINK_MODE,
 };
+use crate::filekind::FileKind;
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
 
 static ENGINE: Libgit2Engine = Libgit2Engine::new();
@@ -3271,6 +3272,309 @@ fn blob_refuses_oversized_files() {
         .blob(&temp.repo, &DiffSide::Worktree, "big.png")
         .expect_err("oversized worktree file must fail");
     assert!(err.to_string().contains("read limit"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// blob_info / blob_range (ADR 0020: lazy kind resolution for the diff hosts)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn blob_info_names_kind_mime_and_size_per_side() {
+    let temp = TempRepo::new("blob-info");
+    temp.write_bytes("pic.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    temp.write("notes.md", "# title\n");
+    temp.add_all_and_commit("c1");
+    // A worktree rewrite the classifier must decide from content: JPEG
+    // magic bytes behind a `.md` name.
+    temp.write_bytes("notes.md", b"\xff\xd8\xff\xe0binary now");
+
+    let png = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Head, "pic.png")
+        .expect("png info");
+    assert_eq!((png.kind, png.size), (FileKind::Image, 16));
+    assert_eq!(png.mime, "image/png");
+    assert_eq!(png.link_target, None);
+
+    let head_notes = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Head, "notes.md")
+        .expect("head notes");
+    assert_eq!(head_notes.kind, FileKind::Markdown);
+    assert_eq!(head_notes.mime, "text/markdown");
+    assert_eq!(head_notes.size, 8);
+    let worktree_notes = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Worktree, "notes.md")
+        .expect("worktree notes");
+    assert_eq!(worktree_notes.kind, FileKind::Image);
+    assert_eq!(worktree_notes.mime, "image/jpeg");
+    assert_eq!(worktree_notes.size, 14);
+    // The index still holds the committed text.
+    let index_notes = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Index, "notes.md")
+        .expect("index notes");
+    assert_eq!(index_notes.kind, FileKind::Markdown);
+
+    let err = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Head, "gone.txt")
+        .expect_err("missing path must fail");
+    assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
+}
+
+#[test]
+fn blob_info_names_an_oversized_blob_without_inflating_it() {
+    let oversized = READ_FILE_MAX_BYTES + 1;
+    let temp = TempRepo::new("blob-info-cap");
+    std::fs::write(
+        temp.repo.workdir().unwrap().join("big.png"),
+        vec![b'x'; oversized as usize],
+    )
+    .expect("write big file");
+    temp.stage("big.png");
+    temp.commit_tree("c1 big");
+
+    let info = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Head, "big.png")
+        .expect("over-cap blob is still named");
+    assert_eq!(info.size, oversized);
+    // Extension hint only — yet enough to pick a renderer.
+    assert_eq!(info.kind, FileKind::Image);
+    assert!(ENGINE.blob(&temp.repo, &DiffSide::Head, "big.png").is_err());
+    // The whole read refuses over the cap, but a bounded slice streams
+    // out of the stored blob: prefix and tail both read.
+    assert_eq!(
+        ENGINE
+            .blob_range(&temp.repo, &DiffSide::Head, "big.png", 0, 16)
+            .expect("over-cap prefix"),
+        vec![b'x'; 16]
+    );
+    assert_eq!(
+        ENGINE
+            .blob_range(&temp.repo, &DiffSide::Head, "big.png", oversized - 4, 16)
+            .expect("over-cap tail"),
+        vec![b'x'; 4]
+    );
+}
+
+#[test]
+fn blob_range_reads_bounded_slices_on_every_side() {
+    let temp = TempRepo::new("blob-range");
+    temp.write("a.txt", "0123456789");
+    temp.add_all_and_commit("c1");
+    temp.write("a.txt", "worktree-0123");
+
+    for (side, body) in [
+        (DiffSide::Head, &b"0123456789"[..]),
+        (DiffSide::Index, &b"0123456789"[..]),
+        (DiffSide::Worktree, &b"worktree-0123"[..]),
+    ] {
+        assert_eq!(
+            ENGINE
+                .blob_range(&temp.repo, &side, "a.txt", 3, 4)
+                .expect("mid slice"),
+            &body[3..7]
+        );
+        // A short tail, then nothing past the end.
+        assert_eq!(
+            ENGINE
+                .blob_range(&temp.repo, &side, "a.txt", body.len() as u64 - 2, 16)
+                .expect("tail"),
+            &body[body.len() - 2..]
+        );
+        assert!(ENGINE
+            .blob_range(&temp.repo, &side, "a.txt", body.len() as u64 + 10, 16)
+            .expect("past the end")
+            .is_empty());
+    }
+    assert!(ENGINE
+        .blob_range(&temp.repo, &DiffSide::Head, "gone.txt", 0, 16)
+        .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn blob_reads_refuse_a_link_out_of_the_workdir_but_follow_one_inside() {
+    let temp = TempRepo::new("blob-symlink");
+    temp.write("inside.txt", "in\n");
+    temp.add_all_and_commit("c1");
+    let workdir = temp.repo.workdir().unwrap().to_path_buf();
+    std::os::unix::fs::symlink("inside.txt", workdir.join("in-link")).unwrap();
+    std::os::unix::fs::symlink("../outside-secret", workdir.join("out-link")).unwrap();
+
+    // Inside: the link's target is read.
+    assert_eq!(
+        ENGINE
+            .blob(&temp.repo, &DiffSide::Worktree, "in-link")
+            .expect("inside link reads its target"),
+        b"in\n"
+    );
+    // Outside: refused, never followed.
+    for op in [
+        ENGINE
+            .blob(&temp.repo, &DiffSide::Worktree, "out-link")
+            .map(|_| ()),
+        ENGINE
+            .blob_range(&temp.repo, &DiffSide::Worktree, "out-link", 0, 16)
+            .map(|_| ()),
+    ] {
+        let err = op.expect_err("escaping link must be refused");
+        assert!(err.to_string().contains("outside the workdir"), "{err}");
+    }
+    // The link itself is still named for its card.
+    let info = ENGINE
+        .blob_info(&temp.repo, &DiffSide::Worktree, "out-link")
+        .expect("link info");
+    assert_eq!(info.kind, FileKind::Symlink);
+    assert_eq!(info.link_target.as_deref(), Some("../outside-secret"));
+}
+
+// ---------------------------------------------------------------------------
+// FileDiff change metadata (ADR 0020)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn diff_rows_carry_change_metadata() {
+    let temp = TempRepo::new("diff-meta");
+    temp.write("a.txt", "one\n");
+    temp.write("keep.txt", "keep\n");
+    temp.write("old name.txt", "moved body\n");
+    temp.write("f.txt", "plain\n");
+    let c1 = temp.add_all_and_commit("c1").to_string();
+    let workdir = temp.repo.workdir().unwrap().to_path_buf();
+
+    // Modify + chmod, delete, rename, file → link, and add a gitlink.
+    temp.write("a.txt", "one\ntwo\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            workdir.join("a.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    std::fs::remove_file(workdir.join("keep.txt")).unwrap();
+    std::fs::rename(workdir.join("old name.txt"), workdir.join("new name.txt")).unwrap();
+    std::fs::remove_file(workdir.join("f.txt")).unwrap();
+    std::os::unix::fs::symlink("a.txt", workdir.join("f.txt")).unwrap();
+    for path in ["a.txt", "new name.txt", "f.txt"] {
+        temp.stage(path);
+    }
+    // What `git mv` records: the old name leaves the index too.
+    temp.stage_removal("old name.txt");
+    temp.stage_removal("keep.txt");
+    {
+        // Any commit oid stands in for the submodule's checked-out commit.
+        let gitlink = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: GITLINK_MODE,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: git2::Oid::from_str(&c1).unwrap(),
+            flags: 0,
+            flags_extended: 0,
+            path: b"vendor/lib".to_vec(),
+        };
+        let mut index = temp.repo.index().unwrap();
+        index.add(&gitlink).unwrap();
+        index.write().unwrap();
+    }
+    temp.commit_tree("c2");
+    let c2 = temp.head_sha();
+
+    let rows = ENGINE
+        .diff(
+            &temp.repo,
+            &DiffSide::Commit(c1.clone()),
+            &DiffSide::Commit(c2.clone()),
+            None,
+            false,
+        )
+        .expect("diff");
+
+    let a = find_by_path(&rows, "a.txt");
+    assert_eq!(a.status, Some(ChangeKind::Modified));
+    assert_eq!((a.old_mode, a.new_mode), (Some(0o100644), Some(0o100755)));
+    assert_eq!((a.old_size, a.new_size), (Some(4), Some(8)));
+    assert!(a.old_oid.is_some() && a.new_oid.is_some());
+    assert_ne!(a.old_oid, a.new_oid);
+    assert_eq!(a.submodule, None);
+
+    let keep = find_by_path(&rows, "keep.txt");
+    assert_eq!(keep.status, Some(ChangeKind::Deleted));
+    assert_eq!(
+        (keep.new_mode, keep.new_oid.as_deref(), keep.new_size),
+        (None, None, None)
+    );
+    assert_eq!(keep.old_size, Some(5));
+
+    // `oldPath → path`, no numeric similarity anywhere on the row.
+    let moved = find_by_path(&rows, "new name.txt");
+    assert_eq!(
+        moved.status,
+        Some(ChangeKind::Renamed),
+        "rows: {:?}",
+        rows.iter()
+            .map(|r| (&r.path, r.status, &r.old_path))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(moved.old_path.as_deref(), Some("old name.txt"));
+
+    let link = find_by_path(&rows, "f.txt");
+    assert_eq!(link.status, Some(ChangeKind::Typechanged));
+    assert_eq!(
+        (link.old_mode, link.new_mode),
+        (Some(0o100644), Some(0o120000))
+    );
+    assert_eq!(link.link_target.as_deref(), Some("a.txt"));
+    assert_eq!(link.old_link_target, None);
+    // A typechange carries no line hunks: the kind renders it.
+    assert!(link.hunks.is_empty());
+
+    let sub = find_by_path(&rows, "vendor/lib");
+    assert_eq!(sub.status, Some(ChangeKind::Added));
+    assert_eq!((sub.old_mode, sub.new_mode), (None, Some(0o160000)));
+    assert_eq!(
+        sub.submodule,
+        Some(SubmoduleChange {
+            old_commit: None,
+            new_commit: Some(c1.clone()),
+        })
+    );
+    // A gitlink has no file size.
+    assert_eq!((sub.old_size, sub.new_size), (None, None));
+}
+
+#[test]
+fn untracked_rows_are_marked_and_sized() {
+    let temp = TempRepo::new("diff-untracked");
+    temp.write("tracked.txt", "one\n");
+    temp.add_all_and_commit("c1");
+    temp.write_bytes("new.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    temp.write("notes.md", "# new\n");
+
+    let rows = ENGINE
+        .diff(
+            &temp.repo,
+            &DiffSide::Index,
+            &DiffSide::Worktree,
+            None,
+            false,
+        )
+        .expect("diff");
+    let png = find_by_path(&rows, "new.png");
+    assert_eq!(png.status, Some(ChangeKind::Untracked));
+    assert_eq!((png.old_mode, png.old_size), (None, None));
+    assert_eq!((png.new_mode, png.new_size), (Some(0o100644), Some(16)));
+    // Not text: no synthesized hunks; the renderer comes from the kind.
+    assert!(png.hunks.is_empty());
+    assert!(png.is_image);
+    let notes = find_by_path(&rows, "notes.md");
+    assert_eq!(notes.status, Some(ChangeKind::Untracked));
+    assert_eq!(notes.new_size, Some(6));
+    assert_eq!(notes.additions, 1);
 }
 
 #[test]

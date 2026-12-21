@@ -613,12 +613,36 @@ function BOOTSTRAP(options: TauriMockOptions): void {
     "repo_rename_entry",
     "repo_delete_entry",
     "repo_file_index",
+    "repo_blob_info",
+    "repo_read_range",
+    "repo_blob",
   ]);
 
   const fakeFiles = new Map<string, number[]>([
     ["README.md", Array.from(new TextEncoder().encode("hello world\n"))],
     ["src/app.ts", Array.from(new TextEncoder().encode("export const app = 1;\n"))],
     ["notes.md", Array.from(new TextEncoder().encode("# notes\n"))],
+    // ADR 0020 preview fixtures: misleading names on purpose — the
+    // verdict must come from content, not the extension.
+    // A valid 1×1 PNG (the browser must decode it for the <img> path).
+    [
+      "photo.dat",
+      Array.from(
+        atob(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+        ),
+        (c) => c.charCodeAt(0),
+      ),
+    ],
+    [
+      "icon.svg",
+      Array.from(
+        new TextEncoder().encode(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>\n',
+        ),
+      ),
+    ],
+    ["archive.zip", [0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00]],
   ]);
   const fakeDirs = new Set<string>(["src"]);
   const FAKE_MTIME = 1_700_000_000_000;
@@ -628,10 +652,43 @@ function BOOTSTRAP(options: TauriMockOptions): void {
     return idx === -1 ? path : path.slice(idx + 1);
   }
 
-  function fakeKind(path: string): string {
-    return /\.(png|jpg|jpeg|gif|webp|bmp|svg|ico|avif)$/i.test(path)
-      ? "image"
-      : "text";
+  /** Content-first verdict + MIME, mirroring the backend classifier's
+   * magic checks well enough for preview routing (the extension is
+   * only the image fallback, as in the real one). */
+  function fakeClassify(path: string, bytes: readonly number[]): { kind: string; mime: string } {
+    const starts = (sig: readonly number[]) =>
+      bytes.length >= sig.length && sig.every((b, i) => bytes[i] === b);
+    if (starts([0x89, 0x50, 0x4e, 0x47])) return { kind: "image", mime: "image/png" };
+    if (starts([0xff, 0xd8, 0xff])) return { kind: "image", mime: "image/jpeg" };
+    if (starts([0x47, 0x49, 0x46, 0x38])) return { kind: "image", mime: "image/gif" };
+    if (starts([0x25, 0x50, 0x44, 0x46, 0x2d])) return { kind: "pdf", mime: "application/pdf" };
+    if (starts([0x50, 0x4b, 0x03, 0x04])) return { kind: "archive", mime: "application/zip" };
+    const head = new TextDecoder().decode(Uint8Array.from(bytes.slice(0, 512)));
+    const trimmed = head.replace(/^\uFEFF/, "").trimStart();
+    if (trimmed.startsWith("<svg") || (trimmed.startsWith("<?xml") && head.includes("<svg"))) {
+      return { kind: "svg", mime: "image/svg+xml" };
+    }
+    if (/\.(png|jpg|jpeg|gif|webp|bmp|ico|avif)$/i.test(path)) {
+      return { kind: "image", mime: "application/octet-stream" };
+    }
+    if (/\.svg$/i.test(path)) return { kind: "svg", mime: "image/svg+xml" };
+    if (bytes.includes(0)) return { kind: "binary", mime: "application/octet-stream" };
+    return {
+      kind: /\.md$/i.test(path) ? "markdown" : "text",
+      mime: "text/plain; charset=utf-8",
+    };
+  }
+
+  function fakeMeta(path: string, bytes: readonly number[], mtime: number) {
+    const { kind, mime } = fakeClassify(path, bytes);
+    return {
+      path,
+      size: bytes.length,
+      kind,
+      mime,
+      readonly: false,
+      mtime_ms: mtime,
+    };
   }
 
   function fakeList(dir: string): Array<Record<string, unknown>> {
@@ -687,15 +744,23 @@ function BOOTSTRAP(options: TauriMockOptions): void {
       case "repo_stat_file": {
         const bytes = fakeFiles.get(path);
         if (!bytes) return { __error__: `\`${path}\`: not found` };
-        return {
-          path,
-          size: bytes.length,
-          kind: fakeKind(path),
-          readonly: false,
-          mtime_ms: FAKE_MTIME,
-        };
+        return fakeMeta(path, bytes, FAKE_MTIME);
+      }
+      case "repo_blob_info": {
+        const bytes = fakeFiles.get(path);
+        if (!bytes) return { __error__: `\`${path}\`: not found` };
+        const { kind, mime } = fakeClassify(path, bytes);
+        return { size: bytes.length, kind, mime, link_target: null };
+      }
+      case "repo_read_range": {
+        const bytes = fakeFiles.get(path);
+        if (!bytes) return { __error__: `\`${path}\`: not found` };
+        const offset = Number(args.offset ?? 0);
+        const length = Number(args.length ?? 0);
+        return bytes.slice(offset, offset + length);
       }
       case "repo_read_file":
+      case "repo_blob":
         return fakeFiles.get(path) ?? [];
       case "repo_write_file": {
         if (!fakeFiles.has(path) && !fakeDirs.has(path)) {
@@ -706,13 +771,7 @@ function BOOTSTRAP(options: TauriMockOptions): void {
           ? (args.content as number[])
           : [];
         fakeFiles.set(path, content);
-        return {
-          path,
-          size: content.length,
-          kind: fakeKind(path),
-          readonly: false,
-          mtime_ms: FAKE_MTIME + 1,
-        };
+        return fakeMeta(path, content, FAKE_MTIME + 1);
       }
       case "repo_create_entry": {
         if (args.kind === "dir") {

@@ -14,6 +14,9 @@
   import EmptyState from "$lib/components/layout/EmptyState.svelte";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
   import { createTextLoader } from "$lib/components/diff/textLoad";
+  import { repoDiffSources } from "$lib/preview/sources";
+  import { worktreeOpenAction } from "$lib/preview/actions";
+  import { repoRootFor } from "$lib/stores/tabs.svelte";
   import { describeError } from "$lib/errors";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -42,6 +45,8 @@
   /** Image-diff URLs per side; `$derived` keeps the identity stable. */
   const imageLoader = $derived(createImageLoader(repoId, sides));
   const textLoader = $derived(createTextLoader(repoId, sides));
+  /** ADR 0020 preview sources mirroring the loaders. */
+  const previewSources = $derived(repoDiffSources(repoId, sides));
 
   // `$state.raw`: pages arrive as immutable IPC payloads and are always
   // replaced (`[...files, ...page]`) — a large diff would otherwise be
@@ -127,7 +132,7 @@
     {:else if landed && files.length === 0}
       <EmptyState icon={iconDifference} title="No differences" />
     {:else if files.length > 0}
-      <DiffViewer {files} {repoId} onLoadImage={imageLoader} onLoadText={textLoader} />
+      <DiffViewer {files} {repoId} onLoadImage={imageLoader} onLoadText={textLoader} sources={previewSources} onOpenWithSystemApp={(file, diffSide) => worktreeOpenAction({ root: repoRootFor(repoId), repoId, path: file.path, isWorktreeSide: diffSide === "new" && side === "worktree" })} />
     {:else}
       <div class="flex items-center gap-2 p-2 text-ui-meta text-muted-foreground" aria-busy="true">
         <span class="inline-block size-1.5 animate-pulse rounded-full bg-primary" aria-hidden="true"></span>

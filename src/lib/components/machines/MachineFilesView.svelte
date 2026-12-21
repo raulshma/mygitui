@@ -32,7 +32,7 @@
   import { remoteDevices, remoteDeviceTitle } from "$lib/stores/remoteDevices.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { hostsList, hostLocalStatus, type PairedHost } from "$lib/ipc/hosts";
-  import { machineRead, machineStat, machineWrite } from "$lib/machines/client";
+  import { machineRead, machineReadRange, machineStat, machineWrite } from "$lib/machines/client";
   import {
     machineBasename,
     machineKey,
@@ -44,14 +44,23 @@
   import { checkpointCreate } from "$lib/ipc/client";
   import type { FileMeta, FileTransferDirection, FileTransferPhase } from "$lib/ipc/types";
   import { isTauri } from "$lib/entry/dragdrop";
+  import SidePreview from "$lib/components/preview/SidePreview.svelte";
+  import {
+    machineEntryInfo,
+    machinePreviewSource,
+    sniffedInfo,
+  } from "$lib/preview/machineSource";
+  import { EDITOR_MAX_BYTES, isEditableText } from "$lib/preview/kind";
+  import { openWithSystemApp } from "$lib/preview/actions";
+  import type { PreviewSource, SideInfo } from "$lib/preview/sources";
   import { emitUiEvent } from "$lib/palette/events";
   import { toast } from "$lib/toast";
 
   const iconClose = $derived(appIcon("close")!);
   const iconDevices = $derived(appIcon("devices")!);
 
-  const LARGE_FILE_LIMIT = 20 * 1024 * 1024;
-  const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif)$/i;
+  /** Legacy-peer head sample for the pre-`file_kind` sniff fallback. */
+  const SNIFF_PAGE_BYTES = 8192;
 
   let hosts = $state<PairedHost[]>([]);
   let localLabel = $state("This machine");
@@ -226,27 +235,30 @@
       emitUiEvent("files-open-path", { repoId: checkout.repoId, path: checkout.relPath });
       return;
     }
-    if (entry.size !== null && entry.size > LARGE_FILE_LIMIT) {
-      machineFilesStore.preview = { ref, path: entry.path };
-      return;
-    }
-    // Binary sniff (unknown/binary extensions preview instead of editing).
-    const ext = entry.name.split(".").pop()?.toLowerCase() ?? "";
-    const binaryExt = new Set([
-      "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif",
-      "zip", "tar", "gz", "tgz", "7z", "rar", "pdf", "exe", "dll", "so", "dylib",
-      "bin", "dat", "mp3", "mp4", "mov", "wav", "flac", "woff", "woff2", "ttf", "otf",
-    ]);
-    if (binaryExt.has(ext)) {
-      machineFilesStore.preview = { ref, path: entry.path };
-      return;
-    }
+    // ADR 0020: the stat's classifier verdict decides edit vs preview —
+    // editable UTF-8 text to the editor, everything else (media,
+    // fallback kinds, UTF-16, over the editor limit) to the preview.
+    // A legacy peer whose stat carries no `file_kind` falls back to
+    // sniffing the first page, as before.
     try {
-      const bytes = await machineRead(ref, entry.path);
-      const head = bytes.subarray(0, 8192);
-      if (head.includes(0)) {
-        machineFilesStore.preview = { ref, path: entry.path };
-        return;
+      const st = await machineStat(ref, entry.path);
+      const info = machineEntryInfo(st);
+      if (info) {
+        const editable = isEditableText(info);
+        if (!editable) {
+          machineFilesStore.preview = { ref, path: entry.path };
+          return;
+        }
+      } else {
+        const head = await machineReadRange(ref, entry.path, 0, SNIFF_PAGE_BYTES);
+        const sniffed = sniffedInfo(st, head);
+        if (
+          sniffed.kind !== "text" ||
+          (st.size !== null && st.size > EDITOR_MAX_BYTES)
+        ) {
+          machineFilesStore.preview = { ref, path: entry.path };
+          return;
+        }
       }
     } catch {
       machineFilesStore.preview = { ref, path: entry.path };
@@ -312,22 +324,37 @@
   }
 
   // -- Preview ----------------------------------------------------------------------
+  // The shared ADR 0020 renderer set (SidePreview) over the machine
+  // preview source: the stat classifies on the Machine itself, and a
+  // legacy peer without `file_kind` sniffs the first page instead.
 
-  let previewBytes = $state<Uint8Array | null>(null);
+  let previewSource = $state<PreviewSource | null>(null);
+  let previewInfo = $state<SideInfo | null>(null);
   let previewError = $state<string | null>(null);
   let previewToken = 0;
 
   $effect(() => {
     const preview = machineFilesStore.preview;
     const token = ++previewToken;
-    previewBytes = null;
+    previewSource = null;
+    previewInfo = null;
     previewError = null;
     if (!preview) return;
+    const source = machinePreviewSource(preview.ref);
+    previewSource = source;
     void (async () => {
       try {
-        const bytes = await machineRead(preview.ref, preview.path);
+        const info = await source.info(preview.path);
         if (token !== previewToken) return;
-        previewBytes = bytes;
+        if (info) {
+          previewInfo = info;
+          return;
+        }
+        const entry = await machineStat(preview.ref, preview.path);
+        if (token !== previewToken) return;
+        const head = await source.range(preview.path, 0, SNIFF_PAGE_BYTES);
+        if (token !== previewToken) return;
+        previewInfo = sniffedInfo(entry, head);
       } catch (err) {
         if (token !== previewToken) return;
         previewError = String(err);
@@ -335,29 +362,15 @@
     })();
   });
 
-  const previewImageUrl = $derived.by(() => {
+  /** "Open with system app" only for files on this machine (Local lane). */
+  const previewOpenWith = $derived.by(() => {
     const preview = machineFilesStore.preview;
-    if (!preview || !previewBytes || !IMAGE_RE.test(preview.path)) return null;
-    const blob = new Blob([Uint8Array.from(previewBytes)]);
-    return URL.createObjectURL(blob);
-  });
-
-  $effect(() => {
+    if (!preview || preview.ref.kind !== "local") return null;
+    const absolute = preview.path;
     return () => {
-      if (previewImageUrl) URL.revokeObjectURL(previewImageUrl);
+      void openWithSystemApp(absolute);
     };
   });
-
-  function downloadPreview(): void {
-    const preview = machineFilesStore.preview;
-    if (!preview || !previewBytes) return;
-    const url = URL.createObjectURL(new Blob([Uint8Array.from(previewBytes)]));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = machineBasename(preview.path);
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
 
   function onWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== "Escape") return;
@@ -500,27 +513,23 @@
               <Icon icon={iconClose} size={14} />
             </Button>
           </div>
-          <div class="min-h-0 flex-1 overflow-auto p-2.5">
+          <div class="min-h-0 flex-1 overflow-hidden">
             {#if previewError}
-              <p class="text-ui-sm text-destructive [overflow-wrap:anywhere]">{previewError}</p>
-            {:else if previewBytes === null}
-              <p class="inline-flex items-center gap-2 text-ui-sm text-muted-foreground"><Spinner class="size-4" /> Loading preview…</p>
-            {:else if previewImageUrl}
-              <img src={previewImageUrl} alt={machineBasename(machineFilesStore.preview.path)} class="max-w-full" />
-            {:else if IMAGE_RE.test(machineFilesStore.preview.path)}
-              <p class="text-ui-sm text-muted-foreground">Image preview unavailable.</p>
-            {:else if previewBytes.includes(0)}
-              <p class="text-ui-sm text-muted-foreground">
-                Binary file ({previewBytes.length.toLocaleString()} bytes). Download it to inspect locally.
-              </p>
+              <p class="p-2.5 text-ui-sm text-destructive [overflow-wrap:anywhere]">{previewError}</p>
+            {:else if previewInfo === null || previewSource === null}
+              <p class="inline-flex items-center gap-2 p-2.5 text-ui-sm text-muted-foreground"><Spinner class="size-4" /> Loading preview…</p>
             {:else}
-              <pre class="whitespace-pre-wrap break-all font-mono text-ui-micro">{new TextDecoder().decode(previewBytes.subarray(0, 128 * 1024))}</pre>
+              <SidePreview
+                source={previewSource}
+                path={machineFilesStore.preview.path}
+                info={previewInfo}
+                name={machineBasename(machineFilesStore.preview.path)}
+                openWith={previewOpenWith}
+                compact
+              />
             {/if}
           </div>
           <div class="flex flex-none items-center gap-2 border-t border-border px-2.5 py-2">
-            <Button type="button" size="sm" variant="outline" disabled={previewBytes === null} onclick={downloadPreview}>
-              Download
-            </Button>
             <span class="min-w-0 flex-1 truncate font-mono text-ui-micro text-muted-foreground" title={machineFilesStore.preview.path}>
               {machineFilesStore.preview.path}
             </span>

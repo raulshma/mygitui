@@ -13,9 +13,12 @@ import {
   fileKindLetter,
   filePatchText,
   findMatches,
+  formatGitMode,
   hunkCounts,
   hunkPatchText,
   isContextLine,
+  isSymlinkChange,
+  modeTypeLabel,
   rowHeight,
   rowHeights,
   rowLineText,
@@ -385,9 +388,9 @@ describe("file sections and states", () => {
     expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "image"]);
   });
 
-  it("emits just a header for a non-binary file with no hunks", () => {
+  it("emits a change-note for a non-binary file with no hunks (ADR 0020)", () => {
     const model = buildRowModel([file({ path: "empty.txt" })], "unified", NO_COLLAPSE);
-    expect(model.rows.map((r) => r.kind)).toEqual(["file-header"]);
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "change-note"]);
   });
 
   it("handles an empty file list", () => {
@@ -451,6 +454,8 @@ describe("stats and heights", () => {
         pair: ROW_HEIGHTS.line,
         binary: ROW_HEIGHTS.binary,
         image: ROW_HEIGHTS.image,
+        media: ROW_HEIGHTS.media,
+        "change-note": ROW_HEIGHTS.changeNote,
         "markdown-preview": ROW_HEIGHTS.markdownPreview,
       }[row.kind];
       expect(rowHeight(row)).toBe(expected);
@@ -724,5 +729,168 @@ describe("rowLineText", () => {
     const unified = buildRowModel([file({ hunks: [changeHunk()] })], "unified", NO_COLLAPSE);
     expect(rowLineText(unified.rows[3], null)).toBe("old");
     expect(rowLineText(unified.rows[0], null)).toBeNull(); // header row
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ADR 0020: change-kind metadata (status badges, media/change-note rows)
+// ---------------------------------------------------------------------------
+
+describe("ADR 0020 status badges", () => {
+  it("reads copied/typechanged/untracked/conflicted from the payload status", () => {
+    expect(fileChangeKind(file({ status: "copied", old_path: "src/a.txt" }))).toBe("copied");
+    expect(fileChangeKind(file({ status: "typechanged" }))).toBe("typechanged");
+    expect(fileChangeKind(file({ status: "untracked" }))).toBe("untracked");
+    expect(fileChangeKind(file({ status: "conflicted" }))).toBe("conflicted");
+    expect(fileKindLetter("copied")).toBe("C");
+    expect(fileKindLetter("typechanged")).toBe("T");
+    expect(fileKindLetter("untracked")).toBe("U");
+    expect(fileKindLabel("typechanged")).toBe("Type changed");
+  });
+
+  it("lets an explicit status win over hunk-shape inference", () => {
+    // Added-shaped hunks, but the payload says modified: status is truth.
+    const addedShaped = file({
+      status: "modified",
+      hunks: [hunk([line("+", "new", null, 1)])],
+    });
+    expect(fileChangeKind(addedShaped)).toBe("modified");
+  });
+
+  it("keeps the legacy inference when status is absent", () => {
+    expect(fileChangeKind(file({ old_path: "src/old.txt" }))).toBe("renamed");
+    expect(fileChangeKind(file({ hunks: [hunk([line("+", "x", null, 1)])] }))).toBe("added");
+  });
+
+  it("synthesizes a /dev/null old side for untracked files", () => {
+    const patch = filePatchText(
+      file({
+        path: "notes.md",
+        status: "untracked",
+        hunks: [hunk([line("+", "# new", null, 1)])],
+      }),
+    );
+    expect(patch).toContain("--- /dev/null");
+  });
+});
+
+describe("ADR 0020 change-note rows", () => {
+  it("renders submodule moves as a change-note (no hunks)", () => {
+    const model = buildRowModel(
+      [
+        file({
+          path: "vendor/lib",
+          status: "modified",
+          submodule: { old_commit: "aaaa", new_commit: "bbbb" },
+        }),
+      ],
+      "unified",
+      NO_COLLAPSE,
+    );
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "change-note"]);
+  });
+
+  it("renders a file→symlink typechange as a change-note", () => {
+    const model = buildRowModel(
+      [
+        file({
+          path: "f.txt",
+          status: "typechanged",
+          old_mode: 0o100644,
+          new_mode: 0o120000,
+          link_target: "a.txt",
+        }),
+      ],
+      "unified",
+      NO_COLLAPSE,
+    );
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "change-note"]);
+  });
+
+  it("prefers the symlink card over hunks for a link retarget", () => {
+    const model = buildRowModel(
+      [
+        file({
+          status: "modified",
+          old_link_target: "one.txt",
+          link_target: "two.txt",
+          hunks: [changeHunk()],
+        }),
+      ],
+      "unified",
+      NO_COLLAPSE,
+    );
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "change-note"]);
+  });
+
+  it("renders mode-only changes as a change-note", () => {
+    const model = buildRowModel(
+      [
+        file({
+          status: "modified",
+          old_mode: 0o100644,
+          new_mode: 0o100755,
+        }),
+      ],
+      "unified",
+      NO_COLLAPSE,
+    );
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "change-note"]);
+  });
+
+  it("keeps status-carrying zero-hunk files under ignore-whitespace", () => {
+    const model = buildRowModel(
+      [
+        file({ path: "mode.txt", status: "modified", old_mode: 0o100644, new_mode: 0o100755 }),
+        file({ path: "ws-only.txt" }),
+      ],
+      "unified",
+      NO_COLLAPSE,
+      { ignoreWhitespaceFiles: true },
+    );
+    expect(model.rows.map((r) => r.kind)).toEqual([
+      "file-header",
+      "change-note",
+    ]);
+    expect(model.fileCount).toBe(1);
+  });
+});
+
+describe("ADR 0020 media rows", () => {
+  it("emits a media row for binary/image files when sources are supplied", () => {
+    const binary = buildRowModel(
+      [file({ path: "data.bin", binary: true })],
+      "unified",
+      NO_COLLAPSE,
+      { previewSources: true },
+    );
+    expect(binary.rows.map((r) => r.kind)).toEqual(["file-header", "media"]);
+
+    const image = buildRowModel(
+      [file({ path: "img.png", binary: true, is_image: true })],
+      "unified",
+      NO_COLLAPSE,
+      { previewSources: true },
+    );
+    expect(image.rows.map((r) => r.kind)).toEqual(["file-header", "media"]);
+  });
+
+  it("keeps the legacy binary/image rows without sources", () => {
+    const binary = buildRowModel([file({ path: "data.bin", binary: true })], "unified", NO_COLLAPSE);
+    expect(binary.rows.map((r) => r.kind)).toEqual(["file-header", "binary"]);
+  });
+});
+
+describe("ADR 0020 mode helpers", () => {
+  it("detects symlinks from targets or modes, and labels mode types", () => {
+    expect(isSymlinkChange(file({ link_target: "x" }))).toBe(true);
+    expect(isSymlinkChange(file({ new_mode: 0o120000 }))).toBe(true);
+    expect(isSymlinkChange(file({ new_mode: 0o100644 }))).toBe(false);
+    expect(isSymlinkChange(file())).toBe(false);
+    expect(modeTypeLabel(0o120000)).toBe("symbolic link");
+    expect(modeTypeLabel(0o160000)).toBe("submodule");
+    expect(modeTypeLabel(0o100755)).toBe("regular file");
+    expect(modeTypeLabel(null)).toBeNull();
+    expect(formatGitMode(0o100644)).toBe("100644");
   });
 });
