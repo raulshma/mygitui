@@ -43,7 +43,9 @@ mod prop_tests;
 mod pty;
 #[cfg(test)]
 mod pty_tests;
+mod redirection_guard;
 pub mod remote;
+mod reparse;
 mod repo;
 mod shell_env;
 mod updater;
@@ -140,6 +142,11 @@ pub fn run() {
             _ => {}
         }
     }
+    // An in-app MSI update (relaunched by msiexec) or an OpenSSH session can
+    // leave this process with Windows RedirectionGuard inherited; relaunch
+    // through the desktop shell before Tauri/single-instance start so the
+    // app and its children do not inherit the policy.
+    redirection_guard::maybe_relaunch_without_redirection_guard();
     // M12: first-launch `mygitui <path>` — previously argv was only read on
     // the second-instance path, so the first launch silently ignored it.
     let cli_args: Vec<String> = resolve_cli_paths(

@@ -16,10 +16,20 @@
 //!
 //! The server process runs from a neutral, trusted local directory — never
 //! the workspace (t3 parity): workspaces are addressed per request
-//! (`location.directory` on 2.x, `x-opencode-directory` on 1.x), so startup
-//! never traverses user paths that Windows may reject as untrusted mount
-//! points (junctions, redirected folders). The daemon's AI jobs pass the
-//! repository the same way via [`normalize_directory`].
+//! (`location.directory` on 2.x, `x-opencode-directory` on 1.x). The refusal
+//! this avoids comes from Windows RedirectionGuard
+//! (`ProcessRedirectionTrustPolicy`, inherited by children): it blocks
+//! traversing junctions/symlinks created by non-admin accounts with
+//! ERROR_UNTRUSTED_MOUNT_POINT (448), including via `canonicalize`/`realpath`.
+//! The app detects an inherited policy at startup and relaunches through the
+//! desktop shell ([`crate::redirection_guard`]), and every path this module
+//! resolves falls back to the component-wise non-traversing walker in
+//! [`crate::reparse`] when `canonicalize` is refused. The spawned binary and
+//! home/config/temp env roots are handed over as final resolved paths
+//! ([`resolve_spawnable`], [`resolve_dir_value`]), PATH entries are expanded
+//! on Windows, and the literal PATH hit is retried last when the resolved
+//! spawn still fails. The daemon's AI jobs pass the repository via
+//! [`normalize_directory`], mirroring the frontend's `normalizeDirectory`.
 //!
 //! Child environments go through [`crate::cli::apply_sanitized_env`] (PATH
 //! stays — opencode needs it to locate runtimes/shims; its config/auth under
@@ -39,6 +49,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::cli::apply_sanitized_env;
+use crate::reparse::{resolve_dir_value, resolve_final_path, strip_verbatim};
 
 /// How long `opencode --version` may take before we declare it broken.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -100,6 +111,20 @@ pub struct OpencodeServeState {
 // Detection
 // ---------------------------------------------------------------------------
 
+/// True when `path` names an existing regular file. On Windows, when the
+/// direct stat fails (a junction/redirected-folder component under
+/// RedirectionGuard), resolve reparse points without traversing them first.
+#[cfg(windows)]
+fn candidate_is_file(path: &Path) -> bool {
+    path.is_file() || resolve_final_path(path).is_file()
+}
+
+/// True when `path` names an existing regular file.
+#[cfg(not(windows))]
+fn candidate_is_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// Visits candidate paths for `name` across a PATH-style string in PATH
 /// order, then (Windows) PATHEXT priority order — matching CreateProcess
 /// lookup semantics, so a real `.exe` beats a `.cmd` npm shim in the same
@@ -129,13 +154,13 @@ fn visit_candidates(
         // bare name is the normal layout.
         if !cfg!(windows) {
             let candidate = dir.join(name);
-            if candidate.is_file() && !on_match(candidate) {
+            if candidate_is_file(&candidate) && !on_match(candidate) {
                 return;
             }
         }
         for ext in &extensions {
             let candidate = dir.join(format!("{name}.{ext}"));
-            if candidate.is_file() && !on_match(candidate) {
+            if candidate_is_file(&candidate) && !on_match(candidate) {
                 return;
             }
         }
@@ -205,17 +230,81 @@ fn build_command(binary: &Path, args: &[&str]) -> Command {
     };
     command.args(args);
     apply_sanitized_env(&mut command);
+    // Home/config roots the runtime traverses component-wise at startup:
+    // hand over their final real paths so a junctioned/redirected profile
+    // (common after moving a profile across drives, or with folder
+    // redirection) is crossed only as plain directories — otherwise
+    // Windows refuses the walk with ERROR_UNTRUSTED_MOUNT_POINT even from
+    // a neutral cwd. XDG_DATA_HOME/XDG_STATE_HOME/XDG_CACHE_HOME are not
+    // on the shared allowlist (git does not need them); pass them through
+    // here, opencode-only, when the parent env carries them — the values
+    // are locations, not secrets, and dropping them would silently move
+    // opencode's config/data away from where a terminal launch puts it.
+    #[cfg(windows)]
+    let mut resolved_profile: Option<PathBuf> = None;
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ALLUSERSPROFILE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        let Some(resolved) = std::env::var(key)
+            .ok()
+            .and_then(|value| resolve_dir_value(&value))
+        else {
+            continue;
+        };
+        #[cfg(windows)]
+        if key == "USERPROFILE" {
+            resolved_profile = Some(resolved.clone());
+        }
+        command.env(key, resolved);
+    }
+    // Keep HOMEDRIVE/HOMEPATH consistent with a resolved (redirected)
+    // USERPROFILE: both pass the sanitized allowlist, and a child falling
+    // back to them would otherwise still construct the junctioned path.
+    #[cfg(windows)]
+    if let Some(profile) = resolved_profile {
+        use std::path::{Component, Prefix};
+        let mut components = profile.components();
+        let disk_prefix = match components.next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {
+                Some(prefix)
+            }
+            _ => None,
+        };
+        if let Some(prefix) = disk_prefix {
+            command.env("HOMEDRIVE", prefix.as_os_str());
+            let rest: PathBuf = components.collect();
+            if !rest.as_os_str().is_empty() {
+                command.env("HOMEPATH", rest);
+            }
+        }
+    }
     // PATH only: prepend the binary's own directory over the login
     // shell's PATH (nvm/bun PATHs a GUI/daemon process never
     // inherited) so launcher shims (npm `.cmd`, bun) find their
     // runtimes. The rest of the sanitized environment deliberately
     // stays sanitized — overlaying the full login-shell env would
     // re-admit every profile-exported secret the allowlist drops.
+    // On Windows, junctioned PATH entries (fnm aliases, scoop shims,
+    // redirected profile dirs) expand to their real targets so child
+    // process lookups do not cross untrusted reparse points.
     if let Some(parent) = binary.parent() {
         let separator = if cfg!(windows) { ';' } else { ':' };
         let base = crate::shell_env::shell_path()
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
+        #[cfg(windows)]
+        let base = resolve_path_list_windows(&base);
         let path_key = if cfg!(windows) { "Path" } else { "PATH" };
         let value = if base.is_empty() {
             parent.display().to_string()
@@ -225,6 +314,34 @@ fn build_command(binary: &Path, args: &[&str]) -> Command {
         command.env(path_key, value);
     }
     command
+}
+
+/// Splits a Windows PATH-style string and replaces each absolute entry
+/// containing reparse components with its final real directory, preserving
+/// order and deduping case-insensitively. Non-absolute entries pass through
+/// (they resolve against the child cwd, not ours).
+#[cfg(windows)]
+fn resolve_path_list_windows(path_list: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for entry in path_list.split(';') {
+        let entry = entry.trim().trim_matches('"');
+        if entry.is_empty() {
+            continue;
+        }
+        let path = Path::new(entry);
+        let resolved = if path.is_absolute() {
+            resolve_final_path(path)
+        } else {
+            path.to_path_buf()
+        };
+        let value = resolved.to_string_lossy().into_owned();
+        if value.is_empty() || !seen.insert(value.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(value);
+    }
+    out.join(";")
 }
 
 /// Terminates a spawned child. Guarded by a liveness check first: a child
@@ -256,7 +373,11 @@ fn kill_child(child: &mut Child) {
 
 /// Runs `<binary> --version` (bounded); resolves `x.y.z` + major.
 fn probe_version(binary: &Path) -> Option<(String, u32)> {
-    let mut command = build_command(binary, &["--version"]);
+    // Spawn the final real executable (shims unwrapped, junctions
+    // resolved): `--version` crosses the same runtime paths as `serve`,
+    // so a junctioned shim/profile would fail the probe before startup.
+    let binary = resolve_spawnable(binary);
+    let mut command = build_command(&binary, &["--version"]);
     // Same neutral cwd as the managed server: an inherited app cwd below a
     // Windows junction/redirected folder would fail the probe before startup.
     if let Some(dir) = server_working_dirs().into_iter().next() {
@@ -643,24 +764,216 @@ fn startup_error(message: String, output: &Mutex<VecDeque<String>>) -> String {
     }
 }
 
-/// Strips the `\\?\` verbatim prefix Windows `canonicalize()` adds (dunce
-/// style). OpenCode's per-request directory resolution rejects both the
-/// verbatim prefix and backslashes — see [`normalize_directory`].
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{stripped}"));
+/// Pure: the `<name>.exe` a Windows `.cmd`/`.bat` shim invokes, either as a
+/// path relative to the shim's directory (npm `%dp0%\…`, pnpm `%~dp0\…`)
+/// or as an absolute quoted path. Only a target named like the binary
+/// itself qualifies — shims may probe a sibling `node.exe` first, which
+/// must never be mistaken for the server.
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn parse_cmd_shim_exe(text: &str, name: &str) -> Option<PathBuf> {
+    static RELATIVE_RE: OnceLock<Regex> = OnceLock::new();
+    static QUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    let relative = RELATIVE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:%~dp0|%dp0%)[\\/]?([^\s"']+)"#).expect("cmd-shim relative regex")
+    });
+    for captures in relative.captures_iter(text) {
+        let Some(rel) = captures.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let out = windows_relative_path_from_text(rel);
+        if shim_target_matches(&out, name) {
+            return Some(out);
+        }
     }
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(stripped.to_string());
+    let quoted =
+        QUOTED_RE.get_or_init(|| Regex::new(r#""([^"]+)""#).expect("cmd-shim quoted regex"));
+    for captures in quoted.captures_iter(text) {
+        let Some(raw) = captures.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        if !is_windows_absolute_text(raw) {
+            continue;
+        }
+        let candidate = windows_path_from_text(raw);
+        if shim_target_matches(&candidate, name) {
+            return Some(candidate);
+        }
     }
-    path
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn windows_relative_path_from_text(text: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in text.split(['\\', '/']) {
+        if !part.is_empty() {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Parses a Windows-style path (backslashes or forward slashes) into a
+/// platform `PathBuf`, preserving a drive letter or UNC prefix.
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn windows_path_from_text(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let mut out = PathBuf::new();
+        out.push(format!(r"\\{server}\{share}"));
+        for part in parts {
+            out.push(part);
+        }
+        return out;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let mut out = PathBuf::new();
+        out.push(format!("{}{}", &text[..2], &text[2..3]));
+        for part in text[3..].split(['\\', '/']).filter(|part| !part.is_empty()) {
+            out.push(part);
+        }
+        return out;
+    }
+    windows_relative_path_from_text(text)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn is_windows_absolute_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || text.starts_with(r"\\")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn shim_target_matches(path: &Path, name: &str) -> bool {
+    path.file_stem()
+        .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+/// Pure: the target exe from a scoop shim sidecar (`<name>.shim`:
+/// `path = C:\…\opencode.exe`).
+#[cfg_attr(not(windows), allow(dead_code))] // spawn resolution is Windows-shaped; parsers are tested everywhere
+fn parse_scoop_shim(text: &str) -> Option<PathBuf> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("path") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+/// The real exe a `.cmd`/`.bat` shim ultimately runs: its documented target
+/// when present, else the standard npm-global layout
+/// (`node_modules/opencode-ai/bin/opencode.exe` beside the shim). Resolves
+/// reparse points without traversing them so this also works under
+/// RedirectionGuard.
+#[cfg(windows)]
+fn cmd_shim_target(binary: &Path, dir: &Path) -> Option<PathBuf> {
+    let name = binary
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("opencode");
+    if std::fs::metadata(binary)
+        .map(|m| m.len())
+        .unwrap_or(u64::MAX)
+        <= 64 * 1024
+    {
+        if let Ok(text) = std::fs::read_to_string(binary) {
+            if let Some(target) = parse_cmd_shim_exe(&text, name) {
+                let candidate = if target.is_absolute() {
+                    target
+                } else {
+                    dir.join(target)
+                };
+                let resolved = resolve_final_path(&candidate);
+                if resolved.is_file() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    let layout = dir
+        .join("node_modules")
+        .join("opencode-ai")
+        .join("bin")
+        .join("opencode.exe");
+    let resolved = resolve_final_path(&layout);
+    resolved.is_file().then_some(resolved)
+}
+
+/// The path actually spawned for a detected binary: the final real
+/// executable with shim layers unwrapped — npm/pnpm `.cmd`/`.bat` shims
+/// spawn their target exe directly, scoop shim exes their sidecar target.
+/// Resolution is reparse-safe (see [`crate::reparse`]), so it also works
+/// when RedirectionGuard refuses `canonicalize`. Falls back to the
+/// final-resolved PATH hit (and callers retry the literal hit last).
+fn resolve_spawnable(binary: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let resolved = resolve_final_path(binary);
+        if let Some(ext) = resolved.extension() {
+            let ext = ext.to_string_lossy();
+            if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
+                if let Some(target) = resolved
+                    .parent()
+                    .and_then(|dir| cmd_shim_target(&resolved, dir))
+                {
+                    return target;
+                }
+            } else if ext.eq_ignore_ascii_case("exe") {
+                let sidecar = resolve_final_path(&resolved.with_extension("shim"));
+                if let Ok(text) = std::fs::read_to_string(&sidecar) {
+                    if let Some(target) = parse_scoop_shim(&text) {
+                        let target = if target.is_absolute() {
+                            target
+                        } else {
+                            resolved
+                                .parent()
+                                .map(|dir| dir.join(&target))
+                                .unwrap_or(target)
+                        };
+                        let target = resolve_final_path(&target);
+                        if target.is_file() {
+                            return target;
+                        }
+                    }
+                }
+            }
+        }
+        resolved
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_final_path(binary)
+    }
 }
 
 /// Forward-slash directory string for OpenCode's per-request workspace
 /// (`location.directory` on 2.x, `x-opencode-directory` on 1.x): OpenCode's
 /// project resolution rejects backslashes and `\\?\` prefixes (mirrors the
-/// frontend's `normalizeDirectory`). `None` when the path is empty.
+/// frontend's `normalizeDirectory`, which does not canonicalize). `None`
+/// when the path is empty.
 pub(crate) fn normalize_directory(path: &Path) -> Option<String> {
     let stripped = strip_verbatim(path.to_path_buf());
     let normalized = stripped.to_string_lossy().replace('\\', "/");
@@ -673,12 +986,14 @@ pub(crate) fn normalize_directory(path: &Path) -> Option<String> {
 
 /// True when a startup failure is the OS/runtime refusing to traverse a
 /// path because it contains an untrusted mount point — Windows
-/// ERROR_UNTRUSTED_MOUNT_POINT (448): the runtime's component-wise path
-/// traversal will not cross a junction/subst/redirected folder it does not
-/// trust, and the child exits immediately. There is no opencode-side trust
-/// switch for this, so the managed server never uses the workspace as its
-/// cwd ([`server_working_dirs`]) and retries only between neutral
-/// candidates when this specific refusal appears.
+/// ERROR_UNTRUSTED_MOUNT_POINT (448), enforced by RedirectionGuard on
+/// junctions/symlinks created by non-admin accounts. The child exits
+/// immediately; triggers include a self-spawned opencode inheriting the
+/// policy and paths inside a redirected profile. There is no opencode-side
+/// trust switch, so the server never uses the workspace as its cwd
+/// ([`server_working_dirs`]), spawns the resolved executable with resolved
+/// home/config/PATH env ([`resolve_spawnable`], [`resolve_dir_value`]), and
+/// retries only between attempts when this specific refusal appears.
 fn is_untrusted_mount_error(text: &str) -> bool {
     text.to_ascii_lowercase().contains("untrusted mount")
 }
@@ -694,8 +1009,7 @@ fn is_untrusted_mount_error(text: &str) -> bool {
 fn server_working_dirs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
-        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
-        let resolved = strip_verbatim(resolved);
+        let resolved = resolve_final_path(&path);
         if resolved.is_dir() && !out.contains(&resolved) {
             out.push(resolved);
         }
@@ -787,8 +1101,9 @@ impl OpenCodeServerRegistry {
     /// Starts the managed server (idempotent: returns the live one). Lets
     /// OpenCode choose a loopback port and waits until it accepts connects.
     /// The child runs from a neutral directory ([`server_working_dirs`]),
-    /// never the workspace; candidates are retried only when the runtime
-    /// refuses path traversal as an untrusted mount point.
+    /// never the workspace, spawning the final resolved executable
+    /// ([`resolve_spawnable`]); further attempts are made only when the
+    /// runtime refuses path traversal as an untrusted mount point.
     pub fn start(&self) -> OpencodeServeState {
         // A settings refresh and a feature request can arrive together.
         // Coalesce those starts here too, instead of briefly running two
@@ -819,14 +1134,28 @@ impl OpenCodeServerRegistry {
                 ..OpencodeServeState::default()
             };
         }
+        // Spawn the final real executable first (shims unwrapped,
+        // junctions resolved — see [`resolve_spawnable`]) from each
+        // neutral cwd in turn; when the runtime still refuses traversal
+        // as an untrusted mount point, its own exe/config paths are the
+        // remaining suspects, so one last attempt spawns the literal
+        // PATH hit (shim and all) from the best cwd.
+        let resolved = resolve_spawnable(Path::new(&binary));
+        let mut attempts: Vec<(PathBuf, &Path)> = candidates
+            .iter()
+            .map(|dir| (resolved.clone(), dir.as_path()))
+            .collect();
+        if resolved != Path::new(&binary) {
+            attempts.push((PathBuf::from(&binary), candidates[0].as_path()));
+        }
         let mut last_error: Option<String> = None;
-        for (attempt, working_dir) in candidates.iter().enumerate() {
-            match self.try_start(&binary, detection.major, working_dir) {
+        for (attempt, (bin, working_dir)) in attempts.iter().enumerate() {
+            match self.try_start(bin, detection.major, working_dir) {
                 Ok(state) => return state,
                 Err(error) => {
                     let untrusted = is_untrusted_mount_error(&error);
                     last_error = Some(error);
-                    if untrusted && attempt + 1 < candidates.len() {
+                    if untrusted && attempt + 1 < attempts.len() {
                         continue;
                     }
                     break;
@@ -836,11 +1165,15 @@ impl OpenCodeServerRegistry {
         let error = last_error.unwrap_or_else(|| "opencode server did not start".to_string());
         let error = if is_untrusted_mount_error(&error) {
             format!(
-                "{error} — the OpenCode runtime could not traverse a path it needs \
-                 (Windows untrusted mount point: a junction, symlink, subst drive, or \
-                 redirected folder). Run mygitui without elevation, install opencode and \
-                 its config/data directories on a plain local path, or start opencode \
-                 yourself and use Attach mode in AI settings"
+                "{error} — Windows RedirectionGuard blocked traversal of an untrusted \
+                 mount point (a junction/symlink created by a non-admin account) for \
+                 the opencode binary ({binary}) or its config/data directories. Fully \
+                 quit mygitui and reopen it from the Start menu or desktop shortcut \
+                 (an in-app update or remote shell can make mygitui inherit the policy; \
+                 the startup guard normally relaunches it automatically). If this \
+                 persists, move opencode and its config/data directories to a plain \
+                 local path, verify `opencode --version` works from a plain folder in \
+                 a terminal, or start opencode yourself and use Attach mode in AI settings"
             )
         } else {
             error
@@ -857,7 +1190,7 @@ impl OpenCodeServerRegistry {
     /// returned for the caller's retry decision.
     fn try_start(
         &self,
-        binary: &str,
+        binary: &Path,
         major: Option<u32>,
         working_dir: &Path,
     ) -> Result<OpencodeServeState, String> {
@@ -868,10 +1201,7 @@ impl OpenCodeServerRegistry {
         drop(listener);
         let port_arg = format!("--port={port}");
 
-        let mut command = build_command(
-            Path::new(binary),
-            &["serve", "--hostname=127.0.0.1", &port_arg],
-        );
+        let mut command = build_command(binary, &["serve", "--hostname=127.0.0.1", &port_arg]);
         command.current_dir(working_dir);
         // 2.x servers always require a password (`OPENCODE_PASSWORD`; t3's
         // `serverEnvironment`). 1.x servers carry none and ignore this var,
@@ -1149,6 +1479,180 @@ mod tests {
         ));
         assert!(!is_untrusted_mount_error("no free local port available"));
         assert!(!is_untrusted_mount_error(""));
+    }
+
+    #[test]
+    fn parse_cmd_shim_exe_matches_npm_dp0_shim_and_skips_node_probe() {
+        // Actual npm cmd-shim 9.x template: `SET dp0=%~dp0` + `%dp0%\…` invocation.
+        let npm = "@ECHO off\r\n\
+            GOTO start\r\n\
+            :find_dp0\r\n\
+            SET dp0=%~dp0\r\n\
+            EXIT /b\r\n\
+            :start\r\n\
+            SETLOCAL\r\n\
+            CALL :find_dp0\r\n\
+            \r\n\
+            IF EXIST \"%dp0%\\node.exe\" (\r\n\
+            SET \"_prog=%dp0%\\node.exe\"\r\n\
+            ) ELSE (\r\n\
+            SET \"_prog=node\"\r\n\
+            SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+            )\r\n\
+            \r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" \"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*\r\n";
+        assert_eq!(
+            parse_cmd_shim_exe(npm, "opencode"),
+            Some(
+                PathBuf::from("node_modules")
+                    .join("opencode-ai")
+                    .join("bin")
+                    .join("opencode.exe")
+            )
+        );
+
+        // pnpm's @zkochan/cmd-shim uses `%~dp0\…` with relative segments.
+        let pnpm = "@SETLOCAL\r\n\
+            IF EXIST \"%~dp0\\node.exe\" (\r\n\
+            \"%~dp0\\node.exe\" \"%~dp0\\..\\..\\node_modules\\.pnpm\\opencode-ai\\bin\\opencode.exe\" %*\r\n\
+            ) ELSE (\r\n\
+            node \"%~dp0\\..\\..\\node_modules\\.pnpm\\opencode-ai\\bin\\opencode.exe\" %*\r\n\
+            )\r\n";
+        assert_eq!(
+            parse_cmd_shim_exe(pnpm, "opencode"),
+            Some(windows_path_from_text(
+                r"..\..\node_modules\.pnpm\opencode-ai\bin\opencode.exe"
+            ))
+        );
+
+        // An absolute quoted target (e.g. a cross-drive global bin).
+        let absolute =
+            "IF EXIST \"C:\\tools\\opencode.exe\" ( \"C:\\tools\\opencode.exe\" %* )\r\n";
+        assert_eq!(
+            parse_cmd_shim_exe(absolute, "opencode"),
+            Some(windows_path_from_text(r"C:\tools\opencode.exe"))
+        );
+
+        // A shim that only probes node.exe has no server target.
+        assert_eq!(
+            parse_cmd_shim_exe("IF EXIST \"%~dp0\\node.exe\" (\r\n", "opencode"),
+            None
+        );
+        assert_eq!(parse_cmd_shim_exe("nothing here", "opencode"), None);
+    }
+
+    #[test]
+    fn parse_scoop_shim_reads_path_line_only() {
+        let shim = "path = C:\\Users\\u\\scoop\\apps\\opencode\\current\\opencode.exe\r\n\
+            args = serve\r\n";
+        assert_eq!(
+            parse_scoop_shim(shim),
+            Some(PathBuf::from(
+                r"C:\Users\u\scoop\apps\opencode\current\opencode.exe"
+            ))
+        );
+        assert_eq!(
+            parse_scoop_shim("path=\"D:\\tools\\opencode.exe\""),
+            Some(PathBuf::from(r"D:\tools\opencode.exe"))
+        );
+        assert_eq!(
+            parse_scoop_shim("\u{feff}path = D:\\tools\\opencode.exe\r\n"),
+            Some(PathBuf::from(r"D:\tools\opencode.exe"))
+        );
+        assert_eq!(parse_scoop_shim("args = serve\r\n"), None);
+        assert_eq!(parse_scoop_shim("path = \r\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_spawnable_resolves_symlink_to_final_exe() {
+        let dir = unique_dir("spawnable");
+        let real = dir.join("real-opencode");
+        std::fs::write(&real, b"").unwrap();
+        let link = dir.join("opencode");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            resolve_spawnable(&link),
+            strip_verbatim(real.canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_spawnable_unwraps_npm_cmd_shim() {
+        let dir = unique_dir("cmd-shim");
+        let exe = dir
+            .join("node_modules")
+            .join("opencode-ai")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let shim = dir.join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            "SET dp0=%~dp0\r\nendLocal & \"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_spawnable(&shim),
+            strip_verbatim(exe.canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_spawnable_unwraps_pnpm_relative_cmd_shim() {
+        let dir = unique_dir("pnpm-shim");
+        let bin_dir = dir.join("bin");
+        let exe = dir
+            .join("node_modules")
+            .join("opencode-ai")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let shim = bin_dir.join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            "node \"%~dp0\\..\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_spawnable(&shim),
+            strip_verbatim(exe.canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_spawnable_unwraps_scoop_shim() {
+        let dir = unique_dir("scoop-shim");
+        let shims = dir.join("shims");
+        let real = dir
+            .join("apps")
+            .join("opencode")
+            .join("1.19.6")
+            .join("opencode.exe");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        let shim = shims.join("opencode.exe");
+        std::fs::write(&shim, b"").unwrap();
+        std::fs::write(
+            shims.join("opencode.shim"),
+            format!("path = \"{}\"\r\n", real.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_spawnable(&shim),
+            strip_verbatim(real.canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
