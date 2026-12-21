@@ -312,6 +312,7 @@ function nextContextLines(): number {
  * Ctrl+Alt+A lives on the `assistant.toggle` command below.)
  */
 const PANEL_SHORTCUTS: Record<string, string> = {
+  search: "ctrl+shift+f",
   terminal: "ctrl+9",
   history: "ctrl+0",
   // The GitHub panel (E1, §9.2): every digit slot was taken; forge takes
@@ -908,7 +909,9 @@ export const COMMANDS: Command[] = [
       if (filesRoot) dispatch("files-filter");
       else if (document.activeElement?.closest?.(".source-control")) dispatch("status-filter");
       else if (document.activeElement?.closest?.(".history")) dispatch("history-filter");
-      else dispatch("diff-find");
+      else if (document.activeElement?.closest?.(".search-panel")) {
+        emitUiEvent("search-focus");
+      } else dispatch("diff-find");
     },
   },
   {
@@ -1050,6 +1053,7 @@ export const COMMANDS: Command[] = [
       ["reflog", "Reflog"],
       ["undo", "Undo"],
       ["files", "Files"],
+      ["search", "Search"],
       ["terminal", "Terminal"],
       ["history", "History"],
       ["forge", "GitHub"],

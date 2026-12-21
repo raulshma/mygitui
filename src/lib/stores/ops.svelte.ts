@@ -225,6 +225,8 @@ export const READ_OP_KINDS: ReadonlySet<string> = new Set([
   "repo_list_dir",
   "repo_stat_file",
   "repo_file_index",
+  "repo_search",
+  "repo_search_cancel",
   "repo_health",
   "repo_commit_message",
   "branches",

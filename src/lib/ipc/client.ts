@@ -137,6 +137,8 @@ import type {
   RepoSummary,
   RepoWatchStateEvent,
   ResetKind,
+  SearchQuery,
+  SearchResponse,
   SetupStep,
   SigningInfo,
   UpdateInfo,
@@ -2555,6 +2557,39 @@ export function deleteEntry(
 /** Flat gitignore-respecting file index for quick-open (capped at 50k). */
 export function fileIndex(repoId: string): Promise<FileIndex> {
   return call<FileIndex>("repo_file_index", { repo_id: repoId });
+}
+
+/**
+ * Repository-wide text search (Search panel): one-shot, bounded and
+ * cancellable. Pass a fresh `searchId` per request; call
+ * {@link cancelSearch} with the previous id when a newer request
+ * supersedes it (`SearchResponse.cancelled` marks partial results).
+ */
+export function searchFiles(
+  repoId: string,
+  searchId: string,
+  query: SearchQuery,
+): Promise<SearchResponse> {
+  return call<SearchResponse>("repo_search", {
+    repo_id: repoId,
+    search_id: searchId,
+    query,
+  });
+}
+
+/**
+ * Cancels an in-flight {@link searchFiles} request by id. Resolves `false`
+ * when the search already finished (or outside Tauri — the cancel is
+ * fire-and-forget safe).
+ */
+export function cancelSearch(
+  repoId: string,
+  searchId: string,
+): Promise<boolean> {
+  return call<boolean>("repo_search_cancel", {
+    repo_id: repoId,
+    search_id: searchId,
+  }).catch(() => false);
 }
 
 // ---------------------------------------------------------------------------

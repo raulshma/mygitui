@@ -46,6 +46,7 @@
   import { appIcon } from "$lib/components/icons/library.svelte";
   import EmptyState from "../layout/EmptyState.svelte";
   import UnifiedTabStrip from "$lib/components/layout/UnifiedTabStrip.svelte";
+  import type { RevealRequest } from "./reveal";
 
   /** One open file (RepoView state). */
   export interface OpenFileInfo {
@@ -89,6 +90,8 @@
     onClose,
     onMutated = undefined,
     onOpenDiff = undefined,
+    reveal = null,
+    onRevealHandled = undefined,
   }: {
     repoId: string;
     /** Worktree root (absolute). */
@@ -115,6 +118,10 @@
     onMutated?: () => void;
     /** Diff cross-link for the active file. */
     onOpenDiff?: (path: string) => void;
+    /** Search-result reveal targeting one open file (null = none pending). */
+    reveal?: RevealRequest | null;
+    /** Called with the reveal nonce once its target was applied or skipped. */
+    onRevealHandled?: (nonce: number) => void;
   } = $props();
 
   /**
@@ -160,10 +167,22 @@
   $effect(() => {
     const path = active;
     if (path === null) return;
+    if (reveal !== null && reveal.path === path) return;
     const editor = editorRefs[path];
     if (!editor) return;
     const raf = requestAnimationFrame(() => editor.applyDesiredScroll());
     return () => cancelAnimationFrame(raf);
+  });
+
+  // Non-editor previews have no line selection to reveal: acknowledge the
+  // request once the file's kind is known so it cannot linger as pending.
+  $effect(() => {
+    const target = reveal;
+    if (target === null || active !== target.path) return;
+    const file = openFiles.find((f) => f.path === target.path);
+    if (!file || file.meta === null) return;
+    if (usesEditor(file.meta) || forcedEditor[file.path]) return;
+    onRevealHandled?.(target.nonce);
   });
 
   // --- Close flow (dirty guard) --------------------------------------------
@@ -579,6 +598,8 @@
             initialDoc={initialDocs?.[file.path]}
             initialScrollTop={initialScrolls?.[`file:${file.path}`]}
             onScroll={(top) => onScroll?.(file.path, top)}
+            reveal={reveal !== null && reveal.path === file.path ? reveal : null}
+            onRevealApplied={onRevealHandled}
           />
         {:else}
           <!-- Non-editor previews (media, fallback, read-only text) render

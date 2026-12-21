@@ -25,6 +25,7 @@
     OpenFileInfo,
     WorkspaceCapture,
   } from "$lib/components/files/FileWorkspace.svelte";
+  import type { RevealRequest } from "$lib/components/files/reveal";
   import { diffHunkActions, diffScopeSides, type DiffScope } from "$lib/components/panels/statusModel";
   import { fileForDiffTab, type DiffTab } from "$lib/components/panels/diffTabs";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
@@ -150,6 +151,8 @@
     onBrowseHistory = undefined,
     onScopeChange = undefined,
     filesSeed = null,
+    reveal = null,
+    onRevealHandled = undefined,
     onFileScroll = undefined,
     attachWorkspace = undefined,
     diffInitialScroll = null,
@@ -276,6 +279,9 @@
       docs: Record<string, string>;
       scrolls: Record<string, number>;
     } | null;
+    /** Search-result reveal targeting a file in the file workspace. */
+    reveal?: RevealRequest | null;
+    onRevealHandled?: (nonce: number) => void;
     /** Scroll capture from an open file's editor (per-path, px). */
     onFileScroll?: (path: string, scrollTop: number) => void;
     /** Attaches the file workspace's capture API (dirty docs at switch time). */
@@ -417,6 +423,8 @@
           onClose={(path) => onCloseFile?.(path)}
           onMutated={onMutated}
           onOpenDiff={(path) => onOpenDiffFile?.(path)}
+          {reveal}
+          {onRevealHandled}
         />
       {:catch err}
         <p class="estate m-auto text-ui-base text-muted-foreground" role="alert">Failed to load the file workspace: {String(err)}</p>

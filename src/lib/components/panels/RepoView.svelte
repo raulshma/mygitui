@@ -17,6 +17,7 @@ function lazyImport<T>(load: () => Promise<T>): () => Promise<T> {
 	return () => (cached ??= load());
 }
 const filesPanelImport = lazyImport(() => import("$lib/components/panels/FilesPanel.svelte"));
+const searchPanelImport = lazyImport(() => import("$lib/components/panels/SearchPanel.svelte"));
 const branchPanelImport = lazyImport(() => import("$lib/components/panels/BranchPanel.svelte"));
 const remotePanelImport = lazyImport(() => import("$lib/components/panels/RemotePanel.svelte"));
 const stashPanelImport = lazyImport(() => import("$lib/components/panels/StashPanel.svelte"));
@@ -110,6 +111,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     OpenFileInfo,
     WorkspaceCapture,
   } from "$lib/components/files/FileWorkspace.svelte";
+  import type { RevealLocation, RevealRequest } from "$lib/components/files/reveal";
   import StatusPanel from "$lib/components/panels/StatusPanel.svelte";
   import BisectBanner from "$lib/components/bisect/BisectBanner.svelte";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
@@ -426,6 +428,19 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   let openFiles = $state<OpenFileInfo[]>([]);
   /** Active (visible) workspace tab. */
   let activeFile = $state<string | null>(null);
+  /** Pending open-at-match reveal for the file workspace (null = none). */
+  let pendingReveal = $state<RevealRequest | null>(null);
+  let revealNonce = 0;
+  /** Bumped whenever the Search panel should take keyboard focus. */
+  let searchFocusNonce = $state(0);
+
+  function requestSearchFocus(): void {
+    searchFocusNonce += 1;
+  }
+
+  function onRevealHandled(nonce: number): void {
+    if (pendingReveal?.nonce === nonce) pendingReveal = null;
+  }
 
   // Follow-device (publisher): report the focused file so a following
   // Client can mirror it. App gates this to Host-attached tabs.
@@ -676,12 +691,25 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     workspaceCapture = api;
   }
 
-  /** Open (or focus) a workdir file in the center workspace. */
-  async function openWorkdirFile(path: string): Promise<void> {
+  /** Open (or focus) a workdir file in the center workspace, optionally
+   *  revealing a 1-based line + 0-based UTF-16 column/length match. */
+  async function openWorkdirFile(
+    path: string,
+    location?: RevealLocation,
+  ): Promise<void> {
     // The editor surfaces through the drawers' edges — yield both edge
     // overlays so the opened file is unobstructed (§10 Medium/Narrow).
     if (drawerPanelIds.has("files")) closeDrawer("files");
     if (drawerPanelIds.has("history")) closeDrawer("history");
+    pendingReveal = location
+      ? {
+          path,
+          line: location.line,
+          column: location.column ?? 0,
+          length: location.length ?? 0,
+          nonce: ++revealNonce,
+        }
+      : null;
     const existing = openFiles.find((f) => f.path === path);
     if (existing) {
       activeFile = path;
@@ -710,6 +738,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   }
 
   function closeWorkdirFile(path: string): void {
+    if (pendingReveal?.path === path) pendingReveal = null;
     const idx = openFiles.findIndex((f) => f.path === path);
     if (idx !== -1) openFiles.splice(idx, 1);
     if (activeFile === path) {
@@ -922,6 +951,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       layouts.setActiveTab(root, holder.id, holder.tabs.indexOf(panel));
     }
     workspaceStacked.setActive(panel);
+    if (panel === "search") requestSearchFocus();
   }
 
   /**
@@ -1195,6 +1225,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       return;
     }
     layouts.setSidebarCollapsed(root, "left", false);
+    if (panel === "search") requestSearchFocus();
     const holder = findPanelNode(resolved.layout.main, panel);
     if (holder) {
       if (holder.kind === "tabs") {
@@ -1599,7 +1630,11 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   }
 
   function onActivateTab(tabsId: string, index: number): void {
+    const node = nodeById(resolved.layout.main, tabsId);
     layouts.setActiveTab(root, tabsId, index);
+    if (node?.kind === "tabs" && node.tabs[index] === "search") {
+      requestSearchFocus();
+    }
   }
 
   function onAddPanel(tabsId: string, panel: PanelId): void {
@@ -1686,10 +1721,16 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   // --- Files panel + workspace + quick-open event wiring ---------------------
 
   $effect(() => {
-    return onUiEvent("files-open-path", ({ repoId: target, path }) => {
-      if (target !== repoId) return;
-      void openWorkdirFile(path);
-    });
+    return onUiEvent(
+      "files-open-path",
+      ({ repoId: target, path, line, column, length }) => {
+        if (target !== repoId) return;
+        void openWorkdirFile(
+          path,
+          line === undefined ? undefined : { line, column, length },
+        );
+      },
+    );
   });
 
   $effect(() => {
@@ -1712,6 +1753,8 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     switch (id) {
       case "files":
         return filesPanel;
+      case "search":
+        return searchPanel;
       case "status":
         return statusPanel;
       case "branches":
@@ -2015,6 +2058,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       if (activityGroup && holder.id === activityGroup.id) {
         layouts.setSidebarCollapsed(root, "left", false);
       }
+      if (targetPanel === "search") requestSearchFocus();
       return;
     }
     layouts.setSidebarCollapsed(root, "left", false);
@@ -2023,6 +2067,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       targetPanel,
       activityGroup?.id ?? firstTabsId(resolved.layout.main) ?? undefined,
     );
+    if (targetPanel === "search") requestSearchFocus();
   }
 
   $effect(() => {
@@ -2178,6 +2223,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       hasSubmodules = false;
       openFiles = [];
       activeFile = null;
+      pendingReveal = null;
       pendingDiffRestore = null;
       diffScrollSeed = null;
       diffRowSeed = null;
@@ -3114,6 +3160,14 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     />
   {/await}
 {/snippet}
+{#snippet searchPanel()}
+  {#await searchPanelImport() then SearchPanelModule}
+    <SearchPanelModule.default
+      {repoId}
+      focusNonce={searchFocusNonce}
+    />
+  {/await}
+{/snippet}
 {#snippet statusPanel()}
   <!-- VSCode-style source-control column: the changes list scrolls above
        the panel's own pinned composer (Workstream B §6.1 — the composer
@@ -3204,6 +3258,8 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     files={openFiles.length > 0
       ? { repoId, root, openFiles, active: activeFile, visible: filesMode }
       : null}
+    reveal={pendingReveal}
+    onRevealHandled={onRevealHandled}
     onClose={clearEditor}
     onCloseCompare={() => {
       if (center.kind === "compare") center = EMPTY_PANE;

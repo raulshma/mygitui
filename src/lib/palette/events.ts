@@ -237,9 +237,17 @@ export interface UiEventMap {
   /**
    * Open a workdir file in the file workspace: `{ repoId, path }`
    * (workdir-relative, forward slashes). Emitted by the Files panel tree,
-   * quick-open, and diff "Edit" cross-links; RepoView owns the handler.
+   * quick-open, diff "Edit" cross-links, and search results; RepoView owns
+   * the handler. Optional `line` (1-based) + `column`/`length` (0-based
+   * UTF-16 within the line) reveal a match once the editor is ready.
    */
-  "files-open-path": { repoId: string; path: string };
+  "files-open-path": {
+    repoId: string;
+    path: string;
+    line?: number;
+    column?: number;
+    length?: number;
+  };
   /**
    * Reveal + highlight a path in the Files tree: `{ repoId, path? }` —
    * `path` omitted reveals the panel's own active file. Emitted by the
@@ -267,6 +275,12 @@ export interface UiEventMap {
   "history-filter": undefined;
   /** Open the quick-open dialog (fuzzy file finder, Ctrl+P). */
   "files-quick-open": undefined;
+  /**
+   * Focus the SEARCH panel's search input: Ctrl/Cmd+F routed by focus from
+   * the `diff.find` command (same grammar as `files-filter`). Only the
+   * panel holding focus reacts.
+   */
+  "search-focus": undefined;
   /** Save the active file in the file workspace (Ctrl+S / palette). */
   "files-save": undefined;
   /**

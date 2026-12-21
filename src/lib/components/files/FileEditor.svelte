@@ -200,6 +200,7 @@
   import { Spinner } from "$lib/components/ui/spinner/index.js";
   import { toast } from "$lib/toast";
   import { editorPrefs } from "./editorPrefs.svelte";
+  import type { RevealRequest } from "./reveal";
   import { pinchScale } from "$lib/gestures/pinchScale";
   import { loadCodeTextScale, saveCodeTextScale } from "$lib/gestures/pinch";
   import {
@@ -226,6 +227,8 @@
     io = undefined,
     bufferKey = undefined,
     bufferSync = undefined,
+    reveal = null,
+    onRevealApplied = undefined,
   }: {
     repoId: string;
     /** Workdir-relative path (forward slashes). */
@@ -283,6 +286,10 @@
      * keeps the local-only behavior.
      */
     bufferSync?: BufferSyncTarget;
+    /** Search-result reveal: select a line/column span once the doc is ready. */
+    reveal?: RevealRequest | null;
+    /** Called with the applied reveal's nonce so the owner can clear it. */
+    onRevealApplied?: (nonce: number) => void;
   } = $props();
 
   let status = $state<"loading" | "ready" | "error">("loading");
@@ -353,6 +360,8 @@
   let hostSyncBroken = false;
   /** Guards the async load against rapid path changes. */
   let loadToken = 0;
+  /** Nonce of the last reveal applied to this editor instance. */
+  let appliedRevealNonce = 0;
   /** Live markdown preview instance (split/preview modes). */
   let previewRef = $state<PreviewApi | null>(null);
   /** rAF coalescing for editor-scroll → preview sync. */
@@ -507,6 +516,64 @@
     });
   }
 
+  /**
+   * Search-result reveal: place the selection on the requested 1-based line
+   * and UTF-16 column/length, clamping every component to the doc's bounds.
+   * Runs once per reveal nonce, after load/mount has produced the doc.
+   */
+  function revealTarget(target: RevealRequest): void {
+    const v = view as
+      | {
+          dispatch(e: unknown): void;
+          focus(): void;
+          state: {
+            doc: {
+              lines: number;
+              line(n: number): { from: number; length: number };
+            };
+          };
+        }
+      | null;
+    if (!v) return;
+    const lineNo = Number.isFinite(target.line)
+      ? Math.max(1, Math.min(Math.trunc(target.line), v.state.doc.lines))
+      : 1;
+    const line = v.state.doc.line(lineNo);
+    const column = Number.isFinite(target.column)
+      ? Math.max(0, Math.min(Math.trunc(target.column), line.length))
+      : 0;
+    const length = Number.isFinite(target.length)
+      ? Math.max(0, Math.min(Math.trunc(target.length), line.length - column))
+      : 0;
+    desiredScrollTop = null;
+    appliedRevealNonce = target.nonce;
+    const anchor = line.from + column;
+    v.dispatch({
+      selection:
+        length > 0
+          ? { anchor, head: anchor + length }
+          : { anchor },
+      scrollIntoView: true,
+    });
+    v.focus();
+    onRevealApplied?.(target.nonce);
+  }
+
+  $effect(() => {
+    const target = reveal;
+    if (target === null || target.nonce === appliedRevealNonce) return;
+    // A failed load can never apply the reveal: acknowledge it anyway
+    // so the owner's pending reveal does not linger and suppress
+    // scroll restore for the next file.
+    if (status === "error") {
+      appliedRevealNonce = target.nonce;
+      onRevealApplied?.(target.nonce);
+      return;
+    }
+    if (status !== "ready" || view === null) return;
+    revealTarget(target);
+  });
+
   /** Preview click → move the editor cursor to the block's source line. */
   function jumpToLine(line: number): void {
     const v = view as
@@ -554,6 +621,7 @@
     if (desiredScrollTop === null) return;
     const target = desiredScrollTop;
     requestAnimationFrame(() => {
+      if (desiredScrollTop !== target) return;
       const v = view as { scrollDOM: HTMLElement } | null;
       if (v) v.scrollDOM.scrollTop = target;
     });

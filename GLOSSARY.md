@@ -114,6 +114,10 @@ _Avoid_: binary diff, image diff (only the image case)
 The shared read-only surface that renders a file's change — text diff, **Media compare**, or **Fallback preview** — chosen from its **File kind** and **Change kind**, used by every diff host (Changes, commit detail, PR, stash, compare, overview, popout).
 _Avoid_: patch panel, diff window
 
+**Search panel**:
+The repository-wide text search surface (Ctrl+Shift+F): a query with case/whole-word/regex toggles and include/exclude globs over the active **Checkout**, grouped results with match previews; opening a result reveals the match in the **File workspace** editor.
+_Avoid_: grep view, grep panel
+
 ### Multi-machine
 
 **Host**:

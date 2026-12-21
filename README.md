@@ -85,6 +85,10 @@ generated output — do not commit it.
 
 - **Working copy**: status tree, whole-file + hunk + line-granular staging,
   discard (checkpoint-backed), `.gitignore` quick-add and template gallery
+- **Search**: repository-wide text search (Ctrl+Shift+F) over the Checkout —
+  literal or regex, case/whole-word toggles, include/exclude globs; opening
+  a result reveals the match in the editor. Runs locally, on a paired Host,
+  or on a legacy SSH Device via `git grep` + the shared Rust matcher
 - **Commits**: amend, author override, signing-aware (GPG/SSH via the git
   CLI), hook badges, AI message generation (opt-in)
 - **Branches**: create/switch (dirty-choice dialog)/rename/delete with

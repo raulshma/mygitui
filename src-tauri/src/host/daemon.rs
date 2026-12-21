@@ -399,6 +399,7 @@ impl Daemon {
 // Per-connection handling
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct ConnState {
     /// Transmitted Noise static (X25519 form) for relay connections:
     /// `pair.begin` pubkeys must convert to this (peer binding, spec 02.5.3).
@@ -419,6 +420,10 @@ struct ConnState {
     /// Stream ids of this connection's terminals still in flight, so
     /// the connection's end can kill them.
     terminal_streams: HashSet<u64>,
+    /// Registry keys of this connection's in-flight repository
+    /// searches, so the connection's end can cancel them (the search
+    /// dispatch runs on a spawned task with a cloned state).
+    active_searches: Arc<Mutex<HashSet<String>>>,
 }
 
 /// A stream as its own connection names it. Stream ids are each
@@ -540,6 +545,7 @@ pub async fn handle_connection(
         nonce_hex: None,
         stream_scope: uuid::Uuid::new_v4().to_string(),
         terminal_streams: HashSet::new(),
+        active_searches: Arc::new(Mutex::new(HashSet::new())),
     };
     let mut greeted = false;
     while let Some(frame) = rx.recv().await {
@@ -627,6 +633,22 @@ pub async fn handle_connection(
                     )
                     .await;
                     break;
+                }
+                // Repository search may run for seconds on a large tree:
+                // dispatch it off the frame loop so `repo_search_cancel`
+                // and every other request on this connection keep
+                // flowing (responses carry the request id, so replies may
+                // arrive out of order).
+                if req.op == "repo_search" {
+                    let daemon = Arc::clone(&daemon);
+                    let state = state.clone();
+                    let tx = tx.clone();
+                    let frame_id = frame.id;
+                    tokio::spawn(async move {
+                        let resp = dispatch(&daemon, &state, &req, &tx).await;
+                        let _ = send_response(&tx, frame_id, resp).await;
+                    });
+                    continue;
                 }
                 let resp = dispatch(&daemon, &state, &req, &tx).await;
                 let _ = send_response(&tx, frame.id, resp).await;
@@ -743,6 +765,11 @@ fn cancel_connection_streams(daemon: &Daemon, state: &ConnState) {
             daemon,
             &stream_terminal_key(&state.stream_scope, *stream_id),
         );
+    }
+    // Searches dispatched off the frame loop would otherwise run to
+    // completion for a client that has already gone.
+    for key in state.active_searches.lock().iter() {
+        crate::search::global_registry().cancel(key);
     }
 }
 
@@ -2598,6 +2625,7 @@ async fn dispatch(
                     client_id: &client_id,
                     client_name: state.client_name.as_deref(),
                     auth_mode: &state.auth_mode,
+                    active_searches: &state.active_searches,
                 },
             )
             .await;
@@ -2904,6 +2932,8 @@ fn is_mutating_op(op: &str) -> bool {
             | "repo_list_dir"
             | "repo_stat_file"
             | "repo_file_index"
+            | "repo_search"
+            | "repo_search_cancel"
             | "forge_status"
             | "forge_hosts"
             | "forge_context"
@@ -7879,6 +7909,9 @@ struct DispatchCaller<'a> {
     client_id: &'a str,
     client_name: Option<&'a str>,
     auth_mode: &'a str,
+    /// The connection's in-flight search registry keys (see
+    /// `ConnState.active_searches`).
+    active_searches: &'a Arc<Mutex<HashSet<String>>>,
 }
 
 async fn dispatch_engine_op(
@@ -8128,6 +8161,46 @@ async fn dispatch_engine_op(
                 Ok(idx) => Response::ok(json!(idx)),
                 Err(e) => Response::err("io", e),
             }
+        }
+        "repo_search" => {
+            let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
+            let repo_id = p["repo_id"].as_str().unwrap_or("").to_string();
+            let search_id = p["search_id"].as_str().unwrap_or("").to_string();
+            let query: crate::search::SearchQuery = match serde_json::from_value(p["query"].clone()) {
+                Ok(q) => q,
+                Err(e) => return Response::err("invalid", e.to_string()),
+            };
+            let key = crate::search::search_key_str(&repo_id, &search_id);
+            caller.active_searches.lock().insert(key.clone());
+            let guard = crate::search::global_registry().begin(&key);
+            let root = handle.root.clone();
+            let result = run_blocking(move || {
+                let token = guard.token();
+                let ws = LocalWorkspaceService::new(root);
+                ws.search(&query, &token)
+            });
+            caller.active_searches.lock().remove(&key);
+            match result {
+                Ok(v) => Response::ok(json!(v)),
+                // Search-body errors are validation failures (invalid
+                // pattern/globs — the only "invalid …" prefixed shapes
+                // `search_impl` produces) or I/O (missing workdir).
+                Err(e) => {
+                    let code = if e.starts_with("invalid") {
+                        "invalid"
+                    } else {
+                        "io"
+                    };
+                    Response::err(code, e)
+                }
+            }
+        }
+        "repo_search_cancel" => {
+            let repo_id = p["repo_id"].as_str().unwrap_or("");
+            let search_id = p["search_id"].as_str().unwrap_or("");
+            let key = crate::search::search_key_str(repo_id, search_id);
+            let cancelled = crate::search::global_registry().cancel(&key);
+            Response::ok(json!(cancelled))
         }
         "forge_status" => {
             let svc = match repo_handle(daemon, p) { Ok(h) => crate::services::LocalForgeService::new(h.root.clone()), Err(r) => return r };
@@ -12954,6 +13027,7 @@ mod netop_cancel_tests {
             .enable_all()
             .build()
             .unwrap();
+        let active_searches = Arc::new(Mutex::new(HashSet::new()));
         let resp = rt.block_on(dispatch_engine_op(
             &daemon,
             "fetch",
@@ -12965,6 +13039,7 @@ mod netop_cancel_tests {
                 client_id: "test-client",
                 client_name: None,
                 auth_mode: "local",
+                active_searches: &active_searches,
             },
         ));
         assert!(!resp.ok, "preset-cancel fetch should fail: {resp:?}");
@@ -12983,6 +13058,7 @@ mod netop_cancel_tests {
                 client_id: "test-client",
                 client_name: None,
                 auth_mode: "local",
+                active_searches: &active_searches,
             },
         ));
         assert!(resp2.ok, "fetch should succeed: {:?}", resp2.error);

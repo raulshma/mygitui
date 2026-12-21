@@ -14,9 +14,11 @@
 //! not call engine/workspace/forge internals directly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use crate::engine::types::BlobInfo;
 use crate::forge::ForgeRepo;
+use crate::search::{SearchQuery, SearchResponse};
 use crate::workspace;
 use crate::workspace::{DirListing, FileIndex, FileMeta, NewEntryKind};
 
@@ -50,6 +52,9 @@ pub trait WorkspaceService: Send + Sync {
     fn rename_entry(&self, path: &str, new_path: &str) -> Result<(), String>;
     fn delete_entry(&self, path: &str) -> Result<(), String>;
     fn file_index(&self) -> Result<FileIndex, String>;
+    /// Repository-wide text search (same body as the Tauri command's local
+    /// lane; the daemon dispatches through this service surface).
+    fn search(&self, query: &SearchQuery, cancel: &AtomicBool) -> Result<SearchResponse, String>;
     /// In-app Host path picker (spec 04.1.1): absolute-path `list_dir` for
     /// destination picking outside a Checkout (clone/worktree/archive dest).
     fn list_dir_absolute(&self, abs_path: &Path) -> Result<Vec<(String, bool)>, String>;
@@ -131,6 +136,9 @@ impl WorkspaceService for LocalWorkspaceService {
     }
     fn file_index(&self) -> Result<FileIndex, String> {
         workspace::file_index_impl(&self.root)
+    }
+    fn search(&self, query: &SearchQuery, cancel: &AtomicBool) -> Result<SearchResponse, String> {
+        crate::search::search_impl(&self.root, query, cancel)
     }
     fn list_dir_absolute(&self, abs_path: &Path) -> Result<Vec<(String, bool)>, String> {
         // Picker is Host-filesystem-global (not Checkout-relative): read the

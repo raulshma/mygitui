@@ -142,6 +142,7 @@ describe("LayoutStore mutations", () => {
     expect(resolved.overridden).toBe(true);
     expect(visiblePanels(resolved.layout.main)).toEqual([
       "files",
+      "search",
       "branches",
       "remotes",
       "stashes",

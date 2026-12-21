@@ -75,6 +75,8 @@ export const DEFAULT_BINDINGS: Record<string, string> = {
   "panel.focus-reflog": "ctrl+6",
   "panel.focus-undo": "ctrl+7",
   "panel.focus-files": "ctrl+8",
+  // The repository search panel mirrors VS Code's Ctrl+Shift+F.
+  "panel.focus-search": "ctrl+shift+f",
   // Terminal/History sit outside the 1–8 sidebar numbering (their slots
   // mirror PANEL_SHORTCUTS in $lib/palette/commands). The floating
   // assistant (not a layout panel — ADR 0012) takes Ctrl+Alt+A.

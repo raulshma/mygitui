@@ -243,6 +243,8 @@ pub const ALL_OPS: &[&str] = &[
     "repo_read_range",
     "repo_refs",
     "repo_rename_entry",
+    "repo_search",
+    "repo_search_cancel",
     "repo_stat_file",
     "repo_status",
     "repo_status_counts",

@@ -49,6 +49,7 @@ mod redirection_guard;
 pub mod remote;
 mod reparse;
 mod repo;
+mod search;
 mod shell_env;
 mod updater;
 mod watcher;
@@ -460,6 +461,8 @@ pub fn run() {
             workspace::repo_rename_entry,
             workspace::repo_delete_entry,
             workspace::repo_file_index,
+            search::repo_search,
+            search::repo_search_cancel,
             machine_files::machine_home_dir,
             machine_files::machine_list_dir,
             machine_files::machine_stat,

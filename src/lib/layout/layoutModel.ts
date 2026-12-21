@@ -32,6 +32,7 @@ import type { IconifyIcon } from "@iconify/types";
 /** Every panel the layout system can place. */
 export type PanelId =
   | "files"
+  | "search"
   | "status"
   | "branches"
   | "remotes"
@@ -52,6 +53,7 @@ export type PanelId =
  * with the file explorer first, VS Code-style). */
 export const PANEL_IDS: readonly PanelId[] = [
   "files",
+  "search",
   "status",
   "branches",
   "remotes",
@@ -91,6 +93,10 @@ export const PANEL_META: Record<PanelId, PanelMeta> = {
   files: {
     label: "Files",
     icon: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2zM2 10h20",
+  },
+  search: {
+    label: "Search",
+    icon: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35",
   },
   status: {
     label: "Status",
@@ -167,6 +173,7 @@ export function panelLabel(panel: PanelId): string {
  */
 export const RAIL_PANELS: readonly PanelId[] = [
   "files",
+  "search",
   "status",
   "branches",
   "remotes",
@@ -854,6 +861,7 @@ export function presetToLayout(preset: LayoutPreset): WorkspaceLayout {
 // before "terminal" per the M7 contracts section.
 const ALL_LEFT_TABS: PanelId[] = [
   "files",
+  "search",
   "status",
   "branches",
   "remotes",
@@ -879,7 +887,7 @@ export const DEFAULT_LAYOUT: WorkspaceLayout = {
     kind: "split",
     id: "split-main",
     ratio: 0.24,
-    a: { kind: "tabs", id: "tabs-left", tabs: [...ALL_LEFT_TABS], active: 1 },
+    a: { kind: "tabs", id: "tabs-left", tabs: [...ALL_LEFT_TABS], active: 2 },
     b: {
       kind: "split",
       id: "split-main-right",
@@ -933,7 +941,7 @@ export const DEFAULT_PRESETS: LayoutPreset[] = [
       kind: "split",
       id: "split-review",
       ratio: 0.22,
-      a: { kind: "tabs", id: "tabs-review", tabs: [...ALL_LEFT_TABS], active: 1 },
+      a: { kind: "tabs", id: "tabs-review", tabs: [...ALL_LEFT_TABS], active: 2 },
       b: {
         kind: "split",
         id: "split-review-right",

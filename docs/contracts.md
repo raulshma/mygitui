@@ -100,7 +100,7 @@ camelCase conversion anywhere). TS types are not hand-mirrored:
 1. Every serializable IPC type in Rust carries `derive(TS)` (ts-rs 12,
    `serde-compat`). Sources: `src-tauri/src/engine/types.rs` (core model)
    plus the payload types declared next to their commands/events
-   (`forge.rs`, `pty.rs`, `engine/stats.rs`, `ops.rs`, `auth.rs`,
+   (`forge.rs`, `pty.rs`, `engine/stats.rs`, `ops.rs`, `search.rs`, `auth.rs`,
    `actions.rs`, `watcher.rs`, `editors.rs`, `opencode.rs`,
    `diagnostics.rs`, `graph/types.rs`, `ipc_commands.rs`, `adb.rs`,
    `remote/{actions,commands,prompts,transport}.rs`).
@@ -963,6 +963,8 @@ rule as discard/repo_clean).
 | `repo_rename_entry` | `repo_id, path, new_path` | `void` | Renames/moves within the worktree; errors when source is missing or target exists. |
 | `repo_delete_entry` | `repo_id, path` | `CheckpointInfo` | Checkpoint first (reason `delete <path>`), then remove — file or directory tree. |
 | `repo_file_index` | `repo_id` | `FileIndex` | Flat gitignore-respecting parallel walk of the workdir for quick-open (Ctrl+P); `.git` skipped; capped at 50k entries with `truncated: true`. Sizes are not collected (paths only). |
+| `repo_search` | `repo_id, search_id, query: SearchQuery` | `SearchResponse` | Repository-wide text search behind the Search panel (Ctrl+Shift+F). One-shot, bounded and cancellable: local lane runs a gitignore-aware parallel worktree walk (`ignore`) + Rust `regex`; legacy Device lane runs `git grep -n -z -I --untracked` as a pre-filter (Rust regex translated to POSIX ERE — ASCII class semantics; lookaround/Unicode-property/`(?x)` patterns reject) and maps candidate lines through the same Rust matcher, which decides matches and ranges; paired-Host lane dispatches the same body in the daemon off the frame loop. Local/daemon lanes skip files >2 MiB and binaries (NUL sniff); the legacy lane relies on `git grep -I` for binaries (no size filter) but applies the same caps while parsing. Caps 200 matches/file and 5000 total (`truncated`, also set when a walk/parse tail is unreadable), returns natural-sorted repo-relative paths, previews cropped to 240 UTF-16 units (ellipses included) with match ranges/`column`/`length` for open-at-match. `search_id` keys cancellation; superseded requests yield partial results with `cancelled: true` (the legacy lane cannot interrupt the remote `git grep` itself, but never starts an already-cancelled exec and returns its parsed results flagged). Empty pattern returns an empty response; invalid regex/include/exclude rejects on every lane (glob brace alternation expands to separate pathspecs on the legacy lane). |
+| `repo_search_cancel` | `repo_id, search_id` | `bool` | Best-effort cancellation of an in-flight `repo_search`; `true` when a live token was found. FE sends a fresh `search_id` per request and cancels the previous one on debounce supersede/clear/unmount. |
 
 ```
 DirEntryKind   = "file" | "dir" | "symlink" | "submodule"
@@ -976,14 +978,23 @@ FileMeta       = { path, size, kind: FileKind, readonly: bool, mtime_ms,
 FileIndexEntry = { path, is_dir, size: number | null }   // size always null in V1
 FileIndex      = { entries: FileIndexEntry[], truncated: bool }
 NewEntryKind   = "file" | "dir"
+SearchQuery    = { pattern, case_sensitive, whole_word, regex, include: string[], exclude: string[] }
+SearchRange    = { start, end }                 // UTF-16 offsets relative to preview text
+SearchLineMatch = { line, text, ranges: SearchRange[], column, length }
+SearchFileResult = { path, matches: SearchLineMatch[], match_count }   // match_count = occurrences in file incl. cropped-out (sums to total_matches)
+SearchResponse = { files: SearchFileResult[], total_matches, scanned_files, truncated, cancelled }
 ```
 
 Frontend (FE contracts): FilesPanel + FileWorkspace lazily imported as the
-`files` panel / center workspace; opening a file emits the typed UI event
-`files-open-path` (detail `{ repoId, path }`) handled by RepoView; the
-quick-open dialog (`files.quickOpen`, Ctrl+P) opens the same event. TS
-wrappers live in `src/lib/ipc/client.ts`; types regenerate via
-`npm run gen:types`.
+`files` panel / center workspace; SearchPanel lazily imported as the
+`search` panel (Ctrl+Shift+F), persisting recent queries and its
+toggles/include/exclude fields locally (`searchPrefs`). Opening a file emits the typed UI event
+`files-open-path` (detail `{ repoId, path, line?, column?, length? }`)
+handled by RepoView; the optional 1-based line + 0-based UTF-16
+column/length reveal the match in the editor (selection/scroll/focus).
+Quick-open (`files.quickOpen`, Ctrl+P) opens the same event without a
+location. TS wrappers live in `src/lib/ipc/client.ts`; types regenerate
+via `npm run gen:types`.
 
 ---
 

@@ -168,6 +168,7 @@ describe("queries", () => {
   it("lists visible panels in layout order", () => {
     expect(visiblePanels(DEFAULT_LAYOUT.main)).toEqual([
       "files",
+      "search",
       "status",
       "branches",
       "remotes",
@@ -580,6 +581,7 @@ describe("default layout + presets", () => {
     expect(root.a.kind).toBe("tabs");
     expect((root.a as TabsNode).tabs).toEqual([
       "files",
+      "search",
       "status",
       "branches",
       "remotes",
@@ -591,7 +593,7 @@ describe("default layout + presets", () => {
       "terminal",
     ]);
     // The explorer leads the stack but status keeps the default focus.
-    expect((root.a as TabsNode).active).toBe(1);
+    expect((root.a as TabsNode).active).toBe(2);
 
     // Center editor + right history sidebar.
     const right = root.b as SplitNode;
@@ -633,6 +635,7 @@ describe("default layout + presets", () => {
     const review = byId("review");
     expect(visiblePanels(review.tree)).toEqual([
       "files",
+      "search",
       "status",
       "branches",
       "remotes",

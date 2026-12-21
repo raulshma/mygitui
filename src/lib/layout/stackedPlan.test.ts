@@ -57,6 +57,7 @@ describe("stackedMorePanels", () => {
       (panel) => panel !== "diff" && panel !== "history",
     );
     expect(stackedMorePanels(railPanels)).toEqual([
+      "search",
       "branches",
       "remotes",
       "stashes",

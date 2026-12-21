@@ -877,6 +877,704 @@ impl RemoteWorkspace {
         }
         Ok(FileIndex { entries, truncated })
     }
+
+    // ---------- repository text search ----------
+
+    /// One-shot repository text search over the device (the legacy
+    /// SSH-device lane): `git grep -n -z -I` finds candidate lines and the
+    /// shared Rust matcher builds the same line previews / UTF-16 ranges
+    /// as the local lane, so regex/whole-word/case semantics are decided
+    /// by the matcher, never by `git grep`. Caps are applied while
+    /// parsing. Cancellation cannot interrupt the remote `git grep`
+    /// itself (the transport exec runs to completion), but a search
+    /// cancelled before the exec never starts, and one cancelled during
+    /// it still returns its parsed (partial) results flagged
+    /// `cancelled: true` instead of discarding them.
+    pub fn search(
+        &self,
+        query: &crate::search::SearchQuery,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::search::SearchResponse, String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if query.pattern.is_empty() {
+            return Ok(crate::search::empty_response());
+        }
+        let matcher = crate::search::LineMatcher::build(query)?;
+        // Same glob validation (and rejection errors) as the local lane.
+        crate::search::build_search_overrides(std::path::Path::new("."), query)?;
+        let ere = if query.regex {
+            let (text, force_i) = rust_regex_to_ere(&query.pattern)?;
+            // e.g. a lone `\b`: the Rust matcher only finds zero-length
+            // matches, which are dropped — the result is empty either way.
+            if text.is_empty() {
+                return Ok(crate::search::empty_response());
+            }
+            Some((text, force_i))
+        } else {
+            None
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(crate::search::SearchResponse {
+                cancelled: true,
+                ..crate::search::empty_response()
+            });
+        }
+        let args = git_grep_args(query, ere.as_ref().map(|(t, f)| (t.as_str(), *f)))?;
+        let out = self.git_raw(&args)?;
+        match out.exit_code {
+            0 => {
+                // Parse with a fresh token: the output is already here,
+                // so a cancel that landed during the exec yields the
+                // parsed results flagged cancelled (like the local
+                // lane's partial results), not an empty response.
+                let mut resp = search_from_grep_z(
+                    &out.stdout,
+                    &matcher,
+                    &crate::search::SearchLimits::default(),
+                    &AtomicBool::new(false),
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    resp.cancelled = true;
+                }
+                Ok(resp)
+            }
+            1 => Ok(crate::search::SearchResponse {
+                cancelled: cancel.load(Ordering::Relaxed),
+                ..crate::search::empty_response()
+            }),
+            code => {
+                let mut err = out.stderr_str().trim().to_string();
+                if err.is_empty() {
+                    err = format!("git grep failed (exit {code})");
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Normalize one search glob into a git pathspec glob (no `:(glob)` magic
+/// prefix): leading `/` anchors to the root (already implicit in glob
+/// pathspec matching); a trailing `/` means the directory subtree; a glob
+/// with no `/` matches a basename anywhere (`**/<pat>`).
+fn normalize_git_search_glob(pat: &str) -> String {
+    let trimmed = pat.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let anchored = trimmed.starts_with('/');
+    let mut p = trimmed.trim_start_matches('/');
+    if p.ends_with('/') {
+        p = &p[..p.len() - 1];
+        if p.is_empty() {
+            return String::new();
+        }
+        let with_subtree = format!("{p}/**");
+        return if anchored || with_subtree.contains('/') {
+            with_subtree
+        } else {
+            format!("**/{with_subtree}")
+        };
+    }
+    if anchored || p.contains('/') {
+        p.to_string()
+    } else {
+        format!("**/{p}")
+    }
+}
+
+/// Parse a `\x`/`\u`/`\U` escape in `chars` starting at the escape letter
+/// (index `at`), in `{...}` form or fixed-width (`\xFF`, `\uFFFF`,
+/// `\UFFFFFFFF`). Returns the char and the index just past the escape.
+fn parse_hex_escape(chars: &[char], at: usize) -> Option<(char, usize)> {
+    let kind = chars[at];
+    let width = match kind {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => return None,
+    };
+    let mut j = at + 1;
+    let braced = chars.get(j) == Some(&'{');
+    if braced {
+        j += 1;
+    }
+    let start = j;
+    while j < chars.len() && chars[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    let digits: String = chars[start..j].iter().collect();
+    if braced {
+        if chars.get(j) != Some(&'}') || digits.is_empty() {
+            return None;
+        }
+        j += 1;
+    } else if digits.len() != width {
+        return None;
+    }
+    let value = u32::from_str_radix(&digits, 16).ok()?;
+    let ch = char::from_u32(value)?;
+    if ch.is_control() && ch != '\t' && ch != '\n' && ch != '\r' {
+        return None;
+    }
+    Some((ch, j))
+}
+
+/// Translate a Rust `regex` pattern into a POSIX ERE pattern for
+/// `git grep -E`, plus whether an inline `i` flag appeared (the caller
+/// then forces `-i`). The ERE only pre-selects candidate lines — the
+/// shared Rust matcher re-checks every line — so translations may
+/// over-select but must not under-select common constructs: `\d`-family
+/// classes become their ASCII equivalents, `\b` assertions are dropped,
+/// non-greedy quantifiers become greedy (same language), named/
+/// non-capturing groups become plain groups. Constructs with no safe
+/// ERE approximation (lookaround, Unicode properties, `(?x)`, negated
+/// classes or set operations inside `[...]`) reject with an error.
+fn rust_regex_to_ere(pattern: &str) -> Result<(String, bool), String> {
+    fn unsupported(what: &str) -> String {
+        format!(
+            "search pattern uses {what}, which POSIX ERE (device lane) cannot express \
+             matching the local regex semantics"
+        )
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut force_i = false;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_class {
+            match c {
+                ']' => {
+                    out.push(']');
+                    in_class = false;
+                    i += 1;
+                }
+                '[' => {
+                    // POSIX class `[:alpha:]` (also `[:^alpha:]`) copies
+                    // verbatim; any other unescaped `[` starts a nested
+                    // Rust class (set operations) — unsupported.
+                    if chars.get(i + 1) == Some(&':') {
+                        let mut j = i + 2;
+                        let mut closed = false;
+                        while j + 1 < chars.len() {
+                            if chars[j] == ':' && chars[j + 1] == ']' {
+                                closed = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if closed {
+                            out.extend(&chars[i..j + 2]);
+                            i = j + 2;
+                        } else {
+                            return Err(unsupported("unterminated POSIX character class"));
+                        }
+                    } else {
+                        return Err(unsupported("nested character classes"));
+                    }
+                }
+                '&' if chars.get(i + 1) == Some(&'&') => {
+                    return Err(unsupported("character-class intersection"));
+                }
+                '-' if chars.get(i + 1) == Some(&'-') => {
+                    return Err(unsupported("character-class difference"));
+                }
+                '~' if chars.get(i + 1) == Some(&'~') => {
+                    return Err(unsupported("character-class symmetric difference"));
+                }
+                '\\' => {
+                    let Some(&next) = chars.get(i + 1) else {
+                        return Err(unsupported("trailing backslash"));
+                    };
+                    match next {
+                        'd' => {
+                            out.push_str("0-9");
+                            i += 2;
+                        }
+                        'w' => {
+                            out.push_str("A-Za-z0-9_");
+                            i += 2;
+                        }
+                        's' => {
+                            out.push_str("[:space:]");
+                            i += 2;
+                        }
+                        'D' | 'W' | 'S' => {
+                            return Err(unsupported("negated character classes inside [...]"));
+                        }
+                        'b' => {
+                            out.push('\u{8}');
+                            i += 2;
+                        }
+                        'n' => {
+                            out.push('\n');
+                            i += 2;
+                        }
+                        't' => {
+                            out.push('\t');
+                            i += 2;
+                        }
+                        'r' => {
+                            out.push('\r');
+                            i += 2;
+                        }
+                        'x' | 'u' | 'U' => {
+                            let Some((ch, next_i)) = parse_hex_escape(&chars, i + 1) else {
+                                return Err(unsupported("hex escapes in character classes"));
+                            };
+                            if matches!(ch, ']' | '\\' | '^' | '-' | '&') {
+                                return Err(unsupported("hex escapes in character classes"));
+                            }
+                            out.push(ch);
+                            i = next_i;
+                        }
+                        'p' | 'P' => return Err(unsupported("Unicode property classes")),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                            i += 2;
+                        }
+                    }
+                }
+                _ => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                out.push('[');
+                i += 1;
+            }
+            '(' if chars.get(i + 1) == Some(&'?') => {
+                match chars.get(i + 2) {
+                    Some(':') => {
+                        out.push('(');
+                        i += 3;
+                    }
+                    Some('=') | Some('!') => {
+                        return Err(unsupported("lookaround assertions"));
+                    }
+                    Some('P') if chars.get(i + 3) == Some(&'=') => {
+                        return Err(unsupported("backreferences"));
+                    }
+                    Some('#') => return Err(unsupported("regex comments")),
+                    Some('P') | Some('<') => {
+                        // Named group `(?P<name>...)` / `(?<name>...)`;
+                        // `(?<=` / `(?<!` are lookbehind, rejected above
+                        // via the '<' arm's next char check below.
+                        let name_at = if chars[i + 2] == 'P' { i + 4 } else { i + 3 };
+                        if chars[i + 2] == '<'
+                            && matches!(chars.get(name_at), Some('=') | Some('!'))
+                        {
+                            return Err(unsupported("lookaround assertions"));
+                        }
+                        let mut j = name_at;
+                        while j < chars.len() && chars[j] != '>' {
+                            j += 1;
+                        }
+                        if j >= chars.len() {
+                            return Err(unsupported("unterminated group name"));
+                        }
+                        out.push('(');
+                        i = j + 1;
+                    }
+                    _ => {
+                        // `(?flags)` (drop) or `(?flags:` (plain group).
+                        let mut j = i + 2;
+                        while j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '-')
+                        {
+                            j += 1;
+                        }
+                        let flags: String = chars[i + 2..j].iter().collect();
+                        let positive = flags.split('-').next().unwrap_or("");
+                        if positive.contains('x') {
+                            return Err(unsupported("`(?x)` ignore-whitespace mode"));
+                        }
+                        if positive.contains('i') {
+                            force_i = true;
+                        }
+                        match chars.get(j) {
+                            Some(')') => i = j + 1,
+                            Some(':') => {
+                                out.push('(');
+                                i = j + 1;
+                            }
+                            _ => return Err(unsupported("inline flag groups")),
+                        }
+                    }
+                }
+            }
+            '\\' => {
+                let Some(&next) = chars.get(i + 1) else {
+                    return Err(unsupported("trailing backslash"));
+                };
+                match next {
+                    'd' => out.push_str("[0-9]"),
+                    'D' => out.push_str("[^0-9]"),
+                    'w' => out.push_str("[A-Za-z0-9_]"),
+                    'W' => out.push_str("[^A-Za-z0-9_]"),
+                    's' => out.push_str("[[:space:]]"),
+                    'S' => out.push_str("[^[:space:]]"),
+                    // Word-boundary assertions: dropping over-selects;
+                    // the Rust matcher enforces them exactly.
+                    'b' | 'B' => {}
+                    'A' => out.push('^'),
+                    'z' | 'Z' => out.push('$'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'x' | 'u' | 'U' => {
+                        let Some((ch, next_i)) = parse_hex_escape(&chars, i + 1) else {
+                            return Err(unsupported("malformed hex escapes"));
+                        };
+                        if ".[](){}*+?^$|\\".contains(ch) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                        i = next_i;
+                        continue;
+                    }
+                    'p' | 'P' => return Err(unsupported("Unicode property classes")),
+                    '0'..='9' => return Err(unsupported("backreferences")),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                i += 2;
+            }
+            '*' | '+' | '?' => {
+                out.push(c);
+                i += 1;
+                // Lazy marker: greediness does not change the language.
+                if chars.get(i) == Some(&'?') {
+                    i += 1;
+                }
+            }
+            '{' => {
+                // Counted repetition `{m}`, `{m,}`, `{m,n}` keeps its
+                // lazy marker dropped; a lone `{` is a literal in both
+                // engines and passes through.
+                let mut j = i + 1;
+                let mut digits = false;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    digits = true;
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ',' {
+                    j += 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                out.push('{');
+                i += 1;
+                if digits && chars.get(j) == Some(&'}') {
+                    out.extend(&chars[i..=j]);
+                    i = j + 1;
+                    if chars.get(i) == Some(&'?') {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    if in_class {
+        return Err(unsupported("unterminated character class"));
+    }
+    Ok((out, force_i))
+}
+
+/// Expand glob alternation `{a,b}` (recursively; nesting-, escape- and
+/// character-class-aware) into plain globs: git pathspecs have no brace
+/// magic, while the local lane's globset does. Unbalanced braces pass
+/// through verbatim (validation rejects them before this runs on the
+/// search path). Expansion bombs reject past 64 variants.
+fn expand_glob_alternates(pat: &str) -> Result<Vec<String>, String> {
+    fn class_end(chars: &[char], start: usize) -> usize {
+        // `start` at `[`; a `]` as the first class char is a literal.
+        let mut j = start + 1;
+        if chars.get(j) == Some(&'^') {
+            j += 1;
+        }
+        if chars.get(j) == Some(&']') {
+            j += 1;
+        }
+        while j < chars.len() {
+            match chars[j] {
+                '\\' => j += 2,
+                ']' => return j + 1,
+                _ => j += 1,
+            }
+        }
+        chars.len()
+    }
+    fn expand_inner(chars: &[char], budget: &mut usize) -> Result<Vec<String>, String> {
+        let mut i = 0usize;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 2,
+                '[' => i = class_end(chars, i),
+                '{' => {
+                    // Find the matching close and its top-level commas.
+                    let mut depth = 0usize;
+                    let mut commas: Vec<usize> = Vec::new();
+                    let mut j = i;
+                    let mut close = None;
+                    while j < chars.len() {
+                        match chars[j] {
+                            '\\' => j += 2,
+                            '[' => j = class_end(chars, j),
+                            '{' => {
+                                depth += 1;
+                                j += 1;
+                            }
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(j);
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            ',' if depth == 1 => {
+                                commas.push(j);
+                                j += 1;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    let Some(close) = close else {
+                        return Ok(vec![chars.iter().collect()]);
+                    };
+                    let prefix: String = chars[..i].iter().collect();
+                    let suffix: String = chars[close + 1..].iter().collect();
+                    let mut spans: Vec<(usize, usize)> = Vec::new();
+                    let mut from = i + 1;
+                    for comma in &commas {
+                        spans.push((from, *comma));
+                        from = comma + 1;
+                    }
+                    spans.push((from, close));
+                    let mut out = Vec::new();
+                    for (s, e) in spans {
+                        let mut combined: Vec<char> = Vec::new();
+                        combined.extend(prefix.chars());
+                        combined.extend(&chars[s..e]);
+                        combined.extend(suffix.chars());
+                        for variant in expand_inner(&combined, budget)? {
+                            *budget = budget.saturating_sub(1);
+                            if *budget == 0 {
+                                return Err("include/exclude glob expands to too many alternates"
+                                    .to_string());
+                            }
+                            out.push(variant);
+                        }
+                    }
+                    return Ok(out);
+                }
+                _ => i += 1,
+            }
+        }
+        Ok(vec![chars.iter().collect()])
+    }
+    let chars: Vec<char> = pat.chars().collect();
+    expand_inner(&chars, &mut 64)
+}
+
+/// Build the remote `git grep` argv string (quoted for the remote shell).
+/// `-I` skips binary files, `-z` makes paths/lines NUL-delimited
+/// (filenames may contain newlines), `-F`/`-E` select literal/translated
+/// regex (see [`rust_regex_to_ere`]), `--untracked` includes untracked
+/// non-ignored files. Whole-word is deliberately NOT passed as `-w`:
+/// the shared Rust matcher enforces the query's exact boundaries, and
+/// `git grep -w` would under-select for patterns whose edges are
+/// non-word characters.
+fn git_grep_args(
+    query: &crate::search::SearchQuery,
+    ere: Option<(&str, bool)>,
+) -> Result<String, String> {
+    let mut args = String::from("grep -n -z -I --no-color --untracked");
+    let force_i = ere.map(|(_, f)| f).unwrap_or(false);
+    if !query.case_sensitive || force_i {
+        args.push_str(" -i");
+    }
+    match ere {
+        Some((text, _)) => {
+            args.push_str(" -E -e ");
+            args.push_str(&shell_quote(text));
+        }
+        None => {
+            args.push_str(" -F -e ");
+            args.push_str(&shell_quote(&query.pattern));
+        }
+    }
+
+    let mut pathspecs: Vec<String> = Vec::new();
+    for pat in &query.include {
+        for expanded in expand_glob_alternates(pat.trim())? {
+            let p = normalize_git_search_glob(&expanded);
+            if !p.is_empty() {
+                pathspecs.push(format!(":(glob){p}"));
+            }
+        }
+    }
+    for pat in &query.exclude {
+        for expanded in expand_glob_alternates(pat.trim())? {
+            let p = normalize_git_search_glob(&expanded);
+            if !p.is_empty() {
+                pathspecs.push(format!(":(exclude,glob){p}"));
+            }
+        }
+    }
+    if !pathspecs.is_empty() {
+        args.push_str(" --");
+        for p in &pathspecs {
+            args.push(' ');
+            args.push_str(&shell_quote(p));
+        }
+    }
+    Ok(args)
+}
+
+/// Parse `git grep -n -z` output (`path\0line\0content\n` per matching
+/// line) into a capped [`crate::search::SearchResponse`]. Pure so tests
+/// can exercise it without an SSH session.
+pub(crate) fn search_from_grep_z(
+    raw: &[u8],
+    matcher: &crate::search::LineMatcher,
+    limits: &crate::search::SearchLimits,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> crate::search::SearchResponse {
+    use crate::search::{build_line_record, SearchFileResult, SearchLineMatch, SearchResponse};
+    use std::collections::HashMap;
+
+    let mut files: Vec<SearchFileResult> = Vec::new();
+    let mut file_index: HashMap<String, usize> = HashMap::new();
+    let mut file_counts: Vec<usize> = Vec::new();
+    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut cancelled = false;
+    let mut pos = 0usize;
+    let mut stop = false;
+
+    while pos < raw.len() && !stop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        // filename up to NUL (may itself contain newlines). A record
+        // that ends mid-way means the output was cut off — flag
+        // truncation instead of silently dropping the tail.
+        let Some(rel_nul) = raw[pos..].iter().position(|&b| b == 0) else {
+            truncated = true;
+            break;
+        };
+        let path = String::from_utf8_lossy(&raw[pos..pos + rel_nul]).into_owned();
+        pos += rel_nul + 1;
+        // 1-based line number up to NUL
+        let Some(line_nul) = raw[pos..].iter().position(|&b| b == 0) else {
+            truncated = true;
+            break;
+        };
+        let line_no = std::str::from_utf8(&raw[pos..pos + line_nul])
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        pos += line_nul + 1;
+        let Some(line_no) = line_no else {
+            truncated = true;
+            break;
+        };
+        if line_no == 0 {
+            truncated = true;
+            break;
+        }
+        // line content up to the record-terminating newline
+        let content_end = raw[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(raw.len());
+        let content = &raw[pos..content_end];
+        pos = if content_end < raw.len() {
+            content_end + 1
+        } else {
+            raw.len()
+        };
+        let content = content.strip_suffix(b"\r").unwrap_or(content);
+        let line = String::from_utf8_lossy(content);
+        if path.is_empty() {
+            continue;
+        }
+
+        let found = matcher.find_all(&line);
+        // git grep over-selects by design (ERE pre-filter); lines the
+        // shared Rust matcher does not match are not results — no
+        // synthesized occurrence, no phantom counts.
+        if found.is_empty() {
+            continue;
+        }
+        let matches: &[(usize, usize)] = &found;
+
+        let idx = *file_index.entry(path.clone()).or_insert_with(|| {
+            let i = files.len();
+            files.push(SearchFileResult {
+                path: path.clone(),
+                matches: Vec::new(),
+                match_count: 0,
+            });
+            file_counts.push(0);
+            i
+        });
+        let per_file_rem = limits.max_matches_per_file.saturating_sub(file_counts[idx]);
+        let total_rem = limits.max_total_matches.saturating_sub(total_matches);
+        let take = matches.len().min(per_file_rem).min(total_rem);
+        if take == 0 {
+            truncated = true;
+            if total_rem == 0 {
+                stop = true;
+            }
+            continue;
+        }
+        if take < matches.len() {
+            truncated = true;
+            if take == total_rem && per_file_rem > total_rem {
+                stop = true;
+            }
+        }
+        let included = &matches[..take];
+        let (record, _) = build_line_record(line_no, &line, included, limits.preview_units);
+        let rec: SearchLineMatch = record;
+        files[idx].matches.push(rec);
+        file_counts[idx] += take;
+        total_matches += take;
+        if total_matches >= limits.max_total_matches && pos < raw.len() {
+            truncated = true;
+            stop = true;
+        }
+    }
+
+    for (file, count) in files.iter_mut().zip(file_counts.iter()) {
+        file.match_count = (*count).min(u32::MAX as usize) as u32;
+    }
+    files.sort_by(|a, b| natural_cmp(&a.path, &b.path));
+    SearchResponse {
+        files,
+        total_matches: total_matches.min(u32::MAX as usize) as u32,
+        scanned_files: 0,
+        truncated,
+        cancelled,
+    }
 }
 
 /// Recursive SFTP rmdir with a depth fuse and bounded concurrent file deletes.
@@ -1132,6 +1830,251 @@ mod tests {
             classify(b"fn main() {}\n", true, Path::new("src/a.rs")).kind,
             FileKind::Text
         );
+    }
+
+    #[test]
+    fn git_grep_args_maps_flags_and_globs() {
+        use crate::search::SearchQuery;
+        let q = SearchQuery {
+            pattern: "needle".into(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            include: vec![],
+            exclude: vec![],
+        };
+        assert_eq!(
+            git_grep_args(&q, None).unwrap(),
+            "grep -n -z -I --no-color --untracked -i -F -e 'needle'"
+        );
+
+        let q = SearchQuery {
+            pattern: "it's".into(),
+            case_sensitive: true,
+            whole_word: true,
+            regex: true,
+            include: vec!["*.ts".into(), "src/**".into(), "/root.txt".into()],
+            exclude: vec!["docs/".into(), "*.snap".into()],
+        };
+        // No `-w`: the Rust matcher enforces whole-word boundaries.
+        let args = git_grep_args(&q, Some(("it's", false))).unwrap();
+        assert!(args.starts_with("grep -n -z -I --no-color --untracked -E -e 'it'\\''s' -- "));
+        assert!(args.contains("':(glob)**/*.ts'"), "{args}");
+        assert!(args.contains("':(glob)src/**'"), "{args}");
+        assert!(args.contains("':(glob)root.txt'"), "{args}");
+        assert!(args.contains("':(exclude,glob)docs/**'"), "{args}");
+        assert!(args.contains("':(exclude,glob)**/*.snap'"), "{args}");
+    }
+
+    #[test]
+    fn grep_z_parser_builds_records_natural_sorted_with_ranges() {
+        use crate::search::{LineMatcher, SearchLimits, SearchQuery};
+        use std::sync::atomic::AtomicBool;
+        let q = SearchQuery {
+            pattern: "needle".into(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            include: vec![],
+            exclude: vec![],
+        };
+        let matcher = LineMatcher::build(&q).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"a.ts\0");
+        raw.extend_from_slice(b"2\0");
+        raw.extend_from_slice(b"x Needle needle\r\n");
+        raw.extend_from_slice(b"weird\nname.md\0");
+        raw.extend_from_slice(b"1\0");
+        raw.extend_from_slice(b"needle\n");
+        let resp = search_from_grep_z(
+            &raw,
+            &matcher,
+            &SearchLimits::default(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(resp.total_matches, 3);
+        assert_eq!(resp.scanned_files, 0);
+        assert!(!resp.truncated);
+        assert!(!resp.cancelled);
+        assert_eq!(resp.files.len(), 2);
+        assert_eq!(resp.files[0].path, "a.ts");
+        assert_eq!(resp.files[0].match_count, 2);
+        assert_eq!(resp.files[1].match_count, 1);
+        let m = &resp.files[0].matches[0];
+        assert_eq!(m.line, 2);
+        assert_eq!(m.text, "x Needle needle");
+        assert_eq!(m.column, 2);
+        assert_eq!(m.length, 6);
+        assert_eq!(m.ranges.len(), 2);
+        assert_eq!(resp.files[1].path, "weird\nname.md");
+        assert_eq!(resp.files[1].matches[0].line, 1);
+    }
+
+    #[test]
+    fn grep_z_parser_caps_truncates_and_falls_back_when_matcher_diverges() {
+        use crate::search::{LineMatcher, SearchLimits, SearchQuery};
+        use std::sync::atomic::AtomicBool;
+        let q = SearchQuery {
+            pattern: "needle".into(),
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+            include: vec![],
+            exclude: vec![],
+        };
+        let matcher = LineMatcher::build(&q).unwrap();
+        let limits = |total, per_file| SearchLimits {
+            max_file_bytes: 1024,
+            max_total_matches: total,
+            max_matches_per_file: per_file,
+            preview_units: 240,
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"a.ts\0");
+        raw.extend_from_slice(b"1\0");
+        raw.extend_from_slice(b"needle needle\n");
+        raw.extend_from_slice(b"b.ts\0");
+        raw.extend_from_slice(b"1\0");
+        raw.extend_from_slice(b"needle\n");
+        raw.extend_from_slice(b"c.ts\0");
+        raw.extend_from_slice(b"1\0");
+        raw.extend_from_slice(b"needle\n");
+
+        // Per-file cap trims the first line but keeps other files.
+        let resp = search_from_grep_z(&raw, &matcher, &limits(10, 1), &AtomicBool::new(false));
+        assert_eq!(resp.total_matches, 3);
+        assert!(resp.truncated);
+        assert_eq!(resp.files.len(), 3);
+        assert_eq!(resp.files[0].matches[0].ranges.len(), 1);
+
+        // Global cap stops after the budget and flags truncation.
+        let resp = search_from_grep_z(&raw, &matcher, &limits(2, 100), &AtomicBool::new(false));
+        assert_eq!(resp.total_matches, 2);
+        assert!(resp.truncated);
+        assert_eq!(resp.files.len(), 1);
+        assert_eq!(resp.files[0].path, "a.ts");
+
+        // Cancellation before parse yields no files, cancelled flag.
+        let cancel = AtomicBool::new(true);
+        let resp = search_from_grep_z(&raw, &matcher, &limits(10, 100), &cancel);
+        assert!(resp.cancelled);
+        assert!(resp.files.is_empty());
+
+        // Matcher divergence: git grep selected a line the Rust matcher
+        // does not match — the line is not a result (no synthesized
+        // occurrence at column 0, no phantom count).
+        let other = SearchQuery {
+            pattern: "zzz".into(),
+            ..q
+        };
+        let matcher2 = LineMatcher::build(&other).unwrap();
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(b"d.ts\0");
+        raw2.extend_from_slice(b"3\0");
+        raw2.extend_from_slice(b"needle here\n");
+        let resp = search_from_grep_z(&raw2, &matcher2, &limits(10, 100), &AtomicBool::new(false));
+        assert_eq!(resp.total_matches, 0);
+        assert!(resp.files.is_empty());
+    }
+
+    #[test]
+    fn grep_z_parser_flags_malformed_tail_truncated() {
+        use crate::search::{LineMatcher, SearchLimits, SearchQuery};
+        use std::sync::atomic::AtomicBool;
+        let q = SearchQuery {
+            pattern: "needle".into(),
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+            include: vec![],
+            exclude: vec![],
+        };
+        let matcher = LineMatcher::build(&q).unwrap();
+        // One good record, then a record cut off mid-line-number.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"a.ts\0");
+        raw.extend_from_slice(b"1\0");
+        raw.extend_from_slice(b"needle\n");
+        raw.extend_from_slice(b"b.ts\0");
+        raw.extend_from_slice(b"2");
+        let resp = search_from_grep_z(
+            &raw,
+            &matcher,
+            &SearchLimits::default(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(resp.total_matches, 1);
+        assert!(resp.truncated);
+    }
+
+    #[test]
+    fn rust_regex_to_ere_translates_common_constructs() {
+        let t = |p: &str| rust_regex_to_ere(p).unwrap();
+        assert_eq!(t(r"\d+"), ("[0-9]+".to_string(), false));
+        assert_eq!(t(r"\w+"), ("[A-Za-z0-9_]+".to_string(), false));
+        assert_eq!(t(r"\s"), ("[[:space:]]".to_string(), false));
+        assert_eq!(t(r"[\d.]"), ("[0-9.]".to_string(), false));
+        assert_eq!(t(r"\bfoo\b"), ("foo".to_string(), false));
+        assert_eq!(t(r"(?:a|b)"), ("(a|b)".to_string(), false));
+        assert_eq!(t(r"(?P<x>a)"), ("(a)".to_string(), false));
+        assert_eq!(t(r"(?<x>a)"), ("(a)".to_string(), false));
+        assert_eq!(t("a*?"), ("a*".to_string(), false));
+        assert_eq!(t("a+?"), ("a+".to_string(), false));
+        assert_eq!(t("a??"), ("a?".to_string(), false));
+        assert_eq!(t("a{2,3}?"), ("a{2,3}".to_string(), false));
+        assert_eq!(t(r"\x41"), ("A".to_string(), false));
+        assert_eq!(t(r"(?i)foo"), ("foo".to_string(), true));
+        assert_eq!(t(r"(?i:FOO)bar"), ("(FOO)bar".to_string(), true));
+        assert_eq!(t(r"\Afoo"), ("^foo".to_string(), false));
+        assert_eq!(t(r"foo\z"), ("foo$".to_string(), false));
+        assert_eq!(t(r"[[:alpha:]]"), ("[[:alpha:]]".to_string(), false));
+
+        // No safe ERE approximation.
+        assert!(rust_regex_to_ere("foo(?=bar)").is_err());
+        assert!(rust_regex_to_ere("(?<=x)y").is_err());
+        assert!(rust_regex_to_ere(r"[\D]").is_err());
+        assert!(rust_regex_to_ere(r"\p{L}").is_err());
+        assert!(rust_regex_to_ere("(?x)a b").is_err());
+    }
+
+    #[test]
+    fn glob_alternates_expand_for_pathspecs() {
+        assert_eq!(
+            expand_glob_alternates("*.{ts,tsx}").unwrap(),
+            vec!["*.ts".to_string(), "*.tsx".to_string()]
+        );
+        assert_eq!(
+            expand_glob_alternates("src/{a,b}/**").unwrap(),
+            vec!["src/a/**".to_string(), "src/b/**".to_string()]
+        );
+        assert_eq!(
+            expand_glob_alternates("{a,{b,c}}").unwrap(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // Braces inside a character class are literal.
+        assert_eq!(
+            expand_glob_alternates("x[{]y").unwrap(),
+            vec!["x[{]y".to_string()]
+        );
+        // Unbalanced braces pass through (validation rejects upstream).
+        assert_eq!(
+            expand_glob_alternates("a{b").unwrap(),
+            vec!["a{b".to_string()]
+        );
+
+        // End to end: brace include becomes separate glob pathspecs.
+        use crate::search::SearchQuery;
+        let q = SearchQuery {
+            pattern: "needle".into(),
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+            include: vec!["*.{ts,tsx}".into()],
+            exclude: vec![],
+        };
+        let args = git_grep_args(&q, None).unwrap();
+        assert!(args.contains("':(glob)**/*.ts'"), "{args}");
+        assert!(args.contains("':(glob)**/*.tsx'"), "{args}");
     }
 
     #[test]
