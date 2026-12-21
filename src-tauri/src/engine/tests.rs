@@ -11,8 +11,10 @@ use super::libgit2::Libgit2Engine;
 // Shared repo_read_file IPC cap (the blob oversize test reads the same bound).
 use super::types::{
     BlameQuery, ChangeKind, CommitOptions, DiffRenderOptions, DiffSide, GitSignature, LineRange,
-    LogFilter, StageRequest, StageTarget, SubmoduleChange, WhitespaceMode, GITLINK_MODE,
+    LogFilter, StageRequest, StageTarget, WhitespaceMode,
 };
+#[cfg(unix)]
+use super::types::{SubmoduleChange, GITLINK_MODE};
 use crate::filekind::FileKind;
 use crate::ipc::diff::READ_FILE_MAX_BYTES;
 
