@@ -7,6 +7,8 @@
 
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+// Compile the lazy renderer before waitFor starts its one-second DOM timeout.
+import "./MediaCompare.svelte";
 import DiffViewer from "$lib/components/diff/DiffViewer.svelte";
 import type { FileDiff } from "$lib/ipc/types";
 import type { DiffSources, PreviewSource } from "$lib/preview/sources";
