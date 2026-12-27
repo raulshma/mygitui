@@ -2,12 +2,10 @@
   /**
    * Worktree panel (M3) — linked worktrees plus add/remove/open.
    *
-   * The backend lists *linked* worktrees only; the current repository's own
-   * root arrives via the `root` prop and is shown first as the "main"
-   * entry. Each linked row shows name, path, branch (or detached @ sha)
-   * and locked/prunable/detached badges, with Open (opens the worktree as
-   * a repository tab) and Remove (confirm; a force checkbox appears when
-   * the worktree is locked or prunable). The add form takes a path (text
+   * The current checkout is shown first. Switch linked worktrees on
+   * the same machine, preserving the repository tab. Rows show branch
+   * and locked/prunable/detached badges. Removal requires confirmation
+   * and offers force for locked or prunable entries. The add form takes a path (text
    * input + folder picker — the in-app Host picker for paired-Host tabs,
    * whose worktree will be created on the Host; the native folder picker
    * otherwise), then either an existing not-checked-out branch or a new
@@ -31,7 +29,7 @@
   import type { BranchInfo, RemoteBranchInfo, WorktreeInfo } from "$lib/ipc/types";
   import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
   import { branchesFor, invalidateRefs } from "$lib/stores/refs.svelte";
-  import { openTab } from "$lib/stores/tabs.svelte";
+  import { setActive, switchTabHost, tabStore } from "$lib/stores/tabs.svelte";
   import { pickWorktreeDestination } from "$lib/stores/hostClone";
   import { toast } from "$lib/toast";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
@@ -54,7 +52,7 @@
     onMutated = undefined,
   }: {
     repoId: string;
-    /** This repo's own worktree root (shown as the "main" entry). */
+    /** Current checkout root, including the machine URI when remote. */
     root: string;
     /** Called after a mutation that changes repo state (add/remove). */
     onMutated?: () => void;
@@ -100,13 +98,9 @@
   /** Branches safe to check out in a new worktree (not checked out here). */
   const candidates = $derived(worktreeCandidateBranches(allBranches));
 
-  /**
-   * M12: the backend now lists the main worktree too (`is_main`); this
-   * panel already renders the repo's own root as the synthetic "main" card
-   * above, so a backend main entry for the same path is dropped (chip or
-   * not, it would be a duplicate row). Main entries for OTHER roots (this
-   * tab is itself a linked worktree) stay — with the main chip.
-   */
+  const tab = $derived(tabStore.tabs.find((entry) => entry.id === repoId));
+  const checkoutPath = $derived(tab?.checkoutPath ?? root);
+
   function sameWorktreePath(a: string, b: string): boolean {
     const norm = (value: string) => {
       const trimmed = value.replace(/[\\/]+$/, "");
@@ -121,7 +115,7 @@
     // surface the same path twice here (QA2-#14 `each_key_duplicate`).
     const seen = new Set<string>();
     return list.filter((info) => {
-      if (sameWorktreePath(info.path, root)) return false;
+      if (sameWorktreePath(info.path, checkoutPath)) return false;
       const key = info.path.replace(/[\\/]+$/, "");
       if (seen.has(key)) return false;
       seen.add(key);
@@ -269,11 +263,19 @@
   }
 
   async function onOpen(info: { name: string; path: string }): Promise<void> {
+    if (!tab || busy) return;
+    busy = true;
     try {
-      await openTab(info.path);
-      toast(`Opened ${info.name} in a tab`, { kind: "success" });
+      const switched = await switchTabHost(repoId, {
+        hostId: tab.hostId ?? null,
+        deviceId: tab.deviceId,
+        path: info.path,
+      });
+      setActive(switched.id);
     } catch (err) {
       fail("Open", err);
+    } finally {
+      busy = false;
     }
   }
 
@@ -560,12 +562,10 @@
     <EmptyState title="No linked worktrees." />
   {:else}
     <ul class="worktrees m-0 flex min-h-0 flex-1 list-none flex-col gap-2 overflow-y-auto px-2 py-1.5" role="list" aria-label="Worktree list">
-      <!-- Main entry: the backend lists linked worktrees only, so this
-           repository's own root comes from the `root` prop. -->
       <li class="card main flex flex-col gap-1 rounded-lg border border-dashed border-border bg-card px-2 py-1.5">
         <div class="row flex min-w-0 flex-wrap items-center gap-1.5">
           <span class="name font-semibold text-primary-ink">{baseName(root)}</span>
-          <span class="badge main-badge inline-flex h-auto shrink-0 items-center rounded-full border border-transparent bg-secondary px-1.5 py-0 text-ui-micro font-medium text-secondary-foreground">main</span>
+          <span class="badge main-badge inline-flex h-auto shrink-0 items-center rounded-full border border-transparent bg-secondary px-1.5 py-0 text-ui-micro font-medium text-secondary-foreground">current</span>
           <span class="ref ml-auto truncate text-ui-meta text-muted-foreground">this repository</span>
         </div>
         <Hint label={root}>
@@ -573,23 +573,6 @@
             <div class="path truncate font-mono text-ui-micro text-muted-foreground" {...props}>{root}</div>
           {/snippet}
         </Hint>
-        <div class="actions flex items-center gap-1">
-          <Hint label="Open this repository's tab">
-            {#snippet child({ props })}
-              <Button
-                class="relative text-muted-foreground after:absolute after:-inset-1 after:content-[''] hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-4"
-                variant="ghost"
-                size="icon-xs"
-                type="button"
-                {...props}
-                aria-label="Focus this repository's tab"
-                onclick={() => void onOpen({ name: baseName(root), path: root })}
-              >
-                <Icon icon={iconOpen} size={16} />
-              </Button>
-            {/snippet}
-          </Hint>
-        </div>
       </li>
       {#each linked as info (info.path)}
         <li class="card flex flex-col gap-1 rounded-lg border border-border bg-card px-2 py-1.5" aria-busy={removingPath === info.path}>
@@ -635,9 +618,9 @@
                 variant="ghost"
                 size="icon-xs"
                 type="button"
-                aria-label={`Open worktree ${info.name} as a tab`}
-                title="Open this worktree as a tab"
-                disabled={busy}
+                aria-label={`Switch to worktree ${info.name}`}
+                title="Switch to this worktree"
+                disabled={busy || info.prunable != null}
                 onclick={() => void onOpen(info)}
               >
                 <Icon icon={iconOpen} size={16} />

@@ -36,6 +36,7 @@ import { onRepoChange } from "$lib/events/repoEvents";
 import { RecentRepoStore } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
 import { opStore } from "$lib/stores/ops.svelte";
+import { layouts } from "$lib/layout/layout.svelte";
 import { workspaceSession } from "$lib/stores/workspaceSession.svelte";
 import { overviewStore } from "$lib/overview/overviewStore.svelte";
 import { machineFilesPrefs } from "$lib/stores/machineFilesPrefs.svelte";
@@ -543,6 +544,7 @@ export class TabStore {
     const entry = tab as TabEntry;
     const oldId = entry.id;
     const oldRoot = entry.root;
+    layouts.carryLayout(oldRoot, next.root);
     const wasActive = this.activeId === oldId;
     if (oldId !== next.id) {
       // Evictors first, while the tab still answers to `oldId` and
@@ -1266,18 +1268,23 @@ export class TabStore {
       }
     };
 
+    const activateExisting = async (other: Tab, refresh: boolean): Promise<Tab> => {
+      await detachOld();
+      layouts.carryLayout(tab.root, other.root);
+      this.#removeTabRecord(tab, true);
+      this.activeId = other.id;
+      this.#leaveOverview();
+      this.#addRecent(other.root);
+      this.#persistSession();
+      if (refresh) void this.refreshStatus(other.id);
+      return other;
+    };
+
     if (target.hostId === null && !targetDeviceId) {
       const info = await openRepo(target.path);
       const other = this.tabs.find((t) => t !== tab && t.root === info.root);
       if (other) {
-        await detachOld();
-        this.#removeTabRecord(tab, true);
-        this.activeId = other.id;
-        this.#leaveOverview();
-        this.#addRecent(info.root);
-        this.#persistSession();
-        void this.refreshStatus(other.id);
-        return other;
+        return activateExisting(other, true);
       }
       this.#retargetTab(tab, {
         id: info.repo_id,
@@ -1302,13 +1309,7 @@ export class TabStore {
         (t) => t !== tab && t.root === uri && t.openError === null,
       );
       if (other) {
-        await detachOld();
-        this.#removeTabRecord(tab, true);
-        this.activeId = other.id;
-        this.#leaveOverview();
-        this.#addRecent(uri);
-        this.#persistSession();
-        return other;
+        return activateExisting(other, false);
       }
       this.#retargetTab(tab, {
         id: opened.repoInfo.repo_id,
@@ -1345,14 +1346,7 @@ export class TabStore {
             // Best-effort; the poller tolerates an abandoned repo.
           }
         }
-        await detachOld();
-        this.#removeTabRecord(tab, true);
-        this.activeId = other.id;
-        this.#leaveOverview();
-        this.#addRecent(uri);
-        this.#persistSession();
-        void this.refreshStatus(other.id);
-        return other;
+        return activateExisting(other, true);
       }
       this.#retargetTab(tab, {
         id: info.repo_id,

@@ -49,7 +49,9 @@ vi.mock("$lib/ipc/client", () => ({
 }));
 
 vi.mock("$lib/stores/tabs.svelte", () => ({
-  openTab: vi.fn(async () => {}),
+  tabStore: { tabs: [{ id: "r1", hostId: "mini", deviceId: null, checkoutPath: "/tmp/repo" }] },
+  setActive: vi.fn(),
+  switchTabHost: vi.fn(async () => ({ id: "r2" })),
 }));
 
 vi.mock("$lib/toast", () => ({
@@ -60,6 +62,7 @@ vi.mock("$lib/toast", () => ({
   getToasts: vi.fn(() => []),
 }));
 
+import { switchTabHost } from "$lib/stores/tabs.svelte";
 import { toast } from "$lib/toast";
 import { refsCache } from "$lib/stores/refs.svelte";
 import WorktreePanel from "./WorktreePanel.svelte";
@@ -104,6 +107,16 @@ describe("WorktreePanel main-worktree dedupe", () => {
     await screen.findByText("this repository");
     expect(screen.queryByRole("button", { name: "Remove worktree repo" })).toBeNull();
     expect(screen.getAllByText(/^\/tmp\/repo\/?$/)).toHaveLength(1);
+  });
+});
+
+it("switches a linked worktree on its owning host", async () => {
+  mocks.worktrees.mockResolvedValueOnce([linkedWorktree()]);
+  mocks.branches.mockResolvedValueOnce([]);
+  render(WorktreePanel, { repoId: "r1", root: "host://mini/tmp/repo" });
+  await fireEvent.click(await screen.findByRole("button", { name: "Switch to worktree wt-feature" }));
+  expect(switchTabHost).toHaveBeenCalledWith("r1", {
+    hostId: "mini", deviceId: null, path: "/tmp/repo-wt-feature",
   });
 });
 

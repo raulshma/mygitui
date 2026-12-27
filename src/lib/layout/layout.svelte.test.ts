@@ -50,6 +50,25 @@ afterEach(() => {
 });
 
 describe("LayoutStore resolution", () => {
+  it("carries a saved layout to a new checkout and persists pending changes on return", () => {
+    const target = "host://desktop/repos/demo";
+    const storage = memStorage({
+      [OVERLAY_STORAGE_PREFIX + ROOT]: JSON.stringify({ presetId: "zen" }),
+    });
+    const store = new LayoutStore(storage);
+    store.carryLayout(ROOT, target);
+    store.ensureRepo(target);
+    expect(store.active(target).presetId).toBe("zen");
+    store.setRatio(target, "diff", 0.7);
+    store.carryLayout(target, ROOT);
+    store.flush();
+
+    const restored = new LayoutStore(storage);
+    restored.ensureRepo(ROOT);
+    expect(restored.active(ROOT).layout.diffRatio).toBe(0.7);
+    expect(restored.active(ROOT).presetId).toBe("zen");
+  });
+
   it("resolves the default preset with no storage and no overlay", () => {
     const store = new LayoutStore(memStorage());
     const resolved = store.active(ROOT);

@@ -141,6 +141,8 @@ export class HostCheckoutsStore {
     }
   }
 
+  localHostId = $state<string | null>(null);
+
   entry(hostId: string): HostCacheEntry | undefined {
     return this.entries[hostId];
   }
@@ -207,6 +209,7 @@ export class HostCheckoutsStore {
    * unreachable (its stale snapshot keeps the last label).
    */
   async refreshAll(hosts: readonly PairedHost[]): Promise<void> {
+    this.localHostId = hosts.find((h) => h.endpoints?.some((e) => e.transport === "local"))?.host_id ?? null;
     if (this.#refreshing) return this.#refreshing;
     const labels = { ...this.labels };
     for (const host of hosts) {

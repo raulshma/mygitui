@@ -281,6 +281,14 @@ export class LayoutStore {
     this.#ensureOverlay(repoRoot);
   }
 
+  /** Carry the live layout across a checkout switch, including pending edits
+   * and resets. Worktrees without a remote may have no repository key. */
+  carryLayout(fromRoot: string, toRoot: string): void {
+    if (fromRoot === toRoot) return;
+    const overlay = this.#ensureOverlay(fromRoot);
+    this.#setOverlay(toRoot, $state.snapshot(overlay));
+  }
+
   /** Replaces a repo's overlay and schedules its persisted write. */
   #setOverlay(repoRoot: string, overlay: RepoOverlay): void {
     this.overlays[repoRoot] = overlay;

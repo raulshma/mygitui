@@ -66,6 +66,7 @@ async function seed(page: import("@playwright/test").Page) {
   });
   await installTauriMock(page, {
     commands: {
+      worktrees: [{ path: "/tmp/metrics", name: "metrics", branch: "feature/metrics", head: null, detached: false, locked: false, prunable: null, is_main: false }],
       hosts_list: {
         hosts: [
           { host_id: "local_1", display_name: "This machine", endpoints: [{ transport: "local" }] },
@@ -151,4 +152,54 @@ test("opening another host from the Overview badge loads its workspace (no black
   );
   await expect(page.locator(".repo-header .repo-name")).toHaveText("acme/jellyplay");
   expect(tracked.errors).toEqual([]);
+});
+
+test("repository picker searches worktree branches and switches machines by keyboard", async ({ page }) => {
+  const tracked = trackErrors(page);
+  await seed(page);
+  await page.goto("/");
+  await page.locator(".repo-header .repo-name").click({ timeout: 30_000 });
+  const picker = page.getByRole("dialog", { name: "Quick switcher" });
+  const search = picker.getByRole("combobox");
+  await expect(search).toBeFocused();
+  await search.fill("feature/metrics");
+  await expect(picker.getByRole("option")).toContainText("/tmp/metrics");
+  await search.fill("minipc");
+  await expect(picker.getByRole("option")).toContainText("/srv/jellyplay");
+  await search.press("Enter");
+  await expect(picker).toBeHidden();
+  await expect(page.locator(".repo-header .branch-chip")).toHaveAttribute("aria-label", /host-branch/);
+  expect(tracked.errors).toEqual([]);
+});
+
+test("a late worktree list keeps the selected machine highlighted", async ({ page }) => {
+  await seed(page);
+  await page.goto("/");
+  await expect(page.locator(".repo-header .repo-name")).toBeVisible({ timeout: 30_000 });
+  await page.evaluate(() => {
+    const runtime = window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, ...args: unknown[]) => Promise<unknown> };
+      releaseWorktrees: () => void;
+    };
+    const ipc = runtime.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke.bind(ipc);
+    const gate = new Promise<void>((resolve) => { runtime.releaseWorktrees = resolve; });
+    ipc.invoke = async (cmd, ...args) => {
+      if (cmd === "worktrees") await gate;
+      return invoke(cmd, ...args);
+    };
+  });
+  await page.locator(".repo-header .repo-name").click();
+  const picker = page.getByRole("dialog", { name: "Quick switcher" });
+  const search = picker.getByRole("combobox");
+  await expect(picker.getByText("Loading worktrees…")).toBeVisible();
+  await expect(picker.getByRole("option", { name: /minipc/ })).toBeVisible();
+  await search.press("ArrowDown");
+  const selected = picker.getByRole("option", { selected: true });
+  await expect(selected).toContainText("minipc");
+  await page.evaluate(() => (window as unknown as { releaseWorktrees: () => void }).releaseWorktrees());
+  await expect(picker.getByText("feature/metrics")).toBeVisible();
+  await expect(selected).toContainText("minipc");
+  await search.press("Escape");
+  await expect(page.locator(".repo-header .repo-name")).toBeFocused();
 });

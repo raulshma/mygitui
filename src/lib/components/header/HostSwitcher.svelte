@@ -17,15 +17,12 @@
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
   import {
-    parseSshUri,
-    recentRepos,
     switchTabHost,
     tabStore,
   } from "$lib/stores/tabs.svelte";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
-  import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
+  import { checkoutMembers, checkoutPathOf, deviceLabel, type MemberOption } from "$lib/stores/checkoutMembers";
   import {
-    remoteDeviceChipLabel,
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
   import { hostsList, type PairedHost } from "$lib/ipc/hosts";
@@ -35,7 +32,6 @@
     suggestCloneDestination,
     suggestDeviceCloneDestination,
   } from "$lib/stores/hostClone";
-  import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
   import { showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
   import { describeError } from "$lib/errors";
   import { toast } from "$lib/toast";
@@ -58,142 +54,7 @@
   >(null);
   let cloneOpen = $state(false);
 
-  interface MemberOption {
-    /** Paired Host id; `null` for local/Device members. */
-    hostId: string | null;
-    /** Legacy Device id (Phase 2); `null` for Host/local members. */
-    deviceId: string | null;
-    path: string;
-    label: string;
-    online: boolean;
-    current: boolean;
-  }
-
-  function deviceLabel(deviceId: string): string {
-    return (
-      remoteDeviceChipLabel(remoteDevices.byId(deviceId)?.profile) ?? deviceId
-    );
-  }
-
-  const members = $derived.by((): MemberOption[] => {
-    const current = tab;
-    if (!current) return [];
-    const out: MemberOption[] = [];
-    const seen = new Set<string>();
-    const currentHostId = current.hostId ?? null;
-    const currentDeviceId = current.deviceId ?? null;
-    const currentPath = current.checkoutPath ?? current.root;
-    if (current.repositoryKey) {
-      for (const [hostId, entry] of Object.entries(hostCheckouts.entries)) {
-        for (const checkout of entry.checkouts) {
-          if (groupingKeyOf(checkout.identity) !== current.repositoryKey) continue;
-          const key = `host:${hostId}\n${checkout.path}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.push({
-            hostId,
-            deviceId: null,
-            path: checkout.path,
-            label: hostCheckouts.labelFor(hostId),
-            online: entry.online,
-            current: currentHostId === hostId && checkout.path === currentPath,
-          });
-        }
-      }
-      // ADR 0009 Phase 2: legacy Device Checkouts of this Repository
-      // (known `ssh://` roots whose Client-derived identity matches).
-      // Candidates come from the identity cache plus library roots so
-      // a never-warmed Device recent still lists once its identity is
-      // known.
-      const deviceRoots = new Set<string>([
-        ...Object.keys(repositoryIdentityCache.entries),
-        ...recentRepos.list().map((r) => r.path),
-        ...tabStore.tabs.map((t) => t.root),
-      ]);
-      // Local-machine Checkouts the Host cache hasn't enumerated (the
-      // Local Host's daemon registry only knows Checkouts opened
-      // through it): plain-path roots with a matching cached identity
-      // are members too — without this, "This machine" silently drops
-      // out of the menu whenever the cache lacks the Local entry.
-      // Skipped when the Local Host entry already covers the path.
-      const localHostId =
-        knownHosts.find((h) => h.endpoints?.some((e) => e.transport === "local"))
-          ?.host_id ?? null;
-      for (const root of deviceRoots) {
-        const parsed = parseSshUri(root);
-        if (!parsed) {
-          if (root.includes("://")) continue;
-          if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
-          if (
-            localHostId !== null &&
-            out.some((m) => m.hostId === localHostId && m.path === root)
-          ) {
-            continue;
-          }
-          const key = `local\n${root}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.push({
-            hostId: null,
-            deviceId: null,
-            path: root,
-            label: "This machine",
-            online: true,
-            current:
-              currentHostId === null &&
-              currentDeviceId === null &&
-              checkoutPathOf(current) === root,
-          });
-          continue;
-        }
-        if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
-        const key = `device:${parsed.deviceId}\n${parsed.path}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          hostId: null,
-          deviceId: parsed.deviceId,
-          path: parsed.path,
-          label: deviceLabel(parsed.deviceId),
-          online: remoteDevices.statusOf(parsed.deviceId) === "connected",
-          current:
-            currentDeviceId === parsed.deviceId && checkoutPathOf(current) === parsed.path,
-        });
-      }
-    }
-    if (!out.some((m) => m.current)) {
-      out.unshift(
-        currentDeviceId
-          ? {
-              hostId: null,
-              deviceId: currentDeviceId,
-              path: parseSshUri(current.root)?.path ?? currentPath,
-              label: deviceLabel(currentDeviceId),
-              online: remoteDevices.statusOf(currentDeviceId) === "connected",
-              current: true,
-            }
-          : {
-              hostId: currentHostId,
-              deviceId: null,
-              path: currentPath,
-              label: currentHostId ? hostCheckouts.labelFor(currentHostId) : "This machine",
-              online: true,
-              current: true,
-            },
-      );
-    }
-    return out;
-  });
-
-  function checkoutPathOf(
-    entry: NonNullable<typeof tab>,
-  ): string {
-    return (
-      entry.checkoutPath ??
-      parseSshUri(entry.root)?.path ??
-      entry.root
-    );
-  }
+  const members = $derived(tab ? checkoutMembers(tab) : []);
 
   const currentLabel = $derived(members.find((m) => m.current)?.label ?? "This machine");
 
@@ -210,6 +71,9 @@
       members.map((m) => m.hostId).filter((id): id is string => id !== null),
     );
     if (tab?.hostId) holderIds.add(tab.hostId);
+    if (hostCheckouts.localHostId && members.some((m) => !m.hostId && !m.deviceId)) {
+      holderIds.add(hostCheckouts.localHostId);
+    }
     return knownHosts
       .filter((h) => !holderIds.has(h.host_id))
       .map((h) => ({

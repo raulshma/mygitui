@@ -20,6 +20,7 @@ import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { RecentRepoStore, type StorageLike } from "$lib/entry/recentRepos";
 import { terminals } from "$lib/terminal/terminalStore.svelte";
 import { opStore } from "$lib/stores/ops.svelte";
+import { layouts } from "$lib/layout/layout.svelte";
 import { workspaceSession } from "$lib/stores/workspaceSession.svelte";
 import { conflictsStore } from "$lib/components/panels/conflictsStore.svelte";
 import { statsStore } from "$lib/stats/statsStore.svelte";
@@ -1850,6 +1851,44 @@ describe("paired-Host tabs (ADR 0009)", () => {
     await flushAsync();
     expect(switched.status?.branch).toBe("host-branch");
     expect(switched.statusError).toBeNull();
+  });
+
+  it("keeps the live layout across machine and worktree switches without a repository key", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValueOnce(ALPHA).mockResolvedValueOnce(BETA);
+    const local = await store.openTab(ALPHA.root);
+    layouts.setSidebarCollapsed(local.root, "left", true);
+    layouts.hidePanel(local.root, "history");
+    const initial = layouts.active(local.root);
+
+    const worktree = await store.switchTabHost(local.id, { hostId: null, path: BETA.root });
+    expect(layouts.active(worktree.root)).toEqual(initial);
+
+    mockHostOpenSession.mockResolvedValue(hostOpenResult());
+    const host = await store.switchTabHost(worktree.id, {
+      hostId: "host_1",
+      path: "/home/u/jellyplay",
+    });
+    expect(layouts.active(host.root)).toEqual(initial);
+
+    layouts.resetRepo(host.root);
+    mockOpenRepo.mockResolvedValueOnce(ALPHA);
+    const back = await store.switchTabHost(host.id, { hostId: null, path: ALPHA.root });
+    expect(layouts.active(back.root).hasOverlay).toBe(false);
+    layouts.resetRepo(BETA.root);
+  });
+
+  it("keeps the source layout when the destination worktree is already open", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValueOnce(BETA).mockResolvedValueOnce(ALPHA).mockResolvedValueOnce(BETA);
+    const other = await store.openTab(BETA.root);
+    const current = await store.openTab(ALPHA.root);
+    layouts.applyPreset(current.root, "zen");
+    const switched = await store.switchTabHost(current.id, { hostId: null, path: other.root });
+    expect(switched.id).toBe(other.id);
+    expect(layouts.active(switched.root).presetId).toBe("zen");
+    layouts.resetRepo(ALPHA.root);
+    layouts.resetRepo(BETA.root);
   });
 
   it("switches to a Host and back to local, detaching the old Session", async () => {

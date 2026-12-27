@@ -47,6 +47,7 @@
   import { copyText } from "$lib/clipboard";
   import { floating } from "$lib/components/overlay/floating";
   import BranchSwitcher from "$lib/components/header/BranchSwitcher.svelte";
+  import { openSwitcher } from "$lib/stores/switcher.svelte";
   import HostSwitcher from "$lib/components/header/HostSwitcher.svelte";
   import RepoQuickActions from "$lib/components/header/RepoQuickActions.svelte";
   import CustomAppsDialog from "$lib/components/openWith/CustomAppsDialog.svelte";
@@ -477,12 +478,19 @@
   class="repo-header flex h-9 min-h-9 flex-none items-center gap-x-2 border-b border-border bg-popover px-2.5 text-ui-base"
 >
   <span class="repo-identity flex min-w-0 flex-1 items-center gap-ui-4">
-    <Hint label={name}>
+    <Hint label={`Switch repository, worktree or machine · ${name}`}>
       {#snippet child({ props })}
-        <span
-          class="repo-name max-w-[15rem] min-w-0 flex-[0_1_auto] overflow-hidden text-ellipsis whitespace-nowrap font-semibold"
+        <button
           {...props}
-        >{name}</span>
+          type="button"
+          class="repo-name flex max-w-[15rem] min-w-0 items-center gap-1 rounded px-1 py-0.5 font-semibold hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
+          aria-label={`Switch repository, worktree or machine — ${name}`}
+          aria-haspopup="dialog"
+          onclick={openSwitcher}
+        >
+          <span class="truncate">{name}</span>
+          <Icon icon={iconChevronDown} size={12} />
+        </button>
       {/snippet}
     </Hint>
     <BranchSwitcher {repoId} {status} onMutated={onMutated} />

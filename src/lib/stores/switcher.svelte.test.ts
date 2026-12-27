@@ -15,6 +15,7 @@ import {
 import {
   activateSwitcherItem,
   buildSwitcherItems,
+  checkoutItems,
   closeSwitcher,
   fuzzyMatch,
   isSwitcherOpen,
@@ -336,5 +337,45 @@ describe("repository dedupe (ADR 0009 Phase 2)", () => {
       repositoryIdentityCache.clear();
       recentRepos.remove("ssh://dev-1/home/u/jellyplay");
     }
+  });
+});
+
+describe("checkout destinations", () => {
+  const tree = {
+    name: "review", path: "/repo-review", branch: "fix/navigation",
+    head: null, detached: false, locked: false, prunable: null, is_main: false,
+  };
+
+  it("filters the current, duplicate and prunable worktrees on the host", () => {
+    const source = { ...tab("r1", "host://mini/repo"), hostId: "mini", checkoutPath: "/repo" };
+    const items = checkoutItems(source, [
+      { ...tree, path: "/repo/" }, tree, { ...tree, path: "/repo-review/" },
+      { ...tree, path: "/gone", prunable: "missing" },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      sub: "host://mini/repo-review",
+      destination: { hostId: "mini", path: "/repo-review" },
+    });
+    expect(rankSwitcherItems(items, "fix/navigation")).toHaveLength(1);
+  });
+
+  it("keeps SSH worktrees on their device", () => {
+    const source = { ...tab("r1", "ssh://dev/repo"), deviceId: "dev" };
+    expect(checkoutItems(source, [tree])[0]).toMatchObject({
+      sub: "ssh://dev/repo-review",
+      destination: { hostId: null, deviceId: "dev", path: "/repo-review" },
+    });
+  });
+
+  it("switches a local worktree in place and can return to main", async () => {
+    const source = await openTab("/repo");
+    await activateSwitcherItem(checkoutItems(source, [tree])[0]!);
+    expect(tabStore.active?.root).toBe(tree.path);
+    expect(tabStore.tabs).toHaveLength(1);
+    const main = { ...tree, name: "repo", path: "/repo", is_main: true };
+    await activateSwitcherItem(checkoutItems(tabStore.active!, [main])[0]!);
+    expect(tabStore.active?.root).toBe("/repo");
+    expect(tabStore.tabs).toHaveLength(1);
   });
 });

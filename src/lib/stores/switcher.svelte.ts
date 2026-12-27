@@ -7,37 +7,47 @@
  * without a DOM: item building (open tabs first, then favorites, then
  * recents — open roots excluded), the tiny fuzzy scorer (subsequence +
  * consecutive/word-start bonuses) and activation (openTab for recents and
- * favorites, setActive for tabs).
+ * favorites, setActive for tabs, switchTabHost for checkouts).
  */
 
 import {
   hostUri,
+  parseHostUri,
+  parseSshUri,
+  sshUri,
+  switchTabHost,
+  type HostSwitchTarget,
   openTab,
   recentRepos,
   setActive,
   tabStore,
   type Tab,
 } from "$lib/stores/tabs.svelte";
+import type { WorktreeInfo } from "$lib/ipc/types";
+import { checkoutMembers, checkoutPathOf, deviceLabel } from "./checkoutMembers";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
 import type { RecentRepo } from "$lib/entry/recentRepos";
 import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
 
-/** One switcher row: an open tab, a favorite, or a recent repository. */
+/** A repository or a specific checkout in the quick switcher. */
 export interface SwitcherItem {
-  /** Unique row id (`tab:<id>` / `favorite:<path>` / `recent:<path>`). */
+  /** Stable row id, also used to preserve keyboard selection during discovery. */
   id: string;
-  kind: "tab" | "favorite" | "recent";
-  /** Repo name (bold line). */
+  kind: "tab" | "favorite" | "recent" | "worktree" | "checkout";
+  machine?: string;
+  branch?: string;
+  destination?: HostSwitchTarget;
+  /** Repository or worktree name. */
   label: string;
   /** Full path (dim line) — also the favorite-set key. */
   sub: string;
-  /** Tab id (`kind === "tab"`) or repo path (`kind !== "tab"`). */
+  /** Source tab id for switches, repository path for library entries. */
   target: string;
 }
 
-/** A fuzzy-scored item ready to render (positions index `label + " " + sub`). */
+/** Match positions index the search text, which starts with the label. */
 export interface RankedItem extends SwitcherItem {
   score: number;
   positions: number[];
@@ -62,8 +72,7 @@ export function toggleSwitcher(): void {
 }
 
 /**
- * Test seam: current store state plus the items the switcher would show
- * right now (snapshot of open tabs + favorites + recents).
+ * Open tabs and library entries with machine labels and current branches.
  */
 export function switcherSnapshot(): { open: boolean; items: SwitcherItem[] } {
   // ADR 0009: root → repository grouping key from open tabs + the Host
@@ -78,7 +87,7 @@ export function switcherSnapshot(): { open: boolean; items: SwitcherItem[] } {
       const key = groupingKeyOf(checkout.identity);
       if (!key) continue;
       rootKeys.set(hostUri(hostId, checkout.path), key);
-      rootKeys.set(checkout.path, key);
+      if (hostId === hostCheckouts.localHostId) rootKeys.set(checkout.path, key);
     }
   }
   // ADR 0009 Phase 2: Client-derived identities (Device `ssh://`
@@ -87,15 +96,21 @@ export function switcherSnapshot(): { open: boolean; items: SwitcherItem[] } {
     const key = groupingKeyOf(identity);
     if (key) rootKeys.set(root, key);
   }
-  return {
-    open,
-    items: buildSwitcherItems(
-      recentRepos.list(),
-      tabStore.tabs,
-      favoriteRepos.favorites,
-      rootKeys,
-    ),
-  };
+  const items = buildSwitcherItems(
+    recentRepos.list(),
+    tabStore.tabs,
+    favoriteRepos.favorites,
+    rootKeys,
+  );
+  const tabs = new Map(tabStore.tabs.map((tab) => [tab.id, tab]));
+  for (const item of items) {
+    const host = parseHostUri(item.sub);
+    const device = parseSshUri(item.sub);
+    item.machine = host ? hostCheckouts.labelFor(host.hostId)
+      : device ? deviceLabel(device.deviceId) : "This machine";
+    if (item.kind === "tab") item.branch = tabs.get(item.target)?.status?.branch ?? undefined;
+  }
+  return { open, items };
 }
 
 /** Normalizes a path for open-vs-recent deduping (separators + case). */
@@ -170,6 +185,39 @@ export function buildSwitcherItems(
   return items;
 }
 
+/** Worktrees have machine-local paths, even for remote tabs. */
+export function checkoutItems(tab: Tab, trees: readonly WorktreeInfo[]): SwitcherItem[] {
+  const members = checkoutMembers(tab);
+  const current = members.find((member) => member.current)!;
+  const items: SwitcherItem[] = [];
+  const seen = new Set<string>();
+  const pathKey = (path: string) => path.replace(/[\\/]+$/, "");
+  function add(kind: "worktree" | "checkout", destination: HostSwitchTarget,
+    label: string, machine: string, branch?: string) {
+    const { hostId, deviceId, path } = destination;
+    const root = hostId ? hostUri(hostId, path) : deviceId ? sshUri(deviceId, path) : path;
+    const key = pathKey(root);
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push({
+      id: `checkout:${root}`, kind, label, machine, branch,
+      sub: root, target: tab.id, destination,
+    });
+  }
+  for (const tree of trees) {
+    if (tree.prunable != null || pathKey(tree.path) === pathKey(checkoutPathOf(tab))) continue;
+    add("worktree", { hostId: current.hostId, deviceId: current.deviceId, path: tree.path },
+      tree.name, current.label, tree.branch ?? (tree.detached ? `detached @ ${tree.head?.slice(0, 7) ?? "HEAD"}` : undefined));
+  }
+  for (const member of members) {
+    if (member.current) continue;
+    const { hostId, deviceId, path } = member;
+    add("checkout", { hostId, deviceId, path }, repoBasename(path),
+      member.label + (member.online ? "" : " (offline)"));
+  }
+  return items;
+}
+
 /**
  * Flips `item`'s repository in the favorite set (the row's star toggle).
  * Open tabs favorite their root; favorites/recents favorite their path.
@@ -220,8 +268,7 @@ export function fuzzyMatch(
 }
 
 /**
- * Ranks items against `query`: scores `label + " " + sub` (so both the repo
- * name and path fragments match), drops non-matches, sorts by score
+ * Ranks names, branches, machines and paths against the query by score
  * descending. The sort is stable, so ties keep build order (tabs first,
  * then recents by recency); an empty query keeps every item (score 0).
  */
@@ -231,7 +278,8 @@ export function rankSwitcherItems(
 ): RankedItem[] {
   const ranked: RankedItem[] = [];
   for (const item of items) {
-    const match = fuzzyMatch(query, `${item.label} ${item.sub}`);
+    const text = [item.label, item.branch, item.machine, item.sub].filter(Boolean).join(" ");
+    const match = fuzzyMatch(query.trim(), text);
     if (match === null) continue;
     ranked.push({ ...item, score: match.score, positions: match.positions });
   }
@@ -240,12 +288,16 @@ export function rankSwitcherItems(
 }
 
 /**
- * Activates an item: closes the switcher, then focuses the tab (tabs) or
- * opens the repository (recents, via the tab store — failures propagate to
- * the caller, which toasts).
+ * Close the picker and activate the chosen tab, checkout or library entry.
+ * The caller reports failures.
  */
 export async function activateSwitcherItem(item: SwitcherItem): Promise<void> {
   closeSwitcher();
+  if (item.destination) {
+    const switched = await switchTabHost(item.target, item.destination);
+    setActive(switched.id);
+    return;
+  }
   if (item.kind === "tab") {
     setActive(item.target);
     return;

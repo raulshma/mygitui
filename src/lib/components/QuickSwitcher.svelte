@@ -7,18 +7,20 @@
    *
    * Mounted once from App.svelte; a `svelte:window` keydown listener owns
    * Escape (the engine handles the toggle). Fuzzy search (scorer + item
-   * building live in `$lib/stores/switcher.svelte`) over open tabs and
-   * recent repositories; Enter/click activates — `setActive` for tabs,
-   * `openTab` for recents (failures toast, the overlay still closes).
+   * building live in `$lib/stores/switcher.svelte`) over repositories,
+   * worktrees and known machines. Enter or click activates a result.
    *
    * Accessibility: combobox input driving a `listbox` via
    * `aria-activedescendant`; ↑/↓/Home/End navigate, Enter opens, Esc closes.
    */
-  import { recentRepos, tabStore } from "$lib/stores/tabs.svelte";
+  import { worktrees } from "$lib/ipc/client";
+  import type { WorktreeInfo } from "$lib/ipc/types";
+  import { tabStore } from "$lib/stores/tabs.svelte";
   import { favoriteRepos } from "$lib/stores/favoriteRepos.svelte";
   import {
     activateSwitcherItem,
-    buildSwitcherItems,
+    checkoutItems,
+    switcherSnapshot,
     closeSwitcher,
     isSwitcherOpen,
     rankSwitcherItems,
@@ -41,47 +43,53 @@
   const starOutlineIcon = $derived(appIcon("star-outline"));
 
   let query = $state("");
-  let activeIndex = $state(0);
+  let selectedId = $state<string | undefined>();
   let inputEl: HTMLInputElement | null = $state(null);
   let panelEl: HTMLElement | null = $state(null);
   /** Element focused before the switcher opened (restored on close). */
   let restoreTo: HTMLElement | null = null;
 
-  // Snapshot recents/tabs while computing matches; guarded on `open` so
-  // status/tab updates while the overlay is closed do not recompute lists.
-  const items = $derived(
-    open
-      ? buildSwitcherItems(recentRepos.list(), tabStore.tabs, favoriteRepos.favorites)
-      : [],
-  );
-  const ranked = $derived(open ? rankSwitcherItems(items, query) : []);
-
-  /**
-   * Flat render list: the ranked rows are grouped into a Favorites block
-   * (first) and an Open tabs & recents block (second), with separator
-   * headings between them (`role="separator"` listbox children — keyboard
-   * navigation stays on `ranked`'s option indexes and skips these).
-   * `favoriteRepos.favorites` is only read to re-render the stars when the
-   * set flips.
-   */
-  type RenderRow = { type: "option"; item: RankedItem; index: number } | { type: "separator"; label: string };
-  const rows = $derived.by<RenderRow[]>(() => {
-    if (!open) return [];
-    void favoriteRepos.favorites;
-    const favs: RenderRow[] = [];
-    const rest: RenderRow[] = [];
-    ranked.forEach((item, index) => {
-      (item.kind === "favorite" ? favs : rest).push({ type: "option", item, index });
+  const current = $derived(open ? tabStore.active : null);
+  let trees = $state.raw<WorktreeInfo[]>([]);
+  let treeStatus = $state("");
+  $effect(() => {
+    const id = current?.id;
+    trees = [];
+    treeStatus = "";
+    if (!id || current?.openError) return;
+    let cancelled = false;
+    treeStatus = "Loading worktrees…";
+    void worktrees(id).then((result) => {
+      if (cancelled) return;
+      trees = result ?? [];
+      treeStatus = "";
+    }).catch(() => {
+      if (!cancelled) treeStatus = "Worktrees unavailable";
     });
-    const out: RenderRow[] = [];
-    if (favs.length > 0) {
-      out.push({ type: "separator", label: "Favorites" });
-      out.push(...favs);
-      if (rest.length > 0) out.push({ type: "separator", label: "Repositories" });
-    }
-    out.push(...rest);
-    return out;
+    return () => { cancelled = true; };
   });
+
+  const items = $derived.by(() => {
+    if (!open) return [];
+    const destinations = current ? checkoutItems(current, trees) : [];
+    const roots = new Set(destinations.map((item) => item.sub));
+    const repos = switcherSnapshot().items.filter((item) => item.kind === "tab" || !roots.has(item.sub));
+    const openRoots = new Set(repos.filter((item) => item.kind === "tab").map((item) => item.sub));
+    return [
+      ...repos.filter((item) => item.kind === "tab"),
+      ...destinations.filter((item) => !openRoots.has(item.sub)),
+      ...repos.filter((item) => item.kind !== "tab"),
+    ];
+  });
+  const ranked = $derived(rankSwitcherItems(items, query));
+  const activeIndex = $derived(Math.max(0, ranked.findIndex((item) => item.id === selectedId)));
+  const sections = {
+    tab: "Open repositories",
+    worktree: "Worktrees",
+    checkout: "Other checkouts",
+    favorite: "Favorites",
+    recent: "Recent repositories",
+  };
 
   // Opening resets the session, remembers the invoker and focuses the
   // input; closing restores focus there and clears it.
@@ -92,7 +100,7 @@
           ? document.activeElement
           : null;
       query = "";
-      activeIndex = 0;
+      selectedId = undefined;
       inputEl?.focus();
     } else if (restoreTo !== null) {
       restoreTo.focus();
@@ -103,9 +111,7 @@
   // Keep the highlighted option inside the (possibly filtered) list.
   $effect(() => {
     if (!open) return;
-    if (activeIndex >= ranked.length) {
-      activeIndex = Math.max(0, ranked.length - 1);
-    }
+    panelEl?.querySelector(`#sw-opt-${activeIndex}`)?.scrollIntoView?.({ block: "nearest" });
   });
 
   function close(): void {
@@ -143,17 +149,19 @@
   function onInputKeydown(event: KeyboardEvent): void {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (!ranked.length) return;
       const delta = event.key === "ArrowDown" ? 1 : -1;
-      activeIndex = Math.min(
+      const index = Math.min(
         ranked.length - 1,
         Math.max(0, activeIndex + delta),
       );
+      selectedId = ranked[index]?.id;
     } else if (event.key === "Home") {
       event.preventDefault();
-      activeIndex = 0;
+      selectedId = undefined;
     } else if (event.key === "End") {
       event.preventDefault();
-      activeIndex = Math.max(0, ranked.length - 1);
+      selectedId = ranked.at(-1)?.id;
     } else if (event.key === "Enter") {
       const item = ranked[activeIndex];
       if (item) {
@@ -173,7 +181,7 @@
     }
   }
 
-  /** Matched label characters (positions index `label + " " + sub`). */
+  /** The label comes first in the search text. */
   function labelHits(item: RankedItem): Set<number> {
     const len = item.label.length;
     return new Set(item.positions.filter((p) => p < len));
@@ -200,7 +208,7 @@
     onkeydown={onScrimKeydown}
   >
     <div
-      class="panel flex flex-col overflow-hidden w-[min(34rem,calc(100vw-2rem))] bg-popover text-popover-foreground rounded-xl shadow-lg"
+      class="panel flex flex-col overflow-hidden w-[min(39rem,calc(100vw-2rem))] bg-popover text-popover-foreground rounded-xl shadow-lg"
       role="dialog"
       aria-modal="true"
       aria-label="Quick switcher"
@@ -210,7 +218,7 @@
       onkeydown={onPanelKeydown}
     >
       <Input
-        class="search m-3 h-auto rounded-full border-0 bg-muted px-4 py-2.5 text-sm shadow-none ring-0 focus-visible:border-0 focus-visible:ring-2 focus-visible:ring-ring"
+        class="search m-3 w-auto h-auto rounded-full border-0 bg-muted px-4 py-2.5 text-sm shadow-none ring-0 focus-visible:border-0 focus-visible:ring-2 focus-visible:ring-ring"
         type="text"
         role="combobox"
         aria-expanded="true"
@@ -218,7 +226,8 @@
         aria-activedescendant={ranked.length > 0 ? `sw-opt-${activeIndex}` : undefined}
         aria-label="Search repositories"
         aria-autocomplete="list"
-        placeholder="Search open tabs and recent repositories…"
+        placeholder="Search repositories, worktrees or machines…"
+        oninput={() => (selectedId = undefined)}
         bind:value={query}
         bind:ref={inputEl}
         onkeydown={onInputKeydown}
@@ -229,21 +238,17 @@
         role="listbox"
         aria-label="Repositories"
       >
-        {#each rows as row (row.type === "option" ? row.item.id : `sep-${row.label}`)}
-          {#if row.type === "separator"}
-            <li
-              class="sep px-3 pt-2 pb-1 text-ui-micro font-semibold uppercase tracking-wide text-muted-foreground"
-              role="separator"
-              aria-orientation="horizontal"
-            >{row.label}</li>
-          {:else}
-            {@const item = row.item}
-            {@const i = row.index}
+        {#each ranked as item, i (item.id)}
             {@const isActive = i === activeIndex}
             {@const hits = labelHits(item)}
+            {#if !query.trim() && ranked[i - 1]?.kind !== item.kind}
+              <li class="sep px-3 pt-2 pb-1 text-ui-micro font-semibold uppercase tracking-wide text-muted-foreground" role="presentation">
+                {sections[item.kind]}
+              </li>
+            {/if}
             <li
               id={`sw-opt-${i}`}
-              class="option flex items-center gap-2 px-3 py-2 rounded-full cursor-pointer min-w-0 {isActive
+              class="option flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer min-w-0 {isActive
                 ? 'bg-accent text-accent-foreground'
                 : 'text-popover-foreground'}"
               class:active={isActive}
@@ -251,34 +256,44 @@
               aria-selected={isActive}
               onclick={() => void activate(item)}
               onkeydown={(event) => {
-                if (event.key === "Enter") {
+                if (event.target === event.currentTarget && event.key === "Enter") {
                   event.preventDefault();
                   void activate(item);
                 }
               }}
-              onmouseenter={() => (activeIndex = i)}
+              onmousemove={() => (selectedId = item.id)}
             >
-              <span class="label min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
-                {#each item.label as ch, j (j)}<span
-                    class:hl={hits.has(j)}
-                    class:text-primary-ink={hits.has(j) && !isActive}
-                    class:underline={hits.has(j) && isActive}
-                    class:font-bold={hits.has(j)}
-                  >{ch}</span>{/each}
-              </span>
-              <span
-                class="sub flex-1 min-w-0 font-mono text-ui-micro whitespace-nowrap overflow-hidden text-ellipsis {isActive
+              <div class="min-w-0 flex-1" title={item.sub}>
+                <div class="flex items-baseline gap-2">
+                  <span class="label min-w-0 font-medium whitespace-nowrap overflow-hidden text-ellipsis">
+                    {#each item.label as ch, j (j)}<span
+                        class:hl={hits.has(j)}
+                        class:text-primary-ink={hits.has(j) && !isActive}
+                        class:underline={hits.has(j) && isActive}
+                        class:font-bold={hits.has(j)}
+                      >{ch}</span>{/each}
+                  </span>
+                  {#if item.branch}
+                    <span class="max-w-[55%] truncate text-ui-meta opacity-80">{item.branch}</span>
+                  {/if}
+                </div>
+                <span
+                  class="sub block min-w-0 font-mono text-ui-micro whitespace-nowrap overflow-hidden text-ellipsis {isActive
                   ? 'text-accent-foreground/80'
                   : 'text-muted-foreground'}"
-              >{item.sub}</span>
-              {#if item.kind === "tab"}
+                >{item.destination?.path ?? item.sub}</span>
+              </div>
+              {#if item.machine}
+                <span class="max-w-36 truncate text-ui-meta">{item.machine}</span>
+              {/if}
+              {#if item.kind === "tab" || item.destination}
                 <Badge
                   class="badge shrink-0 uppercase tracking-[0.05em] {isActive
                     ? 'border-accent-foreground/40 text-accent-foreground'
                     : 'text-primary-ink'}"
                   variant="outline"
-                  aria-label="Open tab"
-                >open</Badge>
+                  aria-label={item.kind === "tab" ? "Open tab" : item.kind}
+                >{item.kind === "tab" ? (item.target === current?.id ? "current" : "open") : item.kind}</Badge>
               {/if}
               <Hint label={favoriteRepos.has(item.sub) ? "Remove from favorites" : "Add to favorites"}>
                 {#snippet child({ props })}
@@ -303,7 +318,6 @@
                 {/snippet}
               </Hint>
             </li>
-          {/if}
         {/each}
         {#if ranked.length === 0}
           <li
@@ -316,6 +330,7 @@
           </li>
         {/if}
       </ul>
+      {#if treeStatus}<div role="status" class="px-4 pb-2 text-ui-meta text-muted-foreground">{treeStatus}</div>{/if}
       <footer class="hint px-4 pt-2 pb-3 border-t border-border text-muted-foreground text-ui-micro">↑↓ navigate · ↵ open · esc close · cmd/ctrl+Shift+K toggle</footer>
     </div>
   </div>
