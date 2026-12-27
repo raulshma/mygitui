@@ -934,6 +934,12 @@ impl Libgit2Engine {
     pub(crate) fn worktrees_impl(&self, repo: &Repository) -> EngineResult<Vec<WorktreeInfo>> {
         // M12: the main worktree leads the list; libgit2's `git_worktree_list`
         // only ever returns linked ones. HEAD comes from the main gitdir.
+        let main = if repo.is_worktree() {
+            Some(Repository::open(repo.commondir())?)
+        } else {
+            None
+        };
+        let repo = main.as_ref().unwrap_or(repo);
         let mut out = vec![main_worktree_info(repo)];
         for entry in repo.worktrees()?.iter() {
             let Some(name) = entry.ok().flatten() else {
@@ -1478,6 +1484,16 @@ mod tests {
             .expect("linked entry");
         assert!(!linked.is_main, "linked entries are not main");
         assert_eq!(linked.branch.as_deref(), Some("linked"));
+
+        let from_link = ENGINE
+            .worktrees_impl(&Repository::open(&linked_path).unwrap())
+            .unwrap();
+        assert_eq!(from_link.len(), 2);
+        assert_eq!(from_link[0].path, main.path);
+        assert_eq!(from_link[0].branch, main.branch);
+        assert!(from_link[0].is_main);
+        assert_eq!(from_link[1].path, linked.path);
+        assert!(!from_link[1].is_main);
     }
 
     #[test]

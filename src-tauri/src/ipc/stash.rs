@@ -321,6 +321,31 @@ pub async fn worktrees(
     .await
 }
 
+/// Read cached local checkout paths without attaching a session or watcher.
+/// A stale path must not prevent other repositories from being listed.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_worktrees(paths: Vec<String>) -> Result<Vec<WorktreeInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = crate::engine::libgit2::Libgit2Engine::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut trees = Vec::new();
+        for path in paths {
+            let Ok(repo) = git2::Repository::open(path) else {
+                continue;
+            };
+            if repo.is_bare() || !seen.insert(repo.commondir().to_path_buf()) {
+                continue;
+            }
+            if let Ok(list) = engine.worktrees_impl(&repo) {
+                trees.extend(list);
+            }
+        }
+        trees
+    })
+    .await
+    .map_err(|e| format!("local_worktrees task failed: {e}"))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn worktree_add(
     repo_id: RepoId,

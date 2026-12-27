@@ -22,6 +22,14 @@ export interface MenuEntryAction {
 export interface MenuItem {
   id: string;
   label: string;
+  /** Non-interactive section label above this item. */
+  heading?: string;
+  headingIcon?: IconifyIcon;
+  badge?: string;
+  current?: boolean;
+  title?: string;
+  detail?: string;
+  ariaLabel?: string;
   /** Optional leading icon (Iconify icon data, drawn at 16px). */
   icon?: IconifyIcon;
   /** Renders in the danger color (destructive actions). */

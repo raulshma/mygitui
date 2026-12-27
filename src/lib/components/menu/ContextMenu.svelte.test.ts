@@ -24,3 +24,17 @@ describe("ContextMenu keyboard activation", () => {
     expect(contextMenu.open).toBe(false);
   });
 });
+
+it("keeps machine headings out of the selectable checkout rows", async () => {
+  render(ContextMenu);
+  contextMenu.show(20, 20, [
+    { id: "one", heading: "This machine", label: "repo", detail: "D:/repo",
+      ariaLabel: "This machine — repo — D:/repo", run: vi.fn() },
+    { id: "two", label: "review", detail: "C:/trees/review",
+      ariaLabel: "This machine — review — C:/trees/review", run: vi.fn() },
+  ]);
+  await screen.findByRole("menuitem", { name: /This machine — review/ });
+  expect(screen.getAllByText("This machine")).toHaveLength(1);
+  expect(screen.getAllByRole("menuitem")).toHaveLength(2);
+  expect(screen.getByTitle("C:/trees/review").textContent).toContain("review");
+});

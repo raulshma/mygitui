@@ -2214,6 +2214,11 @@ export async function stashBranch(
   return invokeTauri("stash_branch", { repo_id: repoId, name, index });
 }
 
+/** Inspect local checkouts even while the tab is attached to another machine. */
+export function localWorktrees(paths: string[]): Promise<WorktreeInfo[]> {
+  return call<WorktreeInfo[]>("local_worktrees", { paths });
+}
+
 export async function worktrees(repoId: string): Promise<WorktreeInfo[]> {
   return invokeTauri("worktrees", { repo_id: repoId });
 }

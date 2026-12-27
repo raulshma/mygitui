@@ -447,6 +447,7 @@ pub fn run() {
             ipc::stash::stash_store,
             ipc::stash::stash_branch,
             ipc::stash::worktrees,
+            ipc::stash::local_worktrees,
             ipc::stash::worktree_add,
             ipc::stash::worktree_remove,
             ipc::log::reflog,

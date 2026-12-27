@@ -1,4 +1,4 @@
-import { parseSshUri, type Tab } from "./tabs.svelte";
+import { parseSshUri, type HostSwitchTarget, type Tab } from "./tabs.svelte";
 import { hostCheckouts } from "./hostCheckouts.svelte";
 import { repositoryIdentityCache } from "./repositoryIdentityCache.svelte";
 import { remoteDeviceChipLabel, remoteDevices } from "./remoteDevices.svelte";
@@ -21,99 +21,57 @@ export function deviceLabel(deviceId: string): string {
   );
 }
 
+export function machineKey({ hostId, deviceId }: HostSwitchTarget): string {
+  if (deviceId) return "device:" + deviceId;
+  return hostId && hostId !== hostCheckouts.localHostId ? "host:" + hostId : "local";
+}
+
+/** Compare Windows aliases without folding case on POSIX or changing the IPC path. */
+export function checkoutKey(destination: HostSwitchTarget): string {
+  const { path } = destination;
+  const windows = /^[a-z]:[\\/]|^\\\\|^\/\//i.test(path);
+  const normalized = windows ? path.replace(/[\\/]+/g, "/").toLowerCase() : path;
+  return JSON.stringify([machineKey(destination), normalized.replace(/\/+$/, "")]);
+}
+
 export function checkoutMembers(current: Tab): MemberOption[] {
   const out: MemberOption[] = [];
   const seen = new Set<string>();
-  const currentHostId = current.hostId ?? null;
-  const currentDeviceId = current.deviceId ?? null;
-  const currentPath = current.checkoutPath ?? current.root;
-  if (current.repositoryKey) {
-    for (const [hostId, entry] of Object.entries(hostCheckouts.entries)) {
-      for (const checkout of entry.checkouts) {
-        if (groupingKeyOf(checkout.identity) !== current.repositoryKey) continue;
-        if (hostId === hostCheckouts.localHostId && !currentHostId && !currentDeviceId && checkout.path === currentPath) continue;
-        const key = `host:${hostId}\n${checkout.path}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          hostId,
-          deviceId: null,
-          path: checkout.path,
-          label: hostCheckouts.labelFor(hostId),
-          online: entry.online,
-          current: currentHostId === hostId && checkout.path === currentPath,
-        });
+  function add(hostId: string | null, deviceId: string | null, path: string, online: boolean) {
+    const destination = { hostId, deviceId, path };
+    const key = checkoutKey(destination);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const label = deviceId ? deviceLabel(deviceId)
+      : hostId && hostId !== hostCheckouts.localHostId ? hostCheckouts.labelFor(hostId)
+      : "This machine";
+    out.push({ ...destination, label, online, current: out.length === 0 });
+  }
+
+  // Preserve the active tab's exact route when both caches report aliases.
+  const host = current.hostId ?? null;
+  const device = current.deviceId ?? null;
+  add(host, device, checkoutPathOf(current), device
+    ? remoteDevices.statusOf(device) === "connected"
+    : host ? (hostCheckouts.entry(host)?.online ?? true) : true);
+  if (!current.repositoryKey) return out;
+
+  for (const [hostId, entry] of Object.entries(hostCheckouts.entries)) {
+    for (const checkout of entry.checkouts) {
+      if (groupingKeyOf(checkout.identity) === current.repositoryKey) {
+        add(hostId, null, checkout.path, entry.online);
       }
-    }
-    // Local-machine Checkouts the Host cache hasn't enumerated (the
-    // Local Host's daemon registry only knows Checkouts opened
-    // through it): plain-path roots with a matching cached identity
-    // are members too — without this, "This machine" silently drops
-    // out of the menu whenever the cache lacks the Local entry.
-    // Skipped when the Local Host entry already covers the path.
-    const localHostId = hostCheckouts.localHostId;
-    for (const root of Object.keys(repositoryIdentityCache.entries)) {
-      const parsed = parseSshUri(root);
-      if (!parsed) {
-        if (root.includes("://")) continue;
-        if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
-        if (
-          localHostId !== null &&
-          out.some((m) => m.hostId === localHostId && m.path === root)
-        ) {
-          continue;
-        }
-        const key = `local\n${root}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          hostId: null,
-          deviceId: null,
-          path: root,
-          label: "This machine",
-          online: true,
-          current:
-            currentHostId === null &&
-            currentDeviceId === null &&
-            checkoutPathOf(current) === root,
-        });
-        continue;
-      }
-      if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
-      const key = `device:${parsed.deviceId}\n${parsed.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        hostId: null,
-        deviceId: parsed.deviceId,
-        path: parsed.path,
-        label: deviceLabel(parsed.deviceId),
-        online: remoteDevices.statusOf(parsed.deviceId) === "connected",
-        current:
-          currentDeviceId === parsed.deviceId && checkoutPathOf(current) === parsed.path,
-      });
     }
   }
-  if (!out.some((m) => m.current)) {
-    out.unshift(
-      currentDeviceId
-        ? {
-            hostId: null,
-            deviceId: currentDeviceId,
-            path: parseSshUri(current.root)?.path ?? currentPath,
-            label: deviceLabel(currentDeviceId),
-            online: remoteDevices.statusOf(currentDeviceId) === "connected",
-            current: true,
-          }
-        : {
-            hostId: currentHostId,
-            deviceId: null,
-            path: currentPath,
-            label: currentHostId ? hostCheckouts.labelFor(currentHostId) : "This machine",
-            online: true,
-            current: true,
-          },
-    );
+  // The daemon registry may omit local checkouts opened directly by the client.
+  for (const root of Object.keys(repositoryIdentityCache.entries)) {
+    if (repositoryIdentityCache.keyFor(root) !== current.repositoryKey) continue;
+    const parsed = parseSshUri(root);
+    if (parsed) {
+      add(null, parsed.deviceId, parsed.path, remoteDevices.statusOf(parsed.deviceId) === "connected");
+    } else if (!root.includes("://")) {
+      add(null, null, root, true);
+    }
   }
   return out;
 }

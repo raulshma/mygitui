@@ -21,7 +21,7 @@
     tabStore,
   } from "$lib/stores/tabs.svelte";
   import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
-  import { checkoutMembers, checkoutPathOf, deviceLabel, type MemberOption } from "$lib/stores/checkoutMembers";
+  import { checkoutMembers, checkoutPathOf, deviceLabel, machineKey, type MemberOption } from "$lib/stores/checkoutMembers";
   import {
     remoteDevices,
   } from "$lib/stores/remoteDevices.svelte";
@@ -32,7 +32,9 @@
     suggestCloneDestination,
     suggestDeviceCloneDestination,
   } from "$lib/stores/hostClone";
-  import { showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
+  import { contextMenu, showMenuAtElement, type MenuEntry } from "$lib/components/menu/contextMenuStore.svelte";
+  import { localWorktrees, worktrees } from "$lib/ipc/client";
+  import { shortCheckoutPath, worktreeGroups, type WorktreeListing } from "./worktreeMenu";
   import { describeError } from "$lib/errors";
   import { toast } from "$lib/toast";
 
@@ -168,14 +170,28 @@
     }
   }
 
-  function openMenu(): void {
-    if (!anchorEl) return;
-    const entries: MenuEntry[] = members.map((m) => ({
-      id: `${m.deviceId ? `device:${m.deviceId}` : (m.hostId ?? "local")}:${m.path}`,
-      label: `${m.current ? "✓ " : ""}${m.label} — ${m.path}${m.online ? "" : " (offline)"}`,
-      disabled: m.current,
-      run: () => void pick(m),
-    }));
+  function buildMenu(options: MemberOption[], listings: WorktreeListing[]): MenuEntry[] {
+    const entries: MenuEntry[] = [];
+    for (const [key, group] of worktreeGroups(options, listings)) {
+      if (entries.length) entries.push({ separator: true });
+      const machine = group[0]!.member.label + (group.some(({ member }) => member.online) ? "" : " (offline)");
+      group.forEach(({ member, label, badge }, index) => {
+        entries.push({
+          id: key + ":" + member.path,
+          heading: index === 0 ? machine : undefined,
+          headingIcon: iconHost,
+          icon: appIcon(badge === "Checkout" ? "folder" : "account-tree")!,
+          label,
+          badge,
+          current: member.current,
+          detail: shortCheckoutPath(member.path),
+          title: member.path,
+          ariaLabel: [machine, label, badge, member.current && "Current", member.path].filter(Boolean).join(" — "),
+          disabled: member.current,
+          run: () => void pick(member),
+        });
+      });
+    }
     // ADR 0009 Phase 3: clone onto a machine that doesn't hold this
     // Repository yet (daemon-executed for Hosts, SSH-exec for Devices;
     // needs a cache-known remote URL).
@@ -202,7 +218,36 @@
         });
       }
     }
-    showMenuAtElement(anchorEl, entries);
+    return entries;
+  }
+
+  function openMenu(): void {
+    if (!anchorEl || !tab) return;
+    const id = tab.id;
+    const options = members;
+    const current = options.find((m) => m.current)!;
+    const listings: WorktreeListing[] = [];
+    showMenuAtElement(anchorEl, buildMenu(options, listings));
+    // Populate each machine independently. A slow response must never reopen
+    // a dismissed menu or overwrite a newer menu at the same anchor.
+    const opened = contextMenu.entries;
+    function read(source: MemberOption, request: ReturnType<typeof worktrees>) {
+      void request.then((trees) => {
+        if (!trees?.length || tab?.id !== id || contextMenu.entries !== opened) return;
+        listings.push({ source, trees });
+        opened.splice(0, opened.length, ...buildMenu(options, listings));
+      }).catch(() => {
+        // Keep cached checkout paths available when a listing fails.
+      });
+    }
+
+    const local = options.filter((m) => machineKey(m) === "local");
+    if (machineKey(current) !== "local" && !tab.openError) {
+      read(current, worktrees(id));
+    }
+    if (local.length) {
+      read(local[0]!, localWorktrees(local.map((m) => m.path)));
+    }
   }
 
   onMount(() => {
@@ -236,7 +281,7 @@
 </script>
 
 {#if visible && tab}
-  <Hint label={`Run on — ${currentLabel}`}>
+  <Hint label={`Run on — ${currentLabel} — ${checkoutPathOf(tab)}`}>
     {#snippet child({ props })}
       <Button
         bind:ref={anchorEl}

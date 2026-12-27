@@ -130,6 +130,7 @@ pub const ALL_OPS: &[&str] = &[
     "lfs_run",
     "lfs_status",
     "lfs_unlock",
+    "local_worktrees",
     "machine_acl_apply",
     "machine_acl_list",
     "machine_acl_remove",

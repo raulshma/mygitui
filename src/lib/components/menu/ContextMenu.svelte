@@ -121,14 +121,26 @@
   <DropdownMenu.Content
     customAnchor={anchor}
     align={contextMenu.align}
-    class="menu z-1000 w-auto min-w-44 max-w-80"
+    class={contextMenu.entries.some((e) => !isSeparator(e) && e.detail)
+      ? "menu z-1000 w-96 max-w-[calc(100vw-1rem)]"
+      : "menu z-1000 w-auto min-w-44 max-w-80"}
     {onCloseAutoFocus}
   >
-    {#each contextMenu.entries as entry, index (index)}
+    {#each contextMenu.entries as entry, index (!isSeparator(entry) && entry.detail ? entry.id : index)}
       {#if isSeparator(entry)}
         <DropdownMenu.Separator />
       {:else}
+        {#if entry.heading}
+          <DropdownMenu.Label class="flex items-center gap-2 text-sm font-semibold text-foreground">
+            {#if entry.headingIcon}<Icon icon={entry.headingIcon} size={16} />{/if}
+            <span class="min-w-0 truncate" title={entry.heading}>{entry.heading}</span>
+          </DropdownMenu.Label>
+        {/if}
         <DropdownMenu.Item
+          aria-label={entry.ariaLabel}
+          aria-current={entry.current ? "true" : undefined}
+          class={entry.current ? "data-disabled:pointer-events-auto data-disabled:opacity-100" : undefined}
+          title={entry.title}
           variant={entry.danger ? "destructive" : "default"}
           disabled={entry.disabled}
           onSelect={() => run(entry)}
@@ -138,7 +150,22 @@
               <Icon icon={entry.icon} />
             </span>
           {/if}
-          <span class="label min-w-0 flex-1 overflow-hidden text-ellipsis" title={entry.label}>{entry.label}</span>
+          {#if entry.detail}
+            <span class="min-w-0 flex-1" title={entry.title ? undefined : entry.detail}>
+              <span class="flex items-center gap-2">
+                <span class="label min-w-0 flex-1 truncate font-medium">{entry.label}</span>
+                {#if entry.badge}
+                  <span class="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs text-secondary-foreground">{entry.badge}</span>
+                {/if}
+              </span>
+              <span class="flex items-center gap-2 text-xs">
+                <span class="min-w-0 flex-1 truncate text-muted-foreground">{entry.detail}</span>
+                {#if entry.current}<span class="shrink-0 font-medium text-primary">✓ Current</span>{/if}
+              </span>
+            </span>
+          {:else}
+            <span class="label min-w-0 flex-1 overflow-hidden text-ellipsis" title={entry.label}>{entry.label}</span>
+          {/if}
           {#if entry.action}
             {@const action = entry.action}
             <Hint label={action.label} side="left">

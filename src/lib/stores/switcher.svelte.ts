@@ -24,7 +24,8 @@ import {
   type Tab,
 } from "$lib/stores/tabs.svelte";
 import type { WorktreeInfo } from "$lib/ipc/types";
-import { checkoutMembers, checkoutPathOf, deviceLabel } from "./checkoutMembers";
+import { repoBasename } from "./repoBasename";
+import { checkoutKey, checkoutMembers, deviceLabel } from "./checkoutMembers";
 import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import { repositoryIdentityCache } from "$lib/stores/repositoryIdentityCache.svelte";
 import { groupingKeyOf } from "$lib/overview/repositoryGrouping";
@@ -121,11 +122,7 @@ export function normalizeRepoPath(path: string): string {
     .replace(/\/+$/, "");
 }
 
-/** Final path segment (`C:\x\repo` and `repo/` both → `repo`). */
-export function repoBasename(path: string): string {
-  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1]! : path;
-}
+export { repoBasename } from "./repoBasename";
 
 /**
  * Builds the switcher list: open tabs first (switching is instant), then
@@ -190,13 +187,12 @@ export function checkoutItems(tab: Tab, trees: readonly WorktreeInfo[]): Switche
   const members = checkoutMembers(tab);
   const current = members.find((member) => member.current)!;
   const items: SwitcherItem[] = [];
-  const seen = new Set<string>();
-  const pathKey = (path: string) => path.replace(/[\\/]+$/, "");
+  const seen = new Set([checkoutKey(current)]);
   function add(kind: "worktree" | "checkout", destination: HostSwitchTarget,
     label: string, machine: string, branch?: string) {
     const { hostId, deviceId, path } = destination;
     const root = hostId ? hostUri(hostId, path) : deviceId ? sshUri(deviceId, path) : path;
-    const key = pathKey(root);
+    const key = checkoutKey(destination);
     if (seen.has(key)) return;
     seen.add(key);
     items.push({
@@ -205,7 +201,7 @@ export function checkoutItems(tab: Tab, trees: readonly WorktreeInfo[]): Switche
     });
   }
   for (const tree of trees) {
-    if (tree.prunable != null || pathKey(tree.path) === pathKey(checkoutPathOf(tab))) continue;
+    if (tree.prunable != null) continue;
     add("worktree", { hostId: current.hostId, deviceId: current.deviceId, path: tree.path },
       tree.name, current.label, tree.branch ?? (tree.detached ? `detached @ ${tree.head?.slice(0, 7) ?? "HEAD"}` : undefined));
   }

@@ -5,6 +5,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { checkoutMembers } from "./checkoutMembers";
+import { hostCheckouts } from "./hostCheckouts.svelte";
+import { repositoryIdentityCache } from "./repositoryIdentityCache.svelte";
 import { openRepo, repoStatus } from "$lib/ipc/client";
 import {
   openTab,
@@ -345,6 +348,36 @@ describe("checkout destinations", () => {
     name: "review", path: "/repo-review", branch: "fix/navigation",
     head: null, detached: false, locked: false, prunable: null, is_main: false,
   };
+
+  it("merges Windows aliases across local caches and keeps other machines and worktrees", () => {
+    const identity = { canonical_key: "example/repo", display_name: "repo" };
+    const source = { ...tab("r1", "D:\\Projects\\repo"), repositoryKey: identity.canonical_key };
+    const entry = {
+      fetchedAt: 1, online: true, error: null, sessions: [],
+      checkouts: [{ path: "D:/Projects/repo", checkout_id: "1", display_name: "repo", last_opened: "", identity }],
+    };
+    const previous = [hostCheckouts.entries, hostCheckouts.localHostId, repositoryIdentityCache.entries] as const;
+    try {
+      hostCheckouts.localHostId = "desktop";
+      hostCheckouts.entries = { desktop: entry, other: entry };
+      repositoryIdentityCache.entries = {
+        "d:/projects/repo/": identity, "C:/trees/review": identity,
+        "/repo": identity, "/Repo": identity,
+      };
+      expect(checkoutMembers(source).map(m => [m.hostId, m.path, m.current])).toEqual([
+        [null, source.root, true], ["other", "D:/Projects/repo", false],
+        [null, "C:/trees/review", false], [null, "/repo", false], [null, "/Repo", false],
+      ]);
+      const items = checkoutItems(source, [
+        { ...tree, path: "D:/Projects/repo" }, { ...tree, path: "C:\\trees\\review" },
+      ]);
+      expect(items.map(item => item.sub)).toEqual([
+        "C:\\trees\\review", expect.stringContaining("other"), "/repo", "/Repo",
+      ]);
+    } finally {
+      [hostCheckouts.entries, hostCheckouts.localHostId, repositoryIdentityCache.entries] = previous;
+    }
+  });
 
   it("filters the current, duplicate and prunable worktrees on the host", () => {
     const source = { ...tab("r1", "host://mini/repo"), hostId: "mini", checkoutPath: "/repo" };
