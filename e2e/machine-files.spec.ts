@@ -84,3 +84,16 @@ test("machine files: toggle off returns to the workspace", async ({ page }) => {
 
   expect(tracked.errors, tracked.errors.join("\n")).toEqual([]);
 });
+
+test("machine files opens text in the editor", async ({ page }) => {
+  const tracked = trackErrors(page);
+  await seedStorage(page, recentRepos(["/tmp/repo"]));
+  await installTauriMock(page);
+  await openRecentRepo(page);
+  await page
+    .getByRole("button", { name: "Machine files — browse files on all your machines" })
+    .click();
+  await page.getByText("a.txt").first().dblclick();
+  await expect(page.locator(".cm-content")).toContainText("hello");
+  expect(tracked.errors).toEqual([]);
+});

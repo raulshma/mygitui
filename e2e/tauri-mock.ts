@@ -891,7 +891,7 @@ function BOOTSTRAP(options: TauriMockOptions): void {
       case "machine_stat": {
         const found = machineFindEntry(path);
         if (!found) return { __error__: `\`${path}\`: not found` };
-        return { ...found };
+        return { ...found, file_kind: found.kind === "file" ? "text" : null };
       }
       case "machine_hash_file": {
         const found = machineFindEntry(path);

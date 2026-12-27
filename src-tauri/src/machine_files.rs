@@ -538,7 +538,7 @@ fn local_write_atomic(
 pub(crate) fn local_hash(path: &Path) -> Result<String, String> {
     let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", display_path(path)))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 256 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = f
             .read(&mut buf)
@@ -940,7 +940,7 @@ async fn device_read(session: &Arc<DeviceSession>, path: &str) -> Result<Vec<u8>
         .await
         .map_err(|e| format!("open {abs}: {e}"))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut chunk)
@@ -1048,7 +1048,7 @@ async fn device_hash(session: &Arc<DeviceSession>, path: &str) -> Result<String,
         .await
         .map_err(|e| format!("open {abs}: {e}"))?;
     let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut chunk)
@@ -2703,6 +2703,27 @@ pub async fn machine_archive_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_and_hash_commands_keep_chunk_buffers_off_the_stack() {
+        // Tauri moves the entire command future through its async wrappers
+        // even for local files. An inline SFTP buffer inflates both lanes.
+        fn future_size<F>(
+            _: impl FnOnce(MachineTarget, String, AppHandle, State<'static, DeviceRegistry>) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        for (name, bytes) in [
+            ("read", future_size(machine_read_file)),
+            ("hash", future_size(machine_hash_file)),
+        ] {
+            assert!(
+                bytes < 32 * 1024,
+                "{name} command future uses {bytes} bytes"
+            );
+        }
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
