@@ -199,10 +199,14 @@ test("floating assistant: outside click collapses mid-run into the status pill",
   await expect(dialog).toBeVisible({ timeout: 15_000 });
   await dialog.getByRole("button", { name: "Explain working copy" }).click();
 
-  // Click bare workspace (top-left, far from the bottom-right panel):
-  // the panel collapses, the run continues, and the button becomes the
-  // status pill showing live progress.
-  await page.mouse.click(60, 60);
+  // Click bare workspace (top of the window, far from the bottom-right
+  // panel): the panel collapses, the run continues, and the button becomes
+  // the status pill showing live progress. The empty right end of the
+  // repo-identity row is bare by construction — a fixed (60, 60) sat 2px
+  // from the repo-name button (the quick-switcher trigger, whose scrim
+  // then swallowed the pill click) and hit it on some font renderings.
+  const identity = (await page.locator(".repo-identity").boundingBox())!;
+  await page.mouse.click(identity.x + identity.width - 24, identity.y + identity.height / 2);
   await expect(dialog).toBeHidden({ timeout: 15_000 });
   const pill = page.getByRole("button", { name: /AI assistant running/ });
   await expect(pill).toBeVisible({ timeout: 15_000 });
