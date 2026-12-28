@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
   /**
    * Header branch switcher — the repo header's read-only branch chip turned
    * into a searchable branch popover (VS Code style).
@@ -54,6 +55,7 @@
     syncSuccessMessage,
   } from "$lib/git/sync";
   import { copyText } from "$lib/clipboard";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import { ai } from "$lib/ai/ai.svelte";
   import AiFeatureButton from "$lib/components/ai/AiFeatureButton.svelte";
@@ -450,7 +452,7 @@
     try {
       const outcome = await fetchDefaultRemote(repoId);
       if (outcome.kind === "skipped") {
-        toast(syncSkipMessage(outcome.reason, "fetch"), { kind: "error" });
+        toast(syncSkipMessage(outcome.reason, "fetch"), syncRecovery(repoId, outcome.reason));
         return;
       }
       toast(syncSuccessMessage("fetch", outcome), { kind: "success" });
@@ -853,7 +855,7 @@
         variant="ghost"
         size="sm"
         type="button"
-        disabled={fetchBusy}
+        disabled={fetchBusy || isLocalOnly(repoId)}
         onclick={() => void onFetch()}
       >
         <Icon icon={iconFetch} size={14} />

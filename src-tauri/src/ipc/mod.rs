@@ -39,10 +39,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use crate::engine::failure::{self, OpSubject};
 use crate::engine::git_engine::{CheckoutProgress, EngineError};
-use crate::engine::types::{IpcErrorEnvelope, RepoId};
+use crate::engine::types::{ErrCode, IpcErrorEnvelope, RepoId};
 use crate::forge::ForgeRepo;
-use crate::ops::OpCtx;
+use crate::ops::{CANCELLED_ERR, OpCtx};
 use crate::repo::{RepoHandle, RepoManager};
 
 /// Shared forge execution context. Local repositories run gh in their workdir;
@@ -70,6 +71,56 @@ pub(crate) fn get_handle(state: &RepoManager, repo_id: &RepoId) -> Result<Arc<Re
 /// falls back to its text heuristics.
 pub(crate) fn engine_err(err: EngineError) -> String {
     IpcErrorEnvelope::from(&err).to_json()
+}
+
+/// [`engine_err`] for a FAILED op: when `engine::failure` recognizes the
+/// failure, the envelope carries a typed recovery plan the FE turns into
+/// one-click fixes. Failure-path only — the success path never reaches
+/// it, and the classifier itself runs no git work; `repo` supplies the
+/// O(1) facts (repository state, upstream, lock files) when the lane holds
+/// a handle, `None` degrades to a text-only diagnosis.
+pub(crate) fn diagnosed_err(
+    kind: &'static str,
+    err: EngineError,
+    repo: Option<&git2::Repository>,
+    subject: &OpSubject,
+) -> String {
+    match failure::diagnose(kind, &err, repo, subject) {
+        Some(plan) => plan.attach_to(IpcErrorEnvelope::from(&err)).to_json(),
+        None => engine_err(err),
+    }
+}
+
+/// [`diagnosed_err`] for lanes that run WITHOUT the shared repo lock (CLI
+/// subprocesses, net ops on a fresh handle) — and must keep that promise on
+/// the failure path too, so the worker never waits on whoever holds the
+/// shared handle: a failed op opens a throwaway handle of `root` for the
+/// O(1) facts instead. Failure-path only; `Repository::open` reads no
+/// index or status.
+pub(crate) fn diagnosed_fresh_err(
+    kind: &'static str,
+    err: EngineError,
+    root: &std::path::Path,
+    subject: &OpSubject,
+) -> String {
+    let fresh = git2::Repository::open(root).ok();
+    diagnosed_err(kind, err, fresh.as_ref(), subject)
+}
+
+/// Raw-string twin for the remote-device lanes (`Result<T, String>`
+/// closures carrying the remote git's stderr — no git2 codes, no facts):
+/// text-only diagnosis. Strings that already are an envelope, and the
+/// legacy cancel sentinel, pass through untouched.
+pub(crate) fn diagnosed_raw(kind: &'static str, error: String, subject: &OpSubject) -> String {
+    if error == CANCELLED_ERR || error.starts_with('{') {
+        return error;
+    }
+    match failure::diagnose_text(kind, &error, subject) {
+        Some(plan) => plan
+            .attach_to(IpcErrorEnvelope::new(ErrCode::Engine, error))
+            .to_json(),
+        None => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +199,8 @@ fn mutation_announcer(
 /// the repo lock held, the generation is bumped after it finishes (success
 /// or error — hooks may have touched state even on failure), the change is
 /// announced to the repo's change sink, and the command resolves through
-/// the returned receiver.
+/// the returned receiver. Failures are diagnosed while the lock is still
+/// held, so the plan can read the repository's state ([`diagnosed_err`]).
 pub(crate) fn enqueue_mutation<T, F>(
     handle: &RepoHandle,
     repo: &Arc<Mutex<git2::Repository>>,
@@ -166,12 +218,13 @@ where
         let result = {
             let guard = repo.lock();
             f(ctx, &guard)
+                .map_err(|e| diagnosed_err(kind, e, Some(&guard), &OpSubject::default()))
         };
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(announce) = &announce {
             announce();
         }
-        result.map_err(engine_err)
+        result
     });
     rx
 }
@@ -181,7 +234,8 @@ where
 /// post-op announcement and generation bump as [`enqueue_mutation`], WITHOUT
 /// locking the shared `git2::Repository` mutex. Used for long-running CLI subprocesses and
 /// network/exec mutations that open their own handle so concurrent reads stay
-/// unblocked.
+/// unblocked (a failed op opens a throwaway handle for its diagnosis, see
+/// [`diagnosed_fresh_err`]).
 pub(crate) fn enqueue_cli_mutation<T, F>(
     handle: &RepoHandle,
     kind: &'static str,
@@ -193,13 +247,15 @@ where
 {
     let generation = handle.generation_shared();
     let announce = mutation_announcer(handle, kind);
+    let root = handle.root.clone();
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
-        let result = f(ctx);
+        let result =
+            f(ctx).map_err(|e| diagnosed_fresh_err(kind, e, &root, &OpSubject::default()));
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(announce) = &announce {
             announce();
         }
-        result.map_err(engine_err)
+        result
     });
     rx
 }
@@ -238,7 +294,7 @@ where
     let repo = repo.clone();
     let (_op_id, rx) = handle.ops().enqueue_read_lane(kind, move |ctx| {
         let guard = repo.lock();
-        f(ctx, &guard).map_err(engine_err)
+        f(ctx, &guard).map_err(|e| diagnosed_err(kind, e, Some(&guard), &OpSubject::default()))
     });
     rx
 }
@@ -273,13 +329,15 @@ where
             .ops()
             .enqueue_read_pool(kind, remote.git().session.read_permits(), move |_ctx| {
                 f(&remote.git(), &remote.workspace())
+                    .map_err(|e| diagnosed_raw(kind, e, &OpSubject::default()))
             });
     rx
 }
 
 /// Remote twin of [`enqueue_mutation`]: serial queue, post-op announcement
 /// and generation bump after (success or error) so watcher/poller clients
-/// resync.
+/// resync. Failures carry the remote git's text; [`diagnosed_raw`] turns a
+/// recognized one into the envelope with a text-only plan.
 pub(crate) fn enqueue_remote_mutation<T, F>(
     handle: &RepoHandle,
     remote: &Arc<crate::repo::RemoteHandle>,
@@ -299,7 +357,8 @@ where
     let generation = handle.generation_shared();
     let announce = mutation_announcer(handle, kind);
     let (_op_id, rx) = handle.ops().enqueue(kind, move |_ctx| {
-        let result = f(&remote.git(), &remote.workspace());
+        let result = f(&remote.git(), &remote.workspace())
+            .map_err(|e| diagnosed_raw(kind, e, &OpSubject::default()));
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(announce) = &announce {
             announce();

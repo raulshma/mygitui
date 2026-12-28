@@ -201,7 +201,7 @@ fn first_parent_summaries(repo: &Repository) -> Vec<String> {
 }
 
 fn expect_invalid(err: EngineError, needle: &str) {
-    match err {
+    match err.into_inner() {
         EngineError::Invalid(msg) => {
             assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
         }

@@ -117,6 +117,9 @@ pub(crate) fn build_commit_args(message_file: &str, opts: &CommitOptions) -> Vec
     if opts.no_verify {
         args.push("--no-verify".to_string());
     }
+    if opts.no_sign == Some(true) {
+        args.push("--no-gpg-sign".to_string());
+    }
     if opts.signoff {
         args.push("--signoff".to_string());
     }
@@ -165,13 +168,19 @@ pub(crate) fn build_push_args(opts: &PushOptions) -> Vec<String> {
         args.push("--force".to_string());
     }
     if opts.force_with_lease {
-        args.push("--force-with-lease".to_string());
+        args.push(match &opts.lease_expected {
+            Some(oid) => format!("--force-with-lease=refs/heads/{}:{oid}", opts.branch),
+            None => "--force-with-lease".to_string(),
+        });
     }
     if opts.set_upstream {
         args.push("--set-upstream".to_string());
     }
     if opts.atomic {
         args.push("--atomic".to_string());
+    }
+    if opts.no_verify == Some(true) {
+        args.push("--no-verify".to_string());
     }
     args.push(opts.remote.clone());
     if !opts.refs.is_empty() {
@@ -511,6 +520,7 @@ mod tests {
             author: None,
             signoff: false,
             paths: None,
+            no_sign: None,
         }
     }
 
@@ -552,6 +562,14 @@ mod tests {
                 "--allow-empty",
             ]
         );
+    }
+
+    #[test]
+    fn commit_args_no_sign_flag_is_emitted_only_when_requested() {
+        let mut options = opts();
+        assert!(!build_commit_args("/tmp/m.msg", &options).contains(&"--no-gpg-sign".to_string()));
+        options.no_sign = Some(true);
+        assert!(build_commit_args("/tmp/m.msg", &options).contains(&"--no-gpg-sign".to_string()));
     }
 
     #[test]
@@ -608,6 +626,19 @@ mod tests {
     }
 
     #[test]
+    fn recovery_push_pins_the_reviewed_lease() {
+        let options = PushOptions {
+            remote: "origin".into(),
+            branch: "main".into(),
+            force_with_lease: true,
+            lease_expected: Some("abc123".into()),
+            ..PushOptions::default()
+        };
+        assert_eq!(build_push_args(&options),
+            vec!["push", "--force-with-lease=refs/heads/main:abc123", "origin", "main"]);
+    }
+
+    #[test]
     fn push_args_atomic_flag_is_included_when_set() {
         let options = PushOptions {
             remote: "origin".to_string(),
@@ -627,6 +658,26 @@ mod tests {
             ..PushOptions::default()
         };
         assert!(!build_push_args(&plain).contains(&"--atomic".to_string()));
+    }
+
+    #[test]
+    fn push_args_no_verify_flag_is_emitted_only_when_requested() {
+        let options = PushOptions {
+            remote: "origin".to_string(),
+            branch: "main".to_string(),
+            no_verify: Some(true),
+            ..PushOptions::default()
+        };
+        assert_eq!(
+            build_push_args(&options),
+            vec!["push", "--no-verify", "origin", "main"]
+        );
+        let plain = PushOptions {
+            remote: "origin".to_string(),
+            branch: "main".to_string(),
+            ..PushOptions::default()
+        };
+        assert!(!build_push_args(&plain).contains(&"--no-verify".to_string()));
     }
 
     #[test]

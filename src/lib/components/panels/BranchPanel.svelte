@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
   /**
    * Branch panel (M2, extended in M3 and M9) — ALL branches, local and
    * remote, plus create/switch/rename/delete/reset/merge, a tags section,
@@ -69,6 +70,7 @@
   } from "$lib/git/branchListModel";
   import { describeGitError } from "$lib/errors";
   import { copyText } from "$lib/clipboard";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import { emitUiEvent, onUiEvent } from "$lib/palette/events";
   import {
@@ -338,7 +340,7 @@
     try {
       const outcome = await fetchDefaultRemote(repoId);
       if (outcome.kind === "skipped") {
-        toast(syncSkipMessage(outcome.reason, "fetch"), { kind: "error" });
+        toast(syncSkipMessage(outcome.reason, "fetch"), syncRecovery(repoId, outcome.reason));
         return;
       }
       toast(syncSuccessMessage("fetch", outcome), { kind: "success" });
@@ -631,7 +633,7 @@
       type="button"
       aria-label="Fetch remote branches"
       title={fetchBusy ? "Fetching…" : "Fetch from the remote (prunes deleted refs)"}
-      disabled={fetchBusy}
+      disabled={fetchBusy || isLocalOnly(repoId)}
       onclick={() => void onFetch()}
     >
       <Icon icon={iconFetch} size={16} />

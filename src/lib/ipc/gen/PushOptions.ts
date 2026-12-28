@@ -16,6 +16,10 @@ force: boolean,
  */
 force_with_lease: boolean, 
 /**
+ * Pin a recovery push to the tracking OID shown at confirmation.
+ */
+lease_expected?: string | null, 
+/**
  * Set upstream while pushing (-u).
  */
 set_upstream: boolean, 
@@ -38,4 +42,10 @@ delete: boolean,
  * expose libgit2's `GIT_PUSH_ATOMIC` flag, so atomic pushes route
  * through the git CLI (see `engine::netops::push_impl_ext`).
  */
-atomic: boolean, };
+atomic: boolean, 
+/**
+ * Skip pre-push hooks for this push (`git push --no-verify`): the
+ * recovery retry after a hook failure. Additive: absent/null/false =
+ * hooks run (routed through the CLI when a runnable hook exists).
+ */
+no_verify?: boolean | null, };

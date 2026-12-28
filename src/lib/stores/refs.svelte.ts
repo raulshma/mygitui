@@ -28,12 +28,12 @@
  *     reload would otherwise hit the still-fresh TTL slot and re-show the
  *     pre-mutation list.
  *
- * Lives in a `.svelte.ts` module for store-suite parity; it holds no
- * `$state` (the cache is promise-shaped — panels own the reactive lists).
+ * Only remote presence is reactive. Panels own the actual lists.
  * Backend access goes exclusively through `$lib/ipc/client` (mocked with
  * `vi.mock` in tests).
  */
 
+import { SvelteSet } from "svelte/reactivity";
 import * as client from "$lib/ipc/client";
 import type { BranchInfo, RemoteInfo, RepoId } from "$lib/ipc/types";
 import { isSignificant, onRepoChange } from "$lib/events/repoEvents";
@@ -63,6 +63,18 @@ interface RefsSlot<T> {
 }
 
 export class RefsCache {
+  // Unknown until a successful read. Retain the last answer during refresh.
+  #localOnly = new SvelteSet<RepoId>();
+
+  isLocalOnly(repoId: RepoId): boolean {
+    return this.#localOnly.has(repoId);
+  }
+
+  evict(repoId: RepoId): void {
+    this.invalidate(repoId);
+    this.#localOnly.delete(repoId);
+  }
+
   #branches = new Map<RepoId, RefsSlot<BranchInfo[]>>();
   #remotes = new Map<RepoId, RefsSlot<RemoteInfo[]>>();
   #unregister: (() => void) | null = null;
@@ -105,7 +117,10 @@ export class RefsCache {
   /** Cached `remotes` for the repo ({@link branchesFor} semantics). */
   async remotesFor(repoId: RepoId): Promise<RemoteInfo[]> {
     this.startEvents();
-    return this.#slotted(this.#remotes, repoId, () => client.remotes(repoId));
+    return this.#slotted(this.#remotes, repoId, () => client.remotes(repoId), (list) => {
+      if (list.length === 0) this.#localOnly.add(repoId);
+      else this.#localOnly.delete(repoId);
+    });
   }
 
   /**
@@ -116,6 +131,7 @@ export class RefsCache {
     map: Map<RepoId, RefsSlot<T>>,
     repoId: RepoId,
     fetch: () => Promise<T>,
+    publish?: (data: T) => void,
   ): Promise<T> {
     const cached = map.get(repoId);
     if (cached && cached.expiresAt > Date.now()) return cached.promise;
@@ -131,6 +147,7 @@ export class RefsCache {
       // it was in flight: hand the data to THIS caller, but don't cache
       // it — post-invalidation results must not re-arm a TTL.
       if (map.get(repoId) === slot) {
+        publish?.(data);
         slot.expiresAt = Date.now() + REFS_CACHE_TTL_MS;
       }
       return data;
@@ -152,13 +169,18 @@ export class RefsCache {
     this.#unregister = null;
     this.#branches.clear();
     this.#remotes.clear();
+    this.#localOnly.clear();
   }
 }
 
 /** The application-wide refs cache. */
 export const refsCache = new RefsCache();
 
-registerRepoEvictor((repoId) => refsCache.invalidate(repoId));
+registerRepoEvictor((repoId) => refsCache.evict(repoId));
+
+export function isLocalOnly(repoId: RepoId): boolean {
+  return refsCache.isLocalOnly(repoId);
+}
 
 // Hook for `src/test-setup.ts` to isolate tests sharing fixed repoIds without
 // eagerly importing `$lib/ipc/client` ahead of per-file `vi.mock` hoisting.

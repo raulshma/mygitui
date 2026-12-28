@@ -46,7 +46,7 @@
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { pageRows } from "$lib/git/branchListModel";
-  import { offerPushLeaseRecovery, syncFailureMessage, type SyncVerb } from "$lib/git/sync";
+  import { syncFailureMessage, type SyncVerb } from "$lib/git/sync";
   import { toast } from "$lib/toast";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { Switch } from "$lib/components/ui/switch/index.js";
@@ -278,22 +278,6 @@
         onMutated?.();
       }
     } catch (err) {
-      // Diverged push against the primary remote (task 1.17): offer the
-      // lease recovery inline instead of a prose-only failure. The
-      // recovery pushes via the primary remote, so only offer it when
-      // this attempt targeted that same remote.
-      if (
-        action === "push" &&
-        remote.name === primaryRemote?.name &&
-        offerPushLeaseRecovery(
-          repoId,
-          branchFor(remote),
-          forceWithLease && !forcePlain,
-          err,
-        )
-      ) {
-        return;
-      }
       // Canonical sync-failure phrasing (QA2-#8): byte-identical to the
       // OpStore toast ("Pull failed: …") so the coalescer merges the
       // dual-lane pair into one toast instead of doubling it.

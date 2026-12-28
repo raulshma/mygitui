@@ -349,7 +349,8 @@ describe("BranchPanel toolbar fetch", () => {
 
     await waitFor(() =>
       expect(toast).toHaveBeenCalledWith("skip no-remote fetch", {
-        kind: "error",
+        action: { label: "Manage remotes", run: expect.any(Function) },
+        kind: "info",
       }),
     );
     await waitFor(() => expect(mocks.branches).toHaveBeenCalledTimes(1));

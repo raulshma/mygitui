@@ -109,7 +109,6 @@ function parseConfig(raw: string | null): Record<string, number> {
 }
 
 interface RunningFetch {
-  remote: string;
   /** Persistence key (repo root) this repo's interval came from. */
   root: string;
 }
@@ -250,9 +249,7 @@ export class AutofetchStore {
    * Starts the background fetch for a repo whose interval is > 0 (no-op
    * otherwise, and when it is already running). `rootHint` overrides the
    * tabs-store root lookup (tests inject it; production callers omit it).
-   * The default remote is `origin`, else the first configured remote, else
-   * the literal fallback "origin" (the fetch will error-toast if the repo
-   * has none).
+   * Only schedule a fetch when a configured remote was found.
    *
    * Registration alone would leave the first tick a full interval out, so
    * (task 2.17) a lane promoted by (re)starting fires ONE immediate catch-up
@@ -269,13 +266,23 @@ export class AutofetchStore {
     if (minutes <= 0) return;
 
     const token = this.#bumpToken(repoId);
-    const remote = await this.#defaultRemote(repoId);
+    const initialRemote = await this.#defaultRemote(repoId);
+    if (initialRemote === null) return;
     // Config may have changed while the remote lookup was in flight, and a
     // stop (or a newer start) may have superseded this one.
     if (this.#startToken.get(repoId) !== token) return;
     if (this.getInterval(root) <= 0 || this.#running.has(repoId)) return;
 
+    let immediateTarget: string | undefined;
     const tick = async (): Promise<void> => {
+      // The last remote may have been removed or renamed since registration.
+      const remote = immediateTarget ?? (await this.#defaultRemote(repoId));
+      immediateTarget = undefined;
+      if (this.#startToken.get(repoId) !== token || remote === undefined) return;
+      if (remote === null) {
+        this.stop(repoId);
+        return;
+      }
       this.#beginFetch(repoId);
       try {
         const stats: NetStats = await fetchRepo(repoId, {
@@ -310,7 +317,7 @@ export class AutofetchStore {
       intervalMs: minutes * 60_000,
       work: tick,
     });
-    this.#running.set(repoId, { remote, root });
+    this.#running.set(repoId, { root });
 
     // Task 2.17 catch-up: this (re)start promoted the lane (tab opened or
     // re-activated — RepoView stops the lane on switch-away). Fire one
@@ -326,9 +333,11 @@ export class AutofetchStore {
     const intervalMs = minutes * 60_000;
     const lastRunAt = this.#lastRunAt.get(repoId);
     if (
+      initialRemote !== undefined &&
       !this.isFetching(repoId) &&
       (lastRunAt === undefined || Date.now() - lastRunAt > intervalMs / 2)
     ) {
+      immediateTarget = initialRemote;
       void this.#scheduler.refresh(autofetchLaneKey(repoId));
     }
   }
@@ -383,12 +392,13 @@ export class AutofetchStore {
     for (const repoId of [...this.#running.keys()]) this.stop(repoId);
   }
 
-  async #defaultRemote(repoId: RepoId): Promise<string> {
+  async #defaultRemote(repoId: RepoId): Promise<string | null | undefined> {
     try {
       const list = await remotesFor(repoId);
-      return list.find((r) => r.name === "origin")?.name ?? list[0]?.name ?? "origin";
+      return list.find((r) => r.name === "origin")?.name ?? list[0]?.name ?? null;
     } catch {
-      return "origin";
+      // A transient lookup failure can be retried on the next scheduled tick.
+      return undefined;
     }
   }
 

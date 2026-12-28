@@ -20,4 +20,11 @@ signoff: boolean,
  * the hooks/signing CLI routing decision, so the CLI lane commits the
  * just-staged index with hooks and signing really running.
  */
-paths?: Array<string> | null, };
+paths?: Array<string> | null, 
+/**
+ * Commit without signing for this call (`git commit --no-gpg-sign`):
+ * overrides `commit.gpgsign` for one retry. Additive: absent/null/
+ * false = normal signing behaviour. `Option` for the same ts-rs reason
+ * as `FetchOptions::unshallow`.
+ */
+no_sign?: boolean | null, };

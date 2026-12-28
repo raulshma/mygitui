@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
   /**
    * Global status bar (VS Code-style) — the workspace's bottom chrome.
    *
@@ -88,6 +89,7 @@
   import { conflictSource, conflictSourceLabel } from "$lib/components/panels/panelModel";
   import { tabBadge } from "$lib/components/tabBadge";
   import { panelIconData } from "$lib/layout/layoutModel";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import { describeError } from "$lib/errors";
   import { ai } from "$lib/ai/ai.svelte";
@@ -164,7 +166,7 @@
   });
   $effect(() => {
     const id = repoId;
-    if (id !== null) forgeChips.promote(id);
+    if (id !== null && !isLocalOnly(id)) forgeChips.promote(id);
   });
 
   const branchLabel = $derived.by(() => {
@@ -712,7 +714,7 @@
             ? await pullCurrentBranch(repoId, branch)
             : await pushCurrentBranch(repoId, branch);
       if (outcome.kind === "skipped") {
-        toast(syncSkipMessage(outcome.reason, verb), { kind: "error" });
+        toast(syncSkipMessage(outcome.reason, verb), syncRecovery(repoId, outcome.reason));
         return;
       }
       toast(syncSuccessMessage(verb, outcome, branch), { kind: "success" });
@@ -819,6 +821,14 @@
       histTriggerEl ??= document.querySelector<HTMLButtonElement>(".sb-hist") ?? null;
       logRepoId = null;
       closeExclusivePopovers();
+    });
+  });
+
+  // Recovery "show output" step: open the op-log overlay for that repo.
+  $effect(() => {
+    return onUiEvent("op-log-open", ({ repoId: targetRepoId }) => {
+      logRepoId = targetRepoId;
+      histRepoId = null;
     });
   });
 
@@ -970,6 +980,7 @@
       </Hint>
     {/if}
 
+    {#if repoId !== null && !isLocalOnly(repoId)}
     <Hint label={syncTitle}>
       {#snippet child({ props })}
         <button
@@ -1006,6 +1017,7 @@
         </button>
       {/snippet}
     </Hint>
+    {/if}
 
     {#if status !== null}
       <Hint
@@ -1429,7 +1441,7 @@
         {/if}
       </span>
     {/if}
-    {#if repoId !== null && isGithubFeatureEnabled("statusChips")}
+    {#if repoId !== null && !isLocalOnly(repoId) && isGithubFeatureEnabled("statusChips")}
       <!-- E1 §9.2: the GitHub chips (PR → Checks → Runs), before the
            cadence icon. One popover at a time across the cluster via the
            bindable open-chip state; <1024px collapses to the worst chip.

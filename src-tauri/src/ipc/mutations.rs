@@ -14,6 +14,7 @@ use tauri::State;
 use tokio::sync::oneshot;
 
 use crate::cli;
+use crate::engine::failure::{self, OpSubject};
 use crate::engine::git_engine::EngineError;
 use crate::engine::types::{
     BranchTrashEntry, ChangeKind, CheckpointInfo, CommitOptions, CommitSignature,
@@ -23,8 +24,8 @@ use crate::engine::types::{
 use crate::repo::{RepoHandle, RepoManager};
 
 use super::{
-    engine_err, enqueue_mutation, enqueue_read, enqueue_remote_mutation, enqueue_remote_read,
-    finish_op, get_handle,
+    diagnosed_err, diagnosed_fresh_err, engine_err, enqueue_mutation, enqueue_read,
+    enqueue_remote_mutation, enqueue_remote_read, finish_op, get_handle,
 };
 #[tauri::command(rename_all = "snake_case")]
 
@@ -267,13 +268,15 @@ fn discard_op(
                     || m3.checkpoint_create_scoped(&guard, "discard changes", &paths),
                     |err| err.to_string(),
                 )
-                .map_err(engine_err)?
+                .map_err(|e| diagnosed_err("discard", e, Some(&guard), &OpSubject::default()))?
             };
             {
                 let guard = repo.lock();
                 engine
                     .discard_with_options(&guard, &targets, render)
-                    .map_err(engine_err)?;
+                    .map_err(|e| {
+                        diagnosed_err("discard", e, Some(&guard), &OpSubject::default())
+                    })?;
             }
             Ok(warning)
         })();
@@ -346,9 +349,14 @@ pub async fn commit(
             let guard = repo.lock();
             engine.commit(&guard, &options)
         };
+        let subject = OpSubject::default();
         let sha = match outcome {
             Ok(sha) => Ok(sha),
             Err(EngineError::Unsupported(reason)) => {
+                // Routed for hooks: a CLI commit that then fails without a
+                // class of its own was stopped by the hook (git prints only
+                // the hook's output — see `failure::hook_aware`).
+                let hook_active = reason.starts_with("hooks present");
                 ctx.emit_progress(&format!("falling back to git CLI: {reason}"), None);
                 ctx.emit_log(&format!("using git CLI: {reason}"));
                 // Cancellation-aware CLI path (see fetch/push): op_cancel
@@ -358,21 +366,76 @@ pub async fn commit(
                 let cancel = ctx.cancel_token();
                 // The CLI error crosses the boundary directly (the closure
                 // returns `Result<_, String>`), so it needs the envelope here
-                // instead of the shared `result.map_err(engine_err)` tail.
+                // instead of the shared queue-lane tail.
                 cli::commit_via_cli(
                     &workdir,
                     &options,
                     &mut |line| ctx.emit_log(line),
                     cancel.as_deref(),
                 )
-                .map_err(|e| engine_err(EngineError::cli(e)))
+                .map_err(|e| {
+                    diagnosed_fresh_err(
+                        "commit",
+                        failure::hook_aware(hook_active, EngineError::cli(e)),
+                        &workdir,
+                        &subject,
+                    )
+                })
             }
-            Err(err) => Err(engine_err(err)),
+            Err(err) => Err(diagnosed_fresh_err("commit", err, &workdir, &subject)),
         };
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         sha
     });
     finish_op(rx).await
+}
+
+/// Writes the repository-local `user.name` / `user.email` (the recovery
+/// action after an "identity not configured" failure). Local repositories
+/// only; the device's own config is not writable through this lane.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_identity(
+    repo_id: RepoId,
+    name: String,
+    email: String,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    let name = name.trim().to_owned();
+    let email = email.trim().to_owned();
+    if name.is_empty() || email.is_empty() {
+        return Err("Name and email must not be empty".into());
+    }
+    let handle = get_handle(&state, &repo_id)?;
+    if handle.remote().is_some() {
+        return Err("setting the Git identity is only supported for local repositories".into());
+    }
+    let repo = handle.repo()?;
+    finish_op(enqueue_mutation(
+        &handle,
+        &repo,
+        "config",
+        move |_ctx, repo| write_identity(repo, &name, &email),
+    ))
+    .await
+}
+
+/// Writes `user.name` / `user.email` into the repository's own config.
+pub(crate) fn write_identity(
+    repo: &git2::Repository,
+    name: &str,
+    email: &str,
+) -> Result<(), EngineError> {
+    let name = name.trim();
+    let email = email.trim();
+    if name.is_empty() || email.is_empty() {
+        return Err(EngineError::Invalid(
+            "Name and email must not be empty".into(),
+        ));
+    }
+    let mut config = repo.config()?;
+    config.set_str("user.name", name)?;
+    config.set_str("user.email", email)?;
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -829,7 +892,7 @@ fn clean_op(
                 let guard = repo.lock();
                 engine
                     .checkpoint_create_scoped(&guard, &checkpoint_reason, &paths)
-                    .map_err(engine_err)?;
+                    .map_err(|e| diagnosed_err("clean", e, Some(&guard), &OpSubject::default()))?;
             }
             remove_resolved(&resolved)
         })();
@@ -1372,5 +1435,29 @@ mod discard_tests {
 
         manager.close(&info.repo_id);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn write_identity_sets_local_user_name_and_email() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        write_identity(&repo, "Ada Lovelace", "ada@example.com").unwrap();
+        let config = repo.config().unwrap();
+        assert_eq!(config.get_string("user.name").unwrap(), "Ada Lovelace");
+        assert_eq!(config.get_string("user.email").unwrap(), "ada@example.com");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

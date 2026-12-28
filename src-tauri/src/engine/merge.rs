@@ -56,6 +56,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use git2::build::CheckoutBuilder;
 use git2::{Index, Repository, RepositoryState, Signature, Time};
 
+use super::failure::FailureKind;
 use super::git_engine::{CheckoutProgress, EngineError, EngineResult, GitEngineM3};
 use super::libgit2::Libgit2Engine;
 use super::netops::cancelled_err;
@@ -159,6 +160,7 @@ fn committer_signature(repo: &Repository) -> EngineResult<Signature<'static>> {
         EngineError::Invalid(format!(
             "committer identity not configured (set user.name / user.email): {e}"
         ))
+        .diagnosed(FailureKind::IdentityMissing)
     })
 }
 
@@ -360,7 +362,8 @@ impl Libgit2Engine {
         if merge_in_progress(repo) {
             return Err(EngineError::Invalid(
                 "a merge is in progress (abort the merge first)".into(),
-            ));
+            )
+            .diagnosed(FailureKind::OperationInProgress));
         }
         if !sequencer_in_progress(repo) {
             return Err(EngineError::Invalid(
@@ -368,7 +371,10 @@ impl Libgit2Engine {
             ));
         }
         let head = head_commit(repo)?
-            .ok_or_else(|| EngineError::Invalid("cannot abort: HEAD is unborn".into()))?;
+            .ok_or_else(|| {
+                EngineError::Invalid("cannot abort: HEAD is unborn".into())
+                    .diagnosed(FailureKind::UnbornHead)
+            })?;
 
         restore_workdir_to_head(repo, &head)?;
 
@@ -387,7 +393,8 @@ fn sequencer_apply(
     if merge_in_progress(repo) {
         return Err(EngineError::Invalid(
             "cannot run the sequencer while a merge is in progress".into(),
-        ));
+        )
+        .diagnosed(FailureKind::OperationInProgress));
     }
     if shas.is_empty() {
         return Ok(MergeResult {
@@ -405,6 +412,7 @@ fn sequencer_apply(
         let commit = resolve_commit(repo, sha)?;
         let head = head_commit(repo)?.ok_or_else(|| {
             EngineError::Invalid(format!("cannot {} onto an unborn HEAD", verb(kind)))
+                .diagnosed(FailureKind::UnbornHead)
         })?;
 
         match kind {
@@ -511,10 +519,13 @@ impl Libgit2Engine {
         if merge_in_progress(repo) {
             return Err(EngineError::Invalid(
                 "a merge is already in progress (resolve or abort it first)".into(),
-            ));
+            )
+            .diagnosed(FailureKind::OperationInProgress));
         }
-        let ours = head_commit(repo)?
-            .ok_or_else(|| EngineError::Invalid("cannot merge: HEAD is unborn".into()))?;
+        let ours = head_commit(repo)?.ok_or_else(|| {
+            EngineError::Invalid("cannot merge: HEAD is unborn".into())
+                .diagnosed(FailureKind::UnbornHead)
+        })?;
         let theirs = resolve_commit(repo, ref_name)?;
         let annotated = repo.find_annotated_commit(theirs.id())?;
         let (analysis, _) = repo.merge_analysis(&[&annotated])?;
@@ -539,7 +550,8 @@ impl Libgit2Engine {
             return Err(EngineError::Invalid(format!(
                 "not a fast-forward: cannot merge `{ref_name}` with --ff-only \
                  because HEAD has diverged from it"
-            )));
+            ))
+            .diagnosed(FailureKind::NotFastForward));
         }
 
         // Effective commit message (edited or generated) + whether the caller
@@ -560,9 +572,9 @@ impl Libgit2Engine {
         if analysis.is_fast_forward() && (opts.ff_only || (!opts.no_ff && !opts.squash)) {
             // Workdir first, ref last (checkout_branch_target convention: a
             // failed checkout leaves the ref untouched).
-            let mut checkout = CheckoutBuilder::new();
-            checkout.safe();
-            repo.checkout_tree(theirs.tree()?.as_object(), Some(&mut checkout))?;
+            super::failure::checkout_tree_tracked(repo, theirs.tree()?.as_object(), |checkout| {
+                checkout.safe();
+            })?;
             move_head_ref(repo, theirs.id(), "merge: fast-forward")?;
             return Ok(MergeResult {
                 outcome: MergeOutcome::FastForward,
@@ -571,8 +583,10 @@ impl Libgit2Engine {
             });
         }
 
+        let refused = super::failure::Refused::default();
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
+        refused.arm(&mut checkout);
         let mut merge_opts = git2::MergeOptions::new();
         match opts.favor {
             MergeFavor::Ours => {
@@ -583,7 +597,8 @@ impl Libgit2Engine {
             }
             MergeFavor::None => {}
         }
-        repo.merge(&[&annotated], Some(&mut merge_opts), Some(&mut checkout))?;
+        repo.merge(&[&annotated], Some(&mut merge_opts), Some(&mut checkout))
+            .map_err(|e| refused.refused(e))?;
         let mut index = repo.index()?;
         if index.has_conflicts() {
             if opts.squash {

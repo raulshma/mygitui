@@ -2614,7 +2614,7 @@ async fn dispatch(
                     );
                 }
             }
-            let resp = dispatch_engine_op(
+            let mut resp = dispatch_engine_op(
                 daemon,
                 other,
                 p,
@@ -2630,6 +2630,9 @@ async fn dispatch(
             )
             .await;
             daemon.unregister_op(&op_id);
+            if let Some(error) = &mut resp.error {
+                attach_git_recovery(other, error);
+            }
             if emit_progress {
                 if let Some(sid) = &eff_sid {
                     // Format the done-error exactly as the caller receives
@@ -3356,6 +3359,52 @@ fn vstr(p: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// Keep the MGP code and readable message for older clients. New clients
+// receive the same envelope as direct IPC in the optional detail field.
+fn attach_git_recovery(op: &str, error: &mut crate::mgp::ResponseErr) {
+    use crate::engine::failure::{FailureKind, OpSubject, diagnose_text};
+    use crate::engine::types::{ErrCode, IpcErrorEnvelope};
+    if error.detail.is_some() || !matches!(error.code.as_str(), "engine" | "cli") {
+        return;
+    }
+    let envelope = if error.message.starts_with("{\"mygitui_error\":") {
+        let Ok(envelope) = serde_json::from_str::<IpcErrorEnvelope>(&error.message) else {
+            return;
+        };
+        envelope
+    } else {
+        let Some(plan) = diagnose_text(git_op_kind(op), &error.message, &OpSubject::default())
+        else {
+            return;
+        };
+        if plan.kind == FailureKind::Unknown {
+            return;
+        }
+        let code = if error.code == "cli" {
+            ErrCode::Cli
+        } else {
+            ErrCode::Engine
+        };
+        plan.attach_to(IpcErrorEnvelope::new(code, error.message.clone()))
+    };
+    error.message = envelope.message.clone();
+    error.detail = Some(json!(envelope));
+}
+
+fn git_op_kind(op: &str) -> &'static str {
+    match op {
+        "merge_branch" => "merge",
+        "worktree_remove" => "worktree",
+        "branch_switch" | "branch_checkout_remote" => "checkout",
+        "branch_create" | "branch_delete" | "branch_rename" | "tag_create_signed" => "branch",
+        "commit" => "commit",
+        "fetch" => "fetch",
+        "push" => "push",
+        "pull" => "pull",
+        _ => "git",
+    }
+}
+
 /// Run `f` under the repo lock (read lane semantics: no generation bump).
 fn read_with_repo<T, F>(handle: &Arc<crate::repo::RepoHandle>, f: F) -> Result<T, String>
 where
@@ -3413,7 +3462,11 @@ impl RepoRead {
 
 /// Run `f` under the repo lock as a mutation (generation bump after, like
 /// the desktop op queue).
-fn mut_with_repo<T, F>(handle: &Arc<crate::repo::RepoHandle>, f: F) -> Result<T, String>
+fn mut_with_repo<T, F>(
+    kind: &'static str,
+    handle: &Arc<crate::repo::RepoHandle>,
+    f: F,
+) -> Result<T, String>
 where
     T: Send + 'static + serde::Serialize,
     F: FnOnce(
@@ -3428,7 +3481,8 @@ where
         let result = {
             let repo_arc = handle.repo().map_err(|e| e.to_string())?;
             let repo = repo_arc.lock();
-            f(&handle, &repo).map_err(|e| e.to_string())
+            f(&handle, &repo)
+                .map_err(|e| crate::ipc::diagnosed_err(kind, e, Some(&repo), &Default::default()))
         };
         handle
             .generation_shared()
@@ -3438,13 +3492,13 @@ where
 }
 
 macro_rules! engine_arm {
-    ($daemon:expr, $p:expr, $mut:ident, $call:expr) => {{
+    ($daemon:expr, $p:expr, $op:expr, $call:expr) => {{
         let handle = match repo_handle($daemon, $p) {
             Ok(h) => h,
             Err(r) => return Some(r),
         };
         let __call = $call;
-        match mut_with_repo(&handle, __call) {
+        match mut_with_repo(git_op_kind($op), &handle, __call) {
             Ok(v) => Response::ok(serde_json::to_value(v).unwrap_or(Value::Null)),
             Err(err) => Response::err("engine", err),
         }
@@ -3619,7 +3673,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().merge_branch(repo, &ref_name, &opts)
                 }
@@ -3628,7 +3682,7 @@ async fn dispatch_engine_op2(
         "merge_abort" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().merge_abort(repo)
             }
@@ -3636,7 +3690,7 @@ async fn dispatch_engine_op2(
         "sequencer_abort" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().sequencer_abort(repo)
             }
@@ -3659,7 +3713,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3()
                         .conflict_resolve(repo, &path, resolution, custom.as_deref())
@@ -3671,7 +3725,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().cherry_pick(repo, &shas)
                 }
@@ -3682,7 +3736,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().revert(repo, &shas)
                 }
@@ -3698,7 +3752,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().reset(repo, kind, &to, &mut |_| {})
                 }
@@ -3714,7 +3768,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().rebase_start(repo, &plan, onto.as_deref())
                 }
@@ -3730,7 +3784,7 @@ async fn dispatch_engine_op2(
         "rebase_continue" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().rebase_continue(repo)
             }
@@ -3738,7 +3792,7 @@ async fn dispatch_engine_op2(
         "rebase_skip" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().rebase_skip(repo)
             }
@@ -3746,7 +3800,7 @@ async fn dispatch_engine_op2(
         "rebase_abort" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().rebase_abort(repo)
             }
@@ -3757,7 +3811,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().bisect_start(repo, bad.as_deref(), good.as_deref())
                 }
@@ -3779,7 +3833,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().bisect_mark(repo, mark)
                 }
@@ -3788,7 +3842,7 @@ async fn dispatch_engine_op2(
         "bisect_reset" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m3().bisect_reset(repo)
             }
@@ -3830,7 +3884,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_push(
                         repo,
@@ -3859,7 +3913,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_apply(repo, index, pop, restore)
                 }
@@ -3871,7 +3925,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_rename(repo, index, &message)
                 }
@@ -3882,7 +3936,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_drop(repo, index)
                 }
@@ -3894,7 +3948,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_store(repo, &sha, &message)
                 }
@@ -3906,7 +3960,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().stash_branch(repo, &name, index)
                 }
@@ -3925,7 +3979,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().worktree_add(
                         repo,
@@ -3943,7 +3997,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().worktree_remove(repo, &name, force)
                 }
@@ -3952,7 +4006,7 @@ async fn dispatch_engine_op2(
         "worktree_prune" => Some(engine_arm!(
             daemon,
             p,
-            mut_with_repo,
+            op,
             move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                 h.m12().worktree_prune(repo)
             }
@@ -3963,7 +4017,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().worktree_lock(repo, &path, reason.as_deref())
                 }
@@ -3974,7 +4028,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().worktree_unlock(repo, &path)
                 }
@@ -3986,7 +4040,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().checkpoint_create(repo, &reason)
                 }
@@ -4004,7 +4058,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().checkpoint_restore(repo, &id)
                 }
@@ -4015,7 +4069,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m3().checkpoint_gc(repo, days)
                 }
@@ -4060,7 +4114,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().checkout_commit(repo, &sha, &mut |_| {})
                 }
@@ -4073,7 +4127,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().branch_checkout_remote(
                         repo,
@@ -4091,7 +4145,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().remote_add(repo, &name, &url)
                 }
@@ -4102,7 +4156,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().remote_remove(repo, &name)
                 }
@@ -4115,7 +4169,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().remote_set_url(repo, &name, &url, push)
                 }
@@ -4156,7 +4210,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().branch_trash_restore(repo, &id, new_name.as_deref())
                 }
@@ -4176,7 +4230,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_update(repo, &path, init, recursive)
                 }
@@ -4188,7 +4242,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_checkout(repo, &path, &sha)
                 }
@@ -4199,7 +4253,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_sync(repo, path.as_deref())
                 }
@@ -4212,7 +4266,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_add(repo, &url, &path, name.as_deref())
                 }
@@ -4223,7 +4277,7 @@ async fn dispatch_engine_op2(
             Some(engine_arm!(
                 daemon,
                 p,
-                mut_with_repo,
+                op,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.m12().submodule_deinit(repo, &path)
                 }
@@ -4724,6 +4778,40 @@ async fn dispatch_engine_op2(
             Some(
                 match run_blocking(move || Ok::<_, String>(crate::maintenance::lfs_status(&root))) {
                     Ok(v) => Response::ok(json!(v)),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        "set_identity" => {
+            let name = sp(p, "name");
+            let email = sp(p, "email");
+            Some(engine_arm!(
+                daemon,
+                p,
+                op,
+                move |_: &crate::repo::RepoHandle, repo: &git2::Repository| {
+                    crate::ipc::mutations::write_identity(repo, &name, &email)
+                }
+            ))
+        }
+        "remove_git_lock" | "lfs_track" => {
+            let handle = match repo_handle(daemon, p) {
+                Ok(h) => h,
+                Err(r) => return Some(r),
+            };
+            let path = sp(p, "path");
+            let paths = vstr(p, "paths");
+            let remove = op == "remove_git_lock";
+            Some(
+                match run_blocking(move || {
+                    if remove {
+                        crate::ipc::health::remove_git_lock_at(&handle.git_dir, &path)?;
+                        Ok(Value::Null)
+                    } else {
+                        crate::maintenance::lfs_track(&handle.root, &paths).map(Value::String)
+                    }
+                }) {
+                    Ok(value) => Response::ok(value),
                     Err(e) => Response::err("engine", e),
                 },
             )
@@ -7722,7 +7810,7 @@ fn net_op_run(
     let repo_id = handle.id.clone();
     let repo_id_str = repo_id.0.clone();
     let daemon_c = daemon.clone();
-    let label = kind.label().to_string();
+    let label = kind.label();
     let handle_c = handle.clone();
     let token_in = token.clone();
     let result = run_blocking(move || {
@@ -7845,14 +7933,29 @@ fn net_op_run(
                             &mut |line| emit_op_log(d, sid, oid, rid, "push", line),
                             Some(token),
                         )
-                        .map_err(EngineError::cli)
+                        .map_err(|e| {
+                            crate::engine::failure::hook_aware(
+                                reason.starts_with("pre-push hook present"),
+                                EngineError::cli(e),
+                            )
+                        })
                     }
                     other => other,
                 }
             }
         });
-        let _ = label;
-        outcome.map_err(|e| e.to_string())
+        outcome.map_err(|e| {
+            use crate::engine::failure::OpSubject;
+            if matches!(e, EngineError::Cancelled) {
+                return crate::ops::CANCELLED_ERR.to_owned();
+            }
+            let subject = match &kind {
+                NetKind::Fetch(opts) => OpSubject::net(&opts.remote, ""),
+                NetKind::Pull(opts) => OpSubject::net(&opts.remote, &opts.branch),
+                NetKind::Push(opts) => OpSubject::net(&opts.remote, &opts.branch),
+            };
+            crate::ipc::diagnosed_err(label, e, Some(&net_repo), &subject)
+        })
     });
     handle_c
         .generation_shared()
@@ -8023,12 +8126,12 @@ async fn dispatch_engine_op(
                 Ok(r) => r,
                 Err(e) => return Response::err("invalid", e.to_string()),
             };
-            engine_mutation(daemon, &handle, move |engine, repo| engine.stage(repo, &request))
+            engine_mutation(op, &handle, move |engine, repo| engine.stage(repo, &request))
         }
         "stage_all" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let unstage = p["unstage"].as_bool().unwrap_or(false);
-            engine_mutation(daemon, &handle, move |engine, repo| engine.stage_all(repo, unstage))
+            engine_mutation(op, &handle, move |engine, repo| engine.stage_all(repo, unstage))
         }
         "commit" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
@@ -8071,14 +8174,14 @@ async fn dispatch_engine_op(
                             &mut |line| emit_op_log(&daemon_c, &sid, &oid, &rid, "commit", line),
                             Some(&token_c),
                         )
-                        .map_err(crate::engine::git_engine::EngineError::cli)
+                        .map_err(|e| crate::engine::failure::hook_aware(reason.starts_with("hooks present"), crate::engine::git_engine::EngineError::cli(e)))
                     }
                     other => other,
                 };
                 handle
                     .generation_shared()
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                result.map_err(|e| e.to_string())
+                result.map_err(|e| crate::ipc::diagnosed_fresh_err("commit", e, &root, &Default::default()))
             });
             match outcome {
                 Ok(sha) => Response::ok(json!(sha)),
@@ -8290,7 +8393,7 @@ async fn dispatch_engine_op(
             let name = p["name"].as_str().unwrap_or("").to_string();
             let from = p["from"].as_str().map(str::to_string);
             let checkout = p["checkout"].as_bool().unwrap_or(false);
-            engine_mutation(daemon, &handle, move |engine, repo| {
+            engine_mutation(op, &handle, move |engine, repo| {
                 engine.branch_create(repo, &name, from.as_deref(), checkout, &mut |_| {})
             })
         }
@@ -8298,7 +8401,7 @@ async fn dispatch_engine_op(
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let name = p["name"].as_str().unwrap_or("").to_string();
             let force = p["force"].as_bool().unwrap_or(false);
-            engine_mutation(daemon, &handle, move |engine, repo| {
+            engine_mutation(op, &handle, move |engine, repo| {
                 engine.branch_switch(repo, &name, force, &mut |_| {})
             })
         }
@@ -8306,27 +8409,27 @@ async fn dispatch_engine_op(
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let name = p["name"].as_str().unwrap_or("").to_string();
             let force = p["force"].as_bool().unwrap_or(false);
-            engine_mutation(daemon, &handle, move |engine, repo| engine.branch_delete(repo, &name, force))
+            engine_mutation(op, &handle, move |engine, repo| engine.branch_delete(repo, &name, force))
         }
         "branch_rename" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let old = p["old"].as_str().unwrap_or("").to_string();
             let new = p["new"].as_str().unwrap_or("").to_string();
-            engine_mutation(daemon, &handle, move |engine, repo| engine.branch_rename(repo, &old, &new))
+            engine_mutation(op, &handle, move |engine, repo| engine.branch_rename(repo, &old, &new))
         }
         "tag_create" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let name = p["name"].as_str().unwrap_or("").to_string();
             let target = p["target"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
             let message = p["message"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
-            engine_mutation(daemon, &handle, move |engine, repo| {
+            engine_mutation(op, &handle, move |engine, repo| {
                 engine.tag_create(repo, &name, target.as_deref(), message.as_deref())
             })
         }
         "tag_delete" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
             let name = p["name"].as_str().unwrap_or("").to_string();
-            engine_mutation(daemon, &handle, move |engine, repo| engine.tag_delete(repo, &name))
+            engine_mutation(op, &handle, move |engine, repo| engine.tag_delete(repo, &name))
         }
         "discard" => {
             let handle = match repo_handle(daemon, p) { Ok(h) => h, Err(r) => return r };
@@ -8382,7 +8485,7 @@ async fn dispatch_engine_op(
                     handle2
                         .engine()
                         .discard_with_options(&repo, &targets, render)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| crate::ipc::diagnosed_err("discard", e, Some(&repo), &Default::default()))?;
                     Ok(warning)
                 })();
                 handle2
@@ -8452,7 +8555,7 @@ async fn dispatch_engine_op(
 /// Serialized mutation through the repo lock + generation bump (the daemon
 /// owns the OpQueue-equivalent serialization Host-side, spec 01.2; the
 /// in-process queue remains for the desktop shim path).
-fn engine_mutation<T, F>(daemon: &Daemon, handle: &Arc<crate::repo::RepoHandle>, f: F) -> Response
+fn engine_mutation<T, F>(op: &str, handle: &Arc<crate::repo::RepoHandle>, f: F) -> Response
 where
     T: Send + 'static + serde::Serialize,
     F: FnOnce(
@@ -8462,12 +8565,13 @@ where
         + Send
         + 'static,
 {
-    let _ = daemon;
+    let kind = git_op_kind(op);
     let handle = handle.clone();
     match run_blocking(move || {
         let repo_arc = handle.repo().map_err(|e| e.to_string())?;
         let repo = repo_arc.lock();
-        let result = f(&*handle.engine(), &repo).map_err(|e| e.to_string());
+        let result = f(&*handle.engine(), &repo)
+            .map_err(|e| crate::ipc::diagnosed_err(kind, e, Some(&repo), &Default::default()));
         // Generation bump invalidates stream sessions + status caches.
         drop(repo);
         handle
@@ -11743,6 +11847,25 @@ mod e2e_tests {
             started_id
         );
         assert_eq!(commit_progress[1].data["outcome"], "completed");
+
+        // A failed daemon commit carries the same typed actions as direct IPC.
+        let empty = c
+            .request(
+                "commit",
+                json!({"repo_id": repo_id, "options": {
+                    "message": "empty", "amend": false, "no_verify": false, "allow_empty": false
+                }}),
+            )
+            .await;
+        let error = empty.error.expect("empty commit refused");
+        let wire = crate::host::client::format_response_error(&error);
+        let envelope: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(envelope["message"], error.message);
+        assert_eq!(envelope["recovery"]["kind"], "nothing_to_commit");
+        assert_eq!(
+            envelope["recovery"]["actions"][0]["action"]["retry_with"]["overrides"]["allow_empty"],
+            true
+        );
 
         // Hooks really run on daemon commits (QA2-#20): with a runnable
         // pre-commit hook the engine returns `Unsupported` and the daemon

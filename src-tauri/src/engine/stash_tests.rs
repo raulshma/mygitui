@@ -108,7 +108,7 @@ fn stage_content(repo: &Repository, path: &str, content: &str) {
 }
 
 fn expect_invalid(err: EngineError) -> String {
-    match err {
+    match err.into_inner() {
         EngineError::Invalid(msg) => msg,
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -117,7 +117,7 @@ fn expect_invalid(err: EngineError) -> String {
 /// Message of any engine error (git errors surface verbatim where the
 /// engine intentionally does not wrap them).
 fn err_text(err: EngineError) -> String {
-    match err {
+    match err.into_inner() {
         EngineError::Invalid(msg) => msg,
         EngineError::Git(e) => e.message().to_owned(),
         other => panic!("expected a git/invalid error, got {other:?}"),

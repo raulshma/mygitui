@@ -22,6 +22,8 @@ use ts_rs::TS;
 
 use crate::filekind::FileKind;
 
+use super::failure::RecoveryPlan;
+
 // ---------- IPC error envelope (see docs/contracts.md, "Errors") ----------
 
 /// Machine-readable error class of [`IpcErrorEnvelope`]. `EngineError`
@@ -68,6 +70,13 @@ pub struct IpcErrorEnvelope {
     /// Extra structured context when the source has one (forge pass-through
     /// today; `null` for engine mappings in this pass).
     pub detail: Option<String>,
+    /// What went wrong and how to recover (`engine::failure`), attached
+    /// to failed git ops by the op-queue lanes. Additive (absent on older
+    /// peers and on success paths): readers treat a missing value as "no
+    /// plan".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recovery: Option<RecoveryPlan>,
 }
 
 impl IpcErrorEnvelope {
@@ -80,12 +89,19 @@ impl IpcErrorEnvelope {
             code,
             message: message.into(),
             detail: None,
+            recovery: None,
         }
     }
 
     /// Attaches structured context (builder style).
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Attaches a recovery plan (builder style).
+    pub fn with_recovery(mut self, recovery: RecoveryPlan) -> Self {
+        self.recovery = Some(recovery);
         self
     }
 
@@ -856,6 +872,13 @@ pub struct CommitOptions {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub paths: Option<Vec<String>>,
+    /// Commit without signing for this call (`git commit --no-gpg-sign`):
+    /// overrides `commit.gpgsign` for one retry. Additive: absent/null/
+    /// false = normal signing behaviour. `Option` for the same ts-rs reason
+    /// as `FetchOptions::unshallow`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub no_sign: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -930,6 +953,10 @@ pub struct PushOptions {
     /// (`--force-with-lease`, approximated client-side: the tracking ref is
     /// the lease value — see netops.rs).
     pub force_with_lease: bool,
+    /// Pin a recovery push to the tracking OID shown at confirmation.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub lease_expected: Option<String>,
     /// Set upstream while pushing (-u).
     pub set_upstream: bool,
     /// Explicit refs to push (`refs/heads/x`, `refs/tags/y`, or bare branch
@@ -945,6 +972,12 @@ pub struct PushOptions {
     /// through the git CLI (see `engine::netops::push_impl_ext`).
     #[serde(default)]
     pub atomic: bool,
+    /// Skip pre-push hooks for this push (`git push --no-verify`): the
+    /// recovery retry after a hook failure. Additive: absent/null/false =
+    /// hooks run (routed through the CLI when a runnable hook exists).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub no_verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]

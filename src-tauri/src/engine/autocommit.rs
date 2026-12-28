@@ -82,6 +82,7 @@ pub(crate) fn commit_current_index(
         author: author.map(signature_to_model),
         signoff: false,
         paths: None,
+        no_sign: None,
     };
     // Hook output on success has no sink on the engine lanes (the manual
     // path streams it in ipc/mutations.rs); failures still surface via

@@ -6,16 +6,13 @@
  * module is plain TypeScript: it reads no UI state, which keeps the mapping
  * testable and lets each surface phrase progress/success for its own context.
  *
- * Two cross-cutting behaviors live here so every surface gets them without
- * per-caller wiring:
- * - an in-flight guard ({@link dedupeSync}) so overlapping surfaces cannot
- *   queue duplicate syncs for one repo behind the backend's serial queue;
- * - diverged pull/push recovery: a diverged failure toasts the SAME
- *   "<Verb> failed: …" message the caller (and the op store) are about to
- *   toast — the toast coalescer's echo window merges byte-identical
- *   messages and keeps the freshest action, so one toast carries
- *   "Pull with rebase" / "Pull with merge" / "Push with lease" buttons.
- *   Errors still reject to the caller unchanged.
+ * A cross-cutting behavior lives here so every surface gets it without
+ * per-caller wiring: an in-flight guard ({@link dedupeSync}) so overlapping
+ * surfaces cannot queue duplicate syncs for one repo behind the backend's
+ * serial queue. Failure recovery (diverged pull/push, stale lease, …) comes
+ * from the backend's typed plan on the error envelope and is presented by
+ * the global recovery layer (`$lib/recovery`) — sync errors reject to the
+ * caller unchanged.
  *
  * Preconditions are returned as {@link SyncOutcome} skips instead of thrown
  * errors: "no remote configured" / "detached HEAD" are ordinary repo states,
@@ -26,11 +23,7 @@
  * this guard; its own per-repo tracking stays authoritative there.
  */
 
-import {
-  describeError,
-  isDivergedPullError,
-  isDivergedPushError,
-} from "$lib/errors";
+import { describeError } from "$lib/errors";
 import { fetchRepo, pullRepo, pushRepo } from "$lib/ipc/client";
 import type {
   FetchOptions,
@@ -41,7 +34,6 @@ import type {
   RepoId,
 } from "$lib/ipc/types";
 import { remotesFor } from "$lib/stores/refs.svelte";
-import { toast, type ToastAction } from "$lib/toast";
 
 /** The three sync verbs the quick actions expose. */
 export type SyncVerb = "fetch" | "pull" | "push";
@@ -177,7 +169,7 @@ function dedupeSync(
   return promise;
 }
 
-// -- diverged recovery -----------------------------------------------------------
+// -- failure wording ------------------------------------------------------------
 
 const VERB_LABELS: Record<SyncVerb, string> = {
   fetch: "Fetch",
@@ -186,113 +178,13 @@ const VERB_LABELS: Record<SyncVerb, string> = {
 };
 
 /**
- * The failure line every surface toasts for a rejected sync
- * ("Pull failed: …" — header, status bar, op store, palette). The
- * recovery toast MUST use this byte-identical text: the toast coalescer
- * merges identical message+kind within its echo window and keeps the
- * freshest action, so the caller's own toast and this one become a
- * single toast carrying the recovery buttons.
+ * The failure line surfaces toast for a rejected sync
+ * ("Pull failed: …" — header, status bar, op store, palette). The recovery
+ * toast uses the same phrasing via the op-store kind labels so the toast
+ * coalescer merges the two surfaces into one.
  */
 export function syncFailureMessage(verb: SyncVerb, err: unknown): string {
   return `${VERB_LABELS[verb]} failed: ${describeError(err)}`;
-}
-
-/** Runs a recovery pull from a toast button; toasts its own outcome. */
-async function runPullRecovery(
-  repoId: RepoId,
-  branch: string,
-  mode: PullMode,
-): Promise<void> {
-  try {
-    const outcome = await pullCurrentBranch(repoId, branch, mode);
-    if (outcome.kind === "skipped") {
-      toast(syncSkipMessage(outcome.reason, "pull"), { kind: "error" });
-      return;
-    }
-    toast(syncSuccessMessage("pull", outcome, branch), { kind: "success" });
-  } catch (err) {
-    // A pull that fails diverged again already offered fresh recovery
-    // actions from inside pullCurrentBranch (same message, coalesced);
-    // this line covers every other failure shape byte-identically.
-    toast(syncFailureMessage("pull", err), { kind: "error" });
-  }
-}
-
-/** Runs a recovery (lease) push from a toast button; toasts its outcome. */
-async function runPushRecovery(repoId: RepoId, branch: string): Promise<void> {
-  try {
-    const outcome = await pushCurrentBranch(repoId, branch, true);
-    if (outcome.kind === "skipped") {
-      toast(syncSkipMessage(outcome.reason, "push"), { kind: "error" });
-      return;
-    }
-    toast(syncSuccessMessage("push", outcome, branch), { kind: "success" });
-  } catch (err) {
-    toast(syncFailureMessage("push", err), { kind: "error" });
-  }
-}
-
-/**
- * Offers recovery actions for a diverged failure, then lets the caller
- * toast/rethrow as usual. Pull offers the modes the failed attempt did
- * not use; push offers force-with-lease unless the attempt already leased.
- */
-function offerDivergedRecovery(
-  verb: "pull" | "push",
-  repoId: RepoId,
-  branch: string,
-  attempted: PullMode | boolean,
-  err: unknown,
-): void {
-  const message = syncFailureMessage(verb, err);
-  if (verb === "pull" && isDivergedPullError(err)) {
-    const actions: ToastAction[] = [];
-    if (attempted !== "rebase") {
-      actions.push({
-        label: "Pull with rebase",
-        run: () => void runPullRecovery(repoId, branch, "rebase"),
-      });
-    }
-    if (attempted !== "merge") {
-      actions.push({
-        label: "Pull with merge",
-        run: () => void runPullRecovery(repoId, branch, "merge"),
-      });
-    }
-    if (actions.length > 0) toast(message, { kind: "error", actions });
-  } else if (
-    verb === "push" &&
-    attempted === false &&
-    isDivergedPushError(err)
-  ) {
-    toast(message, {
-      kind: "error",
-      action: {
-        label: "Push with lease",
-        run: () => void runPushRecovery(repoId, branch),
-      },
-    });
-  }
-}
-
-/**
- * Offers the diverged-push lease recovery for a DIRECT `pushRepo` failure
- * on surfaces that bypass {@link pushCurrentBranch} (branch ops, the
- * Remote Panel — task 1.17): toasts the byte-identical sync failure line
- * ("Push failed: …") carrying a "Push with lease" action. Returns whether
- * it offered (false when the attempt already leased or the error isn't a
- * diverged-push rejection) so callers can fall back to their own failure
- * toast instead of double-toasting.
- */
-export function offerPushLeaseRecovery(
-  repoId: RepoId,
-  branch: string,
-  attemptedLease: boolean,
-  err: unknown,
-): boolean {
-  if (attemptedLease || !isDivergedPushError(err)) return false;
-  offerDivergedRecovery("push", repoId, branch, false, err);
-  return true;
 }
 
 /**
@@ -315,10 +207,10 @@ export function fetchDefaultRemote(
 /**
  * Pulls `branch` from the repo's primary remote (ff-only by default;
  * `mode` selects rebase/merge reconciliation). Detached HEAD / an
- * unknown branch and a missing remote are returned as skips. A diverged
- * ff-only failure offers rebase/merge recovery on the failure toast
- * (see the module doc) and still rejects. Concurrent calls for the
- * same repo/mode share one network operation.
+ * unknown branch and a missing remote are returned as skips. Rejections
+ * propagate unchanged — the backend's typed recovery plan (rebase/merge
+ * alternatives, …) is presented globally. Concurrent calls for the same
+ * repo/mode share one network operation.
  */
 export function pullCurrentBranch(
   repoId: RepoId,
@@ -329,13 +221,8 @@ export function pullCurrentBranch(
     if (!branch) return { kind: "skipped", reason: "no-branch" };
     const remote = await primaryRemote(repoId);
     if (remote === null) return { kind: "skipped", reason: "no-remote" };
-    try {
-      const stats = await pullRepo(repoId, pullOptions(remote, branch, mode));
-      return { kind: "done", remote, stats };
-    } catch (err) {
-      offerDivergedRecovery("pull", repoId, branch, mode, err);
-      throw err;
-    }
+    const stats = await pullRepo(repoId, pullOptions(remote, branch, mode));
+    return { kind: "done", remote, stats };
   });
 }
 
@@ -343,9 +230,9 @@ export function pullCurrentBranch(
  * Pushes `branch` to the repo's primary remote. Detached HEAD / an unknown
  * branch and a missing remote are returned as skips. `force` requests a
  * force-with-lease push (see {@link pushOptions}); the default is a plain
- * push. A non-fast-forward rejection offers "Push with lease" recovery
- * on the failure toast (see the module doc) and still rejects.
- * Concurrent calls for the same repo/force flag share one operation.
+ * push. Rejections propagate unchanged — the backend's typed recovery plan
+ * (pull/lease alternatives, …) is presented globally. Concurrent calls for
+ * the same repo/force flag share one operation.
  */
 export function pushCurrentBranch(
   repoId: RepoId,
@@ -356,13 +243,8 @@ export function pushCurrentBranch(
     if (!branch) return { kind: "skipped", reason: "no-branch" };
     const remote = await primaryRemote(repoId);
     if (remote === null) return { kind: "skipped", reason: "no-remote" };
-    try {
-      const stats = await pushRepo(repoId, pushOptions(remote, branch, force));
-      return { kind: "done", remote, stats };
-    } catch (err) {
-      offerDivergedRecovery("push", repoId, branch, force, err);
-      throw err;
-    }
+    const stats = await pushRepo(repoId, pushOptions(remote, branch, force));
+    return { kind: "done", remote, stats };
   });
 }
 

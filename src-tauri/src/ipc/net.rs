@@ -20,12 +20,13 @@ use tokio::sync::oneshot;
 use ts_rs::TS;
 
 use crate::cli;
+use crate::engine::failure::OpSubject;
 use crate::engine::git_engine::{EngineError, FetchProgress, PushProgress};
 use crate::engine::types::{FetchOptions, NetStats, PullOptions, PushOptions, RepoId};
 use crate::ops::OpCtx;
 use crate::repo::{RepoHandle, RepoManager};
 
-use super::{engine_err, finish_op, get_handle};
+use super::{diagnosed_fresh_err, diagnosed_raw, finish_op, get_handle};
 
 // ---------------------------------------------------------------------------
 // Clone (B4 lane, appended): `repo_clone` + `clone-progress` events.
@@ -323,7 +324,9 @@ pub async fn repo_clone(
     if let (Some(id), Some(token)) = (unregister_key.as_deref(), token.as_ref()) {
         clone_cancel_unregister(id, token);
     }
-    result.map_err(|e| format!("clone task failed: {e}"))?
+    result
+        .map_err(|e| format!("clone task failed: {e}"))?
+        .map_err(|e| diagnosed_raw("clone", e, &OpSubject::default()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,11 +740,14 @@ fn emit_push_progress(ctx: &OpCtx, progress: &PushProgress) {
 
 /// Common enqueue body for fetch/pull/push: initial progress line, engine
 /// op with the repo lock held and credentials attributed to this repo
-/// (`auth::with_netop_context`), progress wiring, generation bump.
+/// (`auth::with_netop_context`), progress wiring, generation bump. The
+/// op's remote/branch is captured by the network closure so a failure can be
+/// diagnosed into a plan that names them.
 fn enqueue_net_op<T, F>(
     handle: &RepoHandle,
     kind: &'static str,
     opening: String,
+    subject: OpSubject,
     f: F,
 ) -> oneshot::Receiver<Result<T, String>>
 where
@@ -752,6 +758,7 @@ where
 {
     let generation = handle.generation_shared();
     let net_repo = handle.id.clone();
+    let root = handle.root.clone();
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
         ctx.emit_progress(&opening, None);
         let result = crate::auth::with_netop_context(&net_repo, || {
@@ -760,7 +767,7 @@ where
             })
         });
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        result.map_err(engine_err)
+        result.map_err(|e| diagnosed_fresh_err(kind, e, &root, &subject))
     });
     rx
 }
@@ -787,13 +794,14 @@ pub async fn fetch(
         // session brings its own SSH credentials, so no auth-broker context.
         let remote = Arc::clone(remote);
         let opening = format!("fetching {}", options.remote);
+        let subject = OpSubject::net(&options.remote, "");
         let generation = handle.generation_shared();
         let (_op_id, rx) = handle.ops().enqueue("fetch", move |ctx| {
             ctx.emit_progress(&opening, None);
             let git = remote.git();
             let result = git.fetch(&options, &mut |p| emit_fetch_progress(&ctx, &p));
             generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            result
+            result.map_err(|e| diagnosed_raw("fetch", e, &subject))
         });
         return finish_op(rx).await;
     }
@@ -803,6 +811,7 @@ pub async fn fetch(
         &handle,
         "fetch",
         opening,
+        OpSubject::net(&options.remote, ""),
         move |ctx, progress| {
             // Cancellation-aware ext path: `op_cancel` flips the ctx token
             // and the fetch polls it between phases and inside the transfer
@@ -847,13 +856,14 @@ pub async fn pull(
         // Remote net op (see `fetch`): queue + progress forwarding.
         let remote = Arc::clone(remote);
         let opening = format!("pulling {}", options.remote);
+        let subject = OpSubject::net(&options.remote, &options.branch);
         let generation = handle.generation_shared();
         let (_op_id, rx) = handle.ops().enqueue("pull", move |ctx| {
             ctx.emit_progress(&opening, None);
             let git = remote.git();
             let result = git.pull(&options, &mut |p| emit_fetch_progress(&ctx, &p));
             generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            result
+            result.map_err(|e| diagnosed_raw("pull", e, &subject))
         });
         return finish_op(rx).await;
     }
@@ -863,6 +873,7 @@ pub async fn pull(
         &handle,
         "pull",
         opening,
+        OpSubject::net(&options.remote, &options.branch),
         move |ctx, progress| {
             // Cancellation-aware ext path (see fetch): `op_cancel` flips the
             // ctx token and pull polls it inside the fetch transfer callbacks
@@ -894,24 +905,27 @@ pub async fn push(
         } else {
             format!("pushing {} to {}", options.branch, options.remote)
         };
+        let subject = OpSubject::net(&options.remote, &options.branch);
         let generation = handle.generation_shared();
         let (_op_id, rx) = handle.ops().enqueue("push", move |ctx| {
             ctx.emit_progress(&opening, None);
             let git = remote.git();
             let result = git.push(&options, &mut |p| emit_push_progress(&ctx, &p));
             generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            result
+            result.map_err(|e| diagnosed_raw("push", e, &subject))
         });
         return finish_op(rx).await;
     }
     let workdir = handle.root.clone();
     let generation = handle.generation_shared();
     let net_repo = handle.id.clone();
+    let root = handle.root.clone();
     let opening = if options.branch.is_empty() {
         format!("pushing to {}", options.remote)
     } else {
         format!("pushing {} to {}", options.branch, options.remote)
     };
+    let subject = OpSubject::net(&options.remote, &options.branch);
     let (_op_id, rx) = handle.ops().enqueue("push", move |ctx| {
         ctx.emit_progress(&opening, None);
         // Cancellation-aware ext path (see fetch): op_cancel flips the ctx
@@ -944,13 +958,18 @@ pub async fn push(
                         &mut |line| ctx.emit_log(line),
                         cancel.as_deref(),
                     )
-                    .map_err(EngineError::cli)
+                    .map_err(|e| {
+                        crate::engine::failure::hook_aware(
+                            reason.starts_with("pre-push hook present"),
+                            EngineError::cli(e),
+                        )
+                    })
                 }
                 other => other,
             }
         });
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        result.map_err(engine_err)
+        result.map_err(|e| diagnosed_fresh_err("push", e, &root, &subject))
     });
     finish_op(rx).await
 }
@@ -1042,6 +1061,7 @@ pub async fn clone_blobless(
         clone_cancel_unregister(id, token);
     }
     result.map_err(|e| format!("clone_blobless task failed: {e}"))?
+        .map_err(|e| diagnosed_raw("clone", e, &OpSubject::default()))
 }
 
 #[allow(clippy::too_many_arguments)]

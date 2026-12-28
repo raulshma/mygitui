@@ -13,6 +13,7 @@ use std::path::Path;
 
 use git2::{IndexAddOption, Repository, Signature};
 
+use super::failure::FailureKind;
 use super::git_engine::{EngineError, EngineResult};
 use super::libgit2::Libgit2Engine;
 use super::types::{
@@ -237,19 +238,26 @@ fn stage_failure(
     if total <= 1 {
         return err;
     }
+    let kind = err.failure_kind();
     let detail = match err {
         EngineError::Git(e) => e.message().to_string(),
         EngineError::Invalid(m) | EngineError::Unsupported(m) | EngineError::Cli(m) => m,
         EngineError::Io(e) => e.to_string(),
+        EngineError::Diagnosed { source, .. } => source.to_string(),
         EngineError::Cancelled => "operation cancelled".to_string(),
     };
-    match failed_path {
+    let flattened = match failed_path {
         Some(path) => EngineError::Invalid(format!(
             "applied {landed} of {total} targets; failed at {path}: {detail}"
         )),
         None => EngineError::Invalid(format!(
             "applied {landed} of {total} targets; failed: {detail}"
         )),
+    };
+    // The failing target's diagnosis survives the flattening.
+    match kind {
+        Some(kind) => flattened.diagnosed(kind),
+        None => flattened,
     }
 }
 
@@ -547,7 +555,8 @@ impl Libgit2Engine {
         if opts.message.trim().is_empty() {
             return Err(EngineError::Invalid(
                 "commit message is empty (git refuses empty messages)".into(),
-            ));
+            )
+            .diagnosed(FailureKind::EmptyCommit));
         }
 
         // Task 1.2 ("commit checked"): pre-stage the selected paths
@@ -612,7 +621,7 @@ impl Libgit2Engine {
 
         // CLI routing (see module note): signing and commit hooks need the
         // real git binary; the IPC layer catches Unsupported and shells out.
-        if signing_active(repo)? {
+        if signing_active(repo)? && opts.no_sign != Some(true) {
             return Err(EngineError::Unsupported(
                 "signing active: routed to CLI".into(),
             ));
@@ -643,7 +652,8 @@ impl Libgit2Engine {
         if merging && opts.amend {
             return Err(EngineError::Invalid(
                 "cannot amend while a merge is in progress (commit or abort it first)".into(),
-            ));
+            )
+            .diagnosed(FailureKind::OperationInProgress));
         }
         let merge_parent = if merging {
             let bytes = std::fs::read(repo.path().join("MERGE_HEAD"))
@@ -671,7 +681,8 @@ impl Libgit2Engine {
             if unchanged {
                 return Err(EngineError::Invalid(
                     "nothing to commit (use allow_empty to override)".into(),
-                ));
+                )
+                .diagnosed(FailureKind::NothingToCommit));
             }
         }
 
@@ -679,6 +690,7 @@ impl Libgit2Engine {
             EngineError::Invalid(format!(
                 "committer identity not configured (set user.name / user.email): {e}"
             ))
+            .diagnosed(FailureKind::IdentityMissing)
         })?;
         // `git commit -s`: one `Signed-off-by:` trailer for the configured
         // committer, appended to the message the caller supplied (an
@@ -708,8 +720,10 @@ impl Libgit2Engine {
         };
 
         let parents: Vec<git2::Commit<'_>> = if opts.amend {
-            let head =
-                head.ok_or_else(|| EngineError::Invalid("cannot amend: HEAD is unborn".into()))?;
+            let head = head.ok_or_else(|| {
+                EngineError::Invalid("cannot amend: HEAD is unborn".into())
+                    .diagnosed(FailureKind::UnbornHead)
+            })?;
             head.parents().collect()
         } else {
             let mut parents: Vec<git2::Commit<'_>> = head.into_iter().collect();
@@ -1080,6 +1094,7 @@ mod batch_and_hook_tests {
             author: None,
             signoff: false,
             paths,
+            no_sign: None,
         }
     }
 
@@ -1089,6 +1104,41 @@ mod batch_and_hook_tests {
         repo.find_blob(entry.id())
             .ok()
             .map(|b| b.content().to_vec())
+    }
+
+    #[test]
+    fn commit_no_sign_skips_the_signing_cli_route() {
+        let (dir, repo) = temp_repo("commit-no-sign");
+        commit_files(&repo, &[("a.txt", "a1\n")], "init");
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        {
+            let mut config = repo.config().unwrap();
+            config.set_bool("commit.gpgsign", true).unwrap();
+        }
+
+        let engine = Libgit2Engine::new();
+        let err = engine
+            .commit_impl(&repo, &checked_commit_opts("signed", None))
+            .expect_err("signing active routes the default commit to the CLI");
+        assert!(
+            matches!(&err, EngineError::Unsupported(m) if m.contains("signing")),
+            "expected signing route, got {err:?}"
+        );
+
+        let mut opts = checked_commit_opts("unsigned retry", None);
+        opts.no_sign = Some(true);
+        let sha = engine
+            .commit_impl(&repo, &opts)
+            .expect("no_sign commits through libgit2");
+        assert!(!sha.is_empty());
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

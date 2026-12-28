@@ -620,10 +620,12 @@ export class MgpWsClient {
       const body = JSON.parse(new TextDecoder().decode(frame.payload)) as {
         ok: boolean;
         result?: unknown;
-        error?: { code: string; message: string };
+        error?: { code: string; message: string; detail?: { mygitui_error?: number; recovery?: unknown } };
       };
       if (body.ok) pending.resolve(body.result);
-      else pending.reject(new Error(`${body.error?.code ?? "engine"}: ${body.error?.message ?? "error"}`));
+      else if (body.error?.detail?.mygitui_error === 1 && body.error.detail.recovery) {
+        pending.reject(new Error(JSON.stringify(body.error.detail)));
+      } else pending.reject(new Error(`${body.error?.code ?? "engine"}: ${body.error?.message ?? "error"}`));
     } else if (frame.kind === FRAME.STREAM_DATA) {
       const stream = this.streams.get(frame.id);
       if (stream) {

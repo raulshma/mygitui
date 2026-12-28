@@ -155,24 +155,54 @@ distinguished by the FE:
    human text carrying the raw git/CLI wording, so the FE's
    `describeGitError` heuristics keep enriching generic codes. `detail` is
    structured context when the source has one (`null` for engine mappings
-   in this pass). Mapping: `EngineError::code()` (git_engine.rs) is the
-   single variant→code site; `engine_err` (ipc_commands.rs) serializes the
-   envelope; the `Cli` variant wraps raw CLI-lane strings via
+   in this pass). `EngineError::code()` maps variants to codes and
+   `ipc/mod.rs` serializes the envelope. The `Cli` variant wraps CLI failures via
    `EngineError::cli`, which routes the cancellation sentinel to the
    cancelled code. Rust types: `ErrCode`, `IpcErrorEnvelope` (ts-rs →
    `src/lib/ipc/gen/`).
 
 2. **Raw string** (misc commands until migrated: `.map_err(|e|
-   e.to_string())` formatters, queue-rejection/panic strings, remote-device
-   lanes) — passed through verbatim; the FE falls back to its text
+   e.to_string())` formatters, queue-rejection/panic strings, unclassified
+   remote-device errors) — passed through verbatim; the FE falls back to its text
    heuristics (`describeGitError` + loose `/cancel/i` matching).
 
 FE normalization: `toIpcError` (client.ts) detects the marker via
 `parseIpcErrorEnvelope` and builds `IpcError { command, message, code?,
-detail? }`; `code` is absent for raw strings. `ipcErrorText` renders either
+detail?, recovery?, args? }`. Raw strings have no code. `ipcErrorText` renders either
 shape as human text (display points never show envelope JSON). The forge
 commands keep their existing structured path (`ForgeError {kind, message,
 url}` object rejection → `ForgeIpcError`).
+
+### Git failure recovery
+
+The optional `recovery` field carries a `RecoveryPlan`. For example, a commit
+with no staged changes can return this plan.
+
+```json
+{
+  "kind": "nothing_to_commit",
+  "evidence": [],
+  "actions": [
+    {
+      "action": { "retry_with": { "overrides": { "allow_empty": true } } },
+      "destructive": false
+    }
+  ]
+}
+```
+
+`engine/failure.rs` prefers a typed engine diagnosis, then libgit2's error
+code and class, then Git output. It collects repository facts on failure.
+SSH device failures use Git output and the supplied operation target. The
+daemon keeps the protocol error code and readable message and carries the
+envelope in `ResponseErr.detail` for desktop and browser clients.
+
+The client retains the original arguments locally for replay. The recovery
+dialog collects missing inputs and asks for confirmation before destructive
+actions. A stale lease offers a fetch so the user can inspect new commits.
+A confirmed push with a known tracking OID sends it as `lease_expected`.
+All actions use the regular repository command route and its permissions.
+Unknown actions are ignored. Older clients can still display the message.
 
 **Cancellation**: the op-cancel path is the envelope with `code:
 "cancelled"` — produced by `IpcErrorEnvelope::cancelled()` (op queue's

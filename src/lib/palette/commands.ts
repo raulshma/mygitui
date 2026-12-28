@@ -52,6 +52,7 @@ import {
   type SyncOutcome,
   type SyncVerb,
 } from "$lib/git/sync";
+import { syncRecovery } from "$lib/recovery/sync";
 import { toast } from "$lib/toast";
 import { emitUiEvent, type MachinePaneActionName } from "$lib/palette/events";
 import {
@@ -142,9 +143,9 @@ export function dispatchFocusPanel(
   );
 }
 
-/** Dispatches a named CustomEvent on `document` (no payload). */
-function dispatch(name: string): void {
-  document.dispatchEvent(new CustomEvent(name));
+/** Dispatches a named CustomEvent on `document` (optional payload). */
+function dispatch(name: string, detail?: unknown): void {
+  document.dispatchEvent(new CustomEvent(name, { detail }));
 }
 
 /** Pane actions for the Machine files screen (ADR 0011). */
@@ -208,14 +209,15 @@ function errorMessage(err: unknown): string {
   return describeError(err);
 }
 
-/** Hides a precondition skip; otherwise toasts the completed sync. */
+/** Offers a fix for a precondition skip; otherwise toasts the completed sync. */
 function reportOutcome(
+  repoId: string,
   verb: SyncVerb,
   outcome: SyncOutcome,
   branch: string | null = null,
 ): void {
   if (outcome.kind === "skipped") {
-    toast(syncSkipMessage(outcome.reason, verb), { kind: "error" });
+    toast(syncSkipMessage(outcome.reason, verb), syncRecovery(repoId, outcome.reason));
     return;
   }
   ok(syncSuccessMessage(verb, outcome, branch));
@@ -239,7 +241,7 @@ async function runFetch(ctx: CommandCtx, prune: boolean): Promise<void> {
   const repoId = ctx.repoId;
   if (repoId === null) return;
   if (syncAlreadyRunning("fetch", repoId)) return;
-  reportOutcome("fetch", await fetchDefaultRemote(repoId, prune));
+  reportOutcome(repoId, "fetch", await fetchDefaultRemote(repoId, prune));
 }
 
 /** Pulls (ff-only) the current branch from its default remote. */
@@ -248,7 +250,7 @@ async function runPull(ctx: CommandCtx): Promise<void> {
   if (repoId === null) return;
   if (syncAlreadyRunning("pull", repoId)) return;
   const branch = tabStore.active?.status?.branch ?? null;
-  reportOutcome("pull", await pullCurrentBranch(repoId, branch), branch);
+  reportOutcome(repoId, "pull", await pullCurrentBranch(repoId, branch), branch);
 }
 
 /** Pushes the current branch to its default remote. */
@@ -257,7 +259,7 @@ async function runPush(ctx: CommandCtx): Promise<void> {
   if (repoId === null) return;
   if (syncAlreadyRunning("push", repoId)) return;
   const branch = tabStore.active?.status?.branch ?? null;
-  reportOutcome("push", await pushCurrentBranch(repoId, branch), branch);
+  reportOutcome(repoId, "push", await pushCurrentBranch(repoId, branch), branch);
 }
 
 /** Focuses a panel via the documented `focus-panel` event. */
@@ -999,7 +1001,7 @@ export const COMMANDS: Command[] = [
     section: "Conflicts",
     keywords: ["merge", "resolve"],
     when: (ctx) => ctx.repoId !== null,
-    run: () => dispatch("open-conflicts"),
+    run: () => dispatch("open-conflicts", {}),
   },
   {
     id: "conflicts.recheck",

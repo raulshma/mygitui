@@ -42,12 +42,12 @@ import type { BranchInfo, PreviewInfo } from "$lib/ipc/types";
 import { busy as opBusy } from "$lib/stores/ops.svelte";
 import { remotesFor } from "$lib/stores/refs.svelte";
 import { tabStore } from "$lib/stores/tabs.svelte";
+import { syncRecovery } from "$lib/recovery/sync";
 import { toast } from "$lib/toast";
 import { describeError, describeGitError } from "$lib/errors";
 import { isMergedPreview } from "$lib/components/safety/safetyModel";
 import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
 import { statusHasChanges } from "$lib/changeKind";
-import { offerPushLeaseRecovery } from "$lib/git/sync";
 
 /**
  * Reactive controller for one repo's branch mutations. Create one per
@@ -349,29 +349,20 @@ export class BranchOpsController {
       const remote =
         remoteList.find((r) => r.name === "origin") ?? remoteList[0];
       if (!remote) {
-        toast("No remote configured — cannot push", { kind: "error" });
+        toast("No remote configured — cannot push", syncRecovery(this.#repoId, "no-remote"));
         return;
       }
-      let stats: Awaited<ReturnType<typeof pushRepo>>;
-      try {
-        stats = await pushRepo(this.#repoId, {
-          remote: remote.name,
-          branch: branch.name,
-          force: false,
-          force_with_lease: force,
-          set_upstream: setUpstream,
-          refs: [],
-          tags: false,
-          delete: false,
-          atomic: false,
-        });
-      } catch (err) {
-        // Diverged push (task 1.17): the lease-recovery toast is the
-        // failure surface — swallow here so #run doesn't double-toast.
-        // Any other error rethrows into #run's standard failure toast.
-        if (offerPushLeaseRecovery(this.#repoId, branch.name, force, err)) return;
-        throw err;
-      }
+      const stats = await pushRepo(this.#repoId, {
+        remote: remote.name,
+        branch: branch.name,
+        force: false,
+        force_with_lease: force,
+        set_upstream: setUpstream,
+        refs: [],
+        tags: false,
+        delete: false,
+        atomic: false,
+      });
       toast(
         `Pushed ${branch.name} (${stats.updated_refs.length} ref${
           stats.updated_refs.length === 1 ? "" : "s"

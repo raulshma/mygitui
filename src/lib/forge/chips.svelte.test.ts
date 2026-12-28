@@ -12,6 +12,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { refsCache } from "$lib/stores/refs.svelte";
 import { tick } from "svelte";
 import {
   forgeContext,
@@ -172,6 +173,16 @@ async function flushAsync(): Promise<void> {
 }
 
 describe("snapshot lanes (syncLanes)", () => {
+  it("stops GitHub polling when the last Git remote is removed", async () => {
+    tabStore.tabs = [tab({ id: "r1" })];
+    tabStore.activeId = "r1";
+    forgeChips.syncLanes();
+    vi.mocked(remotes).mockResolvedValueOnce([]);
+    await refsCache.remotesFor("r1");
+    forgeChips.syncLanes();
+    expect(pollScheduler.intervalOf(snapshotLaneKey("r1"))).toBe(0);
+  });
+
   it("registers the active repo at the configured cadence and inactive repos at 5m", () => {
     tabStore.tabs = [tab({ id: "r1" }), tab({ id: "r2" })];
     tabStore.activeId = "r1";

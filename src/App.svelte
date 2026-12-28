@@ -73,6 +73,8 @@
   } from "$lib/stores/remoteDevices.svelte";
   import { toast } from "$lib/toast";
   import Toaster from "$lib/components/Toaster.svelte";
+  import RecoveryDialog from "$lib/components/RecoveryDialog.svelte";
+  import { installRecoveryListener } from "$lib/recovery/recoveryStore.svelte";
   import TabStrip from "$lib/components/TabStrip.svelte";
   import StatusBar from "$lib/components/layout/StatusBar.svelte";
   import TitleBar from "$lib/components/layout/TitleBar.svelte";
@@ -908,6 +910,10 @@
       toast(`Failed to open ${path}: ${message}`, { kind: "error" });
     }
   }
+
+  // Global failure-recovery listener: diagnosed IPC failures present their
+  // toast actions / recovery dialog from one place (idempotent).
+  installRecoveryListener();
 
   onMount(() => {
     const cleanups: Array<() => void> = [];
@@ -1983,6 +1989,7 @@
 </div>
 
 <Toaster />
+<RecoveryDialog />
 
 <!-- Lazy-mounted overlays (see the lazy-mounting note in the script): each
      mounts on its first open signal and stays mounted afterwards. -->

@@ -15,6 +15,12 @@ use super::types::{CommitOptions, FetchOptions, PullOptions, PushOptions};
 
 static ENGINE: Libgit2Engine = Libgit2Engine::new();
 
+/// Peel the typed-diagnosis wrapper (transparent on the wire) so assertions
+/// match the engine's concrete variant and message.
+fn undiagnosed<T>(result: Result<T, EngineError>) -> Result<T, EngineError> {
+    result.map_err(EngineError::into_inner)
+}
+
 // ---------------------------------------------------------------------------
 // temp scaffolding
 // ---------------------------------------------------------------------------
@@ -252,7 +258,7 @@ fn branch_create_switch_rename_delete_guards() {
     assert!(!ENGINE.branches(&f.a).unwrap()[0].is_head);
 
     // Duplicate name → Invalid.
-    match ENGINE.branch_create(&f.a, "feature", None, false, &mut |_| {}) {
+    match undiagnosed(ENGINE.branch_create(&f.a, "feature", None, false, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("already exists"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -279,14 +285,14 @@ fn branch_create_switch_rename_delete_guards() {
     ENGINE.branch_delete(&f.a, "old", false).unwrap();
 
     // Missing branch switch → Invalid not-found.
-    match ENGINE.branch_switch(&f.a, "nope", false, &mut |_| {}) {
+    match undiagnosed(ENGINE.branch_switch(&f.a, "nope", false, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("not found"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
 
     // Deleting the current branch is refused even with force.
     for force in [false, true] {
-        match ENGINE.branch_delete(&f.a, "main", force) {
+        match undiagnosed(ENGINE.branch_delete(&f.a, "main", force)) {
             Err(EngineError::Invalid(msg)) => {
                 assert!(msg.contains("current branch"), "{msg}")
             }
@@ -303,7 +309,7 @@ fn branch_create_switch_rename_delete_guards() {
         .branch_switch(&f.a, "main", false, &mut |_| {})
         .unwrap();
     assert!(!ENGINE.branch_is_merged(&f.a, "feature", "main").unwrap());
-    match ENGINE.branch_delete(&f.a, "feature", false) {
+    match undiagnosed(ENGINE.branch_delete(&f.a, "feature", false)) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("not fully merged"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -386,7 +392,7 @@ fn tags_create_and_delete_annotated_and_lightweight() {
     // Delete + missing-tag guard.
     ENGINE.tag_delete(&f.a, "v1.0").unwrap();
     assert!(ENGINE.refs(&f.a).unwrap().iter().all(|(r, _)| r != "v1.0"));
-    match ENGINE.tag_delete(&f.a, "v1.0") {
+    match undiagnosed(ENGINE.tag_delete(&f.a, "v1.0")) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("not found"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -546,7 +552,7 @@ fn fetch_emits_progress_with_final_done_tick() {
         remote: "nowhere".into(),
         ..Default::default()
     };
-    match ENGINE.fetch(&f.a, &bad, &mut |_| {}) {
+    match undiagnosed(ENGINE.fetch(&f.a, &bad, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("nowhere"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -636,7 +642,7 @@ fn pull_ff_only_rejects_diverged_histories() {
         ff_only: true,
         ..pull_opts()
     };
-    match ENGINE.pull(&f.a, &opts, &mut |_| {}) {
+    match undiagnosed(ENGINE.pull(&f.a, &opts, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => {
             assert!(msg.to_lowercase().contains("fast-forward"), "{msg}")
         }
@@ -695,7 +701,7 @@ fn pull_rebase_conflict_pauses_in_rebase_state_and_aborts_cleanly() {
         rebase: true,
         ..pull_opts()
     };
-    match ENGINE.pull(&f.a, &opts, &mut |_| {}) {
+    match undiagnosed(ENGINE.pull(&f.a, &opts, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => {
             assert!(msg.contains("conflict"), "{msg}")
         }
@@ -730,7 +736,7 @@ fn pull_conflict_leaves_merge_state_for_resolution() {
     raw_push(&f.b, "refs/heads/main:refs/heads/main");
     let before = head_sha(&f.a);
 
-    match ENGINE.pull(&f.a, &pull_opts(), &mut |_| {}) {
+    match undiagnosed(ENGINE.pull(&f.a, &pull_opts(), &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("conflict"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -841,7 +847,7 @@ fn push_branch_sets_upstream_and_reports_progress() {
         branch: "ghost".into(),
         ..Default::default()
     };
-    match ENGINE.push(&f.a, &bad, &mut |_| {}) {
+    match undiagnosed(ENGINE.push(&f.a, &bad, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("ghost"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -871,6 +877,16 @@ fn push_with_pre_push_hook_routes_to_cli() {
         }
         other => panic!("expected Unsupported(pre-push), got {other:?}"),
     }
+
+    // `no_verify` (the hook-failure recovery retry) skips hook routing and
+    // pushes straight through libgit2.
+    let bypass = PushOptions {
+        no_verify: Some(true),
+        ..opts
+    };
+    ENGINE
+        .push(&f.a, &bypass, &mut |_| {})
+        .expect("no_verify pushes without running the hook");
 }
 
 /// git2-rs does not expose libgit2's `GIT_PUSH_ATOMIC` push flag: an
@@ -1095,7 +1111,7 @@ fn push_explicit_refs_and_delete_remote_branch() {
         delete: true,
         ..Default::default()
     };
-    match ENGINE.push(&f.a, &bad, &mut |_| {}) {
+    match undiagnosed(ENGINE.push(&f.a, &bad, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("delete"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -1127,7 +1143,7 @@ fn push_force_with_lease_requires_tracking_ref_then_forces() {
         force_with_lease: true,
         ..Default::default()
     };
-    match ENGINE.push(&f.a, &opts, &mut |_| {}) {
+    match undiagnosed(ENGINE.push(&f.a, &opts, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("lease"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -1235,7 +1251,7 @@ fn remote_branches_and_checkout_creates_tracking_local() {
     assert_eq!(topic.sha, topic_tip);
 
     // Existing local name → Invalid; custom name works.
-    match ENGINE.branch_checkout_remote(&f.a, "origin", "topic", None, &mut |_| {}) {
+    match undiagnosed(ENGINE.branch_checkout_remote(&f.a, "origin", "topic", None, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("already exists"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -1252,7 +1268,7 @@ fn remote_branches_and_checkout_creates_tracking_local() {
     assert_eq!(custom.upstream.as_deref(), Some("origin/topic"));
 
     // Missing remote branch → Invalid.
-    match ENGINE.branch_checkout_remote(&f.a, "origin", "ghost", None, &mut |_| {}) {
+    match undiagnosed(ENGINE.branch_checkout_remote(&f.a, "origin", "ghost", None, &mut |_| {})) {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("not found"), "{msg}"),
         other => panic!("expected Invalid, got {other:?}"),
     }
@@ -1463,6 +1479,7 @@ fn pull_merge_blocked_by_failing_pre_commit_hook() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("manual finishing commit");

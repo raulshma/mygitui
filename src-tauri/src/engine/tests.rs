@@ -1662,6 +1662,7 @@ fn commit_opts(message: &str) -> CommitOptions {
         author: None,
         signoff: false,
         paths: None,
+        no_sign: None,
     }
 }
 
@@ -1866,6 +1867,21 @@ fn stage_and_unstage_untracked_and_deleted_files() {
         "deletion unstaged back to HEAD"
     );
     assert!(!temp.workdir().unwrap().join("gone.txt").exists());
+}
+
+#[test]
+fn diff_before_first_commit_uses_an_empty_base() {
+    let temp = TempRepo::new("diff-unborn");
+    temp.write("first.txt", "one\n");
+    temp.stage("first.txt");
+    temp.write("second.txt", "two\n");
+
+    let staged = ENGINE.diff(&temp, &DiffSide::Head, &DiffSide::Index, None, false).unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(find_by_path(&staged, "first.txt").additions, 1);
+    let worktree = ENGINE.diff(&temp, &DiffSide::Head, &DiffSide::Worktree, None, false).unwrap();
+    assert_eq!(find_by_path(&worktree, "first.txt").additions, 1);
+    assert_eq!(find_by_path(&worktree, "second.txt").additions, 1);
 }
 
 #[test]
@@ -2426,7 +2442,10 @@ fn commit_author_override_and_empty_guards() {
     assert_eq!(commit.committer().name().unwrap(), "Engine Test");
 
     // Nothing new staged: refused, then allowed with allow_empty.
-    match ENGINE.commit(&temp, &commit_opts("empty")) {
+    match ENGINE
+        .commit(&temp, &commit_opts("empty"))
+        .map_err(EngineError::into_inner)
+    {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("nothing to commit"), "{msg}"),
         other => panic!("expected Invalid nothing-to-commit, got {other:?}"),
     }
@@ -2450,7 +2469,10 @@ fn commit_author_override_and_empty_guards() {
     );
 
     // Blank messages are refused outright.
-    match ENGINE.commit(&temp, &commit_opts("   ")) {
+    match ENGINE
+        .commit(&temp, &commit_opts("   "))
+        .map_err(EngineError::into_inner)
+    {
         Err(EngineError::Invalid(msg)) => assert!(msg.contains("empty"), "{msg}"),
         other => panic!("expected Invalid empty-message, got {other:?}"),
     }

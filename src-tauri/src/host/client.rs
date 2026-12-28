@@ -785,6 +785,9 @@ async fn connect_over_channels(
 /// `"{code}: {message}"` string.
 pub(crate) fn format_response_error(e: &crate::mgp::ResponseErr) -> String {
     match &e.detail {
+        Some(detail) if detail["mygitui_error"] == 1 && detail["recovery"].is_object() => {
+            detail.to_string()
+        }
         Some(detail) => {
             let detail = match detail {
                 Value::String(s) => s.clone(),

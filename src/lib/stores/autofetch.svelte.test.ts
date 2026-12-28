@@ -518,6 +518,33 @@ describe("AutofetchStore start/stop races", () => {
     }));
   }
 
+  it("leaves a local-only repository idle until a remote is added", async () => {
+    const store = armed();
+    mockRemotes.mockResolvedValueOnce([]);
+    await store.start(REPO_ID, ROOT);
+    expect(store.isRunning(REPO_ID)).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).not.toHaveBeenCalled();
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    mockRemotes.mockResolvedValueOnce([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    expect(store.isRunning(REPO_ID)).toBe(false);
+  });
+
+  it("never guesses origin when remote discovery fails", async () => {
+    const store = armed();
+    mockRemotes.mockRejectedValueOnce(new Error("read failed"));
+    await store.start(REPO_ID, ROOT);
+    await flush();
+    expect(mockFetchRepo).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRepo).toHaveBeenCalledTimes(1);
+    store.stopAll();
+  });
+
   it("a stop during the remote lookup does not leave an orphaned timer", async () => {
     const store = armed();
     let release: (value: RemoteInfo[]) => void = () => {};
@@ -573,7 +600,7 @@ describe("AutofetchStore start/stop races", () => {
   it("of two concurrent starts only the newer one registers", async () => {
     const store = armed();
     const resolvers: Array<(value: RemoteInfo[]) => void> = [];
-    mockRemotes.mockImplementation(
+    mockRemotes.mockImplementationOnce(
       () => new Promise<RemoteInfo[]>((resolve) => { resolvers.push(resolve); }),
     );
 

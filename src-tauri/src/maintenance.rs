@@ -563,6 +563,23 @@ pub fn lfs_unlock(workdir: &Path, path: &str) -> Result<String, String> {
     git_run_argv(workdir, &argv)
 }
 
+/// `git lfs track <pattern>` for each pattern (a path or glob written to
+/// `.gitattributes`). Same arg guard as the lock lanes so an option-shaped
+/// value can never reach git's flag parser.
+pub fn lfs_track(workdir: &Path, patterns: &[String]) -> Result<String, String> {
+    if patterns.is_empty() {
+        return Ok(String::new());
+    }
+    let mut argv = vec!["lfs".to_string(), "track".to_string()];
+    for pattern in patterns {
+        if !cli_arg_ok(pattern) {
+            return Err(format!("invalid lfs track pattern `{pattern}`"));
+        }
+        argv.push(pattern.clone());
+    }
+    git_run_argv(workdir, &argv)
+}
+
 /// [`git_run`] taking owned strings (the argv builders above produce them).
 fn git_run_argv(workdir: &Path, argv: &[String]) -> Result<String, String> {
     let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();

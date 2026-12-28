@@ -127,6 +127,10 @@ import type {
   RebaseState,
   RebaseStep,
   ReflogEntry,
+  FailureKind,
+  RecoveryAction,
+  RecoveryPlan,
+  RecoveryStep,
   RemoteBranchInfo,
   RemoteContains,
   RemoteInfo,
@@ -240,19 +244,123 @@ export class IpcError extends Error {
   readonly code?: string;
   /** Envelope pass-through context when the backend attached one. */
   readonly detail?: string;
+  /** Typed diagnosis + one-click fixes the backend attached to the failure
+   * envelope (`engine::failure`); absent when the failure was not diagnosed. */
+  readonly recovery?: RecoveryPlan;
+  /** Arguments the failing command was invoked with — captured so recovery
+   * steps can replay the original operation (`Retry`, `RetryWith`, …). */
+  readonly args?: Record<string, unknown>;
 
   constructor(
     command: string,
     message: string,
     code?: string,
     detail?: string,
+    recovery?: RecoveryPlan,
+    args?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "IpcError";
     this.command = command;
     this.code = code;
     this.detail = detail;
+    this.recovery = recovery;
+    this.args = args;
   }
+}
+
+/** Listener told about failures that carry a typed recovery plan. */
+export type IpcFailureListener = (error: IpcError) => void;
+
+let ipcFailureListener: IpcFailureListener | null = null;
+
+/**
+ * Registers the global recovery presenter (the UI layer owns it; the client
+ * stays UI-free). Called once at app bootstrap; `null` unregisters (tests).
+ */
+export function setIpcFailureListener(
+  listener: IpcFailureListener | null,
+): void {
+  ipcFailureListener = listener;
+}
+
+/** Validate the externally tagged action before a peer can supply a button. */
+function isRecoveryAction(value: unknown): value is RecoveryAction {
+  if (typeof value === "string") {
+    return ["retry", "retry_unsigned", "retry_without_hooks", "open_conflicts"].includes(value);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length !== 1) return false;
+  const [tag, payload] = entries[0]!;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const data = payload as Record<string, unknown>;
+  const text = (key: string) => typeof data[key] === "string" && data[key] !== "";
+  const input = (key: string) => data[key] === null || text(key);
+  switch (tag) {
+    case "retry_with": {
+      const patch = data.overrides;
+      return !!patch && typeof patch === "object" && !Array.isArray(patch) &&
+        Object.keys(patch).length > 0 && Object.entries(patch).every(([key, flag]) =>
+          ["allow_empty", "ff_only", "force"].includes(key) && typeof flag === "boolean");
+    }
+    case "retry_after_stash": return typeof data.include_untracked === "boolean";
+    case "pull_with": return text("remote") && text("branch") &&
+      (data.strategy === "rebase" || data.strategy === "merge");
+    case "push_with_lease": return text("remote") && text("branch") && input("expected");
+    case "push_set_upstream": return text("remote") && text("branch");
+    case "fetch": case "fetch_and_retry": case "unshallow": return text("remote");
+    case "remove_lock": case "open_worktree": return text("path");
+    case "abort_operation": return ["merge", "rebase", "cherry_pick", "revert", "bisect"].includes(String(data.op));
+    case "resolve_with": return data.resolution === "ours" || data.resolution === "theirs";
+    case "force_delete_branch": case "checkout_branch": return text("name");
+    case "create_branch": return input("name");
+    case "set_identity": return input("name") && input("email");
+    case "install_lfs": return Array.isArray(data.paths) && data.paths.every((path) => typeof path === "string");
+    case "submodule_update": return input("path");
+    case "open_section": return ["conflicts", "remotes", "terminal", "output"].includes(String(data.section));
+    default: return false;
+  }
+}
+
+/**
+ * Validates the optional `recovery` field of an envelope. The backend is
+ * the single producer of plans, but a malformed or newer payload must not
+ * crash the error path: unknown/missing pieces degrade to "no plan".
+ */
+function parseRecoveryPlan(raw: unknown): RecoveryPlan | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const plan = raw as {
+    kind?: unknown;
+    evidence?: unknown;
+    actions?: unknown;
+  };
+  if (typeof plan.kind !== "string" || !Array.isArray(plan.actions)) {
+    return undefined;
+  }
+  const evidence = Array.isArray(plan.evidence)
+    ? plan.evidence.filter((item): item is string => typeof item === "string")
+    : [];
+  const actions: RecoveryStep[] = [];
+  for (const rawStep of plan.actions) {
+    if (typeof rawStep !== "object" || rawStep === null) continue;
+    const step = rawStep as { action?: unknown; destructive?: unknown };
+    if (!isRecoveryAction(step.action) || typeof step.destructive !== "boolean") continue;
+    const action = step.action;
+    const needsConfirmation = action === "retry_without_hooks" ||
+      (typeof action === "object" && (
+        "push_with_lease" in action || "remove_lock" in action ||
+        "abort_operation" in action || "resolve_with" in action ||
+        "force_delete_branch" in action ||
+        ("retry_with" in action && action.retry_with.overrides.force === true)
+      ));
+    actions.push({ action, destructive: step.destructive || needsConfirmation });
+  }
+  return {
+    kind: plan.kind as FailureKind,
+    evidence,
+    actions,
+  };
 }
 
 /**
@@ -270,6 +378,7 @@ export function parseIpcErrorEnvelope(raw: string): IpcErrorEnvelope | null {
       code?: unknown;
       message?: unknown;
       detail?: unknown;
+      recovery?: unknown;
     };
     if (
       parsed.mygitui_error !== 1 ||
@@ -278,6 +387,7 @@ export function parseIpcErrorEnvelope(raw: string): IpcErrorEnvelope | null {
     ) {
       return null;
     }
+    const recovery = parseRecoveryPlan(parsed.recovery);
     return {
       mygitui_error: 1,
       // Any string keeps forward compatibility with codes a newer backend
@@ -285,6 +395,7 @@ export function parseIpcErrorEnvelope(raw: string): IpcErrorEnvelope | null {
       code: parsed.code as IpcErrorEnvelope["code"],
       message: parsed.message,
       detail: typeof parsed.detail === "string" ? parsed.detail : null,
+      ...(recovery !== undefined ? { recovery } : {}),
     };
   } catch {
     return null;
@@ -302,19 +413,28 @@ export function ipcErrorText(raw: string): string {
 }
 
 /** Coerces any thrown value into an `IpcError` (already-IpcError passes through). */
-function toIpcError(command: string, err: unknown): IpcError {
+function toIpcError(
+  command: string,
+  err: unknown,
+  args?: Record<string, unknown>,
+): IpcError {
   if (err instanceof IpcError) return err;
+  if (err instanceof Error) err = err.message;
   if (typeof err === "string") {
     const envelope = parseIpcErrorEnvelope(err);
     if (envelope) {
-      return new IpcError(
+      const error = new IpcError(
         command,
         envelope.message,
         envelope.code,
         envelope.detail ?? undefined,
+        envelope.recovery,
+        args,
       );
+      if (envelope.recovery !== undefined) ipcFailureListener?.(error);
+      return error;
     }
-    return new IpcError(command, err);
+    return new IpcError(command, err, undefined, undefined, undefined, args);
   }
   let message = "unknown IPC error";
   if (
@@ -324,7 +444,7 @@ function toIpcError(command: string, err: unknown): IpcError {
   ) {
     message = (err as { message: string }).message;
   }
-  return new IpcError(command, message);
+  return new IpcError(command, message, undefined, undefined, undefined, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +770,7 @@ async function attemptLocalProxy<T>(
     return { proxied: true, value };
   } catch (err) {
     if (!isMgpTransportError(err)) {
-      throw toIpcError(command, err);
+      throw toIpcError(command, err, args);
     }
     const text = err instanceof Error ? err.message : String(err);
     console.warn(
@@ -670,7 +790,7 @@ export function callTauriCommand<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   return invoke<T>(command, args).catch((err) => {
-    throw toIpcError(command, err);
+    throw toIpcError(command, err, args);
   });
 }
 
@@ -703,7 +823,7 @@ async function callDirect<T>(
   try {
     return (await transport(command, args)) as T;
   } catch (err) {
-    throw toIpcError(command, err);
+    throw toIpcError(command, err, args);
   }
 }
 
@@ -724,7 +844,7 @@ async function call<T>(
         params: args ?? {},
       })) as T;
     } catch (err) {
-      throw toIpcError(command, err);
+      throw toIpcError(command, err, args);
     }
   }
   // Eligibility checked inline first: when not proxying, the transport
@@ -742,7 +862,7 @@ async function call<T>(
   try {
     return (await transport(command, args)) as T;
   } catch (err) {
-    throw toIpcError(command, err);
+    throw toIpcError(command, err, args);
   }
 }
 
@@ -897,7 +1017,7 @@ async function runStream<T>(
       }
       return;
     } catch (err) {
-      throw toIpcError(command, err);
+      throw toIpcError(command, err, args);
     }
   }
   if (proxyEligible(command, args)) {
@@ -942,8 +1062,8 @@ async function runStream<T>(
       // Mid-walk transport failure after pages already flowed cannot
       // fall back without duplicating them; surface it like a stream
       // error. Only a failure before any page replays locally.
-      if (delivered > 0) throw toIpcError(command, err);
-      if (!isMgpTransportError(err)) throw toIpcError(command, err);
+      if (delivered > 0) throw toIpcError(command, err, args);
+      if (!isMgpTransportError(err)) throw toIpcError(command, err, args);
       const text = err instanceof Error ? err.message : String(err);
       console.warn(
         `[ipc] Local Host daemon unreachable for ${command} stream; falling back to in-process engine (${text})`,
@@ -1592,6 +1712,20 @@ export function lfsUnlock(repoId: RepoId, path: string): Promise<string> {
   return call<string>("lfs_unlock", { repo_id: repoId, path });
 }
 
+/** Writes LFS track patterns into `.gitattributes` (`git lfs track`). */
+export function lfsTrack(repoId: RepoId, paths: string[]): Promise<string> {
+  return call<string>("lfs_track", { repo_id: repoId, paths });
+}
+
+/**
+ * Removes a stale `*.lock` file under the repository's git dir (the
+ * recovery action for an `index.lock` / ref-lock failure). `path` is
+ * git-dir-relative and validated by the backend; idempotent.
+ */
+export function removeGitLock(repoId: RepoId, path: string): Promise<void> {
+  return call<void>("remove_git_lock", { repo_id: repoId, path });
+}
+
 /**
  * `git bundle create <out> [<refs>] [--all]` — a single-file pack of the
  * selected refs. `refs` empty + `all=false` bundles every local ref (the
@@ -1711,6 +1845,15 @@ export function commit(
 /** Whether commits are signed and with what (ssh / openpgp / ...). */
 export function signingInfo(repoId: RepoId): Promise<SigningInfo> {
   return call<SigningInfo>("signing_info", { repo_id: repoId });
+}
+
+/** Writes the repository-local `user.name` / `user.email` (identity recovery). */
+export function setGitIdentity(
+  repoId: RepoId,
+  name: string,
+  email: string,
+): Promise<void> {
+  return call<void>("set_identity", { repo_id: repoId, name, email });
 }
 
 /** Git hooks that exist under `.git/hooks` and their executable bit. */

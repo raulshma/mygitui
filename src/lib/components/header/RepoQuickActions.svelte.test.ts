@@ -51,6 +51,9 @@ vi.mock("$lib/toast", () => ({
   getToasts: vi.fn(() => []),
 }));
 
+import { refsCache } from "$lib/stores/refs.svelte";
+import { setTransport, resetTransport } from "$lib/ipc/client";
+import { onUiEvent } from "$lib/palette/events";
 import { toast } from "$lib/toast";
 import RepoQuickActions from "./RepoQuickActions.svelte";
 
@@ -342,6 +345,27 @@ describe("RepoQuickActions", () => {
     );
   });
 
+  it("offers remote setup for local repositories and restores Sync after setup", async () => {
+    const focus = vi.fn();
+    const stop = onUiEvent("focus-panel", focus);
+    setTransport(async () => []);
+    try {
+      await refsCache.remotesFor("local");
+      render(RepoQuickActions, { repoId: "local", status: status({ head: null }) });
+      expect(screen.queryByRole("group", { name: "Git sync actions" })).toBeNull();
+      await fireEvent.click(button("Local only"));
+      expect(focus).toHaveBeenCalledWith({ repoId: "local", panel: "remotes" });
+      setTransport(async () => [{ name: "upstream", url: "/repo", push_url: null }]);
+      refsCache.invalidate("local");
+      await refsCache.remotesFor("local");
+      expect(await screen.findByRole("group", { name: "Git sync actions" })).toBeTruthy();
+    } finally {
+      stop();
+      resetTransport();
+      refsCache.evict("local");
+    }
+  });
+
   it("reports a no-remote skip instead of calling the network", async () => {
     mocks.fetchDefaultRemote.mockResolvedValue({
       kind: "skipped",
@@ -359,7 +383,8 @@ describe("RepoQuickActions", () => {
 
     await waitFor(() =>
       expect(toast).toHaveBeenCalledWith("skipped no-remote fetch", {
-        kind: "error",
+        action: { label: "Manage remotes", run: expect.any(Function) },
+        kind: "info",
       }),
     );
     expect(onMutated).not.toHaveBeenCalled();

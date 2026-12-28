@@ -434,7 +434,7 @@ describe("push", () => {
     expect(
       getToasts().some(
         (t) =>
-          t.kind === "error" && t.message === "No remote configured — cannot push",
+          t.kind === "info" && t.message === "No remote configured — cannot push",
       ),
     ).toBe(true);
   });

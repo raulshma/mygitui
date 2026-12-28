@@ -54,6 +54,7 @@
 </script>
 
 <script lang="ts">
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
   import type { RepoStatus } from "$lib/ipc/types";
   import {
     fetchDefaultRemote,
@@ -66,6 +67,8 @@
   import { opsFor } from "$lib/stores/ops.svelte";
   import { autofetch } from "$lib/stores/autofetch.svelte";
   import { headerPins } from "$lib/stores/headerPins.svelte";
+  import { emitUiEvent } from "$lib/palette/events";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Hint } from "$lib/components/ui/tooltip/index.js";
@@ -210,7 +213,7 @@
     try {
       const outcome = await actionFor(verb);
       if (outcome.kind === "skipped") {
-        toast(syncSkipMessage(outcome.reason, verb), { kind: "error" });
+        toast(syncSkipMessage(outcome.reason, verb), syncRecovery(repoId, outcome.reason));
         return;
       }
       toast(syncSuccessMessage(verb, outcome, branch), { kind: "success" });
@@ -308,6 +311,17 @@
   }
 </script>
 
+{#if isLocalOnly(repoId)}
+  <Button
+    variant="outline"
+    size="sm"
+    class="flex-none gap-1.5 text-ui-meta"
+    title="No Git remote configured. Open Remotes to add one."
+    onclick={() => emitUiEvent("focus-panel", { repoId, panel: "remotes" })}
+  >
+    Local only
+  </Button>
+{:else}
 <div
   class="sync-actions inline-flex flex-none items-stretch overflow-hidden rounded-sm border border-border bg-popover"
   class:busy
@@ -397,3 +411,4 @@
     {/snippet}
   </Hint>
 </div>
+{/if}

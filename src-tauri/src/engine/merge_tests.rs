@@ -180,7 +180,7 @@ fn staged_content(repo: &Repository, path: &str, stage: i32) -> Option<Vec<u8>> 
 
 fn assert_invalid(result: EngineError) {
     assert!(
-        matches!(result, EngineError::Invalid(_)),
+        matches!(result.inner(), EngineError::Invalid(_)),
         "want Invalid, got {result:?}"
     );
 }
@@ -434,7 +434,7 @@ fn merge_ff_only_rejects_diverged_before_touching_anything() {
         .expect_err("ff-only merge of diverged branches must fail");
 
     assert!(
-        matches!(&err, EngineError::Invalid(msg) if msg.contains("not a fast-forward")),
+        matches!(err.inner(), EngineError::Invalid(msg) if msg.contains("not a fast-forward")),
         "want Invalid naming the fast-forward refusal, got {err:?}"
     );
     // Nothing moved or landed.
@@ -762,6 +762,7 @@ fn merge_squash_stages_result_without_commit_or_state() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("squash finishing commit");
@@ -850,6 +851,7 @@ fn merge_squash_conflict_drops_merge_state_keeps_markers() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("finishing commit");
@@ -897,6 +899,7 @@ fn merge_no_commit_stages_and_awaits_merge_commit() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("finishing commit");
@@ -1437,6 +1440,7 @@ fn commit_after_resolved_pick_clears_sequencer_state() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("commit");
@@ -1480,6 +1484,7 @@ fn commit_after_resolved_merge_takes_merge_head_parent_and_clears_state() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("merge-finishing commit");
@@ -1553,6 +1558,7 @@ fn merge_finishing_commit_allowed_when_resolved_tree_matches_head() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("commit despite matching tree");
@@ -1585,6 +1591,7 @@ fn amend_during_merge_is_rejected() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect_err("amend during merge");
@@ -2006,6 +2013,7 @@ fn merge_commit_blocked_by_failing_pre_commit_hook() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("manual finishing commit");
@@ -2125,6 +2133,7 @@ fn cherry_pick_blocked_by_failing_pre_commit_hook() {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("manual recovery commit");

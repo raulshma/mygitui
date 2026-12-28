@@ -36,12 +36,12 @@
 
 use std::path::{Path, PathBuf};
 
-use git2::build::CheckoutBuilder;
 use git2::{
     BranchType, ErrorCode, Repository, StashApplyOptions, StashFlags, StashSaveOptions,
     StatusOptions, Worktree, WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions,
 };
 
+use super::failure::FailureKind;
 use super::git_engine::{EngineError, EngineResult};
 use super::libgit2::{diff_to_files, Libgit2Engine};
 use super::types::{DiffSide, FileDiff, GitSignature, ReflogEntry, StashInfo, WorktreeInfo};
@@ -913,14 +913,15 @@ impl Libgit2Engine {
             let branch = fresh.branch(name, &base, false).map_err(|e| {
                 if e.code() == ErrorCode::Exists {
                     EngineError::Invalid(format!("branch `{name}` already exists"))
+                        .diagnosed_with(FailureKind::RefAlreadyExists, vec![name.to_owned()])
                 } else {
                     EngineError::Git(e)
                 }
             })?;
             let refname = branch.get().name().unwrap_or_default().to_owned();
-            let mut cb = CheckoutBuilder::new();
-            cb.safe();
-            fresh.checkout_tree(base.tree()?.as_object(), Some(&mut cb))?;
+            super::failure::checkout_tree_tracked(&fresh, base.tree()?.as_object(), |cb| {
+                cb.safe();
+            })?;
             fresh.set_head(&refname)?;
         }
 
@@ -1039,7 +1040,10 @@ impl Libgit2Engine {
             }
             (Some(name), None, None) => repo
                 .find_branch(name, BranchType::Local)
-                .map_err(|_| EngineError::Invalid(format!("branch `{name}` not found")))?
+                .map_err(|_| {
+                    EngineError::Invalid(format!("branch `{name}` not found"))
+                        .diagnosed(FailureKind::RefNotFound)
+                })?
                 .into_reference(),
             (None, Some(name), None) => {
                 let commit = repo
@@ -1048,6 +1052,7 @@ impl Libgit2Engine {
                         EngineError::Invalid(
                             "cannot create a worktree branch from an unborn HEAD".into(),
                         )
+                        .diagnosed(FailureKind::UnbornHead)
                     })?
                     .peel_to_commit()?;
                 let branch = fresh_created_branch(repo, name, &commit)?;
@@ -1164,10 +1169,16 @@ impl Libgit2Engine {
                 // for any untracked directory containing a non-ignored file,
                 // without walking large trees like node_modules or target.
                 statuses.include_untracked(true).exclude_submodules(true);
-                if !linked.statuses(Some(&mut statuses))?.is_empty() {
+                let dirty: Vec<String> = linked
+                    .statuses(Some(&mut statuses))?
+                    .iter()
+                    .filter_map(|entry| entry.path().map(str::to_owned).ok())
+                    .collect();
+                if !dirty.is_empty() {
                     return Err(EngineError::Invalid(format!(
                         "worktree `{name}` has local changes; commit or stash them, or remove it with force"
-                    )));
+                    ))
+                    .diagnosed_with(FailureKind::DirtyWorktree, dirty));
                 }
             }
         }
@@ -1579,7 +1590,7 @@ mod tests {
         );
         let err = super::stash_oid_at(&repo, 2).expect_err("out of range");
         assert!(
-            matches!(err, super::EngineError::Invalid(ref m) if m == "no stash entry at index 2"),
+            matches!(err.inner(), super::EngineError::Invalid(m) if m == "no stash entry at index 2"),
             "unexpected error: {err:?}"
         );
     }
@@ -1656,7 +1667,7 @@ mod tests {
             .worktree_remove_impl(&repo, "linked", false)
             .expect_err("untracked dir with file blocks removal");
         assert!(
-            matches!(err, super::EngineError::Invalid(ref m) if m.contains("has local changes")),
+            matches!(err.inner(), super::EngineError::Invalid(m) if m.contains("has local changes")),
             "unexpected error: {err:?}"
         );
 

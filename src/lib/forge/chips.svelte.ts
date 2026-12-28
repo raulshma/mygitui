@@ -36,6 +36,7 @@ import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { pollScheduler, type PollLaneState } from "$lib/stores/pollScheduler.svelte";
 import { forgeStore } from "$lib/stores/forge.svelte";
 import { remoteDevices } from "$lib/stores/remoteDevices.svelte";
+import { isLocalOnly } from "$lib/stores/refs.svelte";
 import { tabStore, type Tab } from "$lib/stores/tabs.svelte";
 import { toast } from "$lib/toast";
 import { loadForgeRemote } from "./remotePrefs";
@@ -130,6 +131,7 @@ export class ForgeChipsStore {
     const wanted = new Map<string, number>();
     if (chipsEnabled && anyPart) {
       for (const tab of tabStore.tabs) {
+        if (isLocalOnly(tab.id)) continue;
         const isActive = tab.id === tabStore.activeId;
         const intervalMs = isActive ? activeIntervalMs : FORGE_INACTIVE_SNAPSHOT_MS;
         if (intervalMs > 0) wanted.set(tab.id, intervalMs);
@@ -170,6 +172,7 @@ export class ForgeChipsStore {
   #probeDeviceStatuses(): void {
     if (!isGithubFeatureEnabled("statusChips")) return;
     for (const tab of tabStore.tabs) {
+      if (isLocalOnly(tab.id)) continue;
       const deviceId = tab.deviceId;
       if (deviceId === null || this.#probingDevices.has(deviceId)) continue;
       if (remoteDevices.statusOf(deviceId) !== "connected") continue;

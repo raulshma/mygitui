@@ -43,6 +43,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
 </script>
 
 <script lang="ts">
+  import { isLocalOnly, remotesFor } from "$lib/stores/refs.svelte";
   /**
    * Per-tab repo workspace (M2, extended in M3, layout-configurable in M4):
    * header facts + sync quick actions + the configurable main splitter tree
@@ -2199,7 +2200,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
         if (target !== repoId) return;
         openIssues(number, linkedComment, requestNonce);
       }),
-      onUiEvent("open-conflicts", () => {
+      onUiEvent("open-conflicts", (detail) => {
+        const target = detail?.repoId;
+        if (target !== undefined && target !== repoId) return;
         if (opSource) conflictEditorOpen = true;
       }),
       onUiEvent("conflicts-recheck", () => {
@@ -2252,10 +2255,23 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     startAuthEvents();
   });
 
+  // Share the panel cache even when auto-fetch is disabled or Remotes is hidden.
+  $effect(() => {
+    const id = repoId;
+    // Recheck after external Git configuration changes without polling idle repos.
+    const refresh = () => void remotesFor(id).catch(() => {
+      // Keep the last known state when discovery fails.
+    });
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  });
+
   // Auto-fetch runs while this repo's tab is shown (interval from
   // localStorage config; stop on switch/close).
   $effect(() => {
     const id = repoId;
+    if (isLocalOnly(id)) return;
     void autofetch.start(id);
     return () => autofetch.stop(id);
   });

@@ -102,7 +102,7 @@ pub async fn maintenance_run(
             other => {
                 return Err(EngineError::Invalid(format!(
                     "unknown maintenance op `{other}`"
-                )))
+                )));
             }
         };
         let args = parsed.args();
@@ -494,4 +494,149 @@ pub async fn lfs_unlock(
         crate::maintenance::lfs_unlock(std::path::Path::new(&root), &path).map_err(EngineError::cli)
     }))
     .await
+}
+
+/// `git lfs track <pattern>…` — writes the patterns into `.gitattributes`
+/// (the recovery action after a remote's large-file rejection). Local-only:
+/// the device's engine has no track lane.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn lfs_track(
+    repo_id: RepoId,
+    paths: Vec<String>,
+    state: State<'_, RepoManager>,
+) -> Result<String, String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if handle.remote().is_some() {
+        return Err("tracking LFS files is only supported for local repositories".into());
+    }
+    let root = handle.root.clone();
+    finish_op(enqueue_cli_mutation(&handle, "lfs", move |_ctx| {
+        crate::maintenance::lfs_track(std::path::Path::new(&root), &paths).map_err(EngineError::cli)
+    }))
+    .await
+}
+
+/// Removes a stale `*.lock` file under the repository's git dir — the
+/// recovery action for `index.lock` / `HEAD.lock` / ref locks. `path` is
+/// git-dir-relative and validated (normal components only, must end in
+/// `.lock`, parent must resolve inside the git dir); already gone = ok, so
+/// a double-click on the recovery action is harmless.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remove_git_lock(
+    repo_id: RepoId,
+    path: String,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    let handle = get_handle(&state, &repo_id)?;
+    if handle.remote().is_some() {
+        return Err("removing lock files is only supported for local repositories".into());
+    }
+    let git_dir = handle.git_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || remove_git_lock_at(&git_dir, &path))
+        .await
+        .map_err(|e| format!("remove_git_lock task failed: {e}"))?
+}
+
+/// Pure path guard for [`remove_git_lock_at`]: relative, only normal
+/// components (no root/prefix/`..`/`.`), and a `*.lock` file name.
+fn lock_rel_ok(relative: &str) -> bool {
+    if relative.is_empty() || relative.ends_with(['/', '\\']) {
+        return false;
+    }
+    let path = std::path::Path::new(relative);
+    let mut saw_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".lock") && name.len() > ".lock".len())
+}
+
+pub(crate) fn remove_git_lock_at(git_dir: &std::path::Path, relative: &str) -> Result<(), String> {
+    if !lock_rel_ok(relative) {
+        return Err(format!("invalid lock file path `{relative}`"));
+    }
+    let candidate = git_dir.join(relative);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("`{relative}` is a directory, not a lock file"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect lock file `{relative}`: {e}")),
+    }
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| format!("invalid lock file path `{relative}`"))?;
+    let root = git_dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve git dir: {e}"))?;
+    let resolved_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve lock directory: {e}"))?;
+    if !resolved_parent.starts_with(&root) {
+        return Err(format!("lock file `{relative}` escapes the git directory"));
+    }
+    std::fs::remove_file(&candidate)
+        .map_err(|e| format!("cannot remove lock file `{relative}`: {e}"))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn lock_path_guard_only_accepts_relative_lock_files() {
+        assert!(lock_rel_ok("index.lock"));
+        assert!(lock_rel_ok("refs/heads/main.lock"));
+        assert!(!lock_rel_ok(""));
+        assert!(!lock_rel_ok("index"));
+        assert!(!lock_rel_ok(".lock"));
+        assert!(!lock_rel_ok("/etc/index.lock"));
+        assert!(!lock_rel_ok("../index.lock"));
+        assert!(!lock_rel_ok("refs/../../index.lock"));
+        assert!(!lock_rel_ok("./index.lock"));
+        assert!(!lock_rel_ok("refs/"));
+    }
+
+    #[test]
+    fn remove_lock_is_bounded_to_the_git_dir_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "mygitui-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let git_dir = dir.join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        let lock = git_dir.join("index.lock");
+        std::fs::write(&lock, b"lock").unwrap();
+
+        remove_git_lock_at(&git_dir, "index.lock").expect("removes existing lock");
+        assert!(!lock.exists());
+        remove_git_lock_at(&git_dir, "index.lock").expect("already gone is ok");
+
+        let nested = git_dir.join("refs/heads/main.lock");
+        std::fs::write(&nested, b"lock").unwrap();
+        remove_git_lock_at(&git_dir, "refs/heads/main.lock").expect("nested lock removed");
+        assert!(!nested.exists());
+
+        // A directory (even one named *.lock) is never removed.
+        std::fs::create_dir_all(git_dir.join("weird.lock")).unwrap();
+        assert!(remove_git_lock_at(&git_dir, "weird.lock").is_err());
+        // Escapes are rejected before touching the filesystem.
+        let outside = dir.join("outside.lock");
+        std::fs::write(&outside, b"keep").unwrap();
+        assert!(remove_git_lock_at(&git_dir, "../outside.lock").is_err());
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

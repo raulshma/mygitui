@@ -1186,6 +1186,9 @@ impl RemoteGitEngine {
         if opts.no_verify {
             args.push_str(" --no-verify");
         }
+        if opts.no_sign == Some(true) {
+            args.push_str(" --no-gpg-sign");
+        }
         if opts.allow_empty {
             args.push_str(" --allow-empty");
         }
@@ -1649,7 +1652,12 @@ impl RemoteGitEngine {
         if opts.force {
             args.push_str(" --force");
         } else if opts.force_with_lease {
-            args.push_str(" --force-with-lease");
+            if let Some(oid) = &opts.lease_expected {
+                args.push(' ');
+                args.push_str(&shell_quote(&format!("--force-with-lease=refs/heads/{}:{oid}", opts.branch)));
+            } else {
+                args.push_str(" --force-with-lease");
+            }
         }
         if opts.atomic {
             // One transaction for every ref in the push (`--atomic`): the
@@ -1661,6 +1669,9 @@ impl RemoteGitEngine {
         }
         if opts.tags {
             args.push_str(" --tags");
+        }
+        if opts.no_verify == Some(true) {
+            args.push_str(" --no-verify");
         }
         args.push_str(&format!(" {}", shell_quote(&opts.remote)));
         if !opts.refs.is_empty() {

@@ -17,6 +17,7 @@ use git2::{
 use crate::auth;
 
 use super::branches::current_branch_name;
+use super::failure::FailureKind;
 use super::git_engine::{EngineError, EngineResult, FetchProgress, PushProgress};
 use super::libgit2::Libgit2Engine;
 use super::types::{FetchOptions, NetStats, PullOptions, PushOptions, RebaseStep, RemoteInfo};
@@ -201,9 +202,10 @@ fn fetch_with_refspecs(
 fn fast_forward_to(repo: &Repository, local_branch: &str, target: git2::Oid) -> EngineResult<()> {
     let commit = repo.find_commit(target)?;
     let tree = commit.tree()?;
-    let mut cb = CheckoutBuilder::new();
-    cb.safe();
-    repo.checkout_tree(tree.as_object(), Some(&mut cb))?;
+    // Tracked checkout: a refused overwrite arrives typed, with the files.
+    super::failure::checkout_tree_tracked(repo, tree.as_object(), |cb| {
+        cb.safe();
+    })?;
     repo.reference(
         &format!("refs/heads/{local_branch}"),
         target,
@@ -339,6 +341,7 @@ impl Libgit2Engine {
     ) -> EngineResult<NetStats> {
         let current = current_branch_name(repo).ok_or_else(|| {
             EngineError::Invalid("cannot pull: no current branch (detached or unborn HEAD)".into())
+                .diagnosed(super::failure::head_failure(repo))
         })?;
         let branch = if opts.branch.is_empty() {
             current.clone()
@@ -372,6 +375,7 @@ impl Libgit2Engine {
                 "remote branch `{}/{branch}` does not exist: {e}",
                 opts.remote
             ))
+            .diagnosed(FailureKind::RefNotFound)
         })?;
         let annotated = repo.reference_to_annotated_commit(&tracking)?;
         let fetched_oid = tracking.peel_to_commit()?.id();
@@ -387,22 +391,27 @@ impl Libgit2Engine {
         if opts.ff_only {
             return Err(EngineError::Invalid(
                 "pull was not a fast-forward: the branches have diverged".into(),
-            ));
+            )
+            .diagnosed(FailureKind::PullDiverged));
         }
         if opts.rebase {
             return self.pull_rebase(repo, &current, fetched_oid, stats, cancel);
         }
 
         // Default: merge, favoring fast-forward (handled above).
+        let refused = super::failure::Refused::default();
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
-        repo.merge(&[&annotated], None, Some(&mut checkout))?;
+        refused.arm(&mut checkout);
+        repo.merge(&[&annotated], None, Some(&mut checkout))
+            .map_err(|e| refused.refused(e))?;
         let mut index = repo.index()?;
         if index.has_conflicts() {
             return Err(EngineError::Invalid(format!(
                 "pull produced conflicts with `{}/{branch}`: resolve them, then commit to finish the merge",
                 opts.remote
-            )));
+            ))
+            .diagnosed(FailureKind::MergeConflict));
         }
         let tree_oid = index.write_tree()?;
         let tree = repo.find_tree(tree_oid)?;
@@ -446,12 +455,16 @@ impl Libgit2Engine {
     ) -> EngineResult<NetStats> {
         let head = repo
             .head()
-            .map_err(|_| EngineError::Invalid("cannot rebase: HEAD is unborn".into()))?
+            .map_err(|_| {
+                EngineError::Invalid("cannot rebase: HEAD is unborn".into())
+                    .diagnosed(FailureKind::UnbornHead)
+            })?
             .peel_to_commit()?;
         let base = repo.merge_base(head.id(), fetched_oid).map_err(|_| {
             EngineError::Invalid(format!(
                 "cannot rebase `{current}`: no merge base with the fetched tip (histories are unrelated)"
             ))
+            .diagnosed(FailureKind::UnrelatedHistories)
         })?;
         // Local-only commits, oldest first (pick order).
         let mut walk = repo.revwalk()?;
@@ -480,7 +493,8 @@ impl Libgit2Engine {
         if state.active {
             return Err(EngineError::Invalid(format!(
                 "pull --rebase hit a conflict on `{current}`: resolve it in the rebase view, then continue (or abort)",
-            )));
+            ))
+            .diagnosed(FailureKind::MergeConflict));
         }
         Ok(stats)
     }
@@ -509,10 +523,14 @@ impl Libgit2Engine {
         // libgit2 never executes hooks. Presence of a runnable pre-push
         // hook routes the push through the CLI (ipc::net) so the hook
         // runs and its output can be streamed like commit hooks.
-        if super::mutations::hook_active(repo, "pre-push") {
+        if opts.no_verify != Some(true) && super::mutations::hook_active(repo, "pre-push") {
             return Err(EngineError::Unsupported(
                 "pre-push hook present: routed to CLI".into(),
             ));
+        }
+        // A background fetch must never change a lease the user confirmed.
+        if opts.force_with_lease && (opts.lease_expected.is_some() || opts.no_verify == Some(true)) {
+            return Err(EngineError::Unsupported("explicit push lease: routed to CLI".into()));
         }
         // git2-rs does not expose libgit2's `git_push_options.flags`
         // (`GIT_PUSH_ATOMIC`): atomicity is only expressible through real
@@ -558,12 +576,14 @@ impl Libgit2Engine {
                 EngineError::Invalid(format!(
                     "force-with-lease refused: no tracking ref `{tracking}` (fetch first)"
                 ))
+                .diagnosed(FailureKind::PushStaleLease)
             })?;
             let oid = tracking_ref.target().ok_or_else(|| {
-                    EngineError::Invalid(format!(
-                        "force-with-lease refused: tracking ref `{tracking}` has no target (fetch first)"
-                    ))
-                })?;
+                EngineError::Invalid(format!(
+                    "force-with-lease refused: tracking ref `{tracking}` has no target (fetch first)"
+                ))
+                .diagnosed(FailureKind::PushStaleLease)
+            })?;
             Ok((full.to_owned(), oid.to_string()))
         };
 
@@ -615,16 +635,21 @@ impl Libgit2Engine {
                         EngineError::Invalid(
                             "cannot push: no current branch (detached or unborn HEAD)".into(),
                         )
+                        .diagnosed(super::failure::head_failure(repo))
                     })?
                 } else {
                     opts.branch.clone()
                 };
                 repo.find_branch(&name, BranchType::Local)
-                    .map_err(|e| EngineError::Invalid(format!("branch `{name}` not found: {e}")))?
+                    .map_err(|e| {
+                        EngineError::Invalid(format!("branch `{name}` not found: {e}"))
+                            .diagnosed(FailureKind::RefNotFound)
+                    })?
                     .get()
                     .peel_to_commit()
                     .map_err(|_| {
                         EngineError::Invalid(format!("branch `{name}` is unborn; nothing to push"))
+                            .diagnosed(FailureKind::UnbornHead)
                     })?;
                 if opts.force_with_lease {
                     leases.push(lease_expectation(
@@ -686,6 +711,7 @@ impl Libgit2Engine {
 
         let mut remote = repo.find_remote(&opts.remote).map_err(|e| {
             EngineError::Invalid(format!("remote `{}` not found: {e}", opts.remote))
+                .diagnosed(FailureKind::NoRemote)
         })?;
 
         struct PushCtx<'a> {
@@ -863,7 +889,8 @@ fn cli_push_with_leases(
             } else if detail.to_lowercase().contains("stale info") {
                 Err(EngineError::Invalid(
                     "force-with-lease refused: stale tracking info: fetch first".to_owned(),
-                ))
+                )
+                .diagnosed(FailureKind::PushStaleLease))
             } else {
                 // "[rejected]", non-fast-forward, hook failures: surface git.
                 Err(EngineError::Invalid(detail))
@@ -1164,7 +1191,7 @@ mod tests {
         let err = ENGINE
             .push(&f.a, &LeaseFixture::lease_opts(), &mut |_| {})
             .expect_err("stale lease must be refused");
-        match err {
+        match err.into_inner() {
             EngineError::Invalid(msg) => {
                 assert!(
                     msg.contains("stale tracking info") && msg.contains("fetch first"),
@@ -1196,7 +1223,7 @@ mod tests {
         let err = ENGINE
             .push(&f.a, &opts, &mut |_| {})
             .expect_err("stale lease must be refused even with force also set");
-        match err {
+        match err.into_inner() {
             EngineError::Invalid(msg) => {
                 assert!(
                     msg.contains("stale tracking info") && msg.contains("fetch first"),

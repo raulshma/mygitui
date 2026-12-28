@@ -111,6 +111,7 @@ fn stage_commit(repo: &Repository, message: &str) -> String {
                 author: None,
                 signoff: false,
                 paths: None,
+                no_sign: None,
             },
         )
         .expect("commit")

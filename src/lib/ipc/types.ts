@@ -88,6 +88,15 @@ export type { AuthRequestEvent as AuthRequest } from "./gen/AuthRequestEvent";
 export type { ErrCode } from "./gen/ErrCode";
 /** Structured error envelope (engine-originated IPC failures; docs/contracts.md "Errors"). */
 export type { IpcErrorEnvelope } from "./gen/IpcErrorEnvelope";
+/** Typed failure recovery plan (`engine::failure`; `IpcErrorEnvelope.recovery`). */
+export type { AbortableOp } from "./gen/AbortableOp";
+export type { FailureKind } from "./gen/FailureKind";
+export type { PullStrategy } from "./gen/PullStrategy";
+export type { RecoveryAction } from "./gen/RecoveryAction";
+export type { RecoveryPlan } from "./gen/RecoveryPlan";
+export type { RecoverySection } from "./gen/RecoverySection";
+export type { RecoveryStep } from "./gen/RecoveryStep";
+export type { RetryOverrides } from "./gen/RetryOverrides";
 
 // ---------------------------------------------------------------------------
 // M3: power + safety

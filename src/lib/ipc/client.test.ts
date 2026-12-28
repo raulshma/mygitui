@@ -47,6 +47,7 @@ import {
   onRepoChanged,
   openRepo,
   openWithCustom,
+  parseIpcErrorEnvelope,
   pickFolder,
   prList,
   pullRepo,
@@ -69,6 +70,7 @@ import {
   resetTransport,
   rebaseSkip,
   setChannelFactory,
+  setIpcFailureListener,
   setStreamOpener,
   setTransport,
   SECRET_KEYS,
@@ -2030,5 +2032,87 @@ describe("inter-host relay transport guard", () => {
     await expect(
       hostRelayImport("host-1", ["/tmp/a.txt"], "/srv/dest", "", "tx-2"),
     ).rejects.toThrow(/desktop app/);
+  });
+});
+
+describe("recovery envelope plumbing", () => {
+  afterEach(() => {
+    resetTransport();
+    setIpcFailureListener(null);
+  });
+
+  it.each(["string", "Error"])("recovers replay args from a %s transport rejection", async (transport) => {
+    const listener = vi.fn();
+    setIpcFailureListener(listener);
+    const envelope = JSON.stringify({
+      mygitui_error: 1,
+      code: "invalid",
+      message: "`feature` already exists",
+      detail: null,
+      recovery: {
+        kind: "ref_already_exists",
+        evidence: ["feature"],
+        actions: [
+          {
+            action: { checkout_branch: { name: "feature" } },
+            destructive: false,
+          },
+        ],
+      },
+    });
+    setTransport(async () => {
+      throw transport === "Error" ? new Error(envelope) : envelope;
+    });
+
+    await expect(branchCreate("repo-1", "feature", false)).rejects.toMatchObject({
+      command: "branch_create",
+      message: "`feature` already exists",
+      recovery: {
+        kind: "ref_already_exists",
+        evidence: ["feature"],
+        actions: [
+          {
+            action: { checkout_branch: { name: "feature" } },
+            destructive: false,
+          },
+        ],
+      },
+      args: { repo_id: "repo-1", name: "feature", checkout: false },
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+    const notified = listener.mock.calls[0]![0] as IpcError;
+    expect(notified.command).toBe("branch_create");
+    expect(notified.recovery?.kind).toBe("ref_already_exists");
+  });
+
+  it("filters unknown steps and enforces confirmation for risky peer actions", () => {
+    const raw = JSON.stringify({
+      mygitui_error: 1, code: "engine", message: "locked",
+      recovery: { kind: "index_locked", evidence: [], actions: [
+        { action: { new_action: {} }, destructive: false },
+        { action: { install_lfs: {} }, destructive: false },
+        { action: { remove_lock: { path: "index.lock" } }, destructive: false },
+      ] },
+    });
+    expect(parseIpcErrorEnvelope(raw)?.recovery?.actions).toEqual([
+      { action: { remove_lock: { path: "index.lock" } }, destructive: true },
+    ]);
+  });
+
+  it("ignores a malformed recovery payload and does not notify the listener", async () => {
+    const raw = JSON.stringify({
+      mygitui_error: 1,
+      code: "invalid",
+      message: "boom",
+      recovery: { kind: 7, actions: "nope" },
+    });
+    expect(parseIpcErrorEnvelope(raw)?.recovery).toBeUndefined();
+    const listener = vi.fn();
+    setIpcFailureListener(listener);
+    setTransport(async () => {
+      throw raw;
+    });
+    await expect(branchCreate("repo-1", "x", false)).rejects.toBeInstanceOf(IpcError);
+    expect(listener).not.toHaveBeenCalled();
   });
 });

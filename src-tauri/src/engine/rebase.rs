@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use git2::build::CheckoutBuilder;
 use git2::{Commit, MergeOptions, Oid, Repository, StatusOptions};
 
+use super::failure::FailureKind;
 use super::git_engine::{EngineError, EngineResult};
 use super::libgit2::Libgit2Engine;
 use super::netops::cancelled_err;
@@ -184,7 +185,8 @@ impl Libgit2Engine {
         if load_state(repo)?.is_some() {
             return Err(EngineError::Invalid(
                 "a rebase is already in progress; continue or abort it first".into(),
-            ));
+            )
+            .diagnosed(FailureKind::OperationInProgress));
         }
         ensure_clean_worktree(repo)?;
         let orig_head_commit =
@@ -838,6 +840,7 @@ fn commit_step(
         EngineError::Invalid(format!(
             "committer identity not configured (set user.name / user.email): {e}"
         ))
+        .diagnosed(FailureKind::IdentityMissing)
     })?;
     let mut index = repo.index()?;
     let tree_oid = index.write_tree()?;
@@ -941,20 +944,24 @@ fn commit_step(
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Rebase guard: no index/worktree changes; untracked files are fine.
+/// Rebase guard: no index/worktree changes; untracked files are fine. The
+/// dirty paths ride along as evidence (the scan already has them).
 fn ensure_clean_worktree(repo: &Repository) -> EngineResult<()> {
     let mut opts = StatusOptions::new();
     // Untracked files are allowed, so omit untracked scanning entirely instead
     // of walking untracked directory trees only to discard WT_NEW entries.
     opts.exclude_submodules(true);
     let statuses = repo.statuses(Some(&mut opts))?;
-    let dirty = statuses
+    let dirty: Vec<String> = statuses
         .iter()
-        .any(|entry| entry.status() != git2::Status::WT_NEW);
-    if dirty {
+        .filter(|entry| entry.status() != git2::Status::WT_NEW)
+        .filter_map(|entry| entry.path().map(str::to_owned).ok())
+        .collect();
+    if !dirty.is_empty() {
         return Err(EngineError::Invalid(
             "rebase requires a clean working tree; stash first".into(),
-        ));
+        )
+        .diagnosed_with(FailureKind::DirtyWorktree, dirty));
     }
     Ok(())
 }
@@ -1142,7 +1149,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "dirty\n").unwrap();
         let err = ensure_clean_worktree(&repo).expect_err("dirty tracked file rejected");
         assert!(
-            matches!(err, EngineError::Invalid(ref m) if m == "rebase requires a clean working tree; stash first"),
+            matches!(err.inner(), EngineError::Invalid(m) if m == "rebase requires a clean working tree; stash first"),
             "unexpected error: {err:?}"
         );
 
@@ -1179,7 +1186,7 @@ mod tests {
             .rebase_start_impl(&repo, &plan, Some(&base.to_string()))
             .expect_err("exec dirtied a.txt so the next pick must refuse");
         assert!(
-            matches!(err, EngineError::Invalid(ref m) if m == "rebase requires a clean working tree; stash first"),
+            matches!(err.inner(), EngineError::Invalid(m) if m == "rebase requires a clean working tree; stash first"),
             "unexpected error: {err:?}"
         );
 

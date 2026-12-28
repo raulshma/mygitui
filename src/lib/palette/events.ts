@@ -87,8 +87,10 @@ export interface UiEventMap {
    * / tag); every mounted HistoryView shows its own inline input.
    */
   "history-jump-to-sha": undefined;
-  /** Open the conflict editor. */
-  "open-conflicts": undefined;
+  /** Open the conflict editor (optionally for one repo's tab). */
+  "open-conflicts": { repoId?: string };
+  /** Open the status bar's op-log overlay for a repo (recovery "show output"). */
+  "op-log-open": { repoId: string };
   /** Re-scan merge conflicts. */
   "conflicts-recheck": undefined;
   /** Focus the branch-create form. */

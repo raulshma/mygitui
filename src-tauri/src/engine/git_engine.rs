@@ -10,6 +10,7 @@
 
 use git2::Repository;
 
+use super::failure::FailureKind;
 use super::types::{
     BlameLine, BlameQuery, BlobInfo, BranchInfo, CommitInfo, CommitOptions, DiffRenderOptions,
     DiffSide, ErrCode, FetchOptions, FileDiff, HookInfo, IpcErrorEnvelope, LogFilter, NetStats,
@@ -39,6 +40,22 @@ pub enum EngineError {
     /// [`EngineError::cli`] when a CLI lane reports the sentinel.
     #[error("operation cancelled")]
     Cancelled,
+    /// An error whose origin already knows what went wrong
+    /// ([`EngineError::diagnosed`]): the typed [`FailureKind`] plus any
+    /// facts it could collect ride along with the unchanged inner error.
+    /// Transparent on the wire — `Display` and [`EngineError::code`]
+    /// delegate — so existing message texts and codes are untouched;
+    /// `engine::failure` reads the kind instead of pattern-matching the
+    /// message.
+    #[error("{}", source)]
+    Diagnosed {
+        kind: FailureKind,
+        /// Facts the origin had in hand (the paths a checkout refused to
+        /// overwrite, …); shown by the diagnosis as-is.
+        evidence: Vec<String>,
+        #[source]
+        source: Box<EngineError>,
+    },
 }
 
 impl EngineError {
@@ -53,6 +70,57 @@ impl EngineError {
             Self::Io(_) => ErrCode::Io,
             Self::Cli(_) => ErrCode::Cli,
             Self::Cancelled => ErrCode::Cancelled,
+            Self::Diagnosed { source, .. } => source.code(),
+        }
+    }
+
+    /// Tags the error with the failure its origin detected (typed,
+    /// locale-proof — `engine::failure` prefers it over text rules).
+    pub fn diagnosed(self, kind: FailureKind) -> Self {
+        self.diagnosed_with(kind, Vec::new())
+    }
+
+    /// [`EngineError::diagnosed`] with facts the origin collected.
+    pub fn diagnosed_with(self, kind: FailureKind, evidence: Vec<String>) -> Self {
+        Self::Diagnosed {
+            kind,
+            evidence,
+            source: Box::new(self),
+        }
+    }
+
+    /// The typed failure kind when the origin supplied one.
+    pub fn failure_kind(&self) -> Option<FailureKind> {
+        match self {
+            Self::Diagnosed { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// The facts the origin attached to a [`EngineError::diagnosed`] error.
+    pub fn failure_evidence(&self) -> &[String] {
+        match self {
+            Self::Diagnosed { evidence, .. } => evidence,
+            _ => &[],
+        }
+    }
+
+    /// The underlying error with any [`EngineError::Diagnosed`] wrapper
+    /// peeled off — for callers that need the concrete variant rather than
+    /// the message/code (which already delegate).
+    pub fn inner(&self) -> &EngineError {
+        match self {
+            Self::Diagnosed { source, .. } => source.inner(),
+            other => other,
+        }
+    }
+
+    /// Owned twin of [`EngineError::inner`]; drops the diagnosis (kind and
+    /// evidence) and keeps the error the wire carries.
+    pub fn into_inner(self) -> EngineError {
+        match self {
+            Self::Diagnosed { source, .. } => source.into_inner(),
+            other => other,
         }
     }
 

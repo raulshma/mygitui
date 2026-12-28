@@ -19,6 +19,8 @@
     tagList,
   } from "$lib/ipc/client";
   import type { RemoteInfo, TagInfo } from "$lib/ipc/types";
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import { formatRelativeTime } from "$lib/git/format";
@@ -187,7 +189,7 @@
       const remote: RemoteInfo | undefined =
         list.find((r) => r.name === "origin") ?? list[0];
       if (!remote) {
-        toast("No remote configured — cannot push tags", { kind: "error" });
+        toast("No remote configured — cannot push tags", syncRecovery(repoId, "no-remote"));
         return;
       }
       // No force/lease on the tags lane: the backend never leases tags or
@@ -240,7 +242,7 @@
         type="button"
         aria-label="Push tags"
         title="Push tags to the remote"
-        disabled={pushing}
+        disabled={pushing || isLocalOnly(repoId)}
         onclick={() => void onPushTags()}
       >
         <Icon icon={iconPushTags} size={16} />

@@ -7,6 +7,7 @@
 use git2::build::CheckoutBuilder;
 use git2::{BranchType, Repository};
 
+use super::failure::FailureKind;
 use super::git_engine::{CheckoutProgress, EngineError, EngineResult};
 use super::libgit2::Libgit2Engine;
 use super::types::{BranchInfo, GitSignature, RemoteBranchInfo, TagInfo};
@@ -58,10 +59,12 @@ fn local_branch_tip<'r>(repo: &'r Repository, name: &str) -> EngineResult<git2::
         .map_err(|_| EngineError::Invalid(format!("branch `{name}` is unborn")))
 }
 
-/// Friendlier error for branch/tag create/rename collisions.
+/// Friendlier error for branch/tag create/rename collisions (typed origin:
+/// the classifier never sees the wording).
 fn map_already_exists(name: &str) -> impl FnOnce(git2::Error) -> EngineError + '_ {
     move |e| match e.code() {
-        git2::ErrorCode::Exists => EngineError::Invalid(format!("`{name}` already exists")),
+        git2::ErrorCode::Exists => EngineError::Invalid(format!("`{name}` already exists"))
+            .diagnosed_with(FailureKind::RefAlreadyExists, vec![name.to_owned()]),
         _ => e.into(),
     }
 }
@@ -121,14 +124,15 @@ fn checkout_branch_target(
     force: bool,
     progress: &mut dyn FnMut(CheckoutProgress),
 ) -> EngineResult<()> {
-    let mut cb = CheckoutBuilder::new();
-    if force {
-        cb.force();
-    } else {
-        cb.safe();
-    }
-    wire_checkout_progress(&mut cb, "checkout", progress);
-    repo.checkout_tree(commit.tree()?.as_object(), Some(&mut cb))?;
+    // Tracked checkout: a refused overwrite arrives typed, with the files.
+    super::failure::checkout_tree_tracked(repo, commit.tree()?.as_object(), |cb| {
+        if force {
+            cb.force();
+        } else {
+            cb.safe();
+        }
+        wire_checkout_progress(cb, "checkout", progress);
+    })?;
     repo.set_head(refname)?;
     Ok(())
 }
@@ -142,10 +146,10 @@ pub(crate) fn checkout_detached(
     commit: &git2::Commit<'_>,
     progress: &mut dyn FnMut(CheckoutProgress),
 ) -> EngineResult<()> {
-    let mut checkout = CheckoutBuilder::new();
-    checkout.force();
-    wire_checkout_progress(&mut checkout, "checkout", progress);
-    repo.checkout_tree(commit.as_object(), Some(&mut checkout))?;
+    super::failure::checkout_tree_tracked(repo, commit.as_object(), |checkout| {
+        checkout.force();
+        wire_checkout_progress(checkout, "checkout", progress);
+    })?;
     repo.set_head_detached(commit.id())?;
     Ok(())
 }
@@ -186,7 +190,10 @@ impl Libgit2Engine {
             Some(spec) => resolve_commit(repo, spec)?,
             None => repo
                 .head()
-                .map_err(|_| EngineError::Invalid("cannot branch from an unborn HEAD".into()))?
+                .map_err(|_| {
+                    EngineError::Invalid("cannot branch from an unborn HEAD".into())
+                        .diagnosed(FailureKind::UnbornHead)
+                })?
                 .peel_to_commit()?,
         };
         let branch = repo
@@ -206,14 +213,16 @@ impl Libgit2Engine {
         force: bool,
         progress: &mut dyn FnMut(CheckoutProgress),
     ) -> EngineResult<()> {
-        let branch = repo
-            .find_branch(name, BranchType::Local)
-            .map_err(|_| EngineError::Invalid(format!("branch `{name}` not found")))?;
+        let branch = repo.find_branch(name, BranchType::Local).map_err(|_| {
+            EngineError::Invalid(format!("branch `{name}` not found"))
+                .diagnosed(FailureKind::RefNotFound)
+        })?;
         // Unborn targets carry no commit to check out.
         let commit = branch.get().peel_to_commit().map_err(|_| {
             EngineError::Invalid(format!(
                 "branch `{name}` is unborn and cannot be checked out"
             ))
+            .diagnosed(FailureKind::UnbornHead)
         })?;
         let refname = branch.get().name().unwrap_or_default().to_owned();
         checkout_branch_target(repo, &refname, &commit, force, progress)?;
@@ -275,20 +284,23 @@ impl Libgit2Engine {
         name: &str,
         force: bool,
     ) -> EngineResult<()> {
-        let mut branch = repo
-            .find_branch(name, BranchType::Local)
-            .map_err(|_| EngineError::Invalid(format!("branch `{name}` not found")))?;
+        let mut branch = repo.find_branch(name, BranchType::Local).map_err(|_| {
+            EngineError::Invalid(format!("branch `{name}` not found"))
+                .diagnosed(FailureKind::RefNotFound)
+        })?;
         if branch.is_head() {
             return Err(EngineError::Invalid(format!(
                 "cannot delete the current branch `{name}`; switch away first"
-            )));
+            ))
+            .diagnosed(FailureKind::BranchCheckedOut));
         }
         // Git itself has no delete protection — the merged check is our guard
         // (`git branch -d` semantics); force bypasses it (`-D`).
         if !force && !self.branch_is_merged_impl(repo, name, "HEAD")? {
             return Err(EngineError::Invalid(format!(
                 "branch `{name}` is not fully merged into HEAD; delete with force to bypass"
-            )));
+            ))
+            .diagnosed(FailureKind::BranchNotMerged));
         }
         // SAFETY NET (M12): park the tip under a hidden trash ref
         // (`refs/mygitui/trash/<id>`) BEFORE the branch ref goes away, so a
@@ -332,7 +344,10 @@ impl Libgit2Engine {
                 .map_err(|e| EngineError::Invalid(format!("cannot resolve `{spec}`: {e}")))?,
             None => repo
                 .head()
-                .map_err(|_| EngineError::Invalid("cannot tag an unborn HEAD".into()))?
+                .map_err(|_| {
+                    EngineError::Invalid("cannot tag an unborn HEAD".into())
+                        .diagnosed(FailureKind::UnbornHead)
+                })?
                 .peel_to_commit()?
                 .as_object()
                 .clone(),
@@ -341,6 +356,7 @@ impl Libgit2Engine {
             Some(msg) => {
                 let tagger = repo.signature().map_err(|e| {
                     EngineError::Invalid(format!("no tagger identity configured: {e}"))
+                        .diagnosed(FailureKind::IdentityMissing)
                 })?;
                 repo.tag(name, &target_obj, &tagger, msg, false)
                     .map_err(map_already_exists(name))?;

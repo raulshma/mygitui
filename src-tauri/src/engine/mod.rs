@@ -2,6 +2,7 @@ pub mod autocommit;
 pub mod bisect;
 pub mod branches;
 pub mod eol;
+pub mod failure;
 pub mod git_engine;
 pub mod in_progress;
 pub mod libgit2;

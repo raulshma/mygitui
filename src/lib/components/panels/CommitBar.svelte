@@ -19,6 +19,7 @@
 </script>
 
 <script lang="ts">
+  import { isLocalOnly } from "$lib/stores/refs.svelte";
   /**
    * Commit bar (M2) — the ONE composer for the STATUS panel (plan §6.1):
    * it docks to the panel's bottom edge (sticky — the changes list scrolls
@@ -63,6 +64,7 @@
   import { busy } from "$lib/stores/ops.svelte";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { appSettings } from "$lib/state/appSettings.svelte";
+  import { syncRecovery } from "$lib/recovery/sync";
   import { toast } from "$lib/toast";
   import { showMenuAtElement } from "$lib/components/menu/contextMenuStore.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -356,7 +358,7 @@
     (amend || hasMessage) && !needsStaged && !commitBusy && !committing,
   );
   /** Commit & Push shares Commit's preconditions plus the push phase. */
-  const canCommitPush = $derived(canCommit && !pushBusy && !pushing);
+  const canCommitPush = $derived(canCommit && !pushBusy && !pushing && !isLocalOnly(activeRepoId));
 
   /**
    * The repo the composer currently targets (the active chip's label; ""
@@ -609,8 +611,8 @@
         // Push never touched the network (no remote / detached HEAD) —
         // still worth saying the commit itself landed.
         toast(
-          `Committed — push failed: ${syncSkipMessage(outcome.reason, "push")}`,
-          { kind: "error" },
+          `Committed — push skipped: ${syncSkipMessage(outcome.reason, "push")}`,
+          syncRecovery(activeRepoId, outcome.reason),
         );
         return;
       }
@@ -627,7 +629,7 @@
   function onMessageKeydown(event: KeyboardEvent): void {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      void doCommit(event.shiftKey);
+      if (!event.shiftKey || canCommitPush) void doCommit(event.shiftKey);
     }
   }
 
@@ -660,7 +662,7 @@
       [
         {
           id: "commit-push",
-          label: "Commit & Push (Ctrl+Shift+↵)",
+          label: isLocalOnly(activeRepoId) ? "Commit & Push (no remote)" : "Commit & Push (Ctrl+Shift+↵)",
           icon: iconPush,
           disabled: !canCommitPush,
           run: () => void doCommit(true),
