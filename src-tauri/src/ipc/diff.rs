@@ -16,8 +16,10 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::engine::git_engine::{EngineError, GitEngine};
+use crate::engine::pushed;
 use crate::engine::types::{
-    BlameLine, BlameQuery, BlobInfo, DiffQuery, DiffRenderOptions, DiffSide, FileDiff, RepoId,
+    BlameLine, BlameQuery, BlobInfo, DiffQuery, DiffRenderOptions, DiffSide, FileDiff,
+    RemoteContains, RepoId,
 };
 use crate::repo::{RepoHandle, RepoManager, StreamHandle, StreamKind};
 
@@ -269,6 +271,43 @@ pub async fn repo_merge_base(
     let repo = handle.repo()?;
     finish_op(enqueue_read(&handle, &repo, "diff", move |_ctx, repo| {
         engine.merge_base(repo, &a, &b)
+    }))
+    .await
+}
+
+/// Per sha, the remotes whose remote-tracking refs can reach it
+/// (`git branch -r --contains` semantics; `engine/pushed.rs`). Drives the
+/// reset dialog's pushed-commit awareness: a reset never removes commits a
+/// remote holds, so the UI needs to know which ones are safe to assume
+/// gone. Rows come back in request order; `unknown: true` marks an
+/// incomplete check (walk cap, missing object, failed lane command) that
+/// the UI must treat as "assume pushed". At most 64 shas per call.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn repo_remote_contains(
+    repo_id: RepoId,
+    shas: Vec<String>,
+    state: State<'_, RepoManager>,
+) -> Result<Vec<RemoteContains>, String> {
+    if shas.len() > pushed::MAX_SHAS {
+        return Err(format!(
+            "at most {} shas per remote-contains request (got {})",
+            pushed::MAX_SHAS,
+            shas.len()
+        ));
+    }
+    let handle = get_handle(&state, &repo_id)?;
+    if let Some(remote) = handle.remote() {
+        return finish_op(enqueue_remote_read(
+            &handle,
+            remote,
+            "diff",
+            move |git, _ws| git.remote_contains(&shas),
+        ))
+        .await;
+    }
+    let repo = handle.repo()?;
+    finish_op(enqueue_read(&handle, &repo, "diff", move |_ctx, repo| {
+        pushed::remote_contains(repo, &shas)
     }))
     .await
 }

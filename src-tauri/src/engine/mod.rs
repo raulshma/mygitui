@@ -21,6 +21,7 @@ pub mod merge;
 mod merge_tests;
 #[cfg(test)]
 mod net_tests;
+pub mod pushed;
 pub mod rebase;
 #[cfg(test)]
 mod rebase_tests;

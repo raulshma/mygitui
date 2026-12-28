@@ -355,6 +355,7 @@ pub fn run() {
             ipc::diff::repo_diff_stream,
             ipc::diff::repo_diff_stream_cancel,
             ipc::diff::repo_merge_base,
+            ipc::diff::repo_remote_contains,
             ipc::log::repo_log_stream,
             ipc::log::repo_file_history,
             ipc::net::repo_clone,

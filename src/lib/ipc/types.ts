@@ -108,6 +108,8 @@ export type { ReflogEntry } from "./gen/ReflogEntry";
 export type { CheckpointInfo } from "./gen/CheckpointInfo";
 export type { PreviewFile } from "./gen/PreviewFile";
 export type { PreviewInfo } from "./gen/PreviewInfo";
+/** One row of `repo_remote_contains` — which remotes reach a commit. */
+export type { RemoteContains } from "./gen/RemoteContains";
 
 // ---------------------------------------------------------------------------
 // M4: housekeeping

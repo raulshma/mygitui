@@ -60,7 +60,7 @@
     stashPush,
     tagCreate,
   } from "$lib/ipc/client";
-  import type { BranchInfo, CommitInfo, DiffSide, FileDiff, MergeResult } from "$lib/ipc/types";
+  import type { BranchInfo, CommitInfo, DiffSide, FileDiff, MergeResult, ResetKind } from "$lib/ipc/types";
   import { closedDialog, openDialog, type DialogState } from "$lib/state/dialog";
   import { describeError } from "$lib/errors";
 import { appSettings } from "$lib/state/appSettings.svelte";
@@ -580,8 +580,8 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   let branchFrom = $state<DialogState<{ sha: string }>>(closedDialog());
   /** "Tag here…" TagAtDialog. */
   let tagAt = $state<DialogState<{ sha: string }>>(closedDialog());
-  /** "Reset current branch to here…" ResetDialog. */
-  let resetTo = $state<DialogState<{ sha: string }>>(closedDialog());
+  /** "Soft/Mixed/Hard reset to here…" ResetDialog (mode travels with the sha). */
+  let resetTo = $state<DialogState<{ sha: string; mode: ResetKind }>>(closedDialog());
   /**
    * "Checkout commit" ConfirmDialog (row hover action, context menu, refs
    * popover). The sha travels with open like the dialogs above; the
@@ -1866,7 +1866,13 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       { id: "bookmark", label: bookmarked ? "Remove bookmark" : "Bookmark commit", run: () => toggleBookmark(sha) },
       { id: "branch-from", label: "Branch from here…", run: () => (branchFrom = openDialog({ sha })) },
       { id: "tag-at", label: "Tag here…", run: () => (tagAt = openDialog({ sha })) },
-      { id: "reset-to", label: "Reset current branch to here…", run: () => (resetTo = openDialog({ sha })) },
+      // Reset group: one entry per common mode (the dialog keeps the radio
+      // so the user can switch; hard is flagged destructive up front).
+      { separator: true },
+      { id: "reset-soft", label: "Soft reset to here…", disabled: opBusy, run: () => (resetTo = openDialog({ sha, mode: "soft" })) },
+      { id: "reset-mixed", label: "Mixed reset to here…", disabled: opBusy, run: () => (resetTo = openDialog({ sha, mode: "mixed" })) },
+      { id: "reset-hard", label: "Hard reset to here…", disabled: opBusy, danger: true, run: () => (resetTo = openDialog({ sha, mode: "hard" })) },
+      { separator: true },
       { id: "copy", label: "Copy sha", run: copySha },
       { id: "copy-describe", label: "Copy describe", run: () => void copyDescribe(sha) },
       { id: "archive", label: "Export archive…", disabled: opBusy, run: () => void exportArchive(sha) },
@@ -2679,6 +2685,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       {repoId}
       open={true}
       defaultTarget={resetTo.sha}
+      defaultMode={resetTo.mode}
       onClose={() => (resetTo = closedDialog())}
       onDone={onResetFromHereDone}
     />

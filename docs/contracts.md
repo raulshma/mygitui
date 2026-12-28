@@ -21,6 +21,7 @@ are GENERATED from it (see "Type single-sourcing" below).
 | `repo_refs` | `repo_id` | `[string, string][]` | ref name → sha |
 | `repo_file_history` | `repo_id, path: string, consumer_id?: string, channel: Channel<LogPage>` | `void` | follow renames |
 | `repo_commit_message` | `repo_id, sha: string` | `string \| null` | full commit message on demand (log pages carry only `summary`); `null` when `sha` does not resolve to a commit; trailing newline trimmed |
+| `repo_remote_contains` | `repo_id, shas: string[]` | `RemoteContains[]` | per sha, the remotes whose remote-tracking refs reach it (`git branch -r --contains` semantics, `engine/pushed.rs`); ≤64 shas per call, results in request order; `unknown: true` marks an incomplete check (ancestry walk cap hit, missing object, failed lane command) so consumers take the cautious "assume pushed" path — drives the reset dialog's pushed-commit awareness |
 
 `LogPage = { commits: CommitInfo[]; rows: GraphRow[]; next_cursor: string | null; generation: number }`
 

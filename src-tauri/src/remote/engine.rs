@@ -1324,6 +1324,58 @@ impl RemoteGitEngine {
         }
     }
 
+    /// Per sha, the remotes whose remote-tracking refs can reach it — the
+    /// device twin of `engine/pushed.rs`. One read-only
+    /// `branch -r --contains <sha> --format=%(refname)` exec per sha; the
+    /// full refnames (`refs/remotes/<remote>/…`) fold into unique remote
+    /// names. A failing exec (unknown sha, transport hiccup) flips that row
+    /// to `unknown` instead of failing the batch — the UI takes the
+    /// cautious "assume pushed" path per row.
+    pub fn remote_contains(
+        &self,
+        shas: &[String],
+    ) -> Result<Vec<crate::engine::types::RemoteContains>, String> {
+        if shas.len() > crate::engine::pushed::MAX_SHAS {
+            return Err(format!(
+                "at most {} shas per remote-contains request (got {})",
+                crate::engine::pushed::MAX_SHAS,
+                shas.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(shas.len());
+        for sha in shas {
+            match self.git_out(&format!(
+                "branch -r --contains {} --format=%(refname)",
+                shell_quote(sha)
+            )) {
+                Ok(stdout) => {
+                    let mut remotes: Vec<String> = stdout
+                        .lines()
+                        .filter_map(|line| {
+                            line.trim()
+                                .strip_prefix("refs/remotes/")
+                                .and_then(|rest| rest.split('/').next())
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    remotes.sort();
+                    remotes.dedup();
+                    out.push(crate::engine::types::RemoteContains {
+                        sha: sha.clone(),
+                        remotes,
+                        unknown: false,
+                    });
+                }
+                Err(_) => out.push(crate::engine::types::RemoteContains {
+                    sha: sha.clone(),
+                    remotes: Vec::new(),
+                    unknown: true,
+                }),
+            }
+        }
+        Ok(out)
+    }
+
     pub fn branch_delete(&self, name: &str, force: bool) -> Result<(), String> {
         // Same guard as the local engine (`engine/branches.rs`): git's own
         // refusal ("Cannot delete branch 'x' checked out at …") is a worktree

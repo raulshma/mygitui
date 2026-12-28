@@ -2923,6 +2923,7 @@ fn is_mutating_op(op: &str) -> bool {
             | "repo_blame"
             | "repo_diff"
             | "repo_merge_base"
+            | "repo_remote_contains"
             | "branches"
             | "tags"
             | "tag_list"
@@ -4255,6 +4256,19 @@ async fn dispatch_engine_op2(
                 p,
                 move |h: &crate::repo::RepoHandle, repo: &git2::Repository| {
                     h.engine().merge_base(repo, &a, &b)
+                }
+            ))
+        }
+        "repo_remote_contains" => {
+            let shas: Vec<String> = match serde_json::from_value(p["shas"].clone()) {
+                Ok(v) => v,
+                Err(e) => return Some(Response::err("invalid", e.to_string())),
+            };
+            Some(read_arm!(
+                daemon,
+                p,
+                move |_h: &crate::repo::RepoHandle, repo: &git2::Repository| {
+                    crate::engine::pushed::remote_contains(repo, &shas)
                 }
             ))
         }

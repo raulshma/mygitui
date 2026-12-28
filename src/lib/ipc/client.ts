@@ -128,6 +128,7 @@ import type {
   RebaseStep,
   ReflogEntry,
   RemoteBranchInfo,
+  RemoteContains,
   RemoteInfo,
   RepoChangedEvent,
   RepoHealth,
@@ -1165,6 +1166,23 @@ export function repoMergeBase(
   b: string,
 ): Promise<string | null> {
   return call<string | null>("repo_merge_base", { repo_id: repoId, a, b });
+}
+
+/**
+ * Per sha, the remotes whose remote-tracking refs can reach it
+ * (`git branch -r --contains` semantics; `engine/pushed.rs`). Rows return
+ * in request order; a row with `unknown: true` marks an INCOMPLETE check —
+ * consumers must then assume every remote may hold the commit. Backend
+ * caps one call at 64 shas.
+ */
+export function repoRemoteContains(
+  repoId: RepoId,
+  shas: string[],
+): Promise<RemoteContains[]> {
+  return call<RemoteContains[]>("repo_remote_contains", {
+    repo_id: repoId,
+    shas,
+  });
 }
 
 /**

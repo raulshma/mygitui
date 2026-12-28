@@ -526,6 +526,25 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
 }
 
+/// One row of `repo_remote_contains`: which remotes can reach `sha` through
+/// any of their remote-tracking refs — `git branch -r --contains <sha>`
+/// semantics (see `engine/pushed.rs`). Drives the reset dialog's
+/// "already pushed" awareness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemoteContains {
+    pub sha: String,
+    /// Remote names (e.g. "origin") with at least one remote-tracking ref
+    /// whose tip can reach the commit. Empty when none do — or when the
+    /// check was incomplete, which `unknown` reports.
+    pub remotes: Vec<String>,
+    /// True whenever the check could NOT be completed for this sha (walk
+    /// cap hit, object missing, lane command failed): consumers must then
+    /// take the cautious "assume pushed" path instead of trusting the
+    /// (possibly empty) `remotes` list.
+    pub unknown: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LogFilter {
