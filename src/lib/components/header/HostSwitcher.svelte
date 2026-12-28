@@ -287,9 +287,12 @@
     }
     loadingHosts = false;
     hostsAttempt = 0;
-    knownHosts = list.hosts;
+    // A lane without the op resolves null instead of rejecting (the e2e
+    // harness's generic fallback): no list and a hidden chip, not a page
+    // error — which raises the runtime-error banner over the whole app.
+    knownHosts = list?.hosts ?? [];
     // Best-effort: cached checkout paths stay usable when it fails.
-    hostCheckouts.refreshAllIfStale(list.hosts).catch(() => undefined);
+    hostCheckouts.refreshAllIfStale(knownHosts).catch(() => undefined);
   }
 
   onMount(() => {

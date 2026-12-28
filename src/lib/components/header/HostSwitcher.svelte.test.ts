@@ -2,7 +2,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import type { WorktreeInfo } from "$lib/ipc/types";
 import { localWorktrees, worktrees } from "$lib/ipc/client";
+import { hostsList } from "$lib/ipc/hosts";
 import { switchTabHost } from "$lib/stores/tabs.svelte";
+import { hostCheckouts } from "$lib/stores/hostCheckouts.svelte";
 import ContextMenu from "../menu/ContextMenu.svelte";
 import { contextMenu } from "../menu/contextMenuStore.svelte";
 import HostSwitcher from "./HostSwitcher.svelte";
@@ -11,7 +13,7 @@ vi.mock("$lib/ipc/client", async (original) => ({
   ...await original<typeof import("$lib/ipc/client")>(),
   localWorktrees: vi.fn(), worktrees: vi.fn(),
 }));
-vi.mock("$lib/ipc/hosts", () => ({ hostsList: async () => ({ hosts: [] }) }));
+vi.mock("$lib/ipc/hosts", () => ({ hostsList: vi.fn(async () => ({ hosts: [] })) }));
 vi.mock("$lib/stores/tabs.svelte", async (original) => ({
   ...await original<typeof import("$lib/stores/tabs.svelte")>(),
   tabStore: { tabs: [{ id: "active", repositoryKey: "repo", root: "host://mini/repo",
@@ -73,4 +75,12 @@ it("keeps folder fallbacks and ignores late results after a different menu opens
   finish([main]);
   await screen.findByText("Another menu");
   expect(contextMenu.entries).toHaveLength(1);
+});
+
+it("treats a null Host list as empty instead of surfacing a page error", async () => {
+  vi.mocked(hostsList).mockResolvedValueOnce(null as never);
+  const refresh = vi.spyOn(hostCheckouts, "refreshAllIfStale").mockResolvedValue(false);
+  render(HostSwitcher, { repoId: "active" });
+  await vi.waitFor(() => expect(refresh).toHaveBeenLastCalledWith([]));
+  refresh.mockRestore();
 });
