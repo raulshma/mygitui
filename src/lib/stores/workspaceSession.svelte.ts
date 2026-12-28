@@ -39,10 +39,16 @@ export const WORKSPACE_SESSION_DEBOUNCE_MS = 150;
 /** Center modes that persist (compare / run views are transient → "empty"). */
 export type SessionCenterKind = "empty" | "files" | "diff" | "commit" | "issues";
 
-/** One open working-copy diff (list shape — only one is open today). */
+/** One open diff (list shape — only one is open today). */
 export interface StoredDiffRef {
   path: string;
   scope: DiffScope;
+  /**
+   * Set when the diff was showing a COMMITTED change (`parent → commit`
+   * for a file committed while open): it restores as that committed view,
+   * not as a working-copy diff whose change no longer exists.
+   */
+  pinned?: { base: string; commit: string };
 }
 
 /** What gets persisted per repo root. */
@@ -140,7 +146,21 @@ export function parseStoredWorkspaceSession(
     if (typeof entry !== "object" || entry === null) return null;
     const ref = entry as Record<string, unknown>;
     if (typeof ref.path !== "string" || !isDiffScope(ref.scope)) return null;
-    diffs.push({ path: ref.path, scope: ref.scope });
+    const stored: StoredDiffRef = { path: ref.path, scope: ref.scope };
+    // Optional committed-view marker; a malformed one is dropped (the ref
+    // then restores as a working-copy diff and resolves against status).
+    const pinned: unknown = ref.pinned;
+    if (
+      typeof pinned === "object" &&
+      pinned !== null &&
+      "base" in pinned &&
+      "commit" in pinned &&
+      typeof pinned.base === "string" &&
+      typeof pinned.commit === "string"
+    ) {
+      stored.pinned = { base: pinned.base, commit: pinned.commit };
+    }
+    diffs.push(stored);
   }
   const scrolls: Record<string, number> = {};
   if (v.scrolls !== undefined) {

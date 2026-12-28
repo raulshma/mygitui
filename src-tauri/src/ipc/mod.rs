@@ -101,12 +101,54 @@ pub(crate) fn engine_err(err: EngineError) -> String {
 // `refs`, `blame`, `diff`, `preview`, `stats`, `reflog`, `describe`) but
 // emit no events (see Progress above). Tags report as `branch`
 // (ref-affecting), remote config ops as `fetch` (net category).
+//
+// Freshness after a mutation is NOT left to the FS watcher: every enqueue
+// path here announces the finished op through the repo's change sink
+// (`RepoHandle::mutation_notifier`) unless its kind is index/worktree-only
+// ([`kind_moves_refs`]) — a dead or degraded watcher, a paused remote
+// poller, or a renamed repo id used to leave history/status stale until
+// the next unrelated event.
 // ---------------------------------------------------------------------------
+
+/// Whether an op kind can move a ref. The index/worktree-only kinds
+/// (`stage`, file edits, checkpoints, …) cannot change the commit graph, so
+/// they stay watcher-driven like before — staging a hunk must not restart
+/// the history stream. Anything unlisted is assumed ref-affecting: a
+// needless announcement costs one coalesced refresh, a missed one costs a
+/// stale view.
+fn kind_moves_refs(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "stage"
+            | "discard"
+            | "write_file"
+            | "rename_entry"
+            | "delete_entry"
+            | "create_entry"
+            | "gitignore"
+            | "clean"
+            | "archive"
+            | "checkpoint"
+            | "sparse"
+            | "lfs"
+            | "maintenance"
+    )
+}
+
+/// The post-op announcement hook for a mutating enqueue, or `None` when the
+/// kind cannot move refs (or no wiring installed a change sink).
+fn mutation_announcer(
+    handle: &RepoHandle,
+    kind: &'static str,
+) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    handle.mutation_notifier().filter(|_| kind_moves_refs(kind))
+}
 
 /// Enqueue a mutating engine op on the repo's serial queue: `f` runs with
 /// the repo lock held, the generation is bumped after it finishes (success
-/// or error — hooks may have touched state even on failure), and the
-/// command resolves through the returned receiver.
+/// or error — hooks may have touched state even on failure), the change is
+/// announced to the repo's change sink, and the command resolves through
+/// the returned receiver.
 pub(crate) fn enqueue_mutation<T, F>(
     handle: &RepoHandle,
     repo: &Arc<Mutex<git2::Repository>>,
@@ -119,12 +161,16 @@ where
 {
     let repo = repo.clone();
     let generation = handle.generation_shared();
+    let announce = mutation_announcer(handle, kind);
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
         let result = {
             let guard = repo.lock();
             f(ctx, &guard)
         };
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(announce) = &announce {
+            announce();
+        }
         result.map_err(engine_err)
     });
     rx
@@ -132,8 +178,8 @@ where
 
 /// Enqueue a CLI or fresh-handle mutation on the repo's serial queue: same
 /// FIFO mutation lane, `op-progress` events, structured `engine_err` envelope,
-/// and post-op generation bump as [`enqueue_mutation`], WITHOUT locking the
-/// shared `git2::Repository` mutex. Used for long-running CLI subprocesses and
+/// post-op announcement and generation bump as [`enqueue_mutation`], WITHOUT
+/// locking the shared `git2::Repository` mutex. Used for long-running CLI subprocesses and
 /// network/exec mutations that open their own handle so concurrent reads stay
 /// unblocked.
 pub(crate) fn enqueue_cli_mutation<T, F>(
@@ -146,9 +192,13 @@ where
     F: FnOnce(OpCtx) -> Result<T, EngineError> + Send + 'static,
 {
     let generation = handle.generation_shared();
+    let announce = mutation_announcer(handle, kind);
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
         let result = f(ctx);
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(announce) = &announce {
+            announce();
+        }
         result.map_err(engine_err)
     });
     rx
@@ -227,8 +277,9 @@ where
     rx
 }
 
-/// Remote twin of [`enqueue_mutation`]: serial queue + generation bump after
-/// (success or error) so watcher/poller clients resync.
+/// Remote twin of [`enqueue_mutation`]: serial queue, post-op announcement
+/// and generation bump after (success or error) so watcher/poller clients
+/// resync.
 pub(crate) fn enqueue_remote_mutation<T, F>(
     handle: &RepoHandle,
     remote: &Arc<crate::repo::RemoteHandle>,
@@ -246,9 +297,13 @@ where
 {
     let remote = Arc::clone(remote);
     let generation = handle.generation_shared();
+    let announce = mutation_announcer(handle, kind);
     let (_op_id, rx) = handle.ops().enqueue(kind, move |_ctx| {
         let result = f(&remote.git(), &remote.workspace());
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(announce) = &announce {
+            announce();
+        }
         result
     });
     rx

@@ -122,3 +122,57 @@ describe("EditorPane multi-diff close actions", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
+
+// A diff whose file was committed while open stays on screen, pinned to
+// `parent → commit`: the header says so and offers no working-copy actions.
+describe("EditorPane committed (pinned) view", () => {
+  const entryA = makeEntry("src/a.ts");
+  const entryB = makeEntry("src/b.ts");
+  const commit = "1234567890abcdef1234567890abcdef12345678";
+  const pinned = { base: "abcdef0000000000000000000000000000000001", commit };
+  const tabs: DiffTab[] = [
+    { entry: entryA, scope: "staged", pinned },
+    { entry: entryB, scope: "unstaged" },
+  ];
+  const nav = { entryCount: 3, onPrevFile: vi.fn(), onNextFile: vi.fn() };
+
+  it("labels the diff committed and drops the staged/unstaged chip and the file nav", () => {
+    render(EditorPane, {
+      props: {
+        repoId: "repo-1",
+        entry: entryA,
+        diffTabs: tabs,
+        diffPinned: pinned,
+        onClose: vi.fn(),
+        onCloseDiffTab: vi.fn(),
+        onActivateDiffTab: vi.fn(),
+        ...nav,
+      },
+    });
+
+    expect(screen.getByText(/committed · 1234567/)).toBeTruthy();
+    expect(screen.queryByText("staged")).toBeNull();
+    expect(screen.queryByText("unstaged")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Previous changed file" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Next changed file" })).toBeNull();
+  });
+
+  it("keeps the live chip and the file nav on a working-copy diff", () => {
+    render(EditorPane, {
+      props: {
+        repoId: "repo-1",
+        entry: entryB,
+        diffTabs: tabs,
+        diffPinned: null,
+        onClose: vi.fn(),
+        onCloseDiffTab: vi.fn(),
+        onActivateDiffTab: vi.fn(),
+        ...nav,
+      },
+    });
+
+    expect(screen.getByText("unstaged")).toBeTruthy();
+    expect(screen.queryByText(/committed ·/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Next changed file" })).toBeTruthy();
+  });
+});

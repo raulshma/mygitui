@@ -39,8 +39,11 @@ pub struct HostConnections {
     pub repo_roots: Mutex<HashMap<String, String>>,
     /// Local-Host proxy: stale RepoId -> successor RepoId, minted when a
     /// dead daemon's repo is reopened under a fresh id. Chains resolve
-    /// transitively; frontend tabs keep their original id forever.
-    pub repo_aliases: Mutex<HashMap<String, String>>,
+    /// transitively; frontend tabs keep their original id forever. Shared
+    /// with the event bridge task, which walks it backwards so events
+    /// minted under the live id also reach the tabs still on a stale one
+    /// (`frontend_repo_ids`).
+    pub repo_aliases: Arc<Mutex<HashMap<String, String>>>,
     /// Highest event seq seen per Session (event bridge), for RESUME
     /// after a reconnect (spec 03.4).
     pub session_seqs: std::sync::Arc<Mutex<HashMap<String, u64>>>,
@@ -1890,7 +1893,9 @@ pub fn map_daemon_event(event: &crate::mgp::Event) -> Option<(String, Value)> {
 }
 
 /// Spawn (once per Host) the bridge from daemon Session events to Tauri
-/// events, preserving the frontend's existing subscription names.
+/// events, preserving the frontend's existing subscription names. Repo
+/// events are re-keyed through the alias map (`frontend_repo_ids`) so a
+/// tab still on a pre-restart id hears its Checkout's changes.
 fn start_event_bridge(
     state: &HostConnections,
     host_id: &str,
@@ -1901,9 +1906,14 @@ fn start_event_bridge(
         return;
     }
     let Some(mut rx) = conn.take_events() else {
+        // Marked bridged but there is no stream to drain (the connection's
+        // events were already taken): undo the mark, or this Host would
+        // never be bridged again this process.
+        state.bridged.lock().remove(host_id);
         return;
     };
     let seqs = state.session_seqs.clone();
+    let aliases = state.repo_aliases.clone();
     let host_id_owned = host_id.to_string();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -1921,7 +1931,7 @@ fn start_event_bridge(
                         obj.insert("sessionId".into(), json!(event.session_id));
                     }
                 }
-                emitter(name, payload);
+                emit_for_repo_ids(&aliases.lock(), &name, payload, emitter.as_ref());
             }
         }
     });
@@ -2069,7 +2079,11 @@ fn is_repo_not_open(error: &str) -> bool {
 /// Follows the stale-id alias chain (`old -> new -> newer`) to the live
 /// id; unknown ids return themselves. Cycle-guarded.
 fn resolve_repo_alias(state: &HostConnections, repo_id: &str) -> String {
-    let aliases = state.repo_aliases.lock();
+    resolve_alias(&state.repo_aliases.lock(), repo_id)
+}
+
+/// [`resolve_repo_alias`] over an already-locked alias map.
+fn resolve_alias(aliases: &HashMap<String, String>, repo_id: &str) -> String {
     let mut current = repo_id.to_string();
     for _ in 0..16 {
         match aliases.get(&current) {
@@ -2078,6 +2092,52 @@ fn resolve_repo_alias(state: &HostConnections, repo_id: &str) -> String {
         }
     }
     current
+}
+
+/// Every repo id a frontend tab may hold for the live daemon id an event
+/// carries — the live id first, then each stale id whose alias chain ends
+/// there. Repo ids are minted per daemon process: after a Host restart a
+/// tab keeps its original id forever and only REQUESTS are rewritten
+/// through the alias map, while events carried the live id alone — so no
+/// tab matched them, and status, history and the open diff on that
+/// Checkout went silent until an app restart (the "works after I refresh"
+/// staleness). Re-keying the event for every stale id keeps those tabs
+/// live; a tab opened after the restart matches the live id copy.
+fn frontend_repo_ids(aliases: &HashMap<String, String>, live_id: &str) -> Vec<String> {
+    let mut ids = vec![live_id.to_string()];
+    ids.extend(
+        aliases
+            .keys()
+            .filter(|stale| **stale != live_id && resolve_alias(aliases, stale) == live_id)
+            .cloned(),
+    );
+    ids
+}
+
+/// Emits one mapped daemon event per frontend-visible repo id (see
+/// [`frontend_repo_ids`]); events without a string `repo_id` pass through
+/// unchanged.
+fn emit_for_repo_ids(
+    aliases: &HashMap<String, String>,
+    name: &str,
+    payload: Value,
+    emitter: &(dyn Fn(String, Value) + Send + Sync),
+) {
+    let Some(live) = payload
+        .get("repo_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        emitter(name.to_string(), payload);
+        return;
+    };
+    for id in frontend_repo_ids(aliases, &live) {
+        let mut payload = payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("repo_id".into(), json!(id));
+        }
+        emitter(name.to_string(), payload);
+    }
 }
 
 /// Reopens the repo a stale id belonged to on a fresh daemon connection:
@@ -2835,6 +2895,67 @@ mod invoke_e2e_tests {
         }
         let resolved = resolve_repo_alias(&state, "a");
         assert!(matches!(resolved.as_str(), "a" | "b" | "c"));
+    }
+
+    #[test]
+    fn events_reach_every_stale_id_that_aliases_to_the_live_one() {
+        let mut aliases = HashMap::new();
+        // Two daemon lifetimes for one Checkout (a -> b -> c) and an
+        // unrelated Checkout (x -> y).
+        aliases.insert("a".to_string(), "b".to_string());
+        aliases.insert("b".to_string(), "c".to_string());
+        aliases.insert("x".to_string(), "y".to_string());
+        // The live id is always first; both stale ids of that Checkout follow
+        // (map iteration order is unspecified, so compare them as a set).
+        let mut ids = frontend_repo_ids(&aliases, "c");
+        assert_eq!(ids.remove(0), "c");
+        ids.sort();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+        // An unrelated live id sees only its own stale id.
+        assert_eq!(
+            frontend_repo_ids(&aliases, "y"),
+            vec!["y".to_string(), "x".to_string()]
+        );
+        // An id with no alias history is emitted exactly once.
+        assert_eq!(
+            frontend_repo_ids(&aliases, "fresh"),
+            vec!["fresh".to_string()]
+        );
+    }
+
+    #[test]
+    fn emit_for_repo_ids_rekeys_the_payload_per_id() {
+        let mut aliases = HashMap::new();
+        aliases.insert("stale".to_string(), "live".to_string());
+        let seen: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+        let emitter = |name: String, payload: Value| {
+            let repo = payload["repo_id"].as_str().unwrap_or("").to_string();
+            let head_moved = payload["head_moved"].as_bool().unwrap_or(false);
+            seen.lock().push((name, repo, head_moved));
+        };
+        emit_for_repo_ids(
+            &aliases,
+            "repo-changed",
+            json!({"repo_id": "live", "head_moved": true, "full": false}),
+            &emitter,
+        );
+        // One copy per frontend-visible id; every other field rides along.
+        assert_eq!(
+            seen.lock().clone(),
+            vec![
+                ("repo-changed".to_string(), "live".to_string(), true),
+                ("repo-changed".to_string(), "stale".to_string(), true),
+            ]
+        );
+        // An event without a repo id (terminal output) passes through once.
+        seen.lock().clear();
+        emit_for_repo_ids(
+            &aliases,
+            "terminal.exit",
+            json!({"session_id": "s"}),
+            &emitter,
+        );
+        assert_eq!(seen.lock().len(), 1);
     }
 
     #[test]

@@ -80,6 +80,17 @@ still in flight. Clients settle on accepting the null-cursor page and treat
 a resolve without it as a truncation only after a grace window with no
 further page delivery (then restart, with backoff).
 
+The `generation` counter is per backend walk lineage, not global: the
+desktop `RepoHandle` keeps one, the Host daemon keeps its own per process,
+and a reopened handle starts over — so a daemon restart, a Local-Host
+proxy fallback to the in-process engine, or a handle re-open can deliver a
+FRESH walk whose first page carries a LOWER generation than the stream it
+replaced. A generation is therefore comparable only within one stream:
+clients gate pages against the highest value seen in THAT stream and
+re-baseline the gate on each new stream's first page (the FE history store
+does — `HistoryStore.#genSynced`). A lower first page is newer state, never
+stale; treating it as stale froze the history after a Host daemon restart.
+
 ## Commands (M0, already live)
 
 `secrets_get(key) -> Option<string>`, `secrets_set(key, value)`, `secrets_delete(key)`
@@ -89,7 +100,7 @@ further page delivery (then restart, with backoff).
 | Event | Payload | Meaning |
 |---|---|---|
 | `cli-args` | `string[]` | second instance launched with args (argv[0] = the executable's own path, stripped backend-side) |
-| `repo-changed` | `{ repo_id, paths: string[], head_moved: bool, full: bool }` | watcher fired; `full=true` → resync everything |
+| `repo-changed` | `{ repo_id, paths: string[], head_moved: bool, full: bool }` | watcher fired; `full=true` → resync everything. Two sources share the payload: the FS watcher, and the op queue itself — every ref-affecting mutation announces a synthetic batch (`paths: []`, `head_moved: true`, `full: true`) the moment it finishes (`RepoHandle::mutation_notifier`, wired by `ipc::mutation_announcer`; worktree-only kinds like stage/discard/write_file do not), so freshness never depends on the watcher noticing the ref/index write. `head_moved` means HEAD **or any ref** was written — `is_head_move_rel` fires for every path under `.git/refs/` (a stash, a tag or a fetch sets it too); a consumer that needs "HEAD advanced" compares the `RepoStatus.head` sha before and after. For Host / Local-Host proxy lanes the bridge re-keys daemon events through the repo-id alias map (`host_commands.rs`), so events keep arriving under the ids the frontend knows after a daemon restart |
 | `repo-watch-state` | `{ repo_id, alive: bool, mode: "recommended" \| "poll" \| "dead" }` | local watcher health transitions, emitted on state CHANGE only (never per event): poll fallback engaged (`alive=true, mode="poll"` — the recommended backend failed its restart budget and a ~2s directory-scan PollWatcher with `compare_contents` took over, feeding the same `repo-changed` pipeline), transparent upgrade back to the recommended backend (re-probed every ~60s while polling; `alive=true, mode="recommended"`), death after even the poll fallback failed (`alive=false, mode="dead"`, watcher thread exited), and revival on repo reopen (`alive=true, mode="recommended"`, emitted by `repo_open` when it replaces a dead watcher). A fresh open starts alive/recommended and emits nothing. Rust: `watcher::RepoWatchStateEvent` (ts-rs) |
 
 ## Type single-sourcing (ts-rs)

@@ -394,6 +394,31 @@ describe("staleness", () => {
     expect(store.flat.commits).toHaveLength(4);
     expect(store.generation).toBe(6);
   });
+
+  it("re-baselines the gate when a fresh walk's counter restarts lower (Host daemon restart, engine fallback)", () => {
+    const store = new HistoryStore();
+    store.start("repo-1");
+    calls[0]!.deliver(makePage(0, 2, 40));
+    expect(store.generation).toBe(40);
+
+    store.restart(); // e.g. Retry once the Host is back
+    expect(calls).toHaveLength(2);
+    // The same repo now answers from a backend whose counter started
+    // over — these pages are the NEWEST data, not stale ones.
+    calls[1]!.deliver(makePage(0, 3, 1));
+    expect(store.flat.commits.map((c) => c.summary)).toEqual([
+      "commit 0",
+      "commit 1",
+      "commit 2",
+    ]);
+    expect(store.generation).toBe(1);
+
+    // Within the new walk the gate holds again.
+    calls[1]!.deliver({ ...makePage(3, 1, 0), next_cursor: "c" });
+    expect(store.flat.commits).toHaveLength(3);
+    calls[1]!.deliver({ ...makePage(3, 1, 1), next_cursor: "c" });
+    expect(store.flat.commits).toHaveLength(4);
+  });
 });
 
 // ---------------------------------------------------------------------------

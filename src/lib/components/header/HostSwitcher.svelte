@@ -250,18 +250,53 @@
     }
   }
 
+  /**
+   * Loads the paired-Host list (clone targets) and refreshes stale or
+   * missing checkout caches (throttled in the store). The old "only
+   * when the cache is completely empty" rule left sibling Hosts out of
+   * the menu whenever a persisted cache existed but was stale or lacked
+   * a newly paired Host.
+   *
+   * A refused load retries with backoff while mounted. This chip
+   * persists across tab and Host switches, so "retry on remount" could
+   * mean never — and without the list there are no clone targets, which
+   * turns `visible` off and hides the chip outright (the Host bridge
+   * still starting at app launch was enough).
+   */
+  const HOSTS_RETRY_MS = [500, 2_000, 5_000, 15_000, 60_000];
+  let hostsTimer: ReturnType<typeof setTimeout> | null = null;
+  let hostsAttempt = 0;
+  let loadingHosts = false;
+
+  async function loadHosts(): Promise<void> {
+    if (loadingHosts) return;
+    loadingHosts = true;
+    let list: Awaited<ReturnType<typeof hostsList>>;
+    try {
+      list = await hostsList();
+    } catch {
+      loadingHosts = false;
+      hostsTimer = setTimeout(
+        () => {
+          hostsTimer = null;
+          void loadHosts();
+        },
+        HOSTS_RETRY_MS[Math.min(hostsAttempt++, HOSTS_RETRY_MS.length - 1)]!,
+      );
+      return;
+    }
+    loadingHosts = false;
+    hostsAttempt = 0;
+    knownHosts = list.hosts;
+    // Best-effort: cached checkout paths stay usable when it fails.
+    hostCheckouts.refreshAllIfStale(list.hosts).catch(() => undefined);
+  }
+
   onMount(() => {
-    // Always learn the paired-Host list (clone targets) and refresh
-    // stale/missing cache entries (throttled in the store). The old
-    // "only when the cache is completely empty" rule left sibling
-    // Hosts out of the menu whenever a persisted cache existed but
-    // was stale or lacked a newly paired Host.
-    void hostsList()
-      .then((list) => {
-        knownHosts = list.hosts;
-        return hostCheckouts.refreshAllIfStale(list.hosts);
-      })
-      .catch(() => undefined);
+    void loadHosts();
+    return () => {
+      if (hostsTimer !== null) clearTimeout(hostsTimer);
+    };
   });
 
   // Repo-change reconcile (this component persists across tab/host

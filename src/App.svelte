@@ -39,6 +39,7 @@
     recentRepos,
     refreshStatus,
     restoreSession,
+    retryHostTab,
     retryRemoteTab,
     startTabEvents,
     tabStore,
@@ -1472,7 +1473,12 @@
             class="add-btn pill-btn pill-btn-md pill-btn-primary"
             type="button"
             onclick={() => {
-              if (active) void retryRemoteTab(active.root);
+              if (!active) return;
+              // Offline placeholders exist for both remote lanes, and
+              // each re-opens its own way: the device retry ignores
+              // `host://` roots (the button did nothing for Host tabs).
+              const root = active.root;
+              void (parseHostUri(root) ? retryHostTab(root) : retryRemoteTab(root));
             }}
           >
             <Icon icon={iconAdd} size={14} />

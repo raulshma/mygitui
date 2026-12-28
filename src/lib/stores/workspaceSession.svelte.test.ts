@@ -90,6 +90,31 @@ describe("parseStoredWorkspaceSession", () => {
     expect(parseStoredWorkspaceSession({ ...session, scrolls: "0" })).toBeNull();
   });
 
+  it("keeps a well-formed committed-view marker and drops a malformed one", () => {
+    const session = validSession();
+    const pinned = { base: "p1", commit: "c1" };
+    const kept = parseStoredWorkspaceSession({
+      ...session,
+      diffs: [{ path: "src/a.ts", scope: "staged", pinned }],
+    });
+    expect(kept?.diffs).toEqual([{ path: "src/a.ts", scope: "staged", pinned }]);
+
+    // A marker missing a side is not a valid commit pair: the ref restores as
+    // a working-copy diff (which then resolves against the live status).
+    for (const bad of [
+      { base: "p1" },
+      { commit: "c1" },
+      { base: 7, commit: "c1" },
+      "p1..c1",
+    ]) {
+      const parsed = parseStoredWorkspaceSession({
+        ...session,
+        diffs: [{ path: "src/a.ts", scope: "staged", pinned: bad }],
+      });
+      expect(parsed?.diffs).toEqual([{ path: "src/a.ts", scope: "staged" }]);
+    }
+  });
+
   it("keeps valid sessions and coerces nullable strings", () => {
     expect(parseStoredWorkspaceSession(validSession())).toEqual(validSession());
     const sparse = parseStoredWorkspaceSession({

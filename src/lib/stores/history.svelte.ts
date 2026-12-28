@@ -187,6 +187,8 @@ export class HistoryStore {
   #started = false;
   #token = 0;
   #acceptedGen = 0;
+  /** True once the current stream's first page re-based the gate (see `#beginStream`). */
+  #genSynced = false;
   /**
    * True between a restart and the new walk's first accepted page: the
    * previous log stays rendered (#pages/#flat hold a detached snapshot) so
@@ -436,6 +438,7 @@ export class HistoryStore {
     this.#pending = [];
     this.#pendingHead = 0;
     this.#acceptedCursor = undefined;
+    this.#genSynced = false;
     // Seed the new walk's release cap with what the previous walk had
     // released: the first-page swap then lands at ≈ the same spacer
     // height instead of collapsing to one chunk (1000 rows), which
@@ -480,6 +483,21 @@ export class HistoryStore {
             collected.push(page);
             if (page.next_cursor === null) {
               void this.#putCachedWalk(cacheKey, repoId, collected);
+            }
+            // A fresh walk's first page re-baselines the generation gate
+            // when the backend's counter is BEHIND the high-water mark.
+            // That number is per backend walk lineage, not global: a Host
+            // daemon restart (or a Local-Host → in-process fallback)
+            // serves the same repo from a counter that started over at 0.
+            // Without this the `< acceptedGen` drop in `#onPage` discarded
+            // every page of every restart — the retained list never
+            // updated and the walk re-requested itself forever.
+            if (!this.#genSynced) {
+              this.#genSynced = true;
+              if (page.generation < this.#acceptedGen) {
+                this.#acceptedGen = page.generation;
+                this.generation = page.generation;
+              }
             }
           }
           this.#onPage(token, page);

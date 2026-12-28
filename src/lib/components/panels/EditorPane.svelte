@@ -27,7 +27,13 @@
   } from "$lib/components/files/FileWorkspace.svelte";
   import type { RevealRequest } from "$lib/components/files/reveal";
   import { diffHunkActions, diffScopeSides, type DiffScope } from "$lib/components/panels/statusModel";
-  import { fileForDiffTab, type DiffTab } from "$lib/components/panels/diffTabs";
+  import {
+    fileForDiffTab,
+    pinnedDiffSides,
+    type DiffTab,
+    type PinnedDiff,
+  } from "$lib/components/panels/diffTabs";
+  import { shortSha } from "$lib/components/panels/panelModel";
   import { createImageLoader } from "$lib/components/diff/imageLoad";
   import { createTextLoader } from "$lib/components/diff/textLoad";
   import { repoDiffSources } from "$lib/preview/sources";
@@ -111,6 +117,7 @@
     diffLoading = false,
     diffError = null,
     diffScope = "unstaged",
+    diffPinned = null,
     historyActions = null,
     workflowRunId = null,
     actionRunId = null,
@@ -193,6 +200,12 @@
      * Decides the hunk actions and the empty-state wording.
      */
     diffScope?: DiffScope;
+    /**
+     * The ACTIVE diff tab's committed view (`diffTabs[i].pinned`): the
+     * shown diff is `parent → commit` for a file committed while open.
+     * Loaders follow those sides; working-copy actions are withheld.
+     */
+    diffPinned?: PinnedDiff | null;
     /** Multi-selection action toolbar state from the history sidebar. */
     historyActions?: HistoryCommitActions | null;
     /** Custom action run taking over the editor. */
@@ -305,9 +318,18 @@
    * staged.
    */
   const hunkActions = $derived(
-    entry
+    entry && !diffPinned
       ? diffHunkActions(entry, diffScope)
       : { staging: undefined, discard: false },
+  );
+
+  /**
+   * The sides the shown diff was streamed for: the scope's working-copy
+   * pair, or the committed view's `parent → commit`. Every loader below
+   * keys off this one derived (identity stable across stream pages).
+   */
+  const diffSides = $derived.by(() =>
+    diffPinned ? pinnedDiffSides(diffPinned) : diffScopeSides(diffScope),
   );
 
   /**
@@ -316,24 +338,24 @@
    * fresh closure per render would reload every image on each page).
    */
   const imageLoader = $derived.by(() => {
-    const { oldSide, newSide } = diffScopeSides(diffScope);
+    const { oldSide, newSide } = diffSides;
     return createImageLoader(repoId, { old: oldSide, new: newSide });
   });
 
   const textLoader = $derived.by(() => {
-    const { oldSide, newSide } = diffScopeSides(diffScope);
+    const { oldSide, newSide } = diffSides;
     return createTextLoader(repoId, { old: oldSide, new: newSide });
   });
 
   /** ADR 0020 preview sources for the working-copy diff's media bodies. */
   const previewSources = $derived.by(() => {
-    const { oldSide, newSide } = diffScopeSides(diffScope);
+    const { oldSide, newSide } = diffSides;
     return repoDiffSources(repoId, { old: oldSide, new: newSide });
   });
 
   /** "Open with system app" for the worktree side, desktop-local lanes only. */
   function openWithFor(file: FileDiff, side: "old" | "new"): (() => void) | null {
-    const { newSide } = diffScopeSides(diffScope);
+    const { newSide } = diffSides;
     return worktreeOpenAction({
       root,
       repoId,
@@ -349,7 +371,7 @@
    * there — one clear next action, not a dead end.
    */
   const emptyStateScope = $derived.by<DiffScope | null>(() => {
-    if (!entry) return null;
+    if (!entry || diffPinned) return null;
     const other: DiffScope = diffScope === "staged" ? "unstaged" : "staged";
     const otherSideHasChanges =
       other === "staged"
@@ -378,6 +400,13 @@
       id: tab.entry.path,
       label: basename(tab.entry.path),
       scope: tab.scope,
+      pinned: tab.pinned ?? null,
+      /** Strip caption: the comparison the tab shows. */
+      caption: tab.pinned
+        ? `Committed ${shortSha(tab.pinned.commit)}`
+        : tab.scope === "staged"
+          ? "Staged changes"
+          : "Unstaged changes",
     })),
   );
 
@@ -576,18 +605,16 @@
                     }}
                   >
                     <span class="tname min-w-0 overflow-hidden text-ellipsis">{item.label}</span>
-                    <Hint
-                      label={item.scope === "staged"
-                        ? "Staged changes"
-                        : "Unstaged changes"}
-                    >
+                    <Hint label={item.caption}>
                       {#snippet child({ props: dotProps })}
                         <span
                           {...dotProps}
                           tabindex="-1"
-                          class="dscope size-[7px] flex-none rounded-full {item.scope === "staged"
-                            ? "bg-primary"
-                            : "bg-muted-foreground/60"}"
+                          class="dscope size-[7px] flex-none rounded-full {item.pinned
+                            ? 'bg-primary/45 ring-1 ring-primary/70'
+                            : item.scope === 'staged'
+                              ? 'bg-primary'
+                              : 'bg-muted-foreground/60'}"
                         ></span>
                       {/snippet}
                     </Hint>
@@ -675,24 +702,36 @@
             {/snippet}
           </Hint>
         {/if}
-        <Hint
-          label={entry.index !== "unmodified"
-            ? "This file has staged changes"
-            : "Changes are not staged"}
-        >
-          {#snippet child({ props })}
-            <span
-              class="echip flex-none whitespace-nowrap rounded-full bg-accent px-2 text-ui-micro leading-[1.5] {entry.index !==
-              "unmodified"
-                ? "text-accent-foreground"
-                : "text-muted-foreground"}"
-              {...props}
-            >
-              {entry.index !== "unmodified" ? "staged" : "unstaged"}
-            </span>
-          {/snippet}
-        </Hint>
-        {#if entryCount > 1 && onPrevFile && onNextFile}
+        {#if diffPinned}
+          <!-- A committed view: history, not a pending change. -->
+          <Hint label={`Committed in ${diffPinned.commit} — this diff shows the change that landed (its parent → the commit)`}>
+            {#snippet child({ props })}
+              <span
+                class="echip flex-none whitespace-nowrap rounded-full bg-accent px-2 text-ui-micro leading-[1.5] text-accent-foreground"
+                {...props}
+              >committed · {shortSha(diffPinned.commit)}</span>
+            {/snippet}
+          </Hint>
+        {:else}
+          <Hint
+            label={entry.index !== "unmodified"
+              ? "This file has staged changes"
+              : "Changes are not staged"}
+          >
+            {#snippet child({ props })}
+              <span
+                class="echip flex-none whitespace-nowrap rounded-full bg-accent px-2 text-ui-micro leading-[1.5] {entry.index !==
+                  "unmodified"
+                  ? "text-accent-foreground"
+                  : "text-muted-foreground"}"
+                {...props}
+              >
+                {entry.index !== "unmodified" ? "staged" : "unstaged"}
+              </span>
+            {/snippet}
+          </Hint>
+        {/if}
+        {#if !diffPinned && entryCount > 1 && onPrevFile && onNextFile}
           <span class="enav inline-flex flex-none items-center gap-[0.05rem]">
             <Button
               class="text-muted-foreground hover:bg-accent hover:text-accent-foreground [&_svg:not([class*='size-'])]:size-3.5"
@@ -849,9 +888,11 @@
                several tabs open, another tab's files must not hide this
                tab's scope-specific empty state. -->
           <EmptyState
-            title={diffScope === "staged"
-              ? "No staged changes for this file."
-              : "No unstaged changes for this file."}
+            title={diffPinned
+              ? "This commit didn't change the file."
+              : diffScope === "staged"
+                ? "No staged changes for this file."
+                : "No unstaged changes for this file."}
           >
             {#if emptyStateScope !== null && onScopeChange}
               <Hint

@@ -497,6 +497,13 @@ export class TabStore {
     { again: boolean; paths: Set<string> | null; promise: Promise<void> }
   >();
 
+  /**
+   * In-flight Host switch per tab ({@link TabStore.switchTabHost}): a
+   * second pick on the same tab chains onto it instead of racing it.
+   * Keyed by the tab object — its repo id changes mid-switch.
+   */
+  readonly #switching = new WeakMap<Tab, Promise<Tab>>();
+
   constructor(
     recents: RecentRepoStore = recentRepos,
     sessionStorage: SessionStorage | null = defaultSessionStorage(),
@@ -635,10 +642,18 @@ export class TabStore {
    */
   async #attachRepositoryIdentity(tab: Tab): Promise<void> {
     if (tab.hostId) return;
+    // The lookup awaits a round-trip: a tab that was retargeted to
+    // another Checkout meanwhile (ADR 0009 switch) must not receive the
+    // OLD Checkout's identity under its NEW root — that poisoned the
+    // identity cache and grouped unrelated Checkouts together.
+    const id = tab.id;
+    const root = tab.root;
+    const unchanged = (): boolean =>
+      tab.id === id && tab.root === root && this.tabs.includes(tab);
     try {
       // Cache first: an identity recorded by an earlier sighting of
       // this root applies instantly, no fetch.
-      const cached = repositoryIdentityCache.identityFor(tab.root);
+      const cached = repositoryIdentityCache.identityFor(root);
       if (cached) {
         if (tab.repositoryKey) return;
         this.#applyTabIdentity(tab, cached);
@@ -648,7 +663,7 @@ export class TabStore {
       const identity = tab.deviceId
         ? await this.#deviceTabIdentity(tab)
         : await this.#localTabIdentity(tab);
-      if (!identity || tab.repositoryKey || !this.tabs.includes(tab)) return;
+      if (!identity || tab.repositoryKey || !unchanged()) return;
       repositoryIdentityCache.record(tab.root, identity);
       this.#applyTabIdentity(tab, identity);
     } catch (err) {
@@ -705,6 +720,21 @@ export class TabStore {
       this.#removeTabRecord(tab, false);
       this.#persistSession();
       void this.refreshStatus(dup.id);
+    }
+  }
+
+  /**
+   * Best-effort `session.detach` for a Host Session a tab has left
+   * (presence cleanup — the Session lives Host-side either way). Dynamic
+   * import like the open path (the hosts surface is desktop-only and
+   * must not load in mocked-tab suites). Never throws.
+   */
+  async #detachHostSession(hostId: string, sessionId: string): Promise<void> {
+    try {
+      const { protocolRequest } = await import("$lib/ipc/hosts");
+      await protocolRequest(hostId, "session.detach", { sessionId });
+    } catch {
+      // Presence cleanup is best-effort; the Session lives Host-side.
     }
   }
 
@@ -1167,9 +1197,35 @@ export class TabStore {
             (t) => t.repositoryKey === repositoryKey && t.openError === null,
           )
         : undefined;
+      // Re-find after the awaits (like {@link openRemoteTab}): the tab
+      // captured before `session.open` may have been closed or replaced
+      // while it was in flight — and the old code spliced by that stale
+      // reference, so once it was gone `indexOf` answered -1 and the
+      // splice deleted the strip's LAST tab instead. A tab that finished
+      // opening meanwhile wins; the Session this call opened is redundant
+      // and is released (unless the Host handed back the very same one).
+      const existing = this.tabs.find((t) => t.root === uri);
+      if (existing && existing.openError === null) {
+        activateTab(existing);
+        if (existing.sessionId !== opened.sessionId) {
+          void this.#detachHostSession(hostId, opened.sessionId);
+        }
+        return existing;
+      }
       if (dup) {
+        const previous = { hostId: dup.hostId, sessionId: dup.sessionId };
         this.#retargetTab(dup, fields);
+        // This URI's offline placeholder (Retry stub) is superseded by
+        // the merge — drop it, or Retry would reopen onto `dup` forever.
+        if (existing) this.#removeTabRecord(existing, false);
         activateTab(dup);
+        if (
+          previous.hostId &&
+          previous.sessionId &&
+          previous.sessionId !== fields.sessionId
+        ) {
+          void this.#detachHostSession(previous.hostId, previous.sessionId);
+        }
         void this.refreshStatus(dup.id);
         return dup;
       }
@@ -1180,8 +1236,8 @@ export class TabStore {
         generation: 0,
         openError: null,
       });
-      if (byUri) {
-        this.tabs.splice(this.tabs.indexOf(byUri), 1, tab);
+      if (existing) {
+        this.tabs.splice(this.tabs.indexOf(existing), 1, tab);
       } else {
         const at = Math.min(options.index ?? this.tabs.length, this.tabs.length);
         this.tabs.splice(at, 0, tab);
@@ -1236,10 +1292,37 @@ export class TabStore {
    * previous Host Session is detached best-effort afterwards (it lives
    * on Host-side either way). `target.hostId === null` means the Local
    * Host / this machine's own engine.
+   *
+   * Switches are serialized per tab. Two picks in quick succession used
+   * to race: both awaited their attach against the fields the tab had
+   * BEFORE the first pick landed, so the slower one detached a Session
+   * the tab had already left and retargeted from a stale snapshot — the
+   * tab ended up wherever the last-RESOLVING (not last-picked) attach
+   * pointed. Chained, the later pick starts from the settled state.
    */
   async switchTabHost(id: RepoId, target: HostSwitchTarget): Promise<Tab> {
     const tab = this.tabs.find((entry) => entry.id === id);
     if (!tab) throw new Error("tab not open");
+    const queued = (this.#switching.get(tab) ?? Promise.resolve())
+      // A failed earlier switch must not fail this one: it starts from
+      // whatever the tab is now.
+      .catch(() => undefined)
+      .then(() => this.#switchTabHost(tab, target));
+    this.#switching.set(tab, queued);
+    try {
+      return await queued;
+    } finally {
+      if (this.#switching.get(tab) === queued) this.#switching.delete(tab);
+    }
+  }
+
+  /** {@link switchTabHost} body, run with no other switch on `tab` in flight. */
+  async #switchTabHost(tab: Tab, target: HostSwitchTarget): Promise<Tab> {
+    // No await between an attach settling and the tab moving (below):
+    // a tab closed mid-attach fails fast instead of being retargeted
+    // back into existence, and its freshly opened Session is released.
+    const open = (): boolean => this.tabs.includes(tab);
+    if (!open()) throw new Error("tab not open");
     const currentPath =
       tab.checkoutPath ??
       (tab.deviceId ? (parseSshUri(tab.root)?.path ?? tab.root) : tab.root);
@@ -1254,22 +1337,24 @@ export class TabStore {
       return tab;
     }
 
-    const oldHostId = tab.hostId ?? null;
-    const oldSessionId = tab.sessionId ?? null;
-    const detachOld = async (): Promise<void> => {
-      if (!oldHostId || !oldSessionId) return;
-      try {
-        const { protocolRequest } = await import("$lib/ipc/hosts");
-        await protocolRequest(oldHostId, "session.detach", {
-          sessionId: oldSessionId,
-        });
-      } catch {
-        // Presence cleanup is best-effort; the Session lives Host-side.
-      }
+    // The Session the tab is LEAVING, captured right before it moves —
+    // after the attach settled, so a switch queued behind another
+    // detaches that switch's result, not the one from before it.
+    let leaving: { hostId: string | null; sessionId: string | null } = {
+      hostId: tab.hostId ?? null,
+      sessionId: tab.sessionId ?? null,
     };
+    const detachOld = (): Promise<void> =>
+      leaving.hostId && leaving.sessionId
+        ? this.#detachHostSession(leaving.hostId, leaving.sessionId)
+        : Promise.resolve();
 
-    const activateExisting = async (other: Tab, refresh: boolean): Promise<Tab> => {
-      await detachOld();
+    // Merge into an already-open tab for the target Checkout: this tab's
+    // record drops (its layout carries over) and the other tab
+    // activates. Synchronous — see `open` above. The caller awaits the
+    // old Session's detach afterwards: the switch resolves once it is
+    // released.
+    const activateExisting = (other: Tab, refresh: boolean): Tab => {
       layouts.carryLayout(tab.root, other.root);
       this.#removeTabRecord(tab, true);
       this.activeId = other.id;
@@ -1282,10 +1367,14 @@ export class TabStore {
 
     if (target.hostId === null && !targetDeviceId) {
       const info = await openRepo(target.path);
+      if (!open()) throw new Error("tab not open");
       const other = this.tabs.find((t) => t !== tab && t.root === info.root);
       if (other) {
-        return activateExisting(other, true);
+        const merged = activateExisting(other, true);
+        await detachOld();
+        return merged;
       }
+      leaving = { hostId: tab.hostId ?? null, sessionId: tab.sessionId ?? null };
       this.#retargetTab(tab, {
         id: info.repo_id,
         root: info.root,
@@ -1298,19 +1387,33 @@ export class TabStore {
         repositoryKey: tab.repositoryKey ?? null,
         repositoryDisplayName: tab.repositoryDisplayName ?? null,
       });
-      await detachOld();
       this.#addRecent(info.root);
+      await detachOld();
     } else if (!targetDeviceId) {
       const { hostOpenSession } = await import("$lib/ipc/hosts");
       const opened = await hostOpenSession(target.hostId!, target.path);
+      if (!open()) {
+        // Nobody owns this Session anymore — release it instead of
+        // leaving a presence entry on the Host.
+        await this.#detachHostSession(target.hostId!, opened.sessionId);
+        throw new Error("tab not open");
+      }
       const identity = opened.checkout.identity ?? null;
       const uri = hostUri(target.hostId!, opened.checkout.path);
       const other = this.tabs.find(
         (t) => t !== tab && t.root === uri && t.openError === null,
       );
       if (other) {
-        return activateExisting(other, false);
+        const merged = activateExisting(other, false);
+        // `other` keeps its own Session: the one this attach opened is
+        // redundant (unless the Host handed back the very same one).
+        if (opened.sessionId !== other.sessionId) {
+          await this.#detachHostSession(target.hostId!, opened.sessionId);
+        }
+        await detachOld();
+        return merged;
       }
+      leaving = { hostId: tab.hostId ?? null, sessionId: tab.sessionId ?? null };
       this.#retargetTab(tab, {
         id: opened.repoInfo.repo_id,
         root: uri,
@@ -1323,22 +1426,29 @@ export class TabStore {
         repositoryKey: groupingKeyOf(identity) ?? tab.repositoryKey ?? null,
         repositoryDisplayName: identity?.display_name ?? tab.repositoryDisplayName ?? null,
       });
-      await detachOld();
       this.#addRecent(uri);
+      await detachOld();
     } else {
       // Legacy Device target (ADR 0009 Phase 2): attach-first via
       // `remote_repo_open` — it must succeed before the tab moves, so
       // a failed switch (offline device) leaves the tab untouched.
       const info = await remoteRepoOpen(targetDeviceId, target.path);
+      if (!open()) {
+        closeRepo(info.repo_id).catch(() => {
+          // Best-effort; the poller tolerates an abandoned repo.
+        });
+        throw new Error("tab not open");
+      }
       const uri = sshUri(targetDeviceId, target.path);
       const identity = repositoryIdentityCache.identityFor(uri);
       const other = this.tabs.find(
         (t) => t !== tab && t.root === uri && t.openError === null,
       );
       if (other) {
+        const merged = activateExisting(other, true);
         // The tab this open just created is a duplicate of `other`'s
-        // repo: close it (unless the backend handed back `other`'s
-        // own repo id) so the Device poller doesn't linger.
+        // repo: close it (unless the backend handed back `other`'s own
+        // repo id) so the Device poller doesn't linger.
         if (info.repo_id !== other.id) {
           try {
             await closeRepo(info.repo_id);
@@ -1346,8 +1456,10 @@ export class TabStore {
             // Best-effort; the poller tolerates an abandoned repo.
           }
         }
-        return activateExisting(other, true);
+        await detachOld();
+        return merged;
       }
+      leaving = { hostId: tab.hostId ?? null, sessionId: tab.sessionId ?? null };
       this.#retargetTab(tab, {
         id: info.repo_id,
         root: uri,
@@ -1365,12 +1477,15 @@ export class TabStore {
         repositoryDisplayName:
           identity?.display_name ?? tab.repositoryDisplayName ?? null,
       });
-      await detachOld();
       this.#addRecent(uri);
       // Learn/record this Device Checkout's identity when uncached
       // (best-effort; merges into a duplicate tab if one appears).
       void this.#attachRepositoryIdentity(tab);
+      await detachOld();
     }
+    // The detach above awaited: a tab closed meanwhile must not be handed
+    // back (callers activate what this resolves with).
+    if (!open()) throw new Error("tab not open");
     this.#persistSession();
     void this.refreshStatus(tab.id);
     return tab;

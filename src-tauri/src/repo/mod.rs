@@ -145,6 +145,9 @@ pub struct RepoHandle {
     gitlinks_cache: Mutex<Option<GitlinksCache>>,
     closed: AtomicBool,
     watcher: Mutex<Option<RepoWatcher>>,
+    /// Where change announcements go once a wiring started the watcher
+    /// (see [`ChangeSink`]). Leaf lock: never held while taking another.
+    change_sink: Mutex<Option<Arc<ChangeSink>>>,
     /// Test-only probes pinning WHICH engine call a `status` run took
     /// (incremental merge vs full rescan); never read outside `#[cfg(test)]`
     /// builds.
@@ -202,6 +205,18 @@ enum StatusDirty {
 /// Per-kind stream slots: kind name -> (consumer_id, token) pairs in
 /// install order (see [`RepoHandle::streams`]).
 type StreamSlots = HashMap<&'static str, Vec<(String, Arc<StreamHandle>)>>;
+
+/// Where a repo's change announcements go. Installed by whichever wiring
+/// starts the watcher — the desktop app ([`RepoManager::open`], Tauri
+/// events) or the Host daemon ([`RepoHandle::ensure_watcher`], Session
+/// events) — and shared with the op queue so a completed mutation's
+/// announcement ([`RepoHandle::mutation_notifier`]) reaches exactly the
+/// consumers the FS watcher feeds, on every lane.
+#[derive(Clone)]
+pub struct ChangeSink {
+    pub on_batch: Arc<dyn Fn(&watcher::WatcherBatch) + Send + Sync>,
+    pub on_state: Arc<dyn Fn(&watcher::RepoWatchStateEvent) + Send + Sync>,
+}
 
 /// Where a repo lives: the local filesystem, or a remote device over SSH.
 #[derive(Clone)]
@@ -381,11 +396,12 @@ impl RepoHandle {
         self.watcher.lock().as_ref().map(|w| w.mode())
     }
 
-    /// Start the FS watcher with caller-provided callbacks (daemon use:
-    /// the Host daemon has no Tauri AppHandle, so [`RepoManager::open`]'s
-    /// emit-to-app wiring cannot apply). Status-cache bookkeeping
-    /// (`note_watcher_batch`) runs before `on_batch`, exactly like the
-    /// app path. Idempotent: a live watcher is kept; a dead one (restart
+    /// Start the FS watcher with caller-provided callbacks and remember
+    /// them as this repo's [`ChangeSink`]. Both wirings go through here:
+    /// the desktop app ([`RepoManager::open`]: emit Tauri events) and the
+    /// Host daemon (no Tauri AppHandle: emit Session events). Status-cache
+    /// bookkeeping (`note_watcher_batch`) runs before `on_batch`. Idempotent:
+    /// a live watcher is kept and so is its sink; a dead one (restart
     /// budget + poll fallback exhausted) is replaced and the revival is
     /// announced through `on_state`.
     pub fn ensure_watcher<F, G>(self: &Arc<Self>, on_batch: F, on_state: G)
@@ -393,33 +409,66 @@ impl RepoHandle {
         F: Fn(&watcher::WatcherBatch) + Send + Sync + 'static,
         G: Fn(&watcher::RepoWatchStateEvent) + Send + Sync + 'static,
     {
+        let sink = Arc::new(ChangeSink {
+            on_batch: Arc::new(on_batch),
+            on_state: Arc::new(on_state),
+        });
         let mut slot = self.watcher.lock();
         if slot.as_ref().is_none_or(|w| w.is_dead()) {
             let revived = slot.as_ref().is_some_and(|w| w.is_dead());
             let handle = self.clone();
-            let on_state = std::sync::Arc::new(on_state);
-            let on_state2 = {
-                let on_state = on_state.clone();
-                move |state: watcher::RepoWatchStateEvent| on_state(&state)
-            };
+            let batch_sink = Arc::clone(&sink);
+            let state_sink = Arc::clone(&sink);
             *slot = Some(watcher::RepoWatcher::start(
                 self.id.clone(),
                 self.root.clone(),
                 self.generation_shared(),
                 move |batch: watcher::WatcherBatch| {
                     handle.note_watcher_batch(&batch);
-                    on_batch(&batch);
+                    (batch_sink.on_batch)(&batch);
                 },
-                on_state2,
+                move |state: watcher::RepoWatchStateEvent| (state_sink.on_state)(&state),
             ));
+            *self.change_sink.lock() = Some(Arc::clone(&sink));
             if revived {
-                on_state(&watcher::RepoWatchStateEvent {
+                (sink.on_state)(&watcher::RepoWatchStateEvent {
                     repo_id: self.id.clone(),
                     alive: true,
                     mode: watcher::WatchMode::Recommended,
                 });
             }
         }
+    }
+
+    /// A clonable hook for the op queue's enqueue paths, called right
+    /// after a ref-affecting mutation's generation bump. It announces the
+    /// change to the watcher's own sink as a synthetic batch (`head_moved`
+    /// and `full` set, no paths), so every consumer that restarts on a
+    /// significant `repo-changed` — history, refs, the open diff, status —
+    /// hears about the op the moment it finished.
+    ///
+    /// Before this, a mutation only bumped the generation and freshness
+    /// depended on the FS watcher noticing the ref/index write, which a
+    /// dead or degraded watcher, a paused remote poller, or a renamed repo
+    /// id never delivered; the stale view then held until the next
+    /// unrelated event or an app restart.
+    ///
+    /// Returns `None` when no wiring installed a sink (unwatched handles,
+    /// unit tests).
+    pub(crate) fn mutation_notifier(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let sink = self.change_sink.lock().clone()?;
+        let repo_id = self.id.clone();
+        Some(Arc::new(move || {
+            (sink.on_batch)(&watcher::WatcherBatch {
+                event: watcher::RepoChangedEvent {
+                    repo_id: repo_id.clone(),
+                    paths: Vec::new(),
+                    head_moved: true,
+                    full: true,
+                },
+                truncated: false,
+            })
+        }))
     }
 
     /// Register a stream token for `(kind, consumer)`, cancelling the
@@ -812,69 +861,40 @@ impl RepoManager {
             handle
                 .ops()
                 .set_sink(Arc::new(crate::ops::TauriEventSink::new(app.clone())));
-            let mut slot = handle.watcher.lock();
-            // A watcher that exhausted its restart budget AND its poll
-            // fallback stays in the slot with a dead thread; replacing it
-            // makes "reopen the repo to retry" literally true. Without this
-            // check, `repo_open` reused the handle and the repo silently
-            // watched nothing forever.
-            if slot.as_ref().is_none_or(|w| w.is_dead()) {
-                // Revival: the replaced watcher was dead (announced as
-                // `alive: false, mode: "dead"`), so announce the fresh one —
-                // a state CHANGE, unlike a plain open, which starts
-                // alive/recommended and emits nothing.
-                let revived = slot.as_ref().is_some_and(|w| w.is_dead());
-                let app = app.clone();
-                let state_app = app.clone();
-                let revival_app = app.clone();
-                let repo_id_for_revival = handle.id.clone();
-                let handle_for_batches = handle.clone();
-                *slot = Some(RepoWatcher::start(
-                    handle.id.clone(),
-                    handle.root.clone(),
-                    handle.generation_shared(),
-                    move |batch| {
-                        // Status-cache bookkeeping runs on the watcher
-                        // thread BEFORE the frontend can react to the
-                        // event: `repo_status(id, Some(paths))` arrives
-                        // after this callback and needs the batch folded
-                        // into the dirty tracker (the generation bump in
-                        // `watcher::emit` already happened).
-                        handle_for_batches.note_watcher_batch(&batch);
-                        if let Err(err) = app.emit(watcher::REPO_CHANGED_EVENT, &batch.event) {
-                            tracing::warn!(
-                                repo = %batch.event.repo_id.0,
-                                error = %err,
-                                "emit repo-changed failed"
-                            );
-                        }
-                    },
-                    move |state| {
-                        if let Err(err) = state_app.emit(watcher::REPO_WATCH_STATE_EVENT, &state) {
-                            tracing::warn!(
-                                repo = %state.repo_id.0,
-                                mode = ?state.mode,
-                                error = %err,
-                                "emit repo-watch-state failed"
-                            );
-                        }
-                    },
-                ));
-                if revived {
-                    let revival = watcher::RepoWatchStateEvent {
-                        repo_id: repo_id_for_revival,
-                        alive: true,
-                        mode: watcher::WatchMode::Recommended,
-                    };
-                    if let Err(err) = revival_app.emit(watcher::REPO_WATCH_STATE_EVENT, &revival) {
+            // The watcher (and this repo's change sink, which the op
+            // queue's post-mutation announcement shares) is wired by
+            // `ensure_watcher`: a live watcher is kept, and one that
+            // exhausted its restart budget AND its poll fallback is
+            // replaced — making "reopen the repo to retry" literally
+            // true. Without that check, `repo_open` reused the handle and
+            // the repo silently watched nothing forever. Status-cache
+            // bookkeeping runs in there on the watcher thread BEFORE the
+            // frontend can react to the event: `repo_status(id,
+            // Some(paths))` arrives after the batch and needs it folded
+            // into the dirty tracker.
+            let batch_app = app.clone();
+            let state_app = app.clone();
+            handle.ensure_watcher(
+                move |batch| {
+                    if let Err(err) = batch_app.emit(watcher::REPO_CHANGED_EVENT, &batch.event) {
                         tracing::warn!(
-                            repo = %revival.repo_id.0,
+                            repo = %batch.event.repo_id.0,
                             error = %err,
-                            "emit repo-watch-state revival failed"
+                            "emit repo-changed failed"
                         );
                     }
-                }
-            }
+                },
+                move |state| {
+                    if let Err(err) = state_app.emit(watcher::REPO_WATCH_STATE_EVENT, &state) {
+                        tracing::warn!(
+                            repo = %state.repo_id.0,
+                            mode = ?state.mode,
+                            error = %err,
+                            "emit repo-watch-state failed"
+                        );
+                    }
+                },
+            );
         }
         Ok(info)
     }
@@ -927,6 +947,7 @@ impl RepoManager {
             gitlinks_cache: Mutex::new(None),
             closed: AtomicBool::new(false),
             watcher: Mutex::new(None),
+            change_sink: Mutex::new(None),
             #[cfg(test)]
             probe_incremental_calls: AtomicU64::new(0),
             #[cfg(test)]
@@ -1027,6 +1048,7 @@ impl RepoManager {
             gitlinks_cache: Mutex::new(None),
             closed: AtomicBool::new(false),
             watcher: Mutex::new(None),
+            change_sink: Mutex::new(None),
             #[cfg(test)]
             probe_incremental_calls: AtomicU64::new(0),
             #[cfg(test)]

@@ -79,20 +79,23 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     ConflictFile,
     FileDiff,
     FileMeta,
+    LogFilter,
     RepoStatus,
     StatusEntry,
   } from "$lib/ipc/types";
-  import {
-    diffScopeForEntry,
-    diffScopeSides,
-    type DiffScope,
-  } from "$lib/components/panels/statusModel";
+  import { diffScopeForEntry, type DiffScope } from "$lib/components/panels/statusModel";
   import { publishCommitSelection } from "$lib/commit/commitBarModel";
   import { tabBadge } from "$lib/components/tabBadge";
   import {
     activeDiffTab,
+    commitLandedOn,
+    committedDiffTab,
     diffPageForOpenPaths,
+    diffSidesKey,
+    diffTabSides,
     neighborDiffPath,
+    pinDiffTabs,
+    reconcileDiffTabs,
     upsertDiffTab,
     withoutDiffTab,
     type DiffTab,
@@ -106,6 +109,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     stage,
     statFile,
     streamDiff,
+    streamLog,
   } from "$lib/ipc/client";
   import type {
     OpenFileInfo,
@@ -313,6 +317,16 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     if (center.kind !== "diff") return "unstaged";
     return activeDiffTab(center.tabs, center.activePath)?.scope ?? "unstaged";
   });
+  /**
+   * The ACTIVE tab's committed view (see `PinnedDiff`): non-null while it
+   * shows `parent → commit` for a file that was committed while open.
+   * Working-copy actions (stage, discard, scope switch, prev/next among
+   * changes) are withheld for it — it is history, not a pending change.
+   */
+  const diffPinned = $derived.by(() => {
+    if (center.kind !== "diff") return null;
+    return activeDiffTab(center.tabs, center.activePath)?.pinned ?? null;
+  });
   const selectedCommit = $derived(
     center.kind === "commit" ? center.commit : null,
   );
@@ -415,12 +429,13 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     return () => cancelDiffStream();
   });
   /**
-   * The sides the current `diffFiles` batch was streamed for. Tabs carry
-   * their own scope (a staged row next to an unstaged one opens both), but
-   * one stream answers ONE sides pair — activating a tab whose scope
-   * differs re-streams under its sides (see {@link activateDiffTab}).
+   * The comparison the current `diffFiles` batch was streamed for
+   * (`diffSidesKey` of the tab it followed). Tabs carry their own scope (a
+   * staged row next to an unstaged one opens both) and may be pinned to a
+   * commit pair, but one stream answers ONE sides pair — activating a tab
+   * with another key re-streams under its sides (see {@link activateDiffTab}).
    */
-  let diffStreamScope = $state<DiffScope>("unstaged");
+  let diffStreamKey = "unstaged";
 
   // --- File workspace state (open workdir files, VS Code-style) -------------
 
@@ -527,7 +542,13 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       centerKind,
       diffs:
         center.kind === "diff"
-          ? center.tabs.map((t) => ({ path: t.entry.path, scope: t.scope }))
+          ? center.tabs.map((t) => ({
+              path: t.entry.path,
+              scope: t.scope,
+              // A committed view survives a restart as what it is — a
+              // working-copy ref for a clean file would restore as nothing.
+              ...(t.pinned ? { pinned: t.pinned } : {}),
+            }))
           : [],
       activeDiffPath: center.kind === "diff" ? center.activePath : null,
       commitSha: center.kind === "commit" ? center.commit.sha : null,
@@ -595,18 +616,78 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
    * the trailing refresh re-arms instead of cancelling it mid-flight
    * (our own mutations already re-stream via `onEditorMutated`, and the
    * `diffToken` guard makes any overlap harmless). Tab entries are
-   * refreshed/pruned against the live status first, so a file reverted
-   * externally closes its tab instead of leaving an empty diff behind.
-   * Scroll is preserved through the same seeds as the ws-toggle handler.
+   * reconciled against a freshly fetched status first, so a file
+   * reverted or stashed externally closes its tab instead of leaving an
+   * empty diff behind — while a file that left because it was COMMITTED
+   * keeps its tab, pinned to `parent → commit` (see `PinnedDiff`; VS
+   * Code keeps the editor open on commit too). Scroll is preserved
+   * through the same seeds as the ws-toggle handler.
    */
   let watcherDiffTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * The HEAD the live diffs were last streamed against, read from the
+   * same status snapshot their entries came from. The diff pivot's
+   * evidence: a file that left the status was committed only if the
+   * commit now at HEAD has this as its first parent. (`head_moved` is no
+   * evidence — the watcher sets it for ANY ref write, a stash included,
+   * and the post-op announcement for every ref-affecting op.) `null`
+   * before the first live stream or on a branch with no commits yet.
+   */
+  let liveDiffHead: string | null = null;
+  /** Invalidates an in-flight pivot when the center moved on. */
+  let diffReconcileToken = 0;
 
   function scheduleWatcherDiffRefresh(): void {
     if (watcherDiffTimer) clearTimeout(watcherDiffTimer);
-    watcherDiffTimer = setTimeout(runWatcherDiffRefresh, 400);
+    watcherDiffTimer = setTimeout(() => void runWatcherDiffRefresh(), 400);
   }
 
-  function runWatcherDiffRefresh(): void {
+  /** The tab store's latest status for a repo (`null` = none landed yet). */
+  function statusOf(id: string): RepoStatus | null {
+    return tabStore.tabs.find((t) => t.id === id)?.status ?? null;
+  }
+
+  /**
+   * Single-commit lookup for the diff pivot (`limit: 1` with `refs: [sha]`
+   * is one commit): the parents of `sha` — `[]` for a root commit — or
+   * null when the commit could not be read.
+   */
+  async function commitParents(targetId: string, sha: string): Promise<string[] | null> {
+    const filter: LogFilter = {
+      text: null,
+      regex: false,
+      author: null,
+      path: null,
+      refs: [sha],
+      follow: false,
+      limit: 1,
+    };
+    try {
+      return await new Promise<string[] | null>((resolve) => {
+        let settled = false;
+        const finish = (parents: string[] | null): void => {
+          if (settled) return;
+          settled = true;
+          resolve(parents);
+        };
+        void streamLog(
+          targetId,
+          filter,
+          (page) => {
+            const commit = page.commits.find((c) => c.sha === sha);
+            if (commit) finish(commit.parents);
+          },
+          "diff-pivot",
+        )
+          .then(() => finish(null))
+          .catch(() => finish(null));
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function runWatcherDiffRefresh(): Promise<void> {
     watcherDiffTimer = null;
     const pane = center;
     if (pane.kind !== "diff") return;
@@ -618,25 +699,38 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       scheduleWatcherDiffRefresh();
       return;
     }
-    const liveStatus =
-      diffRepoId && diffRepoId !== repoId
-        ? (tabStore.tabs.find((t) => t.id === diffRepoId)?.status ?? null)
-        : status;
-    let tabs = pane.tabs;
-    if (liveStatus) {
-      tabs = tabs.flatMap((tab) => {
-        const fresh = liveStatus.entries.find(
-          (e) =>
-            e.path === tab.entry.path ||
-            e.old_path === tab.entry.path ||
-            (tab.entry.old_path !== null && e.path === tab.entry.old_path),
-        );
-        return fresh ? [{ ...tab, entry: fresh }] : [];
-      });
-      if (tabs.length === 0) {
-        clearEditor();
-        return;
-      }
+    const targetId = diffRepoId ?? repoId;
+    // Reconcile against a status that is certainly newer than the event.
+    // The tab store refreshes on the same event, but its fetch can land
+    // after this debounced run — against the stale snapshot a
+    // just-committed file still reads as staged and streams an empty
+    // diff for good. The call coalesces with the store's own cycle.
+    await refreshStatus(targetId);
+    if (center !== pane || center.kind !== "diff") return;
+    const liveStatus = targetId !== repoId ? statusOf(targetId) : status;
+    const token = ++diffReconcileToken;
+    const reconciled = reconcileDiffTabs(pane.tabs, liveStatus, diffScopeForEntry);
+    let tabs = reconciled.tabs;
+    if (reconciled.candidates.length > 0) {
+      // The files left the working copy. Either the commit now at HEAD
+      // absorbed them — it landed on the HEAD their diff was shown
+      // against — and the tab stays on that change, `parent → commit`
+      // (like VS Code keeps the editor, but showing the diff instead of
+      // an empty comparison); or a stash / reset / checkout dropped them
+      // elsewhere, and the tab closes as it always did.
+      const commit = liveStatus?.head ?? null;
+      const parents = commit === null ? null : await commitParents(targetId, commit);
+      if (token !== diffReconcileToken || center !== pane) return;
+      tabs = pinDiffTabs(
+        tabs,
+        reconciled.candidates,
+        commit ?? "",
+        parents !== null && commitLandedOn(parents, liveDiffHead) ? parents : null,
+      );
+    }
+    if (tabs.length === 0) {
+      clearEditor();
+      return;
     }
     const activeSurvives = tabs.some((t) => t.entry.path === pane.activePath);
     const activeAt = pane.tabs.findIndex(
@@ -675,7 +769,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
             (t.entry.old_path !== null && changed.has(t.entry.old_path)),
         );
       },
-      handle: scheduleWatcherDiffRefresh,
+      handle: () => {
+        scheduleWatcherDiffRefresh();
+      },
     });
     return () => {
       unregister();
@@ -723,8 +819,15 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     // Single mode transition: the workspace replaces whatever was showing.
     center = { kind: "files" };
     syncSession();
+    // The stat round-trips, and this view instance is reused across repo
+    // switches: the repo (and with it `openFiles`) can be another one by
+    // the time it answers. A result from the OLD repo must not land on a
+    // same-path file of the NEW one (wrong size/binary flags — a viewer
+    // that only an app refresh fixed), nor close it on failure.
+    const id = repoId;
     try {
-      const meta: FileMeta = await statFile(repoId, path);
+      const meta: FileMeta = await statFile(id, path);
+      if (repoId !== id) return;
       // Write through the proxied array: the local `file` is the raw
       // pre-push object, and mutating it fires no signals (the pane
       // would stay on the "Reading…" spinner). Re-finding also skips
@@ -732,6 +835,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       const target = openFiles.find((f) => f.path === path);
       if (target) target.meta = meta;
     } catch (err) {
+      if (repoId !== id) return;
       toast(String(err), { kind: "error" });
       closeWorkdirFile(path);
     }
@@ -2209,6 +2313,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       diffRepoId = null;
       diffRoot = null;
       diffRepoName = null;
+      // A pivot awaiting the commit's parents belongs to the old repo.
+      liveDiffHead = null;
+      diffReconcileToken++;
       historyActions = null;
       pendingHistorySha = null;
       conflictEditorOpen = false;
@@ -2309,7 +2416,13 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
       const entry = current.entries.find(
         (e) => e.path === ref.path || e.old_path === ref.path,
       );
-      if (entry) tabs.push({ entry, scope: ref.scope });
+      if (entry) {
+        // Changed again since: back to a live diff.
+        tabs.push({ entry, scope: ref.scope });
+      } else if (ref.pinned) {
+        // A committed view restores as itself (its file is clean).
+        tabs.push(committedDiffTab(ref.path, ref.scope, ref.pinned));
+      }
     }
     if (tabs.length === 0) return false;
     const active = tabs.some((t) => t.entry.path === activePath)
@@ -2576,9 +2689,10 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   /**
    * Streams the working-copy diff for a full open-tab set: sets the diff
    * center with `activePath` focused and requests every open path in one
-   * stream (the sides follow the ACTIVE tab's scope — a mixed-scope set
-   * re-streams when another tab activates, see {@link activateDiffTab}).
-   * Pages accumulate: the ~50-file pages together cover all open paths.
+   * stream (the sides follow the ACTIVE tab's comparison — its scope, or
+   * its commit pair when pinned; a mixed set re-streams when another tab
+   * activates, see {@link activateDiffTab}). Pages accumulate: the
+   * ~50-file pages together cover all open paths.
    */
   async function streamDiffTabs(
     tabs: DiffTab[],
@@ -2602,16 +2716,26 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     diffFiles = [];
     diffLoading = true;
     diffError = null;
-    diffStreamScope = active.scope;
+    diffStreamKey = diffSidesKey(active);
+    if (!active.pinned) {
+      // Evidence for the diff pivot: the live entries and this HEAD come
+      // from one status snapshot (a committed view changes nothing here).
+      liveDiffHead = statusOf(targetRepoId ?? repoId)?.head ?? null;
+    }
     // Consumed by the DiffViewer the stream remounts (null = top, as always).
     diffScrollSeed = initialScroll;
     diffRowSeed = initialRow;
     syncSession();
-    const { oldSide, newSide } = diffScopeSides(active.scope);
+    const { oldSide, newSide } = diffTabSides(active);
     diffRepoId = targetRepoId ?? repoId;
     diffRoot = targetRoot ?? root;
     diffRepoName = targetRepoName ?? "";
-    const openPaths = tabs.map((t) => t.entry.path);
+    // Only the tabs sharing the active tab's comparison load from this
+    // stream (one sides pair each): the others stream when they activate.
+    const streamKey = diffStreamKey;
+    const openPaths = tabs
+      .filter((t) => diffSidesKey(t) === streamKey)
+      .map((t) => t.entry.path);
     try {
       await streamDiff(
         diffRepoId,
@@ -2686,9 +2810,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     if (center.kind !== "diff") return;
     const tab = center.tabs.find((t) => t.entry.path === path);
     if (!tab) return;
-    if (tab.scope !== diffStreamScope) {
-      // The streamed sides follow the activated tab's scope: re-stream so
-      // the shown diff really is that tab's staged/unstaged view.
+    if (diffSidesKey(tab) !== diffStreamKey) {
+      // The streamed sides follow the activated tab's comparison: re-stream
+      // so the shown diff really is that tab's staged/unstaged/committed view.
       void streamDiffTabs(
         center.tabs,
         path,
@@ -2731,7 +2855,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     diffScrollSeed = scrollSeedFor(activePath);
     diffRowSeed = rowSeedFor(activePath);
     const tab = tabs.find((t) => t.entry.path === activePath)!;
-    if (tab.scope !== diffStreamScope) {
+    if (diffSidesKey(tab) !== diffStreamKey) {
       void streamDiffTabs(
         tabs,
         activePath,
@@ -2750,6 +2874,21 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
   /** Re-runs the current working-copy diff load (the error state's Retry). */
   function reopenDiff(): void {
     if (diffEntry === null) return;
+    if (diffPinned) {
+      // A committed view re-streams as itself: `openDiff` would file the
+      // (clean) path as a fresh working-copy diff and show nothing.
+      if (center.kind !== "diff") return;
+      void streamDiffTabs(
+        center.tabs,
+        center.activePath,
+        diffRepoId ?? undefined,
+        diffRoot ?? undefined,
+        diffRepoName ?? undefined,
+        scrollSeedFor(center.activePath),
+        rowSeedFor(center.activePath),
+      );
+      return;
+    }
     void openDiff(
       diffEntry,
       diffRepoId ?? undefined,
@@ -2764,7 +2903,10 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     if (diffRepoId && diffRepoId !== repoId) {
       void refreshStatus(diffRepoId);
     }
-    if (diffEntry) {
+    // A committed view offers no working-copy action, so a mutation
+    // never concerns it; the watcher refresh returns it to a live diff
+    // when its file changes again.
+    if (diffEntry && !diffPinned) {
       void openDiff(
         diffEntry,
         diffRepoId ?? undefined,
@@ -2810,6 +2952,9 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     if (center.kind !== "diff") return;
     let changed = false;
     const freshTabs = tabs.map((tab) => {
+      // Pinned tabs are history: the watcher refresh is what returns one
+      // to a live diff (and picks its scope from the fresh entry).
+      if (tab.pinned) return tab;
       const fresh = status.entries.find((e) => e.path === tab.entry.path);
       if (!fresh) return tab;
       if (
@@ -3240,6 +3385,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     diffError={diffFiles.length > 0 ? null : diffError}
     onRetryDiff={diffEntry ? reopenDiff : undefined}
     diffScope={diffScope}
+    diffPinned={diffPinned}
     historyActions={historyActions}
     workflowRunId={workflowRunId}
     actionRunId={actionRunId}
@@ -3251,7 +3397,7 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     onSelectIssue={selectIssue}
     onBackIssues={backFromIssue}
     onCloseIssues={closeIssues}
-    entryIndex={diffEntry && diffRepoId === repoId
+    entryIndex={diffEntry && diffRepoId === repoId && !diffPinned
       ? changeEntries.findIndex((e) => e.path === diffEntry?.path)
       : null}
     entryCount={diffRepoId === repoId ? changeEntries.length : 0}
@@ -3272,13 +3418,13 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
     }}
     onSelectParent={revealHistoryCommit}
     onPopoutCommit={selectedCommit ? popOutCommit : undefined}
-    onPopoutDiff={popOutDiff}
+    onPopoutDiff={diffPinned ? undefined : popOutDiff}
     onPopoutWorkflowRun={workflowRunId !== null ? popOutWorkflowRun : undefined}
     onPopoutActionRun={actionRunId !== null ? popOutActionRun : undefined}
     onMutated={onEditorMutated}
     onPrevFile={() => openAdjacentChange(-1)}
     onNextFile={() => openAdjacentChange(1)}
-    onScopeChange={diffEntry
+    onScopeChange={diffEntry && !diffPinned
       ? (scope) =>
           void openDiff(
             diffEntry,
@@ -3288,11 +3434,11 @@ const authDialogImport = lazyImport(() => import("$lib/components/AuthDialog.sve
             scope,
           )
       : undefined}
-    onStageEntry={diffRepoId === repoId
+    onStageEntry={diffRepoId === repoId && !diffPinned
       ? (unstage) => void stageOpenEntry(unstage)
       : undefined}
     stageBusy={staging}
-    onDiscardEntry={diffRepoId === repoId ? requestDiscardOpenEntry : undefined}
+    onDiscardEntry={diffRepoId === repoId && !diffPinned ? requestDiscardOpenEntry : undefined}
     onEditEntry={diffRepoId === repoId && diffEntry
       ? () => void openWorkdirFile(diffEntry!.path)
       : undefined}

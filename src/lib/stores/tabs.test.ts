@@ -1809,6 +1809,112 @@ describe("paired-Host tabs (ADR 0009)", () => {
     expect(store.tabs[0]!.id).toBe("repo-host-1");
   });
 
+  it("an open landing after its placeholder was closed keeps every other tab (stale reference spliced the strip's last tab away)", async () => {
+    const store = freshStore();
+    mockHostOpenSession.mockRejectedValueOnce(new Error("unreachable"));
+    const offline = await store.openHostTab("host_1", "/home/u/jellyplay");
+
+    // Appended AFTER the placeholder — the strip's last tab, i.e. the one
+    // `splice(-1, 1, …)` used to delete.
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const local = await store.openTab(ALPHA.root);
+    expect(store.tabs).toHaveLength(2);
+
+    // Retry keeps `session.open` in flight; the user closes the
+    // placeholder meanwhile.
+    let release!: (value: ReturnType<typeof hostOpenResult>) => void;
+    const pending = new Promise<ReturnType<typeof hostOpenResult>>((resolve) => {
+      release = resolve;
+    });
+    const base = hostOpenResult();
+    mockHostOpenSession.mockReturnValueOnce(
+      pending.then((opened) => ({
+        ...opened,
+        checkout: { ...opened.checkout, identity: null },
+      })) as never,
+    );
+    const retry = store.retryHostTab(offline.root);
+    await store.closeTab(offline.id);
+    release(base);
+    await retry;
+
+    expect(store.tabs).toHaveLength(2);
+    expect(store.tabs.map((t) => t.id)).toEqual([local.id, "repo-host-1"]);
+  });
+
+  it("serializes switches per tab: two quick picks land on the last-picked target", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+
+    const onHost = (hostId: string, sessionId: string, path: string) => {
+      const base = hostOpenResult();
+      return {
+        ...base,
+        sessionId,
+        checkout: { ...base.checkout, checkout_id: `checkout_${hostId}`, path },
+        repoInfo: { ...base.repoInfo, repo_id: `repo-${hostId}`, root: path },
+      };
+    };
+    // The first pick's attach is slow; the second pick's would be fast.
+    let releaseSlow!: (value: ReturnType<typeof hostOpenResult>) => void;
+    const slow = new Promise<ReturnType<typeof hostOpenResult>>((resolve) => {
+      releaseSlow = resolve;
+    });
+    mockHostOpenSession
+      .mockReturnValueOnce(slow as never)
+      .mockResolvedValueOnce(onHost("host_2", "sess-2", "/srv/two"));
+
+    const first = store.switchTabHost(tab.id, { hostId: "host_1", path: "/srv/one" });
+    const second = store.switchTabHost(tab.id, { hostId: "host_2", path: "/srv/two" });
+    // The later pick waits for the earlier one to settle instead of
+    // racing it from the same pre-switch snapshot.
+    await vi.waitFor(() => expect(mockHostOpenSession).toHaveBeenCalledTimes(1));
+    await flushAsync();
+    await flushAsync();
+    expect(mockHostOpenSession).toHaveBeenCalledTimes(1);
+
+    releaseSlow(onHost("host_1", "sess-1", "/srv/one"));
+    await first;
+    await second;
+
+    expect(mockHostOpenSession).toHaveBeenCalledTimes(2);
+    expect(tab.hostId).toBe("host_2");
+    expect(tab.sessionId).toBe("sess-2");
+    expect(tab.root).toBe("host://host_2/srv/two");
+    // The Session the tab left on the way (the first pick's result) is
+    // the one detached — not the pre-switch (local) state.
+    expect(mockProtocolRequest).toHaveBeenCalledWith("host_1", "session.detach", {
+      sessionId: "sess-1",
+    });
+    expect(store.tabs).toHaveLength(1);
+  });
+
+  it("a tab closed mid-switch is not retargeted back into existence; its fresh Session is released", async () => {
+    const store = freshStore();
+    mockOpenRepo.mockResolvedValue(ALPHA);
+    const tab = await store.openTab(ALPHA.root);
+
+    let release!: (value: ReturnType<typeof hostOpenResult>) => void;
+    const pending = new Promise<ReturnType<typeof hostOpenResult>>((resolve) => {
+      release = resolve;
+    });
+    mockHostOpenSession.mockReturnValueOnce(pending as never);
+    const switching = store.switchTabHost(tab.id, {
+      hostId: "host_1",
+      path: "/home/u/jellyplay",
+    });
+    await store.closeTab(tab.id);
+    release(hostOpenResult());
+
+    await expect(switching).rejects.toThrow("tab not open");
+    expect(store.tabs).toHaveLength(0);
+    expect(tab.hostId).toBeNull();
+    expect(mockProtocolRequest).toHaveBeenCalledWith("host_1", "session.detach", {
+      sessionId: "sess-1",
+    });
+  });
+
   it("failed switch is attach-first: the tab is left exactly as it was", async () => {
     const store = freshStore();
     mockOpenRepo.mockResolvedValue(ALPHA);
