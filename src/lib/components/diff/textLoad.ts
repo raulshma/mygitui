@@ -1,16 +1,16 @@
 /**
  * `onLoadText` factory for DiffViewer hosts (EditorPane, CommitDetail,
  * OverviewFileDiff, PopoutDiff): loads full UTF-8 text per diff side for
- * markdown preview diffs.
+ * rendered preview diffs (markdown and HTML).
  *
  * Mirrors `createImageLoader` in `imageLoad.ts`: hosts create the loader
  * through `$derived` so its identity only changes when the repo or sides
- * change. Enforces `MAX_MARKDOWN_DIFF_BYTES` before decoding.
+ * change. Enforces `MAX_RENDERED_DIFF_BYTES` before decoding.
  */
 import { readBlob, readFile } from "$lib/ipc/client";
 import type { DiffSide } from "$lib/ipc/types";
 import {
-  MAX_MARKDOWN_DIFF_BYTES,
+  MAX_RENDERED_DIFF_BYTES,
   type LoadTextFn,
 } from "$lib/components/diff/markdownPath";
 
@@ -26,8 +26,8 @@ export function createTextLoader(
       side === "worktree"
         ? await readFile(repoId, path)
         : await readBlob(repoId, side, path);
-    if (bytes.length > MAX_MARKDOWN_DIFF_BYTES) {
-      throw new Error("Markdown file is too large for preview diff (> 512 KB).");
+    if (bytes.length > MAX_RENDERED_DIFF_BYTES) {
+      throw new Error("File is too large for rendered preview diff (> 512 KB).");
     }
     if (bytes.length === 0) return "";
     return utf8Decoder.decode(bytes);

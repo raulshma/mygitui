@@ -7,11 +7,14 @@
 import { describe, expect, it } from "vitest";
 import {
   EDITOR_MAX_BYTES,
+  MAX_MARKDOWN_DIFF_BYTES,
+  MAX_RENDERED_DIFF_BYTES,
   PREVIEW_MAX_BYTES,
   chooseRenderer,
   extensionOf,
   formatBytes,
   isEditableText,
+  isHtmlPath,
   isMarkdownPath,
   normalizeKind,
   sniffImageMime,
@@ -83,6 +86,22 @@ describe("isMarkdownPath (the one shared list)", () => {
     expect(extensionOf("a/.hidden")).toBe("");
     expect(extensionOf("noext")).toBe("");
     expect(extensionOf("dir.with.dots/file")).toBe("");
+  });
+});
+
+describe("isHtmlPath (the rendered-HTML affordance list)", () => {
+  it("accepts html/htm/xhtml case-insensitively", () => {
+    for (const p of ["a.html", "a.htm", "a.xhtml", "docs/B.HTML"]) {
+      expect(isHtmlPath(p), p).toBe(true);
+    }
+    for (const p of ["a.txt", "a.html.txt", "html", ".html", "a.htmlx"]) {
+      expect(isHtmlPath(p), p).toBe(false);
+    }
+  });
+
+  it("shares one rendered-diff cap with markdown (alias intact)", () => {
+    expect(MAX_MARKDOWN_DIFF_BYTES).toBe(MAX_RENDERED_DIFF_BYTES);
+    expect(MAX_RENDERED_DIFF_BYTES).toBe(512 * 1024);
   });
 });
 

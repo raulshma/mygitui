@@ -195,6 +195,8 @@
   import type { FileMeta } from "$lib/ipc/types";
   import { checkpointCreate, readFile, writeFile } from "$lib/ipc/client";
   import { repoSideSource, sideImageBytes } from "$lib/preview/sources";
+  import { isHtmlPath } from "$lib/preview/kind";
+  import HtmlPreview from "$lib/components/preview/HtmlPreview.svelte";
   import { emitUiEvent } from "$lib/palette/events";
   import ConfirmDialog from "$lib/components/safety/ConfirmDialog.svelte";
   import { Spinner } from "$lib/components/ui/spinner/index.js";
@@ -313,6 +315,17 @@
   let docLength = $state(0);
 
   const showPreview = $derived(previewMode !== "off" && status === "ready");
+
+  /**
+   * Live buffer text for the HTML preview: the editor's current doc, so a
+   * dirty buffer renders what the user sees (the same rule the markdown
+   * preview follows). `docVersion` is the change signal — the doc string
+   * itself is only pulled when it bumps or the load completes.
+   */
+  const previewHtml = $derived.by(() => {
+    void docVersion;
+    return status === "ready" ? getDocText() : "";
+  });
 
   /**
    * Markdown-preview image loader (ADR 0020): side-relative images load
@@ -915,20 +928,27 @@
   ></div>
   {#if showPreview}
     <div class="preview-host flex-[1_1_50%] min-w-0 min-h-0 border-l border-border {editorHidden ? 'border-l-0' : ''}">
-      {#await import("./MarkdownPreview.svelte") then { default: Preview }}
-        <Preview
-          bind:this={previewRef}
-          {path}
-          getDoc={getDocText}
-          version={docVersion}
-          docLength={docLength}
-          onJumpToLine={jumpToLine}
-          resolveImage={io ? undefined : resolvePreviewImage}
-          onOpenFile={io
-            ? undefined
-            : (rel) => emitUiEvent("files-open-path", { repoId, path: rel })}
-        />
-      {/await}
+      {#if isHtmlPath(path)}
+        <!-- Rendered HTML in a sandboxed iframe (no script sanitiser in
+             this path; see HtmlPreview). HtmlPreview is dependency-free,
+             so unlike the markdown half it needs no lazy chunk. -->
+        <HtmlPreview html={previewHtml} label={path} />
+      {:else}
+        {#await import("./MarkdownPreview.svelte") then { default: Preview }}
+          <Preview
+            bind:this={previewRef}
+            {path}
+            getDoc={getDocText}
+            version={docVersion}
+            docLength={docLength}
+            onJumpToLine={jumpToLine}
+            resolveImage={io ? undefined : resolvePreviewImage}
+            onOpenFile={io
+              ? undefined
+              : (rel) => emitUiEvent("files-open-path", { repoId, path: rel })}
+          />
+        {/await}
+      {/if}
     </div>
   {/if}
 

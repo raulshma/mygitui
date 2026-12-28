@@ -6,7 +6,12 @@
  * never pull the markdown bundle into the main chunk.
  */
 
-export { isMarkdownPath, MAX_MARKDOWN_DIFF_BYTES } from "$lib/preview/kind";
+export {
+  isMarkdownPath,
+  isHtmlPath,
+  MAX_MARKDOWN_DIFF_BYTES,
+  MAX_RENDERED_DIFF_BYTES,
+} from "$lib/preview/kind";
 
 /**
  * Text resolver for markdown preview diff. `old` selects the pre-image

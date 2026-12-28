@@ -457,6 +457,7 @@ describe("stats and heights", () => {
         media: ROW_HEIGHTS.media,
         "change-note": ROW_HEIGHTS.changeNote,
         "markdown-preview": ROW_HEIGHTS.markdownPreview,
+        "html-preview": ROW_HEIGHTS.htmlPreview,
       }[row.kind];
       expect(rowHeight(row)).toBe(expected);
     }
@@ -467,6 +468,76 @@ describe("stats and heights", () => {
     const heights = rowHeights(model.rows);
     expect(heights).toHaveLength(model.rows.length);
     expect(new Set(heights).size).toBeLessThanOrEqual(3); // header/hunk/line
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rendered HTML preview rows (htmlPreviewPaths)
+// ---------------------------------------------------------------------------
+
+describe("buildRowModel html preview rows", () => {
+  const htmlFile = (overrides: Partial<FileDiff> = {}): FileDiff =>
+    file({ path: "page.html", hunks: [changeHunk()], ...overrides });
+  const on = new Set(["page.html"]);
+
+  it("pushes an html-preview row when the html path is toggled on", () => {
+    const model = buildRowModel([htmlFile()], "split", NO_COLLAPSE, { htmlPreviewPaths: on });
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "html-preview"]);
+    const row = model.rows[1];
+    expect(row.kind === "html-preview" && row.file.path).toBe("page.html");
+    expect(row.kind === "html-preview" && row.mode).toBe("split");
+  });
+
+  it("keeps the plain text diff when off or the path is not html", () => {
+    const off = buildRowModel([htmlFile()], "unified", NO_COLLAPSE);
+    expect(off.rows.some((r) => r.kind === "html-preview")).toBe(false);
+
+    const notHtml = buildRowModel(
+      [htmlFile({ path: "notes.txt" })],
+      "unified",
+      NO_COLLAPSE,
+      { htmlPreviewPaths: new Set(["notes.txt"]) },
+    );
+    expect(notHtml.rows.some((r) => r.kind === "html-preview")).toBe(false);
+  });
+
+  it("never previews binary html-named files, toggled or not", () => {
+    const binary = htmlFile({ binary: true, hunks: [] });
+    const model = buildRowModel([binary], "split", NO_COLLAPSE, { htmlPreviewPaths: on });
+    expect(model.rows.map((r) => r.kind)).toEqual(["file-header", "binary"]);
+  });
+
+  it("refuses the preview past the rendered-diff cap, allows it at the cap", () => {
+    const cap = 512 * 1024;
+    const over = buildRowModel(
+      [htmlFile({ old_size: cap + 1 })],
+      "split",
+      NO_COLLAPSE,
+      { htmlPreviewPaths: on },
+    );
+    expect(over.rows.some((r) => r.kind === "html-preview")).toBe(false);
+
+    const overNew = buildRowModel(
+      [htmlFile({ new_size: cap + 1 })],
+      "split",
+      NO_COLLAPSE,
+      { htmlPreviewPaths: on },
+    );
+    expect(overNew.rows.some((r) => r.kind === "html-preview")).toBe(false);
+
+    const atCap = buildRowModel(
+      [htmlFile({ old_size: null, new_size: cap })],
+      "split",
+      NO_COLLAPSE,
+      { htmlPreviewPaths: on },
+    );
+    expect(atCap.rows.map((r) => r.kind)).toEqual(["file-header", "html-preview"]);
+
+    // Unknown sizes defer to the text loader's cap enforcement.
+    const unknown = buildRowModel([htmlFile()], "split", NO_COLLAPSE, {
+      htmlPreviewPaths: on,
+    });
+    expect(unknown.rows.map((r) => r.kind)).toEqual(["file-header", "html-preview"]);
   });
 });
 

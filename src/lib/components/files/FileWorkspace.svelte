@@ -40,7 +40,8 @@
   import { editorBufferKey } from "./editorBufferRegistry";
   import { tabStore } from "$lib/stores/tabs.svelte";
   import { machineKey, machineRefForTab } from "$lib/machines/types";
-  import { isMarkdownPath } from "./markdownPath";
+  import { isHtmlPath, isMarkdownPath } from "./markdownPath";
+  import { renderedPrefs } from "$lib/preview/renderedPref.svelte";
   import { isEditableText } from "$lib/preview/kind";
   import { toast } from "$lib/toast";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -357,6 +358,7 @@
   });
 
   const mdActive = $derived(active !== null && isMarkdownPath(active));
+  const htmlActive = $derived(active !== null && isHtmlPath(active));
 
   /**
    * Cross-surface buffer key (ADR 0011): the same Machine+absolute
@@ -387,20 +389,30 @@
   });
 
   /**
-   * The editor's preview prop: markdown pref mapped, "edit" = no preview.
-   * Hidden/inactive tabs force "off" so background markdown panes don't
+   * The editor's preview prop: the markdown layout pref, or the persisted
+   * per-path HTML render pref ("preview" = rendered, "off" = source).
+   * Hidden/inactive tabs force "off" so background preview panes don't
    * mount or re-highlight previews while not visible.
    */
   function previewModeFor(path: string): "off" | "split" | "preview" {
-    if (!visible || path !== active || !isMarkdownPath(path)) return "off";
-    const view = editorPrefs.mdView;
-    return view === "edit" ? "off" : view;
+    if (!visible || path !== active) return "off";
+    if (isMarkdownPath(path)) {
+      const view = editorPrefs.mdView;
+      return view === "edit" ? "off" : view;
+    }
+    if (isHtmlPath(path) && renderedPrefs.htmlFor(path)) return "preview";
+    return "off";
   }
 
   const MD_VIEW_SEGMENTS: Array<{ id: "edit" | "split" | "preview"; label: string; title: string }> = [
     { id: "edit", label: "Edit", title: "Markdown source only" },
     { id: "split", label: "Split", title: "Source and preview side by side" },
     { id: "preview", label: "Preview", title: "Rendered preview only" },
+  ];
+
+  const HTML_VIEW_SEGMENTS: Array<{ id: "source" | "preview"; label: string; title: string }> = [
+    { id: "source", label: "Source", title: "HTML source only" },
+    { id: "preview", label: "Preview", title: "Rendered HTML preview (sandboxed)" },
   ];
 
   /**
@@ -519,6 +531,29 @@
                     : 'text-muted-foreground hover:text-foreground'}"
                   pressed={editorPrefs.mdView === seg.id}
                   onPressedChange={(next) => next && editorPrefs.setMdView(seg.id)}
+                >
+                  {seg.label}
+                </Toggle>
+              {/snippet}
+            </Hint>
+          {/each}
+        </div>
+      {/if}
+      {#if htmlActive && active !== null}
+        <div class="seg inline-flex flex-none items-center gap-0 rounded-full border border-border px-1" role="group" aria-label="HTML view">
+          {#each HTML_VIEW_SEGMENTS as seg (seg.id)}
+            <Hint label={seg.title}>
+              {#snippet child({ props })}
+                <!-- The toggle writes the persisted per-path pref
+                     (renderedPrefs), not local state: the choice survives
+                     restarts and applies to every surface showing the path. -->
+                <Toggle
+                  {...props}
+                  class="h-auto rounded-full px-2 py-px text-ui-micro font-normal focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-primary focus-visible:ring-0 {renderedPrefs.htmlFor(active)
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  pressed={seg.id === "preview" ? renderedPrefs.htmlFor(active) : !renderedPrefs.htmlFor(active)}
+                  onPressedChange={(next) => next && active !== null && renderedPrefs.setHtml(active, seg.id === "preview")}
                 >
                   {seg.label}
                 </Toggle>

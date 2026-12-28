@@ -33,6 +33,8 @@ export const ROW_HEIGHTS = {
   /** Change-kind note body (ADR 0020): submodule / symlink / mode lines. */
   changeNote: 160,
   markdownPreview: 240,
+  /** Rendered-HTML compare body: caption + fixed-height sandboxed iframe. */
+  htmlPreview: 480,
 } as const;
 
 /**

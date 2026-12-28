@@ -23,7 +23,7 @@
 import type { ChangeKind, DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
 import { visualColumns } from "$lib/components/diff/textWidth";
 import { ROW_HEIGHTS } from "$lib/components/diff/metrics";
-import { isMarkdownPath } from "$lib/components/diff/markdownPath";
+import { isHtmlPath, isMarkdownPath, MAX_RENDERED_DIFF_BYTES } from "$lib/components/diff/markdownPath";
 
 // Back-compat re-export: the row heights moved to diff/metrics.ts (the shared
 // geometry module), but rowModel remains the canonical import for the model's
@@ -132,6 +132,11 @@ export interface RowMarkdownPreview {
   file: FileDiff;
   mode: DiffMode;
 }
+export interface RowHtmlPreview {
+  kind: "html-preview";
+  file: FileDiff;
+  mode: DiffMode;
+}
 
 export type DiffRow =
   | RowFileHeader
@@ -144,7 +149,8 @@ export type DiffRow =
   | RowImage
   | RowMedia
   | RowChangeNote
-  | RowMarkdownPreview;
+  | RowMarkdownPreview
+  | RowHtmlPreview;
 
 export interface RowModel {
   rows: DiffRow[];
@@ -201,6 +207,8 @@ export interface RowModelOptions {
   hideWhitespaceRows?: boolean;
   /** File paths currently toggled to rendered markdown preview diff. */
   markdownPreviewPaths?: ReadonlySet<string>;
+  /** File paths currently toggled to rendered HTML preview diff. */
+  htmlPreviewPaths?: ReadonlySet<string>;
   /**
    * The host supplied preview sources (ADR 0020): binary/image files
    * render a `media` row (the component asks each side's kind) instead
@@ -461,6 +469,8 @@ export function rowHeight(row: DiffRow, textScale = 1): number {
       return ROW_HEIGHTS.changeNote;
     case "markdown-preview":
       return ROW_HEIGHTS.markdownPreview;
+    case "html-preview":
+      return ROW_HEIGHTS.htmlPreview;
   }
 }
 
@@ -688,6 +698,17 @@ export function buildRowModel(
       rows.push({ kind: "markdown-preview", file, mode });
       fileIndexes.push(fileIndex);
       continue;
+    }
+    if (options.htmlPreviewPaths?.has(file.path) && isHtmlPath(file.path)) {
+      // Same rendered-diff cap as markdown: over the cap (when a side's
+      // size is known) the plain text diff stands and the header toggle
+      // disables itself. Unknown sizes defer to the text loader's throw.
+      const maxSize = Math.max(file.old_size ?? 0, file.new_size ?? 0);
+      if (maxSize <= MAX_RENDERED_DIFF_BYTES) {
+        rows.push({ kind: "html-preview", file, mode });
+        fileIndexes.push(fileIndex);
+        continue;
+      }
     }
     // Added/deleted files have no content on one side: render them inline
     // (full-width gutter + text) instead of a half paired with a blank filler.

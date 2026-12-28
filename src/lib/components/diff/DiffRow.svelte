@@ -13,6 +13,22 @@
     return mdComparePromise;
   }
 
+  // HtmlDiffCompare stays out of the diff chunk until an html-preview row
+  // actually mounts, like the markdown compare above (bundle hygiene).
+  type HtmlCompareComponent = typeof import("./HtmlDiffCompare.svelte").default;
+  let cachedHtmlCompare: HtmlCompareComponent | null = null;
+  let htmlComparePromise: Promise<HtmlCompareComponent> | null = null;
+
+  function loadHtmlCompare(): Promise<HtmlCompareComponent> {
+    if (!htmlComparePromise) {
+      htmlComparePromise = import("./HtmlDiffCompare.svelte").then((m) => {
+        cachedHtmlCompare = m.default;
+        return m.default;
+      });
+    }
+    return htmlComparePromise;
+  }
+
   // MediaCompare pulls the whole preview renderer set (pdf.js loads
   // lazily inside it); keep it out of the diff chunk until a media row
   // actually mounts, like the markdown compare above.
@@ -72,7 +88,9 @@
   import ChangeNote from "$lib/components/diff/ChangeNote.svelte";
   import ImageCompare from "$lib/components/diff/ImageCompare.svelte";
   import {
+    isHtmlPath,
     isMarkdownPath,
+    MAX_RENDERED_DIFF_BYTES,
     type LoadImageBytesFn,
     type LoadTextFn,
   } from "$lib/components/diff/markdownPath";
@@ -110,7 +128,11 @@
     onOpenWithSystemApp = undefined,
     markdownPreview = false,
     onToggleMarkdownPreview = undefined,
-    onMeasureMarkdown = undefined,
+    /** Measured heights for rendered preview rows (markdown + HTML). */
+    onMeasurePreview = undefined,
+    /** HTML paths toggled to the rendered preview diff. */
+    htmlPreview = false,
+    onToggleHtmlPreview = undefined,
     onStageHunk,
     onDiscardHunk,
     /** Owning file path (syntax highlighting); null disables it. */
@@ -181,7 +203,9 @@
     onOpenWithSystemApp?: (file: FileDiff, side: "old" | "new") => (() => void) | null;
     markdownPreview?: boolean;
     onToggleMarkdownPreview?: (path: string) => void;
-    onMeasureMarkdown?: (path: string, mode: "split" | "unified", heightPx: number) => void;
+    onMeasurePreview?: (path: string, mode: "split" | "unified", heightPx: number) => void;
+    htmlPreview?: boolean;
+    onToggleHtmlPreview?: (path: string) => void;
     /** Stage/unstage this hunk. */
     onStageHunk?: (fileIndex: number, hunkIndex: number) => void;
     /** Discard this hunk (workdir-only; checkpointed upstream). */
@@ -352,6 +376,14 @@
       });
     }
   });
+  let htmlCompare = $state<HtmlCompareComponent | null>(cachedHtmlCompare);
+  $effect(() => {
+    if (row.kind === "html-preview" && !htmlCompare) {
+      void loadHtmlCompare().then((c) => {
+        htmlCompare = c;
+      });
+    }
+  });
   let mediaCompare = $state<MediaCompareComponent | null>(cachedMediaCompare);
   $effect(() => {
     if (row.kind === "media" && !mediaCompare) {
@@ -440,6 +472,26 @@
           aria-pressed={markdownPreview}
           onclick={() => { if (!markdownPreview) onToggleMarkdownPreview?.(row.file.path); }}
         >Preview</button>
+      </div>
+    {/if}
+    {#if !row.file.binary && !row.file.is_image && isHtmlPath(row.file.path) && onLoadText}
+      {@const maxSize = Math.max(row.file.old_size ?? 0, row.file.new_size ?? 0)}
+      {@const htmlOverCap = maxSize > MAX_RENDERED_DIFF_BYTES}
+      <div class="inline-flex shrink-0 overflow-hidden rounded border border-border bg-background text-ui-micro" role="group" aria-label={`Diff view for ${row.file.path}`}>
+        <button
+          type="button"
+          class={`cursor-pointer border-0 px-2 py-0.5 leading-[1.3] transition-colors ${!htmlPreview ? "bg-accent font-medium text-foreground" : "bg-transparent text-muted-foreground hover:text-foreground"}`}
+          aria-pressed={!htmlPreview}
+          onclick={() => { if (htmlPreview) onToggleHtmlPreview?.(row.file.path); }}
+        >Source</button>
+        <button
+          type="button"
+          disabled={htmlOverCap}
+          title={htmlOverCap ? "File is too large for rendered preview (> 512 KiB)" : undefined}
+          class={`border-0 border-l border-l-border px-2 py-0.5 leading-[1.3] transition-colors ${htmlOverCap ? "cursor-not-allowed text-muted-foreground opacity-50" : "cursor-pointer"} ${htmlPreview ? "bg-accent font-medium text-foreground" : "bg-transparent text-muted-foreground hover:text-foreground"}`}
+          aria-pressed={htmlPreview}
+          onclick={() => { if (!htmlPreview) onToggleHtmlPreview?.(row.file.path); }}
+        >Rendered</button>
       </div>
     {/if}
     {#if onStageAllHunks && row.file.hunks.length > 0}
@@ -773,11 +825,30 @@
         {onLoadImageBytes}
         onSwitchToSource={() => onToggleMarkdownPreview?.(row.file.path)}
         onMeasure={(h) => {
-          onMeasureMarkdown?.(row.file.path, row.mode, h);
+          onMeasurePreview?.(row.file.path, row.mode, h);
         }}
       />
     {:else}
       <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading markdown preview…</div>
+    {/if}
+  </div>
+
+{:else if row.kind === "html-preview"}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="row html-preview block w-full" oncontextmenu={(e) => onRowMenu?.(e, row)}>
+    {#if htmlCompare}
+      {@const HtmlCompare = htmlCompare}
+      <HtmlCompare
+        file={row.file}
+        mode={row.mode}
+        {onLoadText}
+        onSwitchToSource={() => onToggleHtmlPreview?.(row.file.path)}
+        onMeasure={(h) => {
+          onMeasurePreview?.(row.file.path, row.mode, h);
+        }}
+      />
+    {:else}
+      <div class="px-4 py-4 text-ui-meta text-muted-foreground">Loading HTML preview…</div>
     {/if}
   </div>
 {/if}

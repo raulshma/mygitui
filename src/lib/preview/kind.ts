@@ -33,8 +33,12 @@ export const HEX_MAX_LOADED_BYTES = 1024 * 1024;
  * (backend `READ_RANGE_MAX_BYTES`). */
 export const RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
 
-/** Markdown preview diff cap (rendered diffs of larger files are refused). */
-export const MAX_MARKDOWN_DIFF_BYTES = 512 * 1024;
+/** Rendered preview diff cap, shared by Markdown and HTML (rendered diffs
+ * of larger files are refused). `MAX_MARKDOWN_DIFF_BYTES` is the historical
+ * name, kept as an alias for existing readers. */
+export const MAX_RENDERED_DIFF_BYTES = 512 * 1024;
+/** @deprecated Use {@link MAX_RENDERED_DIFF_BYTES} (the cap is no longer Markdown-only). */
+export const MAX_MARKDOWN_DIFF_BYTES = MAX_RENDERED_DIFF_BYTES;
 
 const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set([
   "md",
@@ -43,6 +47,8 @@ const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set([
   "mkd",
   "mdx",
 ]);
+
+const HTML_EXTENSIONS: ReadonlySet<string> = new Set(["html", "htm", "xhtml"]);
 
 /** Lower-cased extension of `path` (`""` when it has none — a dotfile
  * named `.md` has none, like `Path::extension`). */
@@ -55,6 +61,16 @@ export function extensionOf(path: string): string {
 /** The provisional Markdown hint (the classifier's `markdown` kind rules). */
 export function isMarkdownPath(path: string): boolean {
   return MARKDOWN_EXTENSIONS.has(extensionOf(path));
+}
+
+/**
+ * The rendered-HTML affordance (`html`/`htm`/`xhtml`): the backend
+ * classifies these as kind `text`, but like Markdown's list this
+ * extension-based predicate gates the *option* to render the file (the
+ * sandboxed-iframe preview and rendered diff), not what the file is.
+ */
+export function isHtmlPath(path: string): boolean {
+  return HTML_EXTENSIONS.has(extensionOf(path));
 }
 
 export function baseName(path: string): string {

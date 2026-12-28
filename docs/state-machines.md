@@ -177,6 +177,7 @@ the canonical encodings for the first three:
 |---|---|---|---|
 | Per-key parse/store | `unparsed → enveloped {v, data} → migrated → validated (malformed dropped) → debounced last-wins write` | `src/lib/state/persist.ts` (`loadVersioned` + migration registry); `railPins` adopted as the canonical example (legacy lists load as v1 and re-save enveloped) | fixed: no schema versioning existed and the one migration (autofetch's legacy-key heuristic) was a guess — the next shape change migrates instead (2026-11 wave #7) |
 | AI activity history + assistant threads (M13) | enveloped `mygitui.ai.activity` (job records, cap 200; response text capped 20k on every terminal path — cancelled/failed streamed partials included) + `mygitui.ai.chat` (threads keyed by repo root, 60 messages, 20k chars/message, 20 roots each-capped); parse-and-drop validators, text caps on write AND parse so a runaway model cannot wedge storage | `src/lib/ai/jobs.svelte.ts`, `src/lib/ai/chat.svelte.ts` | explicit (tested) |
+| HTML render preference | per path `source ⇄ preview` (rendered wins, LRU 500 paths) with a persisted default for HTML files; applied by the file viewer and the diff viewer alike | `src/lib/preview/renderedPref.svelte.ts` (`mygitui.preview.rendered`, `mygitui.preview.html-default`); rendering in `HtmlPreview.svelte` / `HtmlDiffCompare.svelte` (sandboxed iframe, no scripts) | explicit (tested) |
 
 ## Multi-machine (spec: docs/spec/multi-machine/)
 

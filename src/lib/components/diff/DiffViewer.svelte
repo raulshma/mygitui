@@ -58,8 +58,10 @@
     LoadImageBytesFn,
     LoadTextFn,
   } from "$lib/components/diff/markdownPath";
+  import { isHtmlPath } from "$lib/components/diff/markdownPath";
   import { sideImageBytes, type DiffSources } from "$lib/preview/sources";
-  import { MAX_MARKDOWN_DIFF_BYTES } from "$lib/preview/kind";
+  import { MAX_RENDERED_DIFF_BYTES } from "$lib/preview/kind";
+  import { renderedPrefs } from "$lib/preview/renderedPref.svelte";
   import { decodeText } from "$lib/preview/text";
   import {
     buildLayout,
@@ -215,6 +217,15 @@
   const markdownPreviewSet = $derived(
     new Set(Object.keys(markdownPreview).filter((p) => markdownPreview[p])),
   );
+  /**
+   * HTML paths toggled to rendered preview, from the persisted per-path
+   * pref (renderedPrefs): the choice survives restarts and applies on
+   * every surface showing the path. Binary files never reach the
+   * html-preview row (the row model's binary branch runs first).
+   */
+  const htmlPreviewSet = $derived(
+    new Set(files.filter((f) => isHtmlPath(f.path) && renderedPrefs.htmlFor(f.path)).map((f) => f.path)),
+  );
 
   // -- narrow-container defaults (plan §7.5) ------------------------------------
   //
@@ -246,6 +257,7 @@
       ignoreWhitespaceFiles: diffPrefs.ignoreWs,
       hideWhitespaceRows: diffPrefs.hideWs,
       markdownPreviewPaths: markdownPreviewSet,
+      htmlPreviewPaths: htmlPreviewSet,
       previewSources: sources !== undefined,
     }),
   );
@@ -263,8 +275,8 @@
     return async (path: string, old: boolean): Promise<string | null> => {
       const source = old ? srcs.old : srcs.new;
       const bytes = await source.read(path);
-      if (bytes.length > MAX_MARKDOWN_DIFF_BYTES) {
-        throw new Error("Markdown file is too large for preview diff (> 512 KB).");
+      if (bytes.length > MAX_RENDERED_DIFF_BYTES) {
+        throw new Error("File is too large for rendered preview diff (> 512 KB).");
       }
       // Strict decode (ADR 0020): invalid UTF-8 is not Markdown text; the
       // throw surfaces as the preview's error state, never lossy text.
@@ -358,8 +370,11 @@
 
   /** Measured (DOM-true) heights for wrapped rows, keyed by row index. */
   let heightOverrides = $state<Record<number, number>>({});
-  /** Measured heights for markdown preview rows, keyed by `${path}\0${mode}` so wrap/width invalidations never drop them. */
-  let markdownHeights = $state<Record<string, number>>({});
+  /**
+   * Measured heights for rendered preview rows (markdown + HTML), keyed
+   * by `${path}\0${mode}` so wrap/width invalidations never drop them.
+   */
+  let previewHeights = $state<Record<string, number>>({});
 
   /** Compact gutter geometry sized to this diff's largest line number
    * (a 3-digit diff gets ~29px number cells instead of the legacy 52px). */
@@ -380,13 +395,13 @@
   );
 
   const baseHeights = $derived.by(() => {
-    const keys = Object.keys(markdownHeights);
+    const keys = Object.keys(previewHeights);
     if (keys.length === 0) return rawBaseHeights;
     let patched = rawBaseHeights;
     for (let i = 0; i < model.rows.length; i++) {
       const row = model.rows[i];
-      if (row.kind !== "markdown-preview") continue;
-      const h = markdownHeights[`${row.file.path}\0${row.mode}`];
+      if (row.kind !== "markdown-preview" && row.kind !== "html-preview") continue;
+      const h = previewHeights[`${row.file.path}\0${row.mode}`];
       if (h !== undefined && patched[i] !== h) {
         if (patched === rawBaseHeights) patched = rawBaseHeights.slice();
         patched[i] = h;
@@ -723,7 +738,8 @@
       row.kind !== "image" &&
       row.kind !== "media" &&
       row.kind !== "change-note" &&
-      row.kind !== "markdown-preview"
+      row.kind !== "markdown-preview" &&
+      row.kind !== "html-preview"
     ) {
       const file = files[row.fileIndex];
       const hunkText = hunkPatchText(file, row.hunkIndex);
@@ -837,10 +853,19 @@
     markdownPreview[path] = !markdownPreview[path];
   }
 
-  function measureMarkdown(path: string, rowMode: DiffMode, heightPx: number): void {
+  /**
+   * The HTML Rendered toggle writes the persisted per-path pref (not a
+   * local map), so the choice survives restarts and applies wherever the
+   * path is shown.
+   */
+  function toggleHtmlPreview(path: string): void {
+    renderedPrefs.setHtml(path, !renderedPrefs.htmlFor(path));
+  }
+
+  function measurePreview(path: string, rowMode: DiffMode, heightPx: number): void {
     const key = `${path}\0${rowMode}`;
-    if (markdownHeights[key] !== heightPx) {
-      markdownHeights = { ...markdownHeights, [key]: heightPx };
+    if (previewHeights[key] !== heightPx) {
+      previewHeights = { ...previewHeights, [key]: heightPx };
     }
   }
 
@@ -1911,7 +1936,7 @@
                 rowIndex={slice.firstRow + i}
                 heightPx={effWrap ? heights[slice.firstRow + i] : undefined}
                 onMeasure={effWrap ? wrapFeedback.measure : undefined}
-                onMeasureMarkdown={measureMarkdown}
+                onMeasurePreview={measurePreview}
                 onToggleCollapse={toggleCollapse}
                 {onLoadImage}
                 onLoadText={effectiveLoadText}
@@ -1922,6 +1947,10 @@
                   ? markdownPreviewSet.has(row.file.path)
                   : false}
                 onToggleMarkdownPreview={toggleMarkdownPreview}
+                htmlPreview={row.kind === "file-header"
+                  ? htmlPreviewSet.has(row.file.path)
+                  : false}
+                onToggleHtmlPreview={toggleHtmlPreview}
                 onStageHunk={repoId && hunkStaging ? stageHunk : undefined}
                 onDiscardHunk={repoId && hunkDiscard ? discardHunk : undefined}
                 actionBusy={mutating}
