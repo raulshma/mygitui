@@ -744,6 +744,25 @@ describe("start() restore ordering", () => {
     });
   });
 
+  it("re-targets and reloads when root changes even if repoId is reused", () => {
+    seedPrefs("/wt-a", { scopeRef: "main", text: "alpha" });
+    seedPrefs("/wt-b", { scopeRef: "feature/b", text: "beta" });
+
+    const store = new HistoryStore();
+    store.start("repo-1", { root: "/wt-a" });
+    calls[0]!.deliver(makePage(0, 2, 1));
+    expect(store.count).toBe(2);
+    expect(calls[0]!.filter.refs).toEqual(["main"]);
+    expect(calls[0]!.filter.text).toBe("alpha");
+
+    store.start("repo-1", { root: "/wt-b" });
+    expect(calls).toHaveLength(2);
+    expect(store.count).toBe(0);
+    expect(calls[1]!.filter.refs).toEqual(["feature/b"]);
+    expect(calls[1]!.filter.text).toBe("beta");
+    store.destroy();
+  });
+
   it("re-applies the OTHER root's persisted filter on repo switch", () => {
     seedPrefs("/a", { text: "aa" });
     seedPrefs("/b", { author: "Bee" });

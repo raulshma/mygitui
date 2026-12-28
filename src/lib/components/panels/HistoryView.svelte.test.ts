@@ -425,4 +425,49 @@ describe("HistoryView batch-1 filter popover (task 1.13)", () => {
       );
     });
   });
+
+  it("reloads stream and clears rangeError when switching repoId and root", async () => {
+    const streamRepoIds: string[] = [];
+    const streamsByRepo = new Map<string, { onmessage: (page: LogPage) => void }>();
+    setTransport(((command: string, args?: Record<string, unknown>) => {
+      if (command === "repo_log_stream") {
+        const rid = String(args?.repo_id ?? "");
+        const ch = args?.on_page as { onmessage: (page: LogPage) => void } | undefined;
+        streamRepoIds.push(rid);
+        if (ch) streamsByRepo.set(rid, ch);
+        return Promise.resolve();
+      }
+      if (command === "branches") return Promise.resolve([]);
+      if (command === "repo_refs") return Promise.resolve([]);
+      return Promise.resolve(null);
+    }) as Transport);
+
+    const rendered = render(HistoryView, {
+      props: { repoId: "repo-local", root: "/wt/main", variant: "sidebar" },
+    });
+    await tick();
+    streamsByRepo.get("repo-local")?.onmessage(makePage(2));
+    await tick();
+
+    await fireEvent.click(
+      rendered.container.querySelector('button[aria-label^="Filters"]')!,
+    );
+    await tick();
+    const range = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Commit range A..B or A...B (Enter applies)"]',
+    )!;
+    await fireEvent.input(range, { target: { value: "not-a-range" } });
+    await fireEvent.keyDown(range, { key: "Enter" });
+    await tick();
+    expect(document.querySelector(".range-error")?.textContent).toContain("A..B");
+
+    await rendered.rerender({
+      repoId: "repo-host",
+      root: "host://host_1/srv/repo",
+      variant: "sidebar",
+    });
+    await tick();
+    expect(streamRepoIds).toEqual(["repo-local", "repo-host"]);
+    expect(document.querySelector(".range-error")).toBeNull();
+  });
 });

@@ -80,6 +80,21 @@ pub struct PollEvent {
 /// eternal "Streaming…" spinner. The churned paths are parsed from the two
 /// porcelain snapshots so targeted consumers (StatusPanel's submodule
 /// reload) still see what changed.
+/// Extract `# branch.head <name>` from `git status --porcelain=v2 --branch`
+/// output so switching between two branches that point to the same commit
+/// SHA still counts as `head_moved`.
+fn porcelain_branch_head(status: &str) -> Option<&str> {
+    for line in status.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            return Some(head.trim());
+        }
+        if !line.starts_with('#') {
+            break;
+        }
+    }
+    None
+}
+
 fn poll_event(last: Option<&(String, String)>, current: &(String, String)) -> PollEvent {
     let Some(last) = last else {
         // Baseline tick after repo open: one settling event, like the
@@ -90,7 +105,8 @@ fn poll_event(last: Option<&(String, String)>, current: &(String, String)) -> Po
             paths: Vec::new(),
         };
     };
-    let head_moved = last.0 != current.0;
+    let head_moved =
+        last.0 != current.0 || porcelain_branch_head(&last.1) != porcelain_branch_head(&current.1);
     if last.1 == current.1 {
         // HEAD-only movement (e.g. a commit with a clean tree): refs/HEAD
         // signal, no worktree paths to enumerate.
@@ -390,6 +406,27 @@ mod tests {
         assert!(event.head_moved);
         assert!(!event.full);
         assert!(event.paths.is_empty());
+    }
+
+    #[test]
+    fn branch_switch_at_same_sha_reports_head_moved() {
+        let last = (
+            "abc".to_string(),
+            "# branch.oid abc\n# branch.head main\n# branch.ab +0 -0\n".to_string(),
+        );
+        let current = (
+            "abc".to_string(),
+            "# branch.oid abc\n# branch.head feature\n# branch.ab +0 -0\n".to_string(),
+        );
+        let event = poll_event(Some(&last), &current);
+        assert_eq!(
+            event,
+            PollEvent {
+                head_moved: true,
+                full: false,
+                paths: Vec::new(),
+            }
+        );
     }
 
     #[test]

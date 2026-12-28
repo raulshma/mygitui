@@ -1022,6 +1022,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
         resetTo = closedDialog();
         checkoutAt = closedDialog();
         pendingReveal = null;
+        rangeError = null;
         // A different repo's scroll anchor is meaningless: drop it before
         // the restart effect below arms a restore from it (same flush,
         // declaration order).
@@ -1353,7 +1354,9 @@ import { appSettings } from "$lib/state/appSettings.svelte";
   const scopeLabel = $derived.by(() => {
     const scope = store.filter.scopeRef ?? "";
     if (scope === "") return null;
-    if (scope === "HEAD") return tabStore.active?.status?.branch ?? "current branch";
+    if (scope === "HEAD") {
+      return tabStore.tabs.find((t) => t.id === repoId)?.status?.branch ?? "current branch";
+    }
     return scope;
   });
 

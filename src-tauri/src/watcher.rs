@@ -193,10 +193,11 @@ pub const IGNORED_DIRS: [&str; 5] = ["node_modules", "target", ".next", "dist", 
 /// ref updates, linked worktrees, in-progress rebase/cherry-pick state).
 /// Everything else in `.git` (objects, packs, hooks, locks, logs, ...) is
 /// ignored.
-pub const ALLOWED_GIT_ENTRIES: [&str; 8] = [
+pub const ALLOWED_GIT_ENTRIES: [&str; 9] = [
     "HEAD",
     "index",
     "refs",
+    "packed-refs",
     "worktrees",
     "MERGE_HEAD",
     "rebase-merge",
@@ -252,6 +253,7 @@ pub fn is_head_move_rel(rel: &str) -> bool {
     rel == ".git/HEAD"
         || rel == ".git/refs"
         || rel.starts_with(".git/refs/")
+        || rel == ".git/packed-refs"
         || (rel.starts_with(".git/worktrees/") && rel.ends_with("/HEAD"))
 }
 
@@ -290,6 +292,57 @@ fn git_dir_of(root: &Path) -> Option<PathBuf> {
     })
 }
 
+/// External git metadata directories for a linked worktree (`root/.git` is
+/// a `gitdir:` file pointing outside `root`).
+#[derive(Debug, Clone)]
+struct LinkedGitDirs {
+    raw_git_dir: PathBuf,
+    canon_git_dir: PathBuf,
+    raw_common_dir: Option<PathBuf>,
+    canon_common_dir: Option<PathBuf>,
+}
+
+impl LinkedGitDirs {
+    fn for_root(root: &Path) -> Option<Self> {
+        if !root.join(".git").is_file() {
+            return None;
+        }
+        let git_dir = git_dir_of(root)?;
+        let raw_git_dir = strip_verbatim(&git_dir);
+        let canon_git_dir = canonicalize_best_effort(&raw_git_dir);
+        let canon_root = canonicalize_best_effort(root);
+        if canon_git_dir.starts_with(&canon_root) {
+            return None;
+        }
+        let commondir_path = canon_git_dir.join("commondir");
+        let (raw_common_dir, canon_common_dir) = std::fs::read_to_string(&commondir_path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                let p = PathBuf::from(text);
+                let joined = if p.is_absolute() {
+                    p
+                } else {
+                    raw_git_dir.join(p)
+                };
+                let raw = strip_verbatim(&joined);
+                let canon = canonicalize_best_effort(&raw);
+                if canon == canon_git_dir || canon.starts_with(&canon_root) {
+                    (None, None)
+                } else {
+                    (Some(raw), Some(canon))
+                }
+            })
+            .unwrap_or((None, None));
+        Some(Self {
+            raw_git_dir,
+            canon_git_dir,
+            raw_common_dir,
+            canon_common_dir,
+        })
+    }
+}
 /// Global `core.excludesFile`, when configured and present.
 fn global_excludes_file() -> Option<PathBuf> {
     git2::Config::open_default()
@@ -563,6 +616,8 @@ struct Relativizer {
     /// `raw_root.canonicalize()` at startup (macOS `/var` →
     /// `/private/var`; verbatim prefix stripped again on Windows).
     canon_root: PathBuf,
+    /// External metadata dirs for a linked worktree (`None` for normal repos).
+    linked: Option<LinkedGitDirs>,
 }
 
 impl Relativizer {
@@ -570,10 +625,41 @@ impl Relativizer {
         let raw_root = strip_verbatim(root);
         let canon_root =
             strip_verbatim(&raw_root.canonicalize().unwrap_or_else(|_| raw_root.clone()));
+        let linked = LinkedGitDirs::for_root(&raw_root);
         Relativizer {
             raw_root,
             canon_root,
+            linked,
         }
+    }
+
+    fn map_linked(&self, path: &Path) -> Option<String> {
+        let linked = self.linked.as_ref()?;
+        if let Ok(sub) = path
+            .strip_prefix(&linked.canon_git_dir)
+            .or_else(|_| path.strip_prefix(&linked.raw_git_dir))
+        {
+            return Some(render_rel(&Path::new(".git").join(sub)));
+        }
+        if let (Some(canon_common), Some(raw_common)) =
+            (&linked.canon_common_dir, &linked.raw_common_dir)
+        {
+            if let Ok(sub) = path
+                .strip_prefix(canon_common)
+                .or_else(|_| path.strip_prefix(raw_common))
+            {
+                return Some(match sub.components().next().map(|c| c.as_os_str()) {
+                    Some(first) if first == "refs" || first == "packed-refs" => {
+                        render_rel(&Path::new(".git").join(sub))
+                    }
+                    // Shared common_dir entries other than refs/packed-refs
+                    // (e.g. the main worktree's HEAD/index or sibling worktrees)
+                    // must not leak as workdir edits or false head moves.
+                    _ => ".git/.common-ignored".to_string(),
+                });
+            }
+        }
+        None
     }
 
     fn relativize(&self, path: &Path) -> String {
@@ -587,15 +673,23 @@ impl Relativizer {
         if let Ok(rel) = stripped.strip_prefix(&self.raw_root) {
             return render_rel(rel);
         }
+        if let Some(mapped) = self.map_linked(&stripped) {
+            return mapped;
+        }
         // Slow path (rare): canonicalize the event — its parent usually
         // still exists even when the path itself was deleted — and match
         // against the root spellings again.
         let canon_path = canonicalize_best_effort(&stripped);
-        let rel = canon_path
+        if let Ok(rel) = canon_path
             .strip_prefix(&self.canon_root)
             .or_else(|_| canon_path.strip_prefix(&self.raw_root))
-            .unwrap_or(&canon_path);
-        render_rel(rel)
+        {
+            return render_rel(rel);
+        }
+        if let Some(mapped) = self.map_linked(&canon_path) {
+            return mapped;
+        }
+        render_rel(&canon_path)
     }
 }
 
@@ -820,7 +914,40 @@ fn real_factory(
         WatchMode::Dead => return None,
     };
     match watcher.watch(root, RecursiveMode::Recursive) {
-        Ok(()) => Some(watcher),
+        Ok(()) => {
+            if let Some(linked) = LinkedGitDirs::for_root(root) {
+                if let Err(err) = watcher.watch(&linked.canon_git_dir, RecursiveMode::Recursive) {
+                    tracing::warn!(
+                        root = %root.display(),
+                        git_dir = %linked.canon_git_dir.display(),
+                        error = %err,
+                        "watcher: linked worktree git_dir watch failed"
+                    );
+                }
+                if let Some(common_dir) = &linked.canon_common_dir {
+                    let refs_dir = common_dir.join("refs");
+                    if refs_dir.is_dir() {
+                        if let Err(err) = watcher.watch(&refs_dir, RecursiveMode::Recursive) {
+                            tracing::warn!(
+                                root = %root.display(),
+                                refs_dir = %refs_dir.display(),
+                                error = %err,
+                                "watcher: linked worktree refs watch failed"
+                            );
+                        }
+                    }
+                    if let Err(err) = watcher.watch(common_dir, RecursiveMode::NonRecursive) {
+                        tracing::warn!(
+                            root = %root.display(),
+                            common_dir = %common_dir.display(),
+                            error = %err,
+                            "watcher: linked worktree common_dir watch failed"
+                        );
+                    }
+                }
+            }
+            Some(watcher)
+        }
         Err(err) => {
             tracing::warn!(root = %root.display(), error = %err, "watcher: initial watch failed");
             None
@@ -2396,5 +2523,116 @@ mod tests {
         assert!(is_ignored_rel("a//.git//objects//ab//cd"));
         assert!(is_ignored_rel("//.git"));
         assert!(!is_ignored_rel("//src//main.py"));
+    }
+
+    #[test]
+    fn packed_refs_is_allowed_and_counts_as_head_move() {
+        assert!(!is_ignored_rel(".git/packed-refs"));
+        assert!(is_head_move_rel(".git/packed-refs"));
+        assert!(is_ignored_rel(".git/packed-refs.lock"));
+    }
+
+    #[test]
+    fn linked_worktree_relativizer_maps_metadata_and_ignores_common_head() {
+        let base = TempRepo::new("wt-rel");
+        let main_dir = base.0.join("main");
+        let wt_dir = base.0.join("wt");
+        let common_dir = main_dir.join(".git");
+        let git_dir = common_dir.join("worktrees/wt");
+        std::fs::create_dir_all(common_dir.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+
+        let rel = Relativizer::new(&wt_dir);
+        assert_eq!(rel.relativize(&git_dir.join("HEAD")), ".git/HEAD");
+        assert_eq!(rel.relativize(&git_dir.join("index")), ".git/index");
+        assert_eq!(
+            rel.relativize(&common_dir.join("refs/heads/feat")),
+            ".git/refs/heads/feat"
+        );
+        assert_eq!(
+            rel.relativize(&common_dir.join("packed-refs")),
+            ".git/packed-refs"
+        );
+        assert!(is_ignored_rel(&rel.relativize(&common_dir.join("HEAD"))));
+        assert!(is_ignored_rel(&rel.relativize(&common_dir.join("index"))));
+        assert!(is_ignored_rel(&rel.relativize(&common_dir)));
+        // Normal repo returns None.
+        std::fs::create_dir_all(main_dir.join(".git")).unwrap();
+        assert!(LinkedGitDirs::for_root(&main_dir).is_none());
+    }
+
+    #[test]
+    fn linked_worktree_watcher_emits_head_moved_on_branch_switch() {
+        let base = TempRepo::new("wt-live");
+        let main_dir = base.0.join("main");
+        let wt_dir = base.0.join("wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let repo = git2::Repository::init(&main_dir).expect("init repo");
+        std::fs::write(main_dir.join("README.md"), "hello\n").unwrap();
+        let sig = git2::Signature::now("Test", "t@example.com").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let commit_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+        let commit = repo.find_commit(commit_oid).unwrap();
+        repo.branch("feat-a", &commit, false).unwrap();
+        repo.branch("feat-b", &commit, false).unwrap();
+        repo.worktree(
+            "wt",
+            &wt_dir,
+            Some(
+                git2::WorktreeAddOptions::new()
+                    .reference(Some(&repo.find_reference("refs/heads/feat-a").unwrap())),
+            ),
+        )
+        .unwrap();
+
+        let (batch_tx, batch_rx) = mpsc::channel::<WatcherBatch>();
+        let watcher = RepoWatcher::start(
+            RepoId("wt-repo".to_owned()),
+            wt_dir.clone(),
+            Arc::new(AtomicU64::new(0)),
+            move |batch| {
+                let _ = batch_tx.send(batch);
+            },
+            |_| {},
+        );
+        // Allow notify to arm all watches before mutating HEAD.
+        thread::sleep(Duration::from_millis(150));
+
+        let wt_repo = git2::Repository::open(&wt_dir).expect("open worktree");
+        wt_repo
+            .set_head("refs/heads/feat-b")
+            .expect("switch branch");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_head_move = false;
+        while Instant::now() < deadline {
+            match batch_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(batch) if batch.event.head_moved => {
+                    saw_head_move = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+        }
+        drop(watcher);
+        assert!(
+            saw_head_move,
+            "switching branch in a linked worktree must emit head_moved: true"
+        );
     }
 }

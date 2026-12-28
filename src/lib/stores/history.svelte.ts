@@ -183,6 +183,7 @@ export class HistoryStore {
   #releasedCommits = 0;
   #releaseCap = RELEASE_CHUNK_COMMITS;
   #repoId: RepoId | null = null;
+  #root: string | undefined = undefined;
   #started = false;
   #token = 0;
   #acceptedGen = 0;
@@ -279,14 +280,15 @@ export class HistoryStore {
    * Rootless starts (file-history mode) keep the caller's filter.
    */
   start(repoId: RepoId, opts: { root?: string } = {}): void {
-    if (this.#started && this.#repoId === repoId) return;
-    if (this.#repoId !== repoId) {
+    if (this.#started && this.#repoId === repoId && this.#root === opts.root) return;
+    if (this.#repoId !== repoId || this.#root !== opts.root) {
       this.#acceptedGen = 0;
       this.generation = 0;
       this.#resetState();
     }
     this.#started = true;
     this.#repoId = repoId;
+    this.#root = opts.root;
     this.#restorePersistedFilter(opts.root);
     this.#subscribeWatcher();
     this.#beginStream("start");
@@ -380,6 +382,7 @@ export class HistoryStore {
     this.#unregisterWatcher = null;
     this.#started = false;
     this.#repoId = null;
+    this.#root = undefined;
     this.#acceptedGen = 0;
     this.generation = 0;
     this.#resetState();
