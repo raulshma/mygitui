@@ -439,6 +439,10 @@ function BOOTSTRAP(options: TauriMockOptions): void {
         { path: "notes.md", old_path: null, index: "unmodified", worktree: "untracked" },
       ],
     },
+    // A normal cloned repo has an `origin` remote. With none, the app
+    // (correctly) treats the repo as local-only and hides the sync
+    // actions; specs for that UI override this default with `remotes: []`.
+    remotes: [{ name: "origin", url: "https://example.com/repo.git", push_url: null }],
     // The Overview's per-repo scan (repo_summary): synthesized per path so
     // seeded recents render as rows. Path conventions the specs rely on:
     //   *missing* → the scan fails (dimmed row + Remove action)
@@ -487,7 +491,6 @@ function BOOTSTRAP(options: TauriMockOptions): void {
   /** Commands whose generic fallback is an empty array. */
   const LIST_COMMANDS = new Set([
     "branches",
-    "remotes",
     "tag_list",
     "remote_branches",
     "worktrees",

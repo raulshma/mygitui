@@ -117,10 +117,14 @@ export class RefsCache {
   /** Cached `remotes` for the repo ({@link branchesFor} semantics). */
   async remotesFor(repoId: RepoId): Promise<RemoteInfo[]> {
     this.startEvents();
-    return this.#slotted(this.#remotes, repoId, () => client.remotes(repoId), (list) => {
-      if (list.length === 0) this.#localOnly.add(repoId);
+    const list = await this.#slotted(this.#remotes, repoId, () => client.remotes(repoId), (raw) => {
+      // A lane without the remotes op resolves null instead of rejecting:
+      // unknown is not "no remotes" — retain the last known state.
+      if (!Array.isArray(raw)) return;
+      if (raw.length === 0) this.#localOnly.add(repoId);
       else this.#localOnly.delete(repoId);
     });
+    return Array.isArray(list) ? list : [];
   }
 
   /**

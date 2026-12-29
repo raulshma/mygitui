@@ -503,18 +503,20 @@ async fn status_events_match_dials() {
         "concurrent execs must not re-dial either"
     );
 
-    // Channel reuse: 5 + 8 exec channels + 3 gitlink execs + exactly ONE
-    // SFTP session for the 3 browse rounds (the device session caches it;
-    // per-op channels made some servers refuse the burst).
+    // Channel reuse: 5 + 8 exec channels + 3 gitlink execs + 1 one-time
+    // POSIX-lane probe (`git --exec-path`, cached per session by
+    // `exec_posix` on the first gitlink round) + exactly ONE SFTP session
+    // for the 3 browse rounds (the device session caches it; per-op
+    // channels made some servers refuse the burst).
     assert_eq!(
         execs.load(Ordering::SeqCst),
-        16,
-        "5+8 execs + 3 gitlink probes"
+        17,
+        "5+8 execs + 3 gitlink probes + 1 lane probe"
     );
     assert_eq!(
         opens.load(Ordering::SeqCst),
-        17,
-        "one SFTP channel for 3 rounds"
+        18,
+        "17 exec channels + one SFTP channel for 3 rounds"
     );
     // Windows OpenSSH exposes drive paths via SFTP, without a POSIX shell.
     let home = session.home_dir().await.unwrap();
@@ -532,7 +534,7 @@ async fn status_events_match_dials() {
     let repos = scan.unwrap();
     assert_eq!(repos.len(), 1);
     assert_eq!(repos[0].path, format!("{HOME}/project"));
-    assert_eq!(execs.load(Ordering::SeqCst), 16);
+    assert_eq!(execs.load(Ordering::SeqCst), 17);
     let _ = profiles::delete_secrets(DEVICE_ID);
 
     // ---- Phase 2: a dropped connection re-dials exactly once ------------

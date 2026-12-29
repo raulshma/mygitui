@@ -307,6 +307,30 @@ describe("errors", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Local-only classification
+// ---------------------------------------------------------------------------
+
+describe("local-only classification", () => {
+  it("an empty remote list marks the repo local-only; a remote clears it", async () => {
+    const cache = new RefsCache();
+    mockRemotes.mockResolvedValueOnce([]);
+    await cache.remotesFor("r1");
+    expect(cache.isLocalOnly("r1")).toBe(true);
+
+    cache.invalidate("r1");
+    await cache.remotesFor("r1"); // default mock resolves [origin]
+    expect(cache.isLocalOnly("r1")).toBe(false);
+  });
+
+  it("a null remotes reply (lane without the op) is unknown, not local-only", async () => {
+    const cache = new RefsCache();
+    mockRemotes.mockResolvedValueOnce(null as never);
+    await expect(cache.remotesFor("r1")).resolves.toEqual([]);
+    expect(cache.isLocalOnly("r1")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
