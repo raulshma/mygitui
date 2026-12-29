@@ -1,0 +1,15 @@
+name: Probe release token (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Try creating a draft release with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "probe-${{ github.run_id }}" --draft --title "token probe" --notes "temporary diagnostic"
