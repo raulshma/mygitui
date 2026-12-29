@@ -70,6 +70,9 @@ struct FakeSsh {
     /// Refuse EVERY session-channel open (toggleable mid-test): a device
     /// whose session cap is exhausted / wedged.
     refuse_all: Arc<AtomicBool>,
+    /// Serve one subdirectory (`broken`) whose opendir is refused with
+    /// SSH_FX_BAD_MESSAGE, like Windows OpenSSH does for some real dirs.
+    bad_subdir: Arc<AtomicBool>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -82,6 +85,7 @@ impl FakeSsh {
             kill_consumed: Arc::new(AtomicBool::new(false)),
             refuse_at,
             refuse_all: Arc::new(AtomicBool::new(false)),
+            bad_subdir: Arc::new(AtomicBool::new(false)),
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -101,6 +105,7 @@ impl russh::server::Server for FakeSsh {
             kill_consumed: self.kill_consumed.clone(),
             refuse_at: self.refuse_at,
             refuse_all: self.refuse_all.clone(),
+            bad_subdir: self.bad_subdir.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -185,7 +190,14 @@ impl russh::server::Handler for FakeSsh {
         }
         let channel = self.channels.lock().await.remove(&channel_id).unwrap();
         let _ = session.channel_success(channel_id);
-        russh_sftp::server::run(channel.into_stream(), FakeSftp { readdir_calls: 0 }).await;
+        russh_sftp::server::run(
+            channel.into_stream(),
+            FakeSftp {
+                readdir_calls: 0,
+                bad_subdir: self.bad_subdir.clone(),
+            },
+        )
+        .await;
         Ok(())
     }
 }
@@ -193,6 +205,7 @@ impl russh::server::Handler for FakeSsh {
 /// Windows-style home with a single Git project. Each directory returns two entries, then EOF.
 struct FakeSftp {
     readdir_calls: usize,
+    bad_subdir: Arc<AtomicBool>,
 }
 
 impl russh_sftp::server::Handler for FakeSftp {
@@ -223,6 +236,9 @@ impl russh_sftp::server::Handler for FakeSftp {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if self.bad_subdir.load(Ordering::SeqCst) && path == format!("{HOME}/broken") {
+            return Err(StatusCode::BadMessage);
+        }
         if path != HOME && path != format!("{HOME}/project") {
             return Err(StatusCode::NoSuchFile);
         }
@@ -239,21 +255,28 @@ impl russh_sftp::server::Handler for FakeSftp {
         dir.set_dir(true);
         let mut file = FileAttributes::dummy();
         file.size = Some(5);
-        Ok(Name {
-            id,
-            files: vec![
-                File {
-                    filename: if handle == HOME { "project" } else { ".git" }.into(),
-                    longname: String::new(),
-                    attrs: dir,
-                },
-                File {
-                    filename: "README.md".to_string(),
-                    longname: String::new(),
-                    attrs: file,
-                },
-            ],
-        })
+        let mut files = vec![
+            File {
+                filename: if handle == HOME { "project" } else { ".git" }.into(),
+                longname: String::new(),
+                attrs: dir,
+            },
+            File {
+                filename: "README.md".to_string(),
+                longname: String::new(),
+                attrs: file,
+            },
+        ];
+        if self.bad_subdir.load(Ordering::SeqCst) && handle == HOME {
+            let mut broken = FileAttributes::dummy();
+            broken.set_dir(true);
+            files.push(File {
+                filename: "broken".to_string(),
+                longname: String::new(),
+                attrs: broken,
+            });
+        }
+        Ok(Name { id, files })
     }
 
     async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
@@ -279,6 +302,7 @@ async fn spawn_server(
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     Arc<AtomicBool>,
+    Arc<AtomicBool>,
 ) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -302,11 +326,20 @@ async fn spawn_server(
     let execs = ssh.execs.clone();
     let opens = ssh.opens.clone();
     let refuse_all = ssh.refuse_all.clone();
+    let bad_subdir = ssh.bad_subdir.clone();
     tokio::spawn(async move {
         let server = ssh.run_on_socket(config, &listener);
         server.await.unwrap();
     });
-    (port, algo, fingerprint, execs, opens, refuse_all)
+    (
+        port,
+        algo,
+        fingerprint,
+        execs,
+        opens,
+        refuse_all,
+        bad_subdir,
+    )
 }
 
 fn test_profile(port: u16) -> DeviceProfile {
@@ -407,7 +440,7 @@ async fn status_events_match_dials() {
     let counter = status_counter();
 
     // ---- Phase 1: healthy browse workload dials exactly once ------------
-    let (port, algo, fingerprint, execs, opens, _refuse_all) =
+    let (port, algo, fingerprint, execs, opens, _refuse_all, _bad_subdir) =
         spawn_server(usize::MAX, usize::MAX).await;
     let registry = connect_device("browse", port, &algo, &fingerprint).await;
     assert_eq!(
@@ -504,7 +537,8 @@ async fn status_events_match_dials() {
 
     // ---- Phase 2: a dropped connection re-dials exactly once ------------
     // Server kills the connection on the 2nd session-channel open.
-    let (port, algo, fingerprint, _execs, _opens, _refuse_all) = spawn_server(1, usize::MAX).await;
+    let (port, algo, fingerprint, _execs, _opens, _refuse_all, _bad_subdir) =
+        spawn_server(1, usize::MAX).await;
     let registry = connect_device("drop", port, &algo, &fingerprint).await;
     assert_eq!(counter.load(Ordering::SeqCst), 4, "second dial adds 2");
 
@@ -536,7 +570,8 @@ async fn status_events_match_dials() {
     // ---- Phase 3: the server REFUSES one channel (session limit) --------
     // Connection stays alive; the client must NOT re-dial (no status
     // churn) and the cached handle must survive for the next command.
-    let (port, algo, fingerprint, _execs, _opens, _refuse_all) = spawn_server(usize::MAX, 2).await;
+    let (port, algo, fingerprint, _execs, _opens, _refuse_all, _bad_subdir) =
+        spawn_server(usize::MAX, 2).await;
     let registry = connect_device("refuse", port, &algo, &fingerprint).await;
     assert_eq!(counter.load(Ordering::SeqCst), 8, "third dial adds 2");
 
@@ -574,7 +609,7 @@ async fn status_events_match_dials() {
     // The observed flake: a scan/panel burst fires many sftp() calls at
     // once; without single-flighting each opens its own channel and
     // servers with a session cap refuse the herd outright.
-    let (port, algo, fingerprint, _execs, opens, _refuse_all) =
+    let (port, algo, fingerprint, _execs, opens, _refuse_all, _bad_subdir) =
         spawn_server(usize::MAX, usize::MAX).await;
     let registry = connect_device("herd", port, &algo, &fingerprint).await;
     assert_eq!(counter.load(Ordering::SeqCst), 10, "fourth dial adds 2");
@@ -602,7 +637,7 @@ async fn status_events_match_dials() {
     // ---- Phase 5: a device refusing ALL opens costs at most 2 opens ----
     // One sftp() winner (attempt + retry), then the cooldown makes the
     // queued callers fail fast — no per-caller opens, no hammering.
-    let (port, algo, fingerprint, _execs, opens, refuse_all) =
+    let (port, algo, fingerprint, _execs, opens, refuse_all, _bad_subdir) =
         spawn_server(usize::MAX, usize::MAX).await;
     refuse_all.store(true, Ordering::SeqCst);
     let registry = connect_device("cooldown", port, &algo, &fingerprint).await;
@@ -657,6 +692,41 @@ async fn status_events_match_dials() {
         .await
         .unwrap_err();
     assert!(err.contains("git --version failed (exit 1)"), "{err}");
+
+    let _ = profiles::delete_secrets(DEVICE_ID);
+
+    // ---- Phase 6: a subdir refused with an unrelated status must not
+    // abort the scan. Windows OpenSSH answers SSH_FX_BAD_MESSAGE for
+    // some real directories (e.g. under junctioned profile folders);
+    // below the scan root a refused directory is skipped, like
+    // `find ... 2>/dev/null` on the POSIX path.
+    let (port, algo, fingerprint, _execs, _opens, _refuse_all, bad_subdir) =
+        spawn_server(usize::MAX, usize::MAX).await;
+    let dials_before = counter.load(Ordering::SeqCst);
+    let registry = connect_device("badsub", port, &algo, &fingerprint).await;
+    assert_eq!(
+        counter.load(Ordering::SeqCst) - dials_before,
+        2,
+        "sixth dial adds 2"
+    );
+
+    let session = registry.peek(DEVICE_ID).unwrap();
+    bad_subdir.store(true, Ordering::SeqCst);
+    let scan = mygitui_lib::remote::commands::scan_repos(&session, None).await;
+    let repos = scan.expect("one refused subdir must not abort the scan");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].path, format!("{HOME}/project"));
+
+    // The scan root itself refusing still surfaces as an error.
+    let root_err =
+        mygitui_lib::remote::commands::scan_repos(&session, Some(&format!("{HOME}/broken")))
+            .await
+            .unwrap_err();
+    assert!(root_err.contains("scan "), "unexpected error: {root_err}");
+
+    // A refused subdir is a per-directory status, not a dead session:
+    // neither scan may re-dial.
+    assert_eq!(counter.load(Ordering::SeqCst) - dials_before, 2);
 
     let _ = profiles::delete_secrets(DEVICE_ID);
 }

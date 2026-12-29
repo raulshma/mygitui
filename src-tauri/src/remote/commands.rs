@@ -438,7 +438,7 @@ async fn scan_windows_repos(
     session: &super::transport::DeviceSession,
     base: String,
 ) -> Result<Vec<DeviceRepoCandidate>, String> {
-    use russh_sftp::{client::error::Error, protocol::StatusCode};
+    use russh_sftp::client::error::Error;
 
     let sftp = session.sftp().await?;
     let mut pending = vec![(base, 0)];
@@ -446,15 +446,12 @@ async fn scan_windows_repos(
     while let Some((dir, depth)) = pending.pop() {
         let entries = match sftp.read_dir(&dir).await {
             Ok(entries) => entries,
-            Err(Error::Status(status))
-                if depth > 0
-                    && matches!(
-                        status.status_code,
-                        StatusCode::PermissionDenied | StatusCode::NoSuchFile
-                    ) =>
-            {
-                continue
-            }
+            // A per-directory status refusal (permission, missing, or
+            // BAD_MESSAGE — Windows OpenSSH returns it for some real
+            // directories under junctioned profile folders) skips just
+            // that directory, mirroring `find ... 2>/dev/null`. Only
+            // transport-level errors mean the session itself is dead.
+            Err(Error::Status(_)) if depth > 0 => continue,
             Err(err) => {
                 if !matches!(err, Error::Status(_)) {
                     session.sftp_invalidate();
