@@ -17,7 +17,9 @@ use super::profiles::{
     self, delete_secrets, sanitize_profile, AuthKind, DeviceAuth, DeviceProfile, DeviceStore,
 };
 use super::prompts;
-use super::transport::{test_connect, windows_sftp_path, DeviceRegistry, DeviceStatus};
+use super::transport::{
+    test_connect, windows_sftp_path, DeviceRegistry, DeviceSession, DeviceStatus,
+};
 use crate::repo::RepoManager;
 
 /// `<app-data>/remote/…` stores rooted at the app data dir.
@@ -659,6 +661,15 @@ disk_total_kb=1000\ndisk_avail_kb=10\ndisk_mount=/\n";
         assert!(cmd.contains("config --list -z"), "{cmd}");
         assert!(cmd.contains("/home/u/my"), "{cmd}");
     }
+
+    #[test]
+    fn device_remotes_command_uses_windows_form_for_drive_paths() {
+        let cmd = device_remotes_command("/G:/Code/Sim DeAcua");
+        assert_eq!(
+            cmd,
+            "git --no-optional-locks -C \"G:/Code/Sim DeAcua\" config --list -z"
+        );
+    }
 }
 
 /// The single exec behind [`device_repo_remotes`]: every config entry
@@ -666,6 +677,15 @@ disk_total_kb=1000\ndisk_avail_kb=10\ndisk_mount=/\n";
 /// NUL-terminated `key\nvalue` pairs, so URLs containing spaces or `=`
 /// survive untouched. Same quoting discipline as the forge probe.
 fn device_remotes_command(root: &str) -> String {
+    if windows_sftp_path(root).is_some() {
+        // cmd.exe/PowerShell-safe form: native drive path in double
+        // quotes, no POSIX redirect (callers already treat a non-zero
+        // exit as "no remotes").
+        return format!(
+            "git --no-optional-locks -C {} config --list -z",
+            super::quoting::quote_path_for_exec(root)
+        );
+    }
     format!(
         "git --no-optional-locks -C {} config --list -z 2>/dev/null",
         super::quoting::shell_quote(root)
@@ -966,7 +986,19 @@ const DEVICE_CLONE_RELAY_MAX_BYTES: usize = 1024 * 1024;
 /// (Devices are POSIX SSH machines), trailing slashes trimmed, never
 /// the filesystem root itself.
 fn validate_device_clone_destination(destination: &str) -> Result<String, String> {
-    let dest = destination.trim().trim_end_matches('/');
+    let trimmed = destination.trim();
+    if trimmed.contains('\0') || trimmed.contains('\n') {
+        return Err("clone destination contains invalid characters".to_string());
+    }
+    // Windows destinations arrive in every spelling — pasted `G:\Code\X`,
+    // the picker's `/G:/Code/X` — and normalize to the `/G:/…` SFTP form
+    // the rest of the device lane uses.
+    let dest =
+        windows_sftp_path(trimmed).unwrap_or_else(|| trimmed.trim_end_matches('/').to_string());
+    // `G:/Code/X/` normalizes with its trailing slash; the destination
+    // consumers join with `/{…}` themselves. A drive root trimmed this
+    // way (`/G:`) is still caught by the drive-root check below.
+    let dest = dest.trim_end_matches('/').to_string();
     if dest.is_empty() {
         return Err("clone destination must not be empty".to_string());
     }
@@ -975,10 +1007,13 @@ fn validate_device_clone_destination(destination: &str) -> Result<String, String
             "clone destination must be an absolute path on the device: `{destination}`"
         ));
     }
-    if dest.contains('\0') || dest.contains('\n') {
-        return Err("clone destination contains invalid characters".to_string());
+    let dest_bytes = dest.as_bytes();
+    let is_drive_root = (dest_bytes.len() == 3 && dest_bytes[2] == b':')
+        || (dest_bytes.len() == 4 && dest_bytes[2] == b':' && dest_bytes[3] == b'/');
+    if is_drive_root {
+        return Err("clone destination must not be a drive root on the device".to_string());
     }
-    Ok(dest.to_string())
+    Ok(dest)
 }
 
 /// What a destination probe found on the device.
@@ -1102,7 +1137,13 @@ async fn relay_to_device(
             }
         }
     }
-    if !parents.is_empty() {
+    if windows_sftp_path(dest).is_some() {
+        // Best-effort like the exec below: a failed parent create just
+        // skips the files under it at write time.
+        for parent in &parents {
+            let _ = ensure_dir_sftp(session, &format!("{dest}/{parent}")).await;
+        }
+    } else if !parents.is_empty() {
         let cmd = parents
             .iter()
             .map(|p| {
@@ -1198,22 +1239,36 @@ pub async fn device_clone_checkout(
     if url.is_empty() {
         return Err("clone URL must not be empty".to_string());
     }
+    // Windows devices get the shell-free SFTP probe: their default SSH
+    // shell is typically cmd.exe, which cannot parse the POSIX probe
+    // below (`[ -e … ]` dies with "-e was unexpected at this time").
+    let is_windows_dest = windows_sftp_path(&dest).is_some();
     let quoted_dest = super::quoting::shell_quote(&dest);
-    let probe_cmd = format!(
-        r#"if [ -e {q}/.git ]; then echo FULL; elif [ -d {q} ]; then entries=$(ls -A {q}) || exit 1; if [ -z "$entries" ]; then echo EMPTY; else echo FULL; fi; elif [ -e {q} ]; then echo FILE; else echo MISSING; fi"#,
-        q = quoted_dest
-    );
-    let probe_out = session
-        .exec(&probe_cmd, super::transport::LONG_EXEC_TIMEOUT)
-        .await?
-        .checked("check destination")?;
-    let probe = parse_device_clone_probe(&probe_out.stdout_str())?;
+    let probe = if is_windows_dest {
+        probe_device_clone_sftp(&session, &dest).await?
+    } else {
+        let probe_cmd = format!(
+            r#"if [ -e {q}/.git ]; then echo FULL; elif [ -d {q} ]; then entries=$(ls -A {q}) || exit 1; if [ -z "$entries" ]; then echo EMPTY; else echo FULL; fi; elif [ -e {q} ]; then echo FILE; else echo MISSING; fi"#,
+            q = quoted_dest
+        );
+        let probe_out = session
+            .exec(&probe_cmd, super::transport::LONG_EXEC_TIMEOUT)
+            .await?
+            .checked("check destination")?;
+        parse_device_clone_probe(&probe_out.stdout_str())?
+    };
     let identity_key = if probe == DeviceCloneProbe::FullDir {
         // git config otherwise walks up and can adopt an ordinary subfolder.
-        let check_root = format!(
-            "test -e {quoted_dest}/.git && {}",
+        // The Windows probe already established `.git` at the destination
+        // itself, so it needs no `test -e` guard.
+        let check_root = if is_windows_dest {
             device_remotes_command(&dest)
-        );
+        } else {
+            format!(
+                "test -e {quoted_dest}/.git && {}",
+                device_remotes_command(&dest)
+            )
+        };
         let out = session
             .exec(&check_root, super::transport::LONG_EXEC_TIMEOUT)
             .await?;
@@ -1238,19 +1293,31 @@ pub async fn device_clone_checkout(
                 .rsplit_once('/')
                 .map(|(p, _)| if p.is_empty() { "/" } else { p })
                 .unwrap_or("/");
-            session
-                .exec(
-                    &format!("mkdir -p {}", super::quoting::shell_quote(parent)),
-                    super::transport::LONG_EXEC_TIMEOUT,
-                )
-                .await?
-                .checked("mkdir")?;
+            if is_windows_dest {
+                ensure_dir_sftp(&session, parent).await?;
+            } else {
+                session
+                    .exec(
+                        &format!("mkdir -p {}", super::quoting::shell_quote(parent)),
+                        super::transport::LONG_EXEC_TIMEOUT,
+                    )
+                    .await?
+                    .checked("mkdir")?;
+            }
         }
-        let clone_cmd = format!(
-            "git clone -- {} {}",
-            super::quoting::shell_quote(&url),
-            quoted_dest
-        );
+        let clone_cmd = if is_windows_dest {
+            format!(
+                "git clone -- {} {}",
+                super::quoting::windows_quote(&url),
+                super::quoting::quote_path_for_exec(&dest)
+            )
+        } else {
+            format!(
+                "git clone -- {} {}",
+                super::quoting::shell_quote(&url),
+                quoted_dest
+            )
+        };
         session
             .exec(&clone_cmd, super::transport::LONG_EXEC_TIMEOUT)
             .await?
@@ -1264,6 +1331,85 @@ pub async fn device_clone_checkout(
         "relaySkipped": skipped,
         "relayError": relay_error,
     }))
+}
+
+/// Shell-free destination probe for Windows devices, over SFTP — the
+/// namespace browsing already uses. Same classification as the POSIX
+/// exec probe: `.git` present (dir, or file for a linked worktree) →
+/// full; directory with entries → full; empty directory → empty; a
+/// non-directory → file; `SSH_FX_NO_SUCH_FILE` → missing. Any other
+/// status refusal fails closed ("could not verify…") rather than
+/// guessing the destination is safe to clone into.
+async fn probe_device_clone_sftp(
+    session: &DeviceSession,
+    dest: &str,
+) -> Result<DeviceCloneProbe, String> {
+    use russh_sftp::client::error::Error as SftpError;
+    use russh_sftp::protocol::StatusCode;
+
+    let sftp = session.sftp().await?;
+    if sftp.metadata(&format!("{dest}/.git")).await.is_ok() {
+        return Ok(DeviceCloneProbe::FullDir);
+    }
+    match sftp.metadata(dest).await {
+        Ok(meta) if !meta.file_type().is_dir() => Ok(DeviceCloneProbe::File),
+        Ok(_) => match sftp.read_dir(dest).await {
+            Ok(entries) => Ok(if entries.count() == 0 {
+                DeviceCloneProbe::EmptyDir
+            } else {
+                DeviceCloneProbe::FullDir
+            }),
+            Err(SftpError::Status(_)) => {
+                Err("could not verify the destination on the device".to_string())
+            }
+            Err(err) => {
+                session.sftp_invalidate();
+                Err(format!(
+                    "could not verify the destination on the device: {err}"
+                ))
+            }
+        },
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            Ok(DeviceCloneProbe::Missing)
+        }
+        Err(SftpError::Status(_)) => {
+            Err("could not verify the destination on the device".to_string())
+        }
+        Err(err) => {
+            session.sftp_invalidate();
+            Err(format!(
+                "could not verify the destination on the device: {err}"
+            ))
+        }
+    }
+}
+
+/// `mkdir -p` over SFTP, one `create_dir` per missing segment. Existing
+/// segments (and the drive root, which needs no creation) are kept.
+async fn ensure_dir_sftp(session: &DeviceSession, dir: &str) -> Result<(), String> {
+    let sftp = session.sftp().await?;
+    let mut cur = String::new();
+    for seg in dir.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        if sftp.metadata(&cur).await.is_ok() {
+            continue;
+        }
+        let bytes = cur.as_bytes();
+        if bytes.len() == 3 && bytes[2] == b':' {
+            continue;
+        }
+        match sftp.create_dir(&cur).await {
+            Ok(()) => {}
+            Err(err) => {
+                if sftp.metadata(&cur).await.is_ok() {
+                    continue;
+                }
+                return Err(format!("create directory {cur} on the device: {err}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1291,6 +1437,26 @@ mod clone_tests {
         assert!(validate_device_clone_destination("/").is_err());
         assert!(validate_device_clone_destination("relative/path").is_err());
         assert!(validate_device_clone_destination("~/repo").is_err());
+    }
+
+    #[test]
+    fn destination_validation_normalizes_windows_spellings() {
+        assert_eq!(
+            validate_device_clone_destination(r"G:\Code\SimDeAcua").unwrap(),
+            "/G:/Code/SimDeAcua"
+        );
+        assert_eq!(
+            validate_device_clone_destination("G:/Code/SimDeAcua/").unwrap(),
+            "/G:/Code/SimDeAcua"
+        );
+        assert_eq!(
+            validate_device_clone_destination("/G:/Code/SimDeAcua").unwrap(),
+            "/G:/Code/SimDeAcua"
+        );
+        assert!(validate_device_clone_destination("G:/").is_err());
+        assert!(validate_device_clone_destination("/G:/").is_err());
+        assert!(validate_device_clone_destination("/G:").is_err());
+        assert!(validate_device_clone_destination(r"G:relative").is_err());
     }
 
     #[test]

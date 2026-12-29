@@ -27,8 +27,10 @@ use super::parsers::{
     parse_tree_entry, parse_updated_refs, parse_worktrees, split_patch, RawRow, StatusHeader,
     TransferProgress,
 };
-use super::quoting::{shell_quote, shell_quote_all};
-use super::transport::{DeviceSession, ExecOutput, DEFAULT_EXEC_TIMEOUT, LONG_EXEC_TIMEOUT};
+use super::quoting::{quote_path_for_exec, shell_quote, shell_quote_all};
+use super::transport::{
+    windows_sftp_path, DeviceSession, ExecOutput, DEFAULT_EXEC_TIMEOUT, LONG_EXEC_TIMEOUT,
+};
 use crate::engine::git_engine::{FetchProgress, PushProgress};
 use crate::engine::stats::{Contributor, DayCount};
 use crate::engine::types::{
@@ -148,6 +150,9 @@ impl RemoteGitEngine {
     /// toplevel, reject bare repos (same rules as local open), return
     /// (root, git_dir). Class method — usable before the engine exists.
     pub fn discover(session: &Arc<DeviceSession>, path: &str) -> Result<(String, String), String> {
+        if windows_sftp_path(path).is_some() {
+            return Self::discover_windows(session, path);
+        }
         let quoted = shell_quote(path);
         let cmd = format!(
             "cd {q} 2>/dev/null || exit 64; \
@@ -175,6 +180,70 @@ impl RemoteGitEngine {
         if top.is_empty() || gdir.is_empty() {
             return Err(format!("repository discovery failed for {path}"));
         }
+        Ok((top, gdir))
+    }
+
+    /// Windows-device discovery. A Windows OpenSSH default shell is usually
+    /// cmd.exe (sometimes PowerShell), neither of which parses the POSIX
+    /// probe above — `cd '/G:/…'` fails there and used to masquerade as
+    /// "path not found". Existence is therefore checked over SFTP (the
+    /// namespace browsing already uses), and git answers through three
+    /// separate plain `git -C` invocations, which cmd.exe, PowerShell,
+    /// and Git Bash all run identically. Returned paths are normalized
+    /// back to the `/G:/…` SFTP form the tab root uses.
+    fn discover_windows(
+        session: &Arc<DeviceSession>,
+        path: &str,
+    ) -> Result<(String, String), String> {
+        use russh_sftp::client::error::Error as SftpError;
+
+        let sftp = tauri::async_runtime::block_on(session.sftp())?;
+        match tauri::async_runtime::block_on(sftp.metadata(path)) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            // A file (or a refused stat) can never be a workdir; the SFTP
+            // namespace is the same one browsing just listed, so a status
+            // refusal here means the path is not there to open.
+            Ok(_) => return Err(format!("path not found on device: {path}")),
+            Err(SftpError::Status(_)) => {
+                return Err(format!("path not found on device: {path}"));
+            }
+            Err(err) => {
+                session.sftp_invalidate();
+                return Err(format!("stat {path} on the device: {err}"));
+            }
+        }
+        // Three single-command execs rather than one `&&` chain: `&&` is
+        // not parseable by Windows PowerShell 5.1, the other common
+        // OpenSSH default shell. Existence is already settled above, so
+        // a failed toplevel probe means "not a git repository".
+        let probe = |args: &str| {
+            tauri::async_runtime::block_on(
+                session.exec(&git_command(path, args), DEFAULT_EXEC_TIMEOUT),
+            )
+        };
+        let top_out = probe("rev-parse --show-toplevel")?;
+        if top_out.exit_code != 0 {
+            return Err(format!("not a git repository: {path}"));
+        }
+        let top = top_out.stdout_str().trim().to_string();
+        let bare_out = probe("rev-parse --is-bare-repository")?;
+        if bare_out.exit_code != 0 {
+            return Err(format!("repository discovery failed for {path}"));
+        }
+        let bare = bare_out.stdout_str().trim() == "true";
+        let gdir_out = probe("rev-parse --absolute-git-dir")?;
+        if gdir_out.exit_code != 0 {
+            return Err(format!("repository discovery failed for {path}"));
+        }
+        let gdir = gdir_out.stdout_str().trim().to_string();
+        if bare {
+            return Err(format!("bare repositories are not supported: {gdir}"));
+        }
+        if top.is_empty() || gdir.is_empty() {
+            return Err(format!("repository discovery failed for {path}"));
+        }
+        let top = windows_sftp_path(&top).unwrap_or(top);
+        let gdir = windows_sftp_path(&gdir).unwrap_or(gdir);
         Ok((top, gdir))
     }
 
@@ -3304,8 +3373,16 @@ impl RemoteGitEngine {
 /// Build a `git` command line: `git --no-optional-locks -C '<root>' <args>`.
 /// `--no-optional-locks` stops status/diff from opportunistically writing
 /// the index on the device (never fight the user's own git there).
+/// A Windows drive root is quoted in native form (see
+/// [`quote_path_for_exec`]) so the same line runs under cmd.exe,
+/// PowerShell, and Git Bash; `-C` keeps it a single command with no
+/// shell constructs for the shell to disagree about.
 pub fn git_command(root: &str, args: &str) -> String {
-    format!("git --no-optional-locks -C {} {}", shell_quote(root), args)
+    format!(
+        "git --no-optional-locks -C {} {}",
+        quote_path_for_exec(root),
+        args
+    )
 }
 
 fn unix_secs() -> i64 {
@@ -4426,6 +4503,18 @@ mod tests {
     fn literal_spec_pins_glob_metacharacters() {
         assert_eq!(literal_spec("a[1].txt"), "':(literal)a[1].txt'");
         assert_eq!(literal_spec("it's *"), "':(literal)it'\\''s *'");
+    }
+
+    #[test]
+    fn git_command_quotes_windows_roots_natively() {
+        assert_eq!(
+            git_command("/G:/Code/SimDeAcua", "status --porcelain -z"),
+            "git --no-optional-locks -C \"G:/Code/SimDeAcua\" status --porcelain -z"
+        );
+        assert_eq!(
+            git_command("/home/u/repo", "status --porcelain -z"),
+            "git --no-optional-locks -C '/home/u/repo' status --porcelain -z"
+        );
     }
 
     // -- internal-ref exclusions (checkpoints / trash / stash / agent sessions) ----------------

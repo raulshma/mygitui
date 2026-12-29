@@ -1313,6 +1313,14 @@ pub(super) fn windows_sftp_path(path: &str) -> Option<String> {
     }
 }
 
+/// The native form of a Windows drive path (`/G:/Code/X` or `G:\\Code\\X` →
+/// `G:/Code/X`): what cmd.exe, PowerShell, Git Bash, and Windows git all
+/// accept on an exec channel. Forward slashes throughout — every one of
+/// those consumers takes them.
+pub(super) fn windows_native_path(path: &str) -> Option<String> {
+    windows_sftp_path(path).map(|sftp| sftp.strip_prefix('/').unwrap_or(&sftp).to_string())
+}
+
 /// Check both Git execution and the SFTP home used by the device browser.
 pub async fn test_connect(
     profile: &DeviceProfile,
@@ -1444,6 +1452,23 @@ mod tests {
         assert_eq!(windows_sftp_path("/d:").as_deref(), Some("/d:/"));
         assert_eq!(windows_sftp_path("/home/user"), None);
         assert_eq!(windows_sftp_path("C:relative"), None);
+    }
+
+    #[test]
+    fn windows_native_paths_drop_the_sftp_leading_slash() {
+        for path in [
+            r"C:\Users\Test User",
+            "C:/Users/Test User",
+            "/C:/Users/Test User",
+        ] {
+            assert_eq!(
+                windows_native_path(path).as_deref(),
+                Some("C:/Users/Test User")
+            );
+        }
+        assert_eq!(windows_native_path("/d:").as_deref(), Some("d:/"));
+        assert_eq!(windows_native_path("/home/user"), None);
+        assert_eq!(windows_native_path("C:relative"), None);
     }
 
     #[test]

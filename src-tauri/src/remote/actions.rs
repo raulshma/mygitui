@@ -95,8 +95,17 @@ impl RemoteActionRegistry {
         let command = command.to_string();
         tauri::async_runtime::spawn(async move {
             // Same trust model as local actions: the command comes from
-            // the user's own action config; the workdir is quoted.
-            let cmd = format!("cd {} && ({})", shell_quote(&git.root), command);
+            // the user's own action config; the workdir is quoted. A
+            // Windows drive root needs `cd /d` (cross-drive) with the
+            // native double-quoted form; POSIX roots keep `cd '<root>'`.
+            let cmd = match super::transport::windows_native_path(&git.root) {
+                Some(_) => format!(
+                    "cd /d {} && ({})",
+                    super::quoting::quote_path_for_exec(&git.root),
+                    command
+                ),
+                None => format!("cd {} && ({})", shell_quote(&git.root), command),
+            };
             let mut budget = LineBudget::new(MAX_OUTPUT_LINES);
             let result = git
                 .session

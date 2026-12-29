@@ -16,7 +16,7 @@ use futures_util::stream::{self, StreamExt};
 use tokio::io::AsyncReadExt;
 
 use super::quoting::shell_quote;
-use super::transport::{DeviceSession, DEFAULT_EXEC_TIMEOUT};
+use super::transport::{windows_sftp_path, DeviceSession, DEFAULT_EXEC_TIMEOUT};
 use crate::projects::{detect_with, ProjectFs, ProjectInfo};
 
 /// Directory scan depth (root + children + workspace members + .NET's
@@ -73,17 +73,141 @@ fn build_find_cmd(root: &str) -> String {
 /// Detect the projects/scripts of the repo at `root` (absolute POSIX path on
 /// the device).
 pub fn detect(session: &Arc<DeviceSession>, root: &str) -> Result<Vec<ProjectInfo>, String> {
-    let cmd = build_find_cmd(root);
-    let out = tauri::async_runtime::block_on(session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?;
-    if out.exit_code == 64 {
-        return Err(format!("repository path not found on device: {root}"));
-    }
-    let out = out.checked("project scan")?;
-    let mut snapshot = SnapshotFs::from_listing(&out.stdout_str(), root);
+    // Windows roots walk over SFTP: the `find`/`awk` probe cannot run
+    // under a cmd.exe or PowerShell default shell.
+    let raw = if windows_sftp_path(root).is_some() {
+        tauri::async_runtime::block_on(walk_windows_listing(session, root))?
+    } else {
+        let cmd = build_find_cmd(root);
+        let out = tauri::async_runtime::block_on(session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?;
+        if out.exit_code == 64 {
+            return Err(format!("repository path not found on device: {root}"));
+        }
+        out.checked("project scan")?.stdout_str()
+    };
+    let mut snapshot = SnapshotFs::from_listing(&raw, root);
     snapshot.contents = fetch_contents(session, root, &snapshot.content_paths())?;
     // The device root doubles as the detection root so root-level project
     // names (Python/Ruby/Make) match the local scan's directory-name default.
     Ok(detect_with(&snapshot, Path::new(root)))
+}
+
+/// The [`build_find_cmd`] listing, produced by walking SFTP for Windows
+/// roots: same `D\t./rel` / `F\t./rel` lines, same pruning and depth
+/// bounds (dirs to [`MAX_DIR_DEPTH`], interesting files to
+/// [`MAX_FILE_DEPTH`]), so [`SnapshotFs`] sees identical input either way.
+async fn walk_windows_listing(session: &Arc<DeviceSession>, root: &str) -> Result<String, String> {
+    use russh_sftp::client::error::Error as SftpError;
+
+    let sftp = session.sftp().await?;
+    let root_trimmed = root.trim_end_matches('/');
+    let mut lines = vec!["D\t.".to_string()];
+    // (absolute dir, root-relative dir, depth in segments below the root)
+    let mut stack = vec![(root_trimmed.to_string(), String::new(), 0usize)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        let entries = match sftp.read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(SftpError::Status(_)) if depth > 0 => continue,
+            Err(SftpError::Status(_)) => {
+                return Err(format!("repository path not found on device: {root}"));
+            }
+            Err(err) => {
+                session.sftp_invalidate();
+                return Err(format!("project scan: {err}"));
+            }
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let child_depth = depth + 1;
+            if entry.file_type().is_dir() {
+                if is_pruned_dir(&name) {
+                    continue;
+                }
+                if child_depth <= MAX_DIR_DEPTH {
+                    lines.push(format!("D\t./{child_rel}"));
+                }
+                if child_depth < MAX_DIR_DEPTH {
+                    stack.push((format!("{dir}/{name}"), child_rel, child_depth));
+                }
+            } else if child_depth <= MAX_FILE_DEPTH && is_interesting_file(&name) {
+                lines.push(format!("F\t./{child_rel}"));
+            }
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Mirrors the `PRUNE_DIRS` literal in [`build_find_cmd`].
+fn is_pruned_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".idea"
+            | ".vscode"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "out"
+            | "bin"
+            | "obj"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".gradle"
+            | ".next"
+            | "vendor"
+    )
+}
+
+/// Mirrors the `INTERESTING_FILES` literal in [`build_find_cmd`]: the
+/// manifest/signal names detection looks for, as existence checks.
+fn is_interesting_file(name: &str) -> bool {
+    matches!(
+        name,
+        "package.json"
+            | "Cargo.toml"
+            | "go.mod"
+            | "pnpm-workspace.yaml"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "bun.lock"
+            | "pyproject.toml"
+            | "requirements.txt"
+            | "setup.py"
+            | "Pipfile"
+            | "manage.py"
+            | "main.py"
+            | "app.py"
+            | "uv.lock"
+            | "poetry.lock"
+            | "main.rs"
+            | "Gemfile"
+            | "Rakefile"
+            | "rails"
+            | "composer.json"
+            | "Makefile"
+            | "makefile"
+            | "GNUmakefile"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradlew"
+            | "gradlew.bat"
+    ) || name.ends_with(".sln")
+        || name.ends_with(".slnx")
+        || name.ends_with(".csproj")
+        || name.ends_with(".fsproj")
+        || name.ends_with(".vbproj")
 }
 
 /// Read the manifests detection parses. Bounded concurrency over the shared
@@ -301,6 +425,23 @@ mod tests {
 
     fn snapshot(raw: &str) -> SnapshotFs {
         SnapshotFs::from_listing(raw, "/home/me/repo")
+    }
+
+    #[test]
+    fn windows_walk_classifiers_mirror_the_find_literals() {
+        assert!(is_pruned_dir(".git"));
+        assert!(is_pruned_dir("node_modules"));
+        assert!(is_pruned_dir("__pycache__"));
+        assert!(!is_pruned_dir("src"));
+        assert!(!is_pruned_dir("package.json"));
+
+        assert!(is_interesting_file("package.json"));
+        assert!(is_interesting_file("Cargo.toml"));
+        assert!(is_interesting_file("gradlew.bat"));
+        assert!(is_interesting_file("MyApp.sln"));
+        assert!(is_interesting_file("Lib.csproj"));
+        assert!(!is_interesting_file("main.rs.txt"));
+        assert!(!is_interesting_file("README.md"));
     }
 
     #[test]

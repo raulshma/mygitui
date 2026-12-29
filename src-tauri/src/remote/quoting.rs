@@ -23,6 +23,29 @@ pub fn shell_quote(s: &str) -> String {
     out
 }
 
+/// Quote one argument for a Windows shell (cmd.exe / PowerShell): wrap in
+/// double quotes. Valid Windows paths cannot contain `"`, so the `\"`
+/// escape only ever fires on garbage input, where it keeps the argument
+/// boundary intact for the receiving program's argv parser instead of
+/// splitting the command line. (`%VAR%` expansion inside cmd.exe double
+/// quotes remains a known edge for paths containing `%`.)
+pub fn windows_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\\\""))
+}
+
+/// Quote a device path for an exec command line, choosing the syntax by
+/// path form: Windows drive paths (any spelling) get the native
+/// `G:/…` form double-quoted — accepted by cmd.exe, PowerShell, and Git
+/// Bash alike — while POSIX paths keep [`shell_quote`]. Detection is by
+/// path shape, the same rule the SFTP browser uses, so a Windows device
+/// reachably browsed as `/G:/…` is also commandable as `G:/…`.
+pub fn quote_path_for_exec(path: &str) -> String {
+    match super::transport::windows_native_path(path) {
+        Some(native) => windows_quote(&native),
+        None => shell_quote(path),
+    }
+}
+
 /// Quote and join arguments with single spaces.
 pub fn shell_quote_all<I, S>(args: I) -> String
 where
@@ -107,6 +130,25 @@ mod tests {
                 "roundtrip {evil:?}"
             );
         }
+    }
+
+    #[test]
+    fn exec_path_quoting_picks_windows_for_drive_paths() {
+        assert_eq!(
+            quote_path_for_exec("/G:/Code/Sim DeAcua"),
+            "\"G:/Code/Sim DeAcua\""
+        );
+        assert_eq!(quote_path_for_exec(r"G:\Code\X"), "\"G:/Code/X\"");
+        assert_eq!(quote_path_for_exec("g:/code"), "\"g:/code\"");
+        assert_eq!(quote_path_for_exec("/home/u/a b"), "'/home/u/a b'");
+        // A drive-relative path is not absolute anywhere: POSIX quoting.
+        assert_eq!(quote_path_for_exec("C:relative"), "'C:relative'");
+    }
+
+    #[test]
+    fn windows_quote_wraps_and_escapes_double_quotes() {
+        assert_eq!(windows_quote("G:/a b"), "\"G:/a b\"");
+        assert_eq!(windows_quote("a\"b"), "\"a\\\"b\"");
     }
 
     #[test]
