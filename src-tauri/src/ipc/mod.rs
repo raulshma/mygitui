@@ -43,7 +43,7 @@ use crate::engine::failure::{self, OpSubject};
 use crate::engine::git_engine::{CheckoutProgress, EngineError};
 use crate::engine::types::{ErrCode, IpcErrorEnvelope, RepoId};
 use crate::forge::ForgeRepo;
-use crate::ops::{CANCELLED_ERR, OpCtx};
+use crate::ops::{OpCtx, CANCELLED_ERR};
 use crate::repo::{RepoHandle, RepoManager};
 
 /// Shared forge execution context. Local repositories run gh in their workdir;
@@ -217,8 +217,7 @@ where
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
         let result = {
             let guard = repo.lock();
-            f(ctx, &guard)
-                .map_err(|e| diagnosed_err(kind, e, Some(&guard), &OpSubject::default()))
+            f(ctx, &guard).map_err(|e| diagnosed_err(kind, e, Some(&guard), &OpSubject::default()))
         };
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(announce) = &announce {
@@ -249,8 +248,7 @@ where
     let announce = mutation_announcer(handle, kind);
     let root = handle.root.clone();
     let (_op_id, rx) = handle.ops().enqueue(kind, move |ctx| {
-        let result =
-            f(ctx).map_err(|e| diagnosed_fresh_err(kind, e, &root, &OpSubject::default()));
+        let result = f(ctx).map_err(|e| diagnosed_fresh_err(kind, e, &root, &OpSubject::default()));
         generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(announce) = &announce {
             announce();

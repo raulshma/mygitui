@@ -3362,7 +3362,7 @@ fn vstr(p: &Value, key: &str) -> Vec<String> {
 // Keep the MGP code and readable message for older clients. New clients
 // receive the same envelope as direct IPC in the optional detail field.
 fn attach_git_recovery(op: &str, error: &mut crate::mgp::ResponseErr) {
-    use crate::engine::failure::{FailureKind, OpSubject, diagnose_text};
+    use crate::engine::failure::{diagnose_text, FailureKind, OpSubject};
     use crate::engine::types::{ErrCode, IpcErrorEnvelope};
     if error.detail.is_some() || !matches!(error.code.as_str(), "engine" | "cli") {
         return;

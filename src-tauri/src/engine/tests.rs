@@ -1325,7 +1325,10 @@ fn blame_keeps_blank_lines_and_unterminated_tail_across_hunks() {
         .blame(&temp, "doc.md", &BlameQuery::default())
         .unwrap();
     assert_eq!(
-        lines.iter().map(|l| (l.line_no, l.text.as_str(), &l.sha)).collect::<Vec<_>>(),
+        lines
+            .iter()
+            .map(|l| (l.line_no, l.text.as_str(), &l.sha))
+            .collect::<Vec<_>>(),
         vec![
             (1, "first", &original),
             (2, "", &original),
@@ -1899,10 +1902,14 @@ fn diff_before_first_commit_uses_an_empty_base() {
     temp.stage("first.txt");
     temp.write("second.txt", "two\n");
 
-    let staged = ENGINE.diff(&temp, &DiffSide::Head, &DiffSide::Index, None, false).unwrap();
+    let staged = ENGINE
+        .diff(&temp, &DiffSide::Head, &DiffSide::Index, None, false)
+        .unwrap();
     assert_eq!(staged.len(), 1);
     assert_eq!(find_by_path(&staged, "first.txt").additions, 1);
-    let worktree = ENGINE.diff(&temp, &DiffSide::Head, &DiffSide::Worktree, None, false).unwrap();
+    let worktree = ENGINE
+        .diff(&temp, &DiffSide::Head, &DiffSide::Worktree, None, false)
+        .unwrap();
     assert_eq!(find_by_path(&worktree, "first.txt").additions, 1);
     assert_eq!(find_by_path(&worktree, "second.txt").additions, 1);
 }

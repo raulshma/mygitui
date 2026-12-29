@@ -1060,7 +1060,8 @@ pub async fn clone_blobless(
     if let (Some(id), Some(token)) = (unregister_key.as_deref(), token.as_ref()) {
         clone_cancel_unregister(id, token);
     }
-    result.map_err(|e| format!("clone_blobless task failed: {e}"))?
+    result
+        .map_err(|e| format!("clone_blobless task failed: {e}"))?
         .map_err(|e| diagnosed_raw("clone", e, &OpSubject::default()))
 }
 

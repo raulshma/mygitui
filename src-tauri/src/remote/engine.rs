@@ -1654,7 +1654,10 @@ impl RemoteGitEngine {
         } else if opts.force_with_lease {
             if let Some(oid) = &opts.lease_expected {
                 args.push(' ');
-                args.push_str(&shell_quote(&format!("--force-with-lease=refs/heads/{}:{oid}", opts.branch)));
+                args.push_str(&shell_quote(&format!(
+                    "--force-with-lease=refs/heads/{}:{oid}",
+                    opts.branch
+                )));
             } else {
                 args.push_str(" --force-with-lease");
             }

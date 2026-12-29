@@ -634,8 +634,15 @@ mod tests {
             lease_expected: Some("abc123".into()),
             ..PushOptions::default()
         };
-        assert_eq!(build_push_args(&options),
-            vec!["push", "--force-with-lease=refs/heads/main:abc123", "origin", "main"]);
+        assert_eq!(
+            build_push_args(&options),
+            vec![
+                "push",
+                "--force-with-lease=refs/heads/main:abc123",
+                "origin",
+                "main"
+            ]
+        );
     }
 
     #[test]

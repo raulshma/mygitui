@@ -7,9 +7,9 @@ use git2::{ErrorClass, ErrorCode, IndexAddOption, Repository, RepositoryInitOpti
 
 use super::super::git_engine::EngineError;
 use super::{
+    checkout_tree_tracked, classify, classify_text, diagnose, diagnose_text as diagnose_text_as,
     AbortableOp, FailureKind, OpSubject, PullStrategy, RecoveryAction, RecoveryPlan,
-    RecoverySection, RecoveryStep, RetryOverrides, SCAN_LIMIT, checkout_tree_tracked, classify,
-    classify_text, diagnose, diagnose_text as diagnose_text_as,
+    RecoverySection, RecoveryStep, RetryOverrides, SCAN_LIMIT,
 };
 use crate::engine::types::{ConflictResolution, ErrCode, IpcErrorEnvelope};
 
@@ -194,12 +194,10 @@ fn envelope_carries_the_plan_additively() {
     assert_eq!(back.message, "boom");
     // An older reader's envelope (no `recovery` key) still parses.
     let legacy = r#"{"mygitui_error":1,"code":"engine","message":"x","detail":null}"#;
-    assert!(
-        serde_json::from_str::<IpcErrorEnvelope>(legacy)
-            .unwrap()
-            .recovery
-            .is_none()
-    );
+    assert!(serde_json::from_str::<IpcErrorEnvelope>(legacy)
+        .unwrap()
+        .recovery
+        .is_none());
 }
 
 #[test]

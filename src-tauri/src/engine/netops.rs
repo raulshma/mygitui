@@ -529,8 +529,11 @@ impl Libgit2Engine {
             ));
         }
         // A background fetch must never change a lease the user confirmed.
-        if opts.force_with_lease && (opts.lease_expected.is_some() || opts.no_verify == Some(true)) {
-            return Err(EngineError::Unsupported("explicit push lease: routed to CLI".into()));
+        if opts.force_with_lease && (opts.lease_expected.is_some() || opts.no_verify == Some(true))
+        {
+            return Err(EngineError::Unsupported(
+                "explicit push lease: routed to CLI".into(),
+            ));
         }
         // git2-rs does not expose libgit2's `git_push_options.flags`
         // (`GIT_PUSH_ATOMIC`): atomicity is only expressible through real

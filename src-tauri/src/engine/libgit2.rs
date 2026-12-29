@@ -606,7 +606,14 @@ fn side_tree<'r>(repo: &'r Repository, side: &DiffSide) -> EngineResult<Option<g
         DiffSide::Worktree | DiffSide::Index => Ok(None),
         DiffSide::Head => match repo.head() {
             Ok(head) => Ok(Some(head.peel_to_tree()?)),
-            Err(e) if matches!(e.code(), git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         },
         DiffSide::Commit(spec) if spec.eq_ignore_ascii_case(EMPTY_TREE_OID) => {

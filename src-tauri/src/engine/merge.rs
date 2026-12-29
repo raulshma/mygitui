@@ -370,11 +370,10 @@ impl Libgit2Engine {
                 "no cherry-pick or revert in progress".into(),
             ));
         }
-        let head = head_commit(repo)?
-            .ok_or_else(|| {
-                EngineError::Invalid("cannot abort: HEAD is unborn".into())
-                    .diagnosed(FailureKind::UnbornHead)
-            })?;
+        let head = head_commit(repo)?.ok_or_else(|| {
+            EngineError::Invalid("cannot abort: HEAD is unborn".into())
+                .diagnosed(FailureKind::UnbornHead)
+        })?;
 
         restore_workdir_to_head(repo, &head)?;
 
