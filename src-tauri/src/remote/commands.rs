@@ -18,7 +18,8 @@ use super::profiles::{
 };
 use super::prompts;
 use super::transport::{
-    test_connect, windows_sftp_path, DeviceRegistry, DeviceSession, DeviceStatus,
+    powershell_encoded_command, test_connect, windows_native_path, windows_sftp_path,
+    DeviceRegistry, DeviceSession, DeviceStatus,
 };
 use crate::repo::RepoManager;
 
@@ -637,6 +638,56 @@ disk_total_kb=1000\ndisk_avail_kb=10\ndisk_mount=/\n";
         assert!(super::device_perf_command(None).contains("df -P '/'"));
     }
 
+    #[test]
+    fn windows_device_perf_command_is_encoded_and_uses_drive_root() {
+        let cmd = super::windows_device_perf_command(Some("/G:/Code/My Repo"));
+        let script = super::super::transport::decode_powershell_encoded_command(
+            &cmd,
+            "powershell -NoProfile -EncodedCommand ",
+        );
+        assert!(script.contains("$drive = 'G:\\'"), "{script}");
+        assert!(script.contains("Win32_OperatingSystem"), "{script}");
+        assert!(script.contains("Win32_Processor"), "{script}");
+        assert!(script.contains("DriveInfo"), "{script}");
+        assert!(script.contains("exit 1"), "{script}");
+
+        let fallback = super::windows_device_perf_command(None);
+        let fb_script = super::super::transport::decode_powershell_encoded_command(
+            &fallback,
+            "powershell -NoProfile -EncodedCommand ",
+        );
+        assert!(fb_script.contains("$env:SystemDrive"), "{fb_script}");
+    }
+
+    #[test]
+    fn parse_device_perf_windows_shape() {
+        let out = "\u{feff}os=Windows\r\n\
+cpus=16\r\n\
+cpu_pct=98.5\r\n\
+mem_total_kb=33554432\r\n\
+mem_avail_kb=16777216\r\n\
+disk_total_kb=524288000\r\n\
+disk_avail_kb=262144000\r\n\
+disk_mount=G:\r\n";
+        let value = super::parse_device_perf_output(out).unwrap();
+        assert_eq!(value.os, "windows");
+        assert_eq!(value.cpu_count, 16);
+        assert_eq!(value.load_average_one, None);
+        assert!((value.cpu_percent.unwrap() - 98.5).abs() < 0.001);
+        assert_eq!(value.memory_total_bytes, 33554432u64 * 1024);
+        assert_eq!(value.memory_used_bytes, 16777216u64 * 1024);
+        assert_eq!(value.storage.as_ref().unwrap().mount, "G:");
+        assert_eq!(value.storage.unwrap().free_bytes, 262144000u64 * 1024);
+        // Windows has no CPU stall signal, so pressure stays None even at 98.5%.
+        assert_eq!(
+            value.pressure.cpu,
+            crate::host::resources::PressureLevel::None
+        );
+
+        // Partial Windows failure (no CPU or memory) must not render as live zeroes.
+        assert!(super::parse_device_perf_output("os=Windows\ncpus=16\n").is_err());
+    }
+
     /// Manual verification of the probe script against the local shell:
     /// `cargo test device_perf_probe_runs_in_local_shell -- --ignored --nocapture`
     #[test]
@@ -771,11 +822,12 @@ pub async fn device_repo_remotes(
 /// `host.resources` reply shape the footer chip renders for paired Hosts
 /// (ADR 0010) — so a Device tab shows real CPU/RAM/disk instead of a
 /// permanent "perf unavailable". Legacy Devices have no daemon to sample
-/// from, so this runs one bounded POSIX probe over the device's existing
-/// SSH session (`/proc` on Linux, `sysctl`/`vm_stat`/`top` on macOS,
-/// `df` for the checkout volume). Pressure is graded crudely from the
-/// raw numbers (no PSI on this lane): the chip's gauges stay honest
-/// because the numbers themselves are live.
+/// from, so this runs one bounded probe over the device's existing SSH
+/// session (`/proc` on Linux, `sysctl`/`vm_stat`/`top` on macOS, `df` for
+/// the checkout volume, or an encoded PowerShell CIM/`DriveInfo` probe on
+/// Windows). Pressure is graded crudely from raw ratios on POSIX (no PSI
+/// on this lane); on Windows, CPU pressure stays `None` to match the
+/// daemon sampler (`host/resources.rs`).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn device_perf_sample(
     device_id: String,
@@ -789,11 +841,19 @@ pub async fn device_perf_sample(
     let session = registry
         .session_for(&profile, &host_key_store(&app))
         .await?;
+    let is_windows = match path.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) if windows_sftp_path(p).is_some() => true,
+        // POSIX absolute path: skip extra SFTP/exec probes on Linux/macOS devices.
+        Some(p) if p.starts_with('/') => false,
+        _ => session.is_windows().await,
+    };
+    let cmd = if is_windows {
+        windows_device_perf_command(path.as_deref())
+    } else {
+        device_perf_command(path.as_deref())
+    };
     let out = session
-        .exec(
-            &device_perf_command(path.as_deref()),
-            std::time::Duration::from_secs(30),
-        )
+        .exec(&cmd, std::time::Duration::from_secs(30))
         .await?;
     if out.exit_code != 0 {
         let detail = out.stderr_str().trim().to_string();
@@ -828,6 +888,43 @@ fn device_perf_command(path: Option<&str>) -> String {
     )
 }
 
+/// Shell-neutral PowerShell probe for Windows SSH devices. Prints the
+/// same `key=value` shape parsed by [`parse_device_perf_output`]. Uses
+/// `Win32_Processor.LoadPercentage` (locale-independent, unlike
+/// `Get-Counter`) and `DriveInfo` for the checkout's drive root.
+fn windows_device_perf_command(path: Option<&str>) -> String {
+    let drive_expr = match path.and_then(windows_native_path) {
+        Some(native) => {
+            let letter = native.as_bytes()[0].to_ascii_uppercase() as char;
+            format!("'{letter}:\\'")
+        }
+        _ => "($env:SystemDrive + '\\')".to_string(),
+    };
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Measure-Object -Property LoadPercentage -Average).Average; \
+         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; \
+         if ($null -eq $cpu -and $null -eq $os) {{ Write-Error 'Failed to query Windows CIM performance metrics'; exit 1 }}; \
+         Write-Output 'os=Windows'; \
+         Write-Output ('cpus=' + [Environment]::ProcessorCount); \
+         if ($null -ne $cpu) {{ Write-Output ('cpu_pct=' + $cpu.ToString([System.Globalization.CultureInfo]::InvariantCulture)) }}; \
+         if ($null -ne $os) {{ \
+           Write-Output ('mem_total_kb=' + $os.TotalVisibleMemorySize); \
+           Write-Output ('mem_avail_kb=' + $os.FreePhysicalMemory) \
+         }}; \
+         $drive = {drive_expr}; \
+         try {{ \
+           $di = New-Object System.IO.DriveInfo($drive); \
+           if ($di.IsReady) {{ \
+             Write-Output ('disk_total_kb=' + [math]::Floor($di.TotalSize / 1024)); \
+             Write-Output ('disk_avail_kb=' + [math]::Floor($di.AvailableFreeSpace / 1024)); \
+             Write-Output ('disk_mount=' + $di.Name.TrimEnd('\\')) \
+           }} \
+         }} catch {{}}"
+    );
+    powershell_encoded_command(&script, &["-NoProfile"])
+}
+
 /// Parse `/proc/stat` aggregate `cpu` fields into (busy, total) jiffies:
 /// busy = total − idle − iowait.
 fn proc_stat_busy_total(line: &str) -> Option<(u64, u64)> {
@@ -846,8 +943,9 @@ fn proc_stat_busy_total(line: &str) -> Option<(u64, u64)> {
 /// Pure: probe `key=value` output → the same typed `HostResources`
 /// the daemon's `host.resources` op returns (single shape for both
 /// lanes; pressure graded with the daemon's own pure graders, prev
-/// level `None` — a one-shot probe has no hysteresis history, and no
-/// PSI exists on this lane, so CPU/memory grade from raw ratios).
+/// level `None` — a one-shot probe has no hysteresis history. No PSI
+/// exists on this lane, so POSIX grades CPU/memory from raw ratios;
+/// Windows keeps CPU pressure `None` to match `host/resources.rs`).
 fn parse_device_perf_output(output: &str) -> Result<crate::host::resources::HostResources, String> {
     use crate::host::resources::{
         grade_available_share, grade_disk, grade_higher_worse, DiskResource, HostPressure,
@@ -855,7 +953,8 @@ fn parse_device_perf_output(output: &str) -> Result<crate::host::resources::Host
     };
     let mut kv: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for line in output.lines() {
-        if let Some((key, value)) = line.trim().split_once('=') {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if let Some((key, value)) = line.split_once('=') {
             kv.insert(key.trim(), value.trim());
         }
     }
@@ -910,6 +1009,18 @@ fn parse_device_perf_output(output: &str) -> Result<crate::host::resources::Host
             }
         }
     }
+    if cpu_percent.is_none() {
+        if let Some(pct) = kv
+            .get("cpu_pct")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            cpu_percent = Some(pct.clamp(0.0, 100.0));
+        }
+    }
+    if os == "windows" && mem_total == 0 && cpu_percent.is_none() {
+        return Err("Windows perf probe returned no CPU or memory metrics".to_owned());
+    }
     let disk_total = num("disk_total_kb") * 1024;
     let disk_free = num("disk_avail_kb") * 1024;
     let disk_mount = kv.get("disk_mount").copied().unwrap_or("").to_string();
@@ -953,7 +1064,13 @@ fn parse_device_perf_output(output: &str) -> Result<crate::host::resources::Host
         storage,
         disks,
         pressure: HostPressure {
-            cpu: grade_higher_worse(cpu_ratio, 0.90, 0.97, PressureLevel::None),
+            // Windows exposes no CPU stall signal (matches host/resources.rs
+            // and the footer popover's platform note).
+            cpu: if os == "windows" {
+                PressureLevel::None
+            } else {
+                grade_higher_worse(cpu_ratio, 0.90, 0.97, PressureLevel::None)
+            },
             memory: grade_available_share(mem_share, PressureLevel::None),
             io: PressureLevel::None,
             disk: grade_disk(disk_free, disk_total, PressureLevel::None),
@@ -1307,21 +1424,21 @@ pub async fn device_clone_checkout(
         }
         let clone_cmd = if is_windows_dest {
             format!(
-                "git clone -- {} {}",
+                "git -c credential.interactive=false clone -- {} {}",
                 super::quoting::windows_quote(&url),
                 super::quoting::quote_path_for_exec(&dest)
             )
         } else {
             format!(
-                "git clone -- {} {}",
+                "GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git -c credential.interactive=false clone -- {} {}",
                 super::quoting::shell_quote(&url),
                 quoted_dest
             )
         };
-        session
+        let clone_out = session
             .exec(&clone_cmd, super::transport::LONG_EXEC_TIMEOUT)
-            .await?
-            .checked("git clone")?;
+            .await?;
+        super::engine::checked_net(clone_out, "git clone")?;
     }
     let (relayed, skipped, relay_error) = relay_to_device(&session, &dest, files.as_deref()).await;
     Ok(json!({

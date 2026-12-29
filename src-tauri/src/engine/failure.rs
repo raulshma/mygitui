@@ -38,6 +38,15 @@ const SCAN_LIMIT: usize = 8 * 1024;
 /// Evidence entries kept in a plan (dirty-file lists, remote reasons…).
 const EVIDENCE_CAP: usize = 20;
 
+/// Single sentinel check for Git Credential Manager failing to access
+/// Windows Credential Manager (`wincredman`) from a non-interactive SSH
+/// session. Shared by failure diagnosis and remote error annotation so the
+/// substring literals live in one place.
+pub(crate) fn is_wincredman_ssh_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("wincredman") && lower.contains("unable to persist credentials")
+}
+
 /// What went wrong, in terms the UI can act on. Coarse on purpose: the
 /// kind picks the explanation and the candidate actions, the plan carries
 /// the concrete parameters.
@@ -649,6 +658,11 @@ static RULES: &[(&str, FailureKind)] = &[
     ("could not read username", FailureKind::AuthFailed),
     ("could not read password", FailureKind::AuthFailed),
     ("terminal prompts disabled", FailureKind::AuthFailed),
+    ("unable to persist credentials", FailureKind::AuthFailed),
+    (
+        "cannot prompt because user interactivity has been disabled",
+        FailureKind::AuthFailed,
+    ),
     ("invalid credentials", FailureKind::AuthFailed),
     ("access denied", FailureKind::AuthFailed),
     ("permission denied (publickey", FailureKind::AuthFailed),

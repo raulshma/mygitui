@@ -1742,13 +1742,14 @@ impl RemoteGitEngine {
             args.push(' ');
             args.push_str(&shell_quote(r));
         }
-        let cmd = self.command(&args);
-        let (output, transfer) = self.stream_with_progress(&cmd, progress)?;
+        let use_posix = self.net_use_posix();
+        let cmd = non_interactive_net_command(&self.root, &args, use_posix);
+        let (output, transfer) = self.stream_net_with_progress(&cmd, use_posix, progress)?;
         // Parse before `checked` consumes the output: a failed `git fetch`
         // used to resolve Ok with refs parsed from its error output, so
         // treat non-zero exits as errors instead.
         let refs = parse_updated_refs(&output.stderr_str());
-        output.checked("fetch")?;
+        checked_net(output, "fetch")?;
         Ok(NetStats {
             received_bytes: transfer.bytes,
             objects: transfer.objects_total,
@@ -1773,11 +1774,12 @@ impl RemoteGitEngine {
             args.push(' ');
             args.push_str(&shell_quote(&opts.branch));
         }
-        let cmd = self.command(&args);
-        let (output, transfer) = self.stream_with_progress(&cmd, progress)?;
+        let use_posix = self.net_use_posix();
+        let cmd = non_interactive_net_command(&self.root, &args, use_posix);
+        let (output, transfer) = self.stream_net_with_progress(&cmd, use_posix, progress)?;
         // Same exit-code guard as `fetch`.
         let refs = parse_updated_refs(&output.stderr_str());
-        output.checked("pull")?;
+        checked_net(output, "pull")?;
         Ok(NetStats {
             received_bytes: transfer.bytes,
             objects: transfer.objects_total,
@@ -1837,30 +1839,33 @@ impl RemoteGitEngine {
                 args.push_str(" --set-upstream");
             }
         }
-        let cmd = self.command(&args);
+        let use_posix = self.net_use_posix();
+        let cmd = non_interactive_net_command(&self.root, &args, use_posix);
         let mut transfer = TransferProgress::default();
-        let output = self
-            .exec_posix_stream(
-                &cmd,
-                LONG_EXEC_TIMEOUT,
-                || false,
-                |_is_stderr, line| {
-                    if let Some(p) = parse_transfer_line(line) {
-                        transfer = p;
-                        progress(PushProgress {
-                            current: p.objects_received,
-                            total: p.objects_total,
-                            bytes: p.bytes,
-                            message: "pushing".to_string(),
-                        });
-                    }
-                    true
-                },
+        let mut on_line = |_is_stderr: bool, line: &str| {
+            if let Some(p) = parse_transfer_line(line) {
+                transfer = p;
+                progress(PushProgress {
+                    current: p.objects_received,
+                    total: p.objects_total,
+                    bytes: p.bytes,
+                    message: "pushing".to_string(),
+                });
+            }
+            true
+        };
+        let output = if use_posix {
+            self.exec_posix_stream(&cmd, LONG_EXEC_TIMEOUT, || false, &mut on_line)?
+        } else {
+            self.block(
+                self.session
+                    .exec_stream(&cmd, LONG_EXEC_TIMEOUT, || false, &mut on_line),
             )?
-            // A rejected `git push` (protected branch, declined delete, auth
-            // failure) exits non-zero — without this check the delete resolved
-            // Ok and the FE toasted success while nothing was deleted.
-            .checked("push")?;
+        };
+        // A rejected `git push` (protected branch, declined delete, auth
+        // failure) exits non-zero — without this check the delete resolved
+        // Ok and the FE toasted success while nothing was deleted.
+        let output = checked_net(output, "push")?;
         Ok(NetStats {
             received_bytes: transfer.bytes,
             objects: transfer.objects_total,
@@ -1868,34 +1873,63 @@ impl RemoteGitEngine {
         })
     }
 
+    /// Whether remote network commands should use the POSIX shell lane
+    /// (`GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`). Always `true` for
+    /// non-Windows paths (zero extra probes); on Windows drive paths, checks
+    /// the cached Git Bash bridge so `PosixSupport::Native` falls back to
+    /// shell-neutral native syntax (`cmd.exe` / PowerShell).
+    fn net_use_posix(&self) -> bool {
+        if windows_sftp_path(&self.root).is_none() {
+            return true;
+        }
+        self.block(self.session.posix_bridge_ready())
+    }
+
+    /// Run a non-interactive network git command (e.g. submodule update/add)
+    /// and check its exit status with full-stderr `wincredman` annotation.
+    fn net_checked(&self, args: &str, what: &str) -> Result<ExecOutput, String> {
+        let use_posix = self.net_use_posix();
+        let cmd = non_interactive_net_command(&self.root, args, use_posix);
+        let out = if use_posix {
+            self.exec_posix(&cmd, LONG_EXEC_TIMEOUT)?
+        } else {
+            self.block(self.session.exec(&cmd, LONG_EXEC_TIMEOUT))?
+        };
+        checked_net(out, what)
+    }
+
     /// Shared fetch/pull streaming loop with live progress emission.
     /// Returns the buffered output plus the LAST parsed transfer-progress
     /// line: git's progress output carries the cumulative totals, and the
     /// CLI prints no end-of-transfer summary, so the final line is what the
     /// `NetStats` report.
-    fn stream_with_progress(
+    fn stream_net_with_progress(
         &self,
         cmd: &str,
+        use_posix: bool,
         progress: &mut (dyn FnMut(FetchProgress) + Send),
     ) -> Result<(ExecOutput, TransferProgress), String> {
         let mut last = TransferProgress::default();
-        let output = self.exec_posix_stream(
-            cmd,
-            LONG_EXEC_TIMEOUT,
-            || false,
-            |_is_stderr, line| {
-                if let Some(p) = parse_transfer_line(line) {
-                    last = p;
-                    progress(FetchProgress {
-                        bytes: p.bytes,
-                        objects_total: p.objects_total,
-                        objects_received: p.objects_received,
-                        done: p.done,
-                    });
-                }
-                true
-            },
-        )?;
+        let mut on_line = |_is_stderr: bool, line: &str| {
+            if let Some(p) = parse_transfer_line(line) {
+                last = p;
+                progress(FetchProgress {
+                    bytes: p.bytes,
+                    objects_total: p.objects_total,
+                    objects_received: p.objects_received,
+                    done: p.done,
+                });
+            }
+            true
+        };
+        let output = if use_posix {
+            self.exec_posix_stream(cmd, LONG_EXEC_TIMEOUT, || false, &mut on_line)?
+        } else {
+            self.block(
+                self.session
+                    .exec_stream(cmd, LONG_EXEC_TIMEOUT, || false, &mut on_line),
+            )?
+        };
         Ok((output, last))
     }
 
@@ -3059,7 +3093,7 @@ impl RemoteGitEngine {
         if recursive {
             args.push_str(" --recursive");
         }
-        self.git_checked(&args, "submodule update")?;
+        self.net_checked(&args, "submodule update")?;
         Ok(())
     }
 
@@ -3122,7 +3156,7 @@ impl RemoteGitEngine {
         args.push_str(&shell_quote(url));
         args.push(' ');
         args.push_str(&shell_quote(path));
-        self.git_checked(&args, "submodule add")?;
+        self.net_checked(&args, "submodule add")?;
         Ok(())
     }
 
@@ -3468,6 +3502,51 @@ pub fn git_command_posix(root: &str, args: &str) -> String {
         quote_device_path(root),
         args
     )
+}
+
+/// Build a remote network `git` command (`fetch` / `pull` / `push` /
+/// `submodule`) that disables interactive credential prompts. When
+/// `use_posix_shell` is true, prepends `GIT_TERMINAL_PROMPT=0` and
+/// `GCM_INTERACTIVE=never` (POSIX shell syntax); when false (Windows
+/// `cmd.exe` / PowerShell fallback without Git Bash), emits native quoting
+/// and relies on the shell-neutral `-c credential.interactive=false` flag.
+pub fn non_interactive_net_command(root: &str, args: &str, use_posix_shell: bool) -> String {
+    let args = format!("-c credential.interactive=false {args}");
+    if use_posix_shell {
+        format!(
+            "GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never {}",
+            git_command_posix(root, &args)
+        )
+    } else {
+        git_command(root, &args)
+    }
+}
+
+/// Check a remote network command's exit status, inspecting the FULL stderr
+/// before `ExecOutput::checked` truncates it to the last 400 bytes so
+/// `wincredman` failures are reliably annotated.
+pub(crate) fn checked_net(output: ExecOutput, what: &str) -> Result<ExecOutput, String> {
+    if output.exit_code == 0 {
+        return Ok(output);
+    }
+    let full_stderr = output.stderr_str();
+    let err = output.checked(what).unwrap_err();
+    Err(annotate_remote_net_error(err, &full_stderr))
+}
+
+/// Append actionable guidance when Windows Credential Manager (`wincredman`)
+/// fails inside a non-interactive SSH session. Uses the single sentinel
+/// predicate in `engine::failure`.
+pub fn annotate_remote_net_error(err: String, full_stderr: &str) -> String {
+    if crate::engine::failure::is_wincredman_ssh_error(full_stderr) {
+        format!(
+            "{err} — Windows Credential Manager ('wincredman') is unavailable in non-interactive SSH sessions. \
+             Switch the remote URL to SSH, or configure a credential store that works in non-interactive SSH \
+             sessions on the remote Windows machine (note: DPAPI also fails under public-key S4U logons)."
+        )
+    } else {
+        err
+    }
 }
 
 fn unix_secs() -> i64 {
@@ -5224,5 +5303,48 @@ mod tests {
         assert_eq!(temp_files_in(&dir), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_interactive_net_command_disables_prompts() {
+        let cmd = non_interactive_net_command(
+            "/G:/Code/My Repo",
+            "push --progress 'origin' 'main'",
+            true,
+        );
+        assert!(cmd.starts_with("GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git "));
+        assert!(cmd.contains("-C 'G:/Code/My Repo'"));
+        assert!(cmd.contains("-c credential.interactive=false push --progress 'origin' 'main'"));
+
+        let native = non_interactive_net_command(
+            "/G:/Code/My Repo",
+            "push --progress 'origin' 'main'",
+            false,
+        );
+        assert!(native.starts_with("git --no-optional-locks -C \"G:/Code/My Repo\" "));
+        assert!(!native.contains("GIT_TERMINAL_PROMPT=0"));
+        assert!(native.contains("-c credential.interactive=false push --progress 'origin' 'main'"));
+    }
+
+    #[test]
+    fn annotate_remote_net_error_explains_wincredman_over_ssh() {
+        let raw = "push failed (exit 128): fatal: Unable to persist credentials with the 'wincredman' credential store.".to_string();
+        let annotated = annotate_remote_net_error(raw.clone(), &raw);
+        assert!(annotated.starts_with(&raw));
+        assert!(annotated.contains("non-interactive SSH"));
+        assert!(annotated.contains("Switch the remote URL to SSH"));
+        assert!(annotated.contains("DPAPI also fails under public-key S4U logons"));
+
+        // Long stderr where `ExecOutput::checked` truncated the leading wincredman line.
+        let full_stderr = format!(
+            "fatal: Unable to persist credentials with the 'wincredman' credential store.\n{}",
+            "x".repeat(500)
+        );
+        let truncated = format!("push failed (exit 128): …{}", "x".repeat(400));
+        let from_full = annotate_remote_net_error(truncated.clone(), &full_stderr);
+        assert!(from_full.contains("non-interactive SSH"), "{from_full}");
+
+        let other = "push failed (exit 1): non-fast-forward".to_string();
+        assert_eq!(annotate_remote_net_error(other.clone(), &other), other);
     }
 }

@@ -590,6 +590,18 @@ fn git_stderr_classes() {
             FailureKind::AuthFailed,
         ),
         (
+            "fatal: Unable to persist credentials with the 'wincredman' credential store.",
+            FailureKind::AuthFailed,
+        ),
+        (
+            "fatal: Cannot prompt because user interactivity has been disabled.",
+            FailureKind::AuthFailed,
+        ),
+        (
+            "fatal: branch 'feature/wincredman' not found",
+            FailureKind::RefNotFound,
+        ),
+        (
             "fatal: 'https://x/y/': unable to access ... : server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none",
             FailureKind::TlsVerifyFailed,
         ),

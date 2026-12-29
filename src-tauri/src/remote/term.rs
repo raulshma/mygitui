@@ -336,8 +336,9 @@ impl RegistryInner {
 impl RemoteShellRegistry {
     /// Create a shell session on the device behind `repo_id`. The shell
     /// starts in the repo's workdir on the device (`remote.root`), not in
-    /// the device user's home dir — the channel execs
-    /// `cd <root> && exec $SHELL` after the pty request (see
+    /// the device user's home dir — on POSIX devices the channel execs
+    /// `cd <root> && exec $SHELL`, and on Windows drive roots it runs an
+    /// encoded PowerShell `-NoLogo -NoProfile -NoExit` command (see
     /// `DeviceSession::shell`).
     #[allow(clippy::too_many_arguments)]
     pub async fn create(

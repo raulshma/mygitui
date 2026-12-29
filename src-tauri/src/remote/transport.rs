@@ -1376,13 +1376,14 @@ impl DeviceSession {
     /// owned by the caller; dropping it closes the remote shell.
     ///
     /// `cwd` starts the shell in that directory (the repo root on the
-    /// device): after the pty request the channel execs
-    /// `cd <cwd> && exec "${SHELL:-/bin/sh}"` instead of a plain shell
-    /// request — the SSH server would otherwise start the shell in the
-    /// user's home dir. The exec command runs under the remote user's
-    /// login shell, so `$SHELL` expands there; the fallback covers login
-    /// shells that don't export it. `cwd` MUST pass through
-    /// [`shell_quote`] (paths with spaces/metacharacters).
+    /// device): on POSIX devices the channel execs
+    /// `cd <cwd> && exec "${SHELL:-/bin/sh}"` (where `cwd` MUST pass
+    /// through [`shell_quote`]) instead of a plain shell request — the
+    /// SSH server would otherwise start the shell in the user's home dir.
+    /// On Windows devices (drive paths), the channel runs a shell-neutral
+    /// encoded PowerShell command with `-NoLogo -NoProfile -NoExit` so it
+    /// works regardless of whether OpenSSH's default shell is cmd.exe,
+    /// PowerShell, pwsh, or Git Bash without double-sourcing `$PROFILE`.
     pub async fn shell(
         &self,
         rows: u32,
@@ -1402,7 +1403,11 @@ impl DeviceSession {
                     .map_err(|e| format!("shell request failed: {e}"))?;
             }
             Some(dir) => {
-                let cmd = format!("cd {} && exec \"${{SHELL:-/bin/sh}}\"", shell_quote(dir));
+                let cmd = if let Some(native) = windows_native_path(dir) {
+                    windows_shell_command(&native)
+                } else {
+                    format!("cd {} && exec \"${{SHELL:-/bin/sh}}\"", shell_quote(dir))
+                };
                 channel
                     .exec(true, cmd.as_bytes().to_vec())
                     .await
@@ -1410,6 +1415,22 @@ impl DeviceSession {
             }
         }
         Ok(channel)
+    }
+
+    /// Whether this SSH device is Windows (cached SFTP home shaped like a
+    /// drive path). Falls back to the Git Bash bridge probe only when SFTP
+    /// home resolution fails.
+    pub(super) async fn is_windows(&self) -> bool {
+        if let Ok(home) = self.home_dir().await {
+            return windows_sftp_path(&home).is_some();
+        }
+        self.posix_bridge_ready().await
+    }
+
+    /// Whether the Git Bash bridge is resolved and ready for POSIX scripts
+    /// on this session (cached in `posix_support`).
+    pub(super) async fn posix_bridge_ready(&self) -> bool {
+        matches!(self.posix_support().await, Some(PosixSupport::Bridge(_)))
     }
 
     /// Change the pty size of an existing shell channel.
@@ -1641,13 +1662,54 @@ fn posix_bridge_bash_candidates(exec_path: &str) -> Vec<String> {
     out
 }
 
+/// Encode a PowerShell script as a shell-neutral `-EncodedCommand` line
+/// (bare UTF-16LE base64 token, passed unchanged by cmd.exe, PowerShell,
+/// pwsh, and Git Bash).
+pub(super) fn powershell_encoded_command(script: &str, flags: &[&str]) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    format!("powershell {} -EncodedCommand {encoded}", flags.join(" "))
+}
+
+#[cfg(test)]
+pub(super) fn decode_powershell_encoded_command(cmd: &str, prefix: &str) -> String {
+    use base64::Engine as _;
+    let encoded = cmd
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("expected prefix {prefix:?} in {cmd:?}"));
+    assert!(is_bridge_safe_path(encoded), "token safe: {encoded}");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16(&units).unwrap()
+}
+
+/// Build a shell-neutral command that opens an interactive PowerShell
+/// session rooted at `native_dir` on a Windows SSH device. `-NoProfile`
+/// avoids double-sourcing `$PROFILE` when OpenSSH's default shell is
+/// already PowerShell.
+fn windows_shell_command(native_dir: &str) -> String {
+    let ps_dir = native_dir.replace('/', "\\").replace('\'', "''");
+    let script = format!("Set-Location -LiteralPath '{ps_dir}'");
+    powershell_encoded_command(&script, &["-NoLogo", "-NoProfile", "-NoExit"])
+}
+
 /// Build the shell-neutral probe that reports three lines: Git Bash's
 /// short path, the device temp directory's short path, and the temp
 /// directory's long path. `-EncodedCommand` carries the PowerShell script
 /// as a bare base64 token, which cmd.exe, PowerShell, and Git Bash all
 /// pass through unchanged.
 fn windows_bridge_paths_probe(bash_long: &str) -> String {
-    use base64::Engine as _;
     let ps_bash = bash_long.replace('/', "\\").replace('\'', "''");
     let script = format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
@@ -1657,12 +1719,7 @@ fn windows_bridge_paths_probe(bash_long: &str) -> String {
          $fso.GetFolder($t).ShortPath; \
          Write-Output $t"
     );
-    let utf16: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    format!("powershell -NoProfile -EncodedCommand {encoded}")
+    powershell_encoded_command(&script, &["-NoProfile"])
 }
 
 /// Normalize a path reported by the Windows probe to forward slashes and
@@ -1876,28 +1933,25 @@ mod tests {
 
     #[test]
     fn bridge_paths_probe_is_encoded_and_shell_neutral() {
-        use base64::Engine as _;
         let cmd = windows_bridge_paths_probe("C:/Program Files/Git/bin/bash.exe");
-        let encoded = cmd
-            .strip_prefix("powershell -NoProfile -EncodedCommand ")
-            .expect("encoded command prefix");
-        assert!(is_bridge_safe_path(encoded), "token safe: {encoded}");
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap();
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        let script = String::from_utf16(&units).unwrap();
+        let script =
+            decode_powershell_encoded_command(&cmd, "powershell -NoProfile -EncodedCommand ");
         assert!(script.contains("ShortPath"), "{script}");
         assert!(script.contains("GetTempPath"), "{script}");
         assert!(
             script.contains(r"C:\Program Files\Git\bin\bash.exe"),
             "{script}"
         );
+    }
+
+    #[test]
+    fn windows_shell_command_is_encoded_and_escapes_quotes() {
+        let cmd = windows_shell_command("G:/Code/O'Brien Repo");
+        let script = decode_powershell_encoded_command(
+            &cmd,
+            "powershell -NoLogo -NoProfile -NoExit -EncodedCommand ",
+        );
+        assert_eq!(script, r"Set-Location -LiteralPath 'G:\Code\O''Brien Repo'");
     }
 
     #[test]
