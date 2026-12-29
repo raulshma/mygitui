@@ -260,7 +260,7 @@ pub struct DeviceSession {
     /// Single-flight gate for the auto-reconnect loop: the 5 s watchdog
     /// ticks must not stack reconnect tasks for one death episode.
     reconnecting: AtomicBool,
-    /// Cached `$HOME` resolved once per session.
+    /// Cached SFTP home directory for this session.
     home_dir: tokio::sync::OnceCell<String>,
 }
 
@@ -837,24 +837,26 @@ impl DeviceSession {
         finish_exec_to_writer(exit_code, stderr)
     }
 
-    /// Cached `$HOME` for this device session (resolved once via SSH exec).
+    /// Use the server's SFTP working directory. Shell HOME can refer to a
+    /// different namespace (e.g. Git Bash), or be unavailable in cmd.exe.
     pub async fn home_dir(&self) -> Result<String, String> {
-        let home = self
-            .home_dir
+        self.home_dir
             .get_or_try_init(|| async {
-                let out = self
-                    .exec("printf '%s' \"$HOME\"", DEFAULT_EXEC_TIMEOUT)
-                    .await?
-                    .checked("resolve remote HOME")?;
-                let home = out.stdout_str().trim().to_string();
-                if home.is_empty() {
-                    Ok::<String, String>("/".to_string())
-                } else {
-                    Ok(home)
+                let sftp = self.sftp().await?;
+                let home = sftp.canonicalize(".").await.map_err(|err| {
+                    if !matches!(err, russh_sftp::client::error::Error::Status(_)) {
+                        self.sftp_invalidate();
+                    }
+                    format!("resolve SFTP home: {err}")
+                })?;
+                let home = windows_sftp_path(&home).unwrap_or(home);
+                if !home.starts_with('/') {
+                    return Err(format!("SFTP returned a relative home directory: {home}"));
                 }
+                Ok(home)
             })
-            .await?;
-        Ok(home.clone())
+            .await
+            .cloned()
     }
 
     async fn drive_stream(
@@ -1298,20 +1300,43 @@ fn feed_stream_lines(
     keep_going
 }
 
-/// One-shot connect test for the "Test connection" button: dials, runs a
-/// trivial command, disconnects. Nothing is cached.
+/// Keep drive paths absolute in the slash-based device browser and SSH URIs.
+/// Detect the remote path format independently of the client OS.
+pub(super) fn windows_sftp_path(path: &str) -> Option<String> {
+    let drive = path.strip_prefix('/').unwrap_or(path);
+    match drive.as_bytes() {
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..] => {
+            Some(format!("/{}", drive.replace('\\', "/")))
+        }
+        [b'a'..=b'z' | b'A'..=b'Z', b':'] => Some(format!("/{drive}/")),
+        _ => None,
+    }
+}
+
+/// Check both Git execution and the SFTP home used by the device browser.
 pub async fn test_connect(
     profile: &DeviceProfile,
     host_key_store: &Arc<HostKeyStore>,
 ) -> Result<String, String> {
     let session = DeviceSession::new(profile, host_key_store.clone());
     session.ensure_connected().await?;
-    let out = session
-        .exec("uname -s && git --version", DEFAULT_EXEC_TIMEOUT)
-        .await
-        .map_err(|e| format!("connected, but probe failed: {e}"))?;
+    let result = async {
+        let home = session.home_dir().await?;
+        session
+            .sftp()
+            .await?
+            .read_dir(&home)
+            .await
+            .map_err(|e| format!("cannot browse {home}: {e}"))?;
+        let out = session
+            .exec("git --version", DEFAULT_EXEC_TIMEOUT)
+            .await?
+            .checked("git --version")?;
+        Ok(out.stdout_str().trim().to_string())
+    }
+    .await;
     session.disconnect().await;
-    Ok(out.stdout_str().trim().to_string())
+    result
 }
 
 /// Pool of live sessions keyed by device id.
@@ -1403,6 +1428,23 @@ impl DeviceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_device_paths_use_sftp_drive_syntax() {
+        for path in [
+            r"C:\Users\Test User",
+            "C:/Users/Test User",
+            "/C:/Users/Test User",
+        ] {
+            assert_eq!(
+                windows_sftp_path(path).as_deref(),
+                Some("/C:/Users/Test User")
+            );
+        }
+        assert_eq!(windows_sftp_path("/d:").as_deref(), Some("/d:/"));
+        assert_eq!(windows_sftp_path("/home/user"), None);
+        assert_eq!(windows_sftp_path("C:relative"), None);
+    }
 
     #[test]
     fn watchdog_hysteresis_needs_two_consecutive_closed_ticks() {

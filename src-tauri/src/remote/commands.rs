@@ -17,7 +17,7 @@ use super::profiles::{
     self, delete_secrets, sanitize_profile, AuthKind, DeviceAuth, DeviceProfile, DeviceStore,
 };
 use super::prompts;
-use super::transport::{test_connect, DeviceRegistry, DeviceStatus};
+use super::transport::{test_connect, windows_sftp_path, DeviceRegistry, DeviceStatus};
 use crate::repo::RepoManager;
 
 /// `<app-data>/remote/…` stores rooted at the app data dir.
@@ -360,8 +360,8 @@ pub async fn device_browse_dir(
     };
     // Paths in a device browse are ABSOLUTE (unlike repo browsing).
     for entry in listing.entries.iter_mut() {
-        entry.path = if dir == "/" {
-            format!("/{}", entry.name)
+        entry.path = if dir.ends_with('/') {
+            format!("{dir}{}", entry.name)
         } else {
             format!("{}/{}", dir, entry.name)
         };
@@ -370,31 +370,19 @@ pub async fn device_browse_dir(
     Ok(listing)
 }
 
-/// Resolve the device's home directory (cached per [`DeviceSession`]).
-async fn remote_home(session: &super::transport::DeviceSession) -> Result<String, String> {
-    session.home_dir().await
-}
-
 async fn resolve_browse_path(
     session: &super::transport::DeviceSession,
     path: &str,
 ) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed == "~" || trimmed == "/" {
-        // Resolve the device home directory once per call (cheap).
-        let home = remote_home(session).await?;
-        return Ok(if home.is_empty() {
-            "/".to_string()
-        } else {
-            home
-        });
+        return session.home_dir().await;
     }
-    // `~`-expansion passthrough.
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = remote_home(session).await?;
+        let home = session.home_dir().await?;
         return Ok(format!("{}/{}", home.trim_end_matches('/'), rest));
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    Ok(windows_sftp_path(trimmed).unwrap_or_else(|| trimmed.trim_end_matches('/').to_string()))
 }
 
 /// Find git repositories under `path` (default: home), depth-limited,
@@ -412,17 +400,25 @@ pub async fn device_scan_repos(
     let session = registry
         .session_for(&profile, &host_key_store(&app))
         .await?;
-    let base = match root.as_deref() {
-        Some(r) if !r.trim().is_empty() => r.trim().to_string(),
-        _ => {
-            let home = remote_home(&session).await?;
-            if home.is_empty() {
-                "/".to_string()
-            } else {
-                home
-            }
-        }
+    scan_repos(&session, root.as_deref()).await
+}
+
+pub async fn scan_repos(
+    session: &super::transport::DeviceSession,
+    root: Option<&str>,
+) -> Result<Vec<DeviceRepoCandidate>, String> {
+    let base = match root.map(str::trim) {
+        Some("/") => "/".to_string(),
+        other => resolve_browse_path(session, other.unwrap_or_default()).await?,
     };
+    if windows_sftp_path(&base).is_some() {
+        return tokio::time::timeout(
+            super::transport::LONG_EXEC_TIMEOUT,
+            scan_windows_repos(session, base),
+        )
+        .await
+        .map_err(|_| "device repository scan timed out".to_string())?;
+    }
     let cmd = format!(
         "find {} -xdev -maxdepth 4 \
          \\( -name node_modules -o -name target -o -name dist -o -name build -o -name .cache \\) -prune \
@@ -434,6 +430,61 @@ pub async fn device_scan_repos(
         .await?;
     let out = out.checked("scan")?;
     Ok(parse_scan_repo_candidates(&out.stdout_str()))
+}
+
+/// Windows OpenSSH may run cmd.exe or PowerShell. Walk the same SFTP
+/// namespace as the browser without relying on a shell or Unix utilities.
+async fn scan_windows_repos(
+    session: &super::transport::DeviceSession,
+    base: String,
+) -> Result<Vec<DeviceRepoCandidate>, String> {
+    use russh_sftp::{client::error::Error, protocol::StatusCode};
+
+    let sftp = session.sftp().await?;
+    let mut pending = vec![(base, 0)];
+    let mut repos = Vec::new();
+    while let Some((dir, depth)) = pending.pop() {
+        let entries = match sftp.read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(Error::Status(status))
+                if depth > 0
+                    && matches!(
+                        status.status_code,
+                        StatusCode::PermissionDenied | StatusCode::NoSuchFile
+                    ) =>
+            {
+                continue
+            }
+            Err(err) => {
+                if !matches!(err, Error::Status(_)) {
+                    session.sftp_invalidate();
+                }
+                return Err(format!("scan {dir}: {err}"));
+            }
+        };
+        let parent = dir.trim_end_matches('/');
+        for entry in entries {
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(".git") {
+                repos.push(DeviceRepoCandidate {
+                    name: parent.rsplit('/').next().unwrap_or(parent).to_string(),
+                    path: dir.clone(),
+                });
+                if repos.len() == 200 {
+                    return Ok(repos);
+                }
+            } else if depth < 3
+                && entry.file_type().is_dir()
+                && !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "node_modules" | "target" | "dist" | "build" | ".cache"
+                )
+            {
+                pending.push((format!("{parent}/{name}"), depth + 1));
+            }
+        }
+    }
+    Ok(repos)
 }
 
 /// Strip trailing `/.git` from `find ... -name .git -print -prune` output

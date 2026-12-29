@@ -25,7 +25,7 @@ use mygitui_lib::remote::transport::{DeviceRegistry, DEFAULT_EXEC_TIMEOUT};
 use mygitui_lib::remote::workspace::RemoteWorkspace;
 
 const DEVICE_ID: &str = "churn-test-device";
-const HOME: &str = "/home/tester";
+const HOME: &str = "/C:/Users/Test User";
 
 /// Deterministic xorshift RNG (rand_core 0.10 dropped `OsRng`; the server
 /// key just needs to fill 32 bytes).
@@ -150,7 +150,23 @@ impl russh::server::Handler for FakeSsh {
     ) -> Result<(), Self::Error> {
         self.execs.fetch_add(1, Ordering::SeqCst);
         let cmd = String::from_utf8_lossy(data).to_string();
-        let out = if cmd.contains("$HOME") { HOME } else { "main" };
+        if cmd.starts_with("find ") {
+            let _ = session.extended_data(channel, 1, "The system cannot find the path specified.");
+            let _ = session.exit_status_request(channel, 255);
+            let _ = session.close(channel);
+            return Ok(());
+        }
+        if cmd == "git --version" {
+            let _ = session.extended_data(channel, 1, "git unavailable");
+            let _ = session.exit_status_request(channel, 1);
+            let _ = session.close(channel);
+            return Ok(());
+        }
+        let out = if cmd.contains("$HOME") {
+            "$HOME"
+        } else {
+            "main"
+        };
         let _ = session.data(channel, out);
         let _ = session.exit_status_request(channel, 0);
         let _ = session.close(channel);
@@ -174,7 +190,7 @@ impl russh::server::Handler for FakeSsh {
     }
 }
 
-/// One-directory SFTP server: each `opendir` gets two entries, then EOF.
+/// Windows-style home with a single Git project. Each directory returns two entries, then EOF.
 struct FakeSftp {
     readdir_calls: usize,
 }
@@ -194,15 +210,27 @@ impl russh_sftp::server::Handler for FakeSftp {
         Ok(Version::new())
     }
 
-    async fn opendir(&mut self, id: u32, _path: String) -> Result<Handle, Self::Error> {
-        self.readdir_calls = 0;
-        Ok(Handle {
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        assert_eq!(path, ".");
+        Ok(Name {
             id,
-            handle: "dir".to_string(),
+            files: vec![File {
+                filename: HOME.into(),
+                longname: String::new(),
+                attrs: FileAttributes::dummy(),
+            }],
         })
     }
 
-    async fn readdir(&mut self, id: u32, _handle: String) -> Result<Name, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if path != HOME && path != format!("{HOME}/project") {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.readdir_calls = 0;
+        Ok(Handle { id, handle: path })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
         if self.readdir_calls > 0 {
             return Err(StatusCode::Eof);
         }
@@ -215,7 +243,7 @@ impl russh_sftp::server::Handler for FakeSftp {
             id,
             files: vec![
                 File {
-                    filename: "project".to_string(),
+                    filename: if handle == HOME { "project" } else { ".git" }.into(),
                     longname: String::new(),
                     attrs: dir,
                 },
@@ -455,6 +483,23 @@ async fn status_events_match_dials() {
         17,
         "one SFTP channel for 3 rounds"
     );
+    // Windows OpenSSH exposes drive paths via SFTP, without a POSIX shell.
+    let home = session.home_dir().await.unwrap();
+    let workspace = RemoteWorkspace::new(session.clone(), home.clone());
+    let listing =
+        tokio::task::spawn_blocking(move || workspace.list_dir_with_gitlinks("", false, false))
+            .await
+            .unwrap();
+    let scan = mygitui_lib::remote::commands::scan_repos(&session, None).await;
+    assert!(
+        listing.is_ok() && scan.is_ok(),
+        "browse {listing:?}, scan {scan:?}"
+    );
+    assert_eq!(home, HOME);
+    let repos = scan.unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].path, format!("{HOME}/project"));
+    assert_eq!(execs.load(Ordering::SeqCst), 16);
     let _ = profiles::delete_secrets(DEVICE_ID);
 
     // ---- Phase 2: a dropped connection re-dials exactly once ------------
@@ -600,6 +645,18 @@ async fn status_events_match_dials() {
     session.sftp_invalidate();
     session.sftp().await.expect("open after cooldown clears");
     assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+    // A successful SSH dial and home listing must not mask a failed Git probe.
+    let store = Arc::new(HostKeyStore::under_dir(
+        &std::env::temp_dir().join(format!("mygitui-churn-{}-probe", std::process::id())),
+    ));
+    store
+        .trust(&format!("127.0.0.1:{port}"), &algo, &fingerprint)
+        .unwrap();
+    let err = mygitui_lib::remote::transport::test_connect(&test_profile(port), &store)
+        .await
+        .unwrap_err();
+    assert!(err.contains("git --version failed (exit 1)"), "{err}");
 
     let _ = profiles::delete_secrets(DEVICE_ID);
 }

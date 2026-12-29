@@ -373,7 +373,7 @@ impl RemoteWorkspace {
             let read_dir = sftp
                 .read_dir(&abs)
                 .await
-                .map_err(|e| SftpOpError::from_sftp(&format!("read_dir {rel}"), e))?;
+                .map_err(|e| SftpOpError::from_sftp(&format!("read_dir {abs}"), e))?;
             let mut out: Vec<(String, bool, bool, Option<u64>)> = Vec::new(); // name, is_dir, is_symlink, size
             for entry in read_dir {
                 let name = entry.file_name();
