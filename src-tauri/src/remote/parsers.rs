@@ -947,28 +947,46 @@ pub fn parse_rebase_todo(raw: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// Parse `git bisect log` into (marks, orig_head-ish info). Marks: lines
-/// `# good: [sha] subject` / `git bisect good <sha>`.
+/// Parse `git bisect log` into marks. Newer git writes a `# good: [sha] subject`
+/// comment before the `git bisect good <sha>` action (and `# bad:` / `# skip:`
+/// alike); older git only writes the actions. Accept both shapes, keeping the
+/// first occurrence of each identical mark so a comment/action pair counts once.
 pub fn parse_bisect_log(raw: &str) -> Vec<(String, String)> {
-    // (mark, sha) oldest first.
+    fn push_mark(out: &mut Vec<(String, String)>, mark: &str, sha: &str) {
+        if sha.is_empty() {
+            return;
+        }
+        if out.iter().any(|(m, s)| m == mark && s == sha) {
+            return;
+        }
+        out.push((mark.to_string(), sha.to_string()));
+    }
+
     let mut out = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
-        if let Some(rest) = line
-            .strip_prefix("git bisect ")
-            .and_then(|r| r.strip_prefix("good "))
-        {
-            out.push(("good".into(), first_sha(rest)));
-        } else if let Some(rest) = line
-            .strip_prefix("git bisect ")
-            .and_then(|r| r.strip_prefix("bad "))
-        {
-            out.push(("bad".into(), first_sha(rest)));
-        } else if let Some(rest) = line
-            .strip_prefix("git bisect ")
-            .and_then(|r| r.strip_prefix("skip "))
-        {
-            out.push(("skip".into(), first_sha(rest)));
+        // Comment shape: `# good: [<sha>] subject` (also bad / skip).
+        if let Some(rest) = line.strip_prefix("# ") {
+            for mark in ["good", "bad", "skip"] {
+                if let Some(after) = rest.strip_prefix(mark) {
+                    if let Some(after_colon) = after.strip_prefix(": [") {
+                        if let Some((sha, _)) = after_colon.split_once(']') {
+                            push_mark(&mut out, mark, sha.trim());
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Action shape: `git bisect good <sha>` (older git and later marks).
+        if let Some(rest) = line.strip_prefix("git bisect ") {
+            for mark in ["good", "bad", "skip"] {
+                if let Some(after) = rest.strip_prefix(mark).and_then(|r| r.strip_prefix(' ')) {
+                    push_mark(&mut out, mark, &first_sha(after));
+                    break;
+                }
+            }
         }
     }
     out
@@ -1601,12 +1619,24 @@ local\t2222222222222222222222222222222222222222\t \t\t\n";
         assert_eq!(plan[0], ("pick".into(), "1234567".into(), "first".into()));
         assert_eq!(plan[1].0, "fixup");
 
-        let blog = "# bad: [aaa] bad commit\n# good: [bbb] good one\ngit bisect good ccc\ngit bisect bad ddd\n";
+        // Real `git bisect log` shape (git 2.5x+): the initial marks live only
+        // as `# good:`/`# bad:` comment lines beside `git bisect start`, and
+        // each later mark is written as comment + action. A mark pair must
+        // count once; old logs with action lines alone still parse.
+        let blog = "# bad: [aaa] bad commit\n# good: [bbb] good one\ngit bisect start 'aaa' 'bbb'\n# good: [ccc] marked good\ngit bisect good ccc\ngit bisect skip ddd\n";
         let marks = parse_bisect_log(blog);
-        // '# '-prefixed history lines are comments carrying marks too, but our
-        // parser deliberately reads only the command lines (replayable form).
         assert_eq!(
             marks,
+            vec![
+                ("bad".into(), "aaa".into()),
+                ("good".into(), "bbb".into()),
+                ("good".into(), "ccc".into()),
+                ("skip".into(), "ddd".into()),
+            ]
+        );
+        let old_style = "git bisect good ccc\ngit bisect bad ddd\n";
+        assert_eq!(
+            parse_bisect_log(old_style),
             vec![("good".into(), "ccc".into()), ("bad".into(), "ddd".into())]
         );
     }

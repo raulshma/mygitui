@@ -470,8 +470,8 @@ impl RemoteWorkspace {
     }
 
     fn git_raw(&self, args: &str) -> Result<super::transport::ExecOutput, String> {
-        let cmd = super::engine::git_command(&self.root, args);
-        self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
+        let cmd = super::engine::git_command_posix(&self.root, args);
+        self.block(self.session.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT))
     }
 
     // ---------- stat / read / write ----------

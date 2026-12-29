@@ -27,7 +27,7 @@ use super::parsers::{
     parse_tree_entry, parse_updated_refs, parse_worktrees, split_patch, RawRow, StatusHeader,
     TransferProgress,
 };
-use super::quoting::{quote_path_for_exec, shell_quote, shell_quote_all};
+use super::quoting::{quote_device_path, quote_path_for_exec, shell_quote, shell_quote_all};
 use super::transport::{
     windows_sftp_path, DeviceSession, ExecOutput, DEFAULT_EXEC_TIMEOUT, LONG_EXEC_TIMEOUT,
 };
@@ -253,14 +253,46 @@ impl RemoteGitEngine {
         tauri::async_runtime::block_on(fut)
     }
 
-    /// Build a `git` command line rooted at the repo.
+    /// Build a `git` command line rooted at the repo. Every engine command
+    /// runs on the POSIX lane ([`DeviceSession::exec_posix`]), so a Windows
+    /// drive root is POSIX-quoted in native `C:/…` form (Git Bash resolves
+    /// it); POSIX roots are unchanged.
     pub fn command(&self, args: &str) -> String {
-        git_command(&self.root, args)
+        git_command_posix(&self.root, args)
+    }
+
+    fn exec_posix(&self, cmd: &str, timeout: std::time::Duration) -> Result<ExecOutput, String> {
+        self.block(self.session.exec_posix(cmd, timeout))
+    }
+
+    fn exec_posix_with_stdin(
+        &self,
+        cmd: &str,
+        stdin: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> Result<ExecOutput, String> {
+        self.block(
+            self.session
+                .exec_posix_with_stdin(cmd, Some(stdin), timeout),
+        )
+    }
+
+    fn exec_posix_stream(
+        &self,
+        cmd: &str,
+        timeout: std::time::Duration,
+        should_abort: impl Fn() -> bool + Send,
+        on_line: impl FnMut(bool, &str) -> bool + Send,
+    ) -> Result<ExecOutput, String> {
+        self.block(
+            self.session
+                .exec_posix_stream(cmd, timeout, should_abort, on_line),
+        )
     }
 
     fn git_raw(&self, args: &str, timeout: std::time::Duration) -> Result<ExecOutput, String> {
         let cmd = self.command(args);
-        self.block(self.session.exec(&cmd, timeout))
+        self.exec_posix(&cmd, timeout)
     }
 
     /// Run git; any non-zero exit is an `Err` carrying the stderr tail.
@@ -275,11 +307,8 @@ impl RemoteGitEngine {
 
     fn git_stdin(&self, args: &str, stdin: Vec<u8>, what: &str) -> Result<ExecOutput, String> {
         let cmd = self.command(args);
-        self.block(
-            self.session
-                .exec_with_stdin(&cmd, Some(stdin), DEFAULT_EXEC_TIMEOUT),
-        )?
-        .checked(what)
+        self.exec_posix_with_stdin(&cmd, stdin, DEFAULT_EXEC_TIMEOUT)?
+            .checked(what)
     }
 
     /// Stream binary stdout for output-producing git subcommands (`archive`,
@@ -297,7 +326,7 @@ impl RemoteGitEngine {
     ) -> Result<(), String> {
         let cmd = self.command(args);
         let mut stream = AtomicFileStream::new(what, destination, write_label, magic_prefixes)?;
-        let (exit_code, stderr) = self.block(self.session.exec_to_writer(
+        let (exit_code, stderr) = self.block(self.session.exec_posix_to_writer(
             &cmd,
             LONG_EXEC_TIMEOUT,
             |chunk| stream.push_chunk(chunk),
@@ -307,8 +336,8 @@ impl RemoteGitEngine {
 
     /// Probe a path's existence on the device (`[ -e ]`).
     pub fn path_exists(&self, abs_path: &str) -> bool {
-        let cmd = format!("[ -e {} ]", shell_quote(abs_path));
-        self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
+        let cmd = format!("[ -e {} ]", quote_device_path(abs_path));
+        self.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)
             .map(|o| o.exit_code == 0)
             .unwrap_or(false)
     }
@@ -344,10 +373,10 @@ impl RemoteGitEngine {
              {{ [ -d \"$d/rebase-merge\" ] || [ -d \"$d/rebase-apply\" ]; }} && echo REBASING; \
              [ -f \"$d/BISECT_LOG\" ] && echo BISECTING; \
              exit 0",
-            shell_quote(gdir)
+            quote_device_path(gdir)
         );
         let out = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("state probe")?;
         Ok(out
             .stdout_str()
@@ -378,10 +407,10 @@ impl RemoteGitEngine {
             self.command(&format!(
                 "status --porcelain=v2 -z --branch -uall{ignored_flag}"
             )),
-            shell_quote(gdir),
+            quote_device_path(gdir),
         );
         let combined = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("status")?
             .stdout_str();
         let (raw, states) = parse_status_compound(&combined);
@@ -437,7 +466,7 @@ impl RemoteGitEngine {
             self.command("rev-parse -q --verify HEAD"),
         );
         let raw = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("refs")?
             .stdout_str();
         Ok(parse_ref_pairs(&raw))
@@ -468,38 +497,80 @@ impl RemoteGitEngine {
         // pathological author/committer skew cannot loop the device.
         let author_date_active = filter.author_date.unwrap_or(false)
             && (filter.after_unix.is_some() || filter.before_unix.is_some());
+        // Pagination: cursors are opaque skip offsets (`skip:<n>`) because a
+        // git CLI walk cannot resume "older than sha" from a single sha
+        // (`^sha` subtracts the cursor's ancestors — the NEWER side).
+        // `--skip` applies after every server-side filter, and the FE never
+        // inspects the remote cursor (the stream loop echoes it back to the
+        // engine), so the offset is self-contained across fresh engines.
+        let start_offset = match after {
+            None => 0usize,
+            Some(cursor) => log_cursor_offset(cursor)
+                .ok_or_else(|| format!("invalid remote log cursor `{cursor}`"))?,
+        };
+        let cursor_token = log_cursor_token(start_offset);
         let mut fetch = if capped { limit } else { limit + 1 };
-        // Whether the last fetch window provably drained the walk, and the
-        // last SCANNED sha in it. Hitting the 10k over-fetch bound is NOT
-        // exhaustion: only an exhausted walk may emit `next_cursor: None`
-        // (docs/contracts.md), so a capped window resumes after its last
-        // scanned commit instead of silently dropping later matches.
-        let (mut commits, window_exhausted, last_scanned_sha) = loop {
-            let args = log_args(filter, fetch, after);
+        let (commits, next_offset) = loop {
+            let args = log_args(filter, fetch, Some(cursor_token.as_str()));
             let raw = self.git_out(&args)?;
             let scanned = parse_log_records(&raw);
-            let exhausted = scanned.len() < fetch;
-            let last_sha = scanned.last().map(|c| c.sha.clone());
-            let page: Vec<CommitInfo> = scanned
+            let scanned_len = scanned.len();
+            let exhausted = scanned_len < fetch;
+            if !author_date_active {
+                if scanned_len > limit {
+                    break (
+                        scanned.into_iter().take(limit).collect(),
+                        Some(start_offset + limit),
+                    );
+                }
+                // A short window that did not drain the walk (only possible
+                // at the over-fetch bound) resumes after everything scanned;
+                // a hard `filter.limit` cap ends the walk outright.
+                let next = if exhausted || capped {
+                    None
+                } else {
+                    Some(start_offset + scanned_len)
+                };
+                break (scanned, next);
+            }
+            // `author_date`: git's `--since`/`--until` filter on the
+            // COMMITTER clock, so `log_args` omits them in that mode and the
+            // date bounds are applied here against the author time instead
+            // (`CommitInfo` carries both clocks from the log format). One
+            // batch may therefore yield a short page, so over-fetch in
+            // doubling batches (refetching this page's window with a larger
+            // `-n`) until the page fills or the window is exhausted; bounded
+            // so a pathological author/committer skew cannot loop the device.
+            let filtered: Vec<(usize, CommitInfo)> = scanned
                 .into_iter()
-                .filter(|c| !author_date_active || author_date_matches(c, filter))
+                .enumerate()
+                .filter(|(_, commit)| author_date_matches(commit, filter))
                 .collect();
-            if !author_date_active || exhausted || page.len() > limit || fetch >= 10_000 {
-                break (page, exhausted, last_sha);
+            if filtered.len() > limit {
+                let taken: Vec<(usize, CommitInfo)> = filtered.into_iter().take(limit).collect();
+                // Resume after the last RETURNED commit's position in the
+                // scan (excluded/out-of-range commits before it are consumed
+                // too — the offset counts the raw git stream).
+                let last_index = taken.last().map(|(idx, _)| *idx).unwrap_or(0);
+                break (
+                    taken.into_iter().map(|(_, commit)| commit).collect(),
+                    Some(start_offset + last_index + 1),
+                );
+            }
+            if exhausted || fetch >= 10_000 {
+                let next = if !exhausted && !capped {
+                    Some(start_offset + scanned_len)
+                } else {
+                    None
+                };
+                break (
+                    filtered.into_iter().map(|(_, commit)| commit).collect(),
+                    next,
+                );
             }
             fetch = (fetch * 4).min(10_000);
         };
-        let next_cursor = if commits.len() > limit {
-            commits.truncate(limit);
-            commits.last().map(|c| c.sha.clone())
-        } else if !window_exhausted && !capped {
-            // Over-fetch bound reached with the window unexhausted (and no
-            // hard `filter.limit` cap in play): continue after the last
-            // scanned commit rather than falsely exhausting the walk.
-            last_scanned_sha
-        } else {
-            None
-        };
+        let next_cursor = next_offset.map(log_cursor_token);
         Ok((commits, next_cursor))
     }
 
@@ -587,7 +658,7 @@ impl RemoteGitEngine {
             self.command(&format!("cat-file -s {spec}")),
             self.command(&format!("cat-file blob {spec}")),
         );
-        let out = self.block(self.session.exec(&cmd, LONG_EXEC_TIMEOUT))?;
+        let out = self.exec_posix(&cmd, LONG_EXEC_TIMEOUT)?;
         if out.exit_code == 66 {
             let size = out
                 .stderr_str()
@@ -1161,7 +1232,9 @@ impl RemoteGitEngine {
         } else {
             " --ignore-whitespace"
         };
-        let mut args = format!("apply --whitespace=nofix --unidiff-zero{ws_apply}");
+        // `nowarn` keeps the patch text verbatim (no whitespace fixing and no
+        // warnings); `nofix` is not a valid git apply action (exit 129).
+        let mut args = format!("apply --whitespace=nowarn --unidiff-zero{ws_apply}");
         if reverse {
             args.push_str(" --reverse");
         }
@@ -1240,7 +1313,7 @@ impl RemoteGitEngine {
                     self.command(&format!("rm -q -f --ignore-unmatch --{untracked_specs}")),
                     self.command(&format!("clean -q -f -d --{untracked_specs}")),
                 );
-                self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+                self.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
                     .checked("discard")?;
             }
         }
@@ -1303,10 +1376,10 @@ impl RemoteGitEngine {
                  if [ -x \"$d/$k\" ]; then echo \"$k 1 1\"; else echo \"$k 1 0\"; fi; \
                else echo \"$k 0 0\"; fi; \
              done",
-            shell_quote(&self.root)
+            quote_device_path(&self.root)
         );
         let out = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("hooks probe")?;
         Ok(out
             .stdout_str()
@@ -1584,7 +1657,7 @@ impl RemoteGitEngine {
 
     pub fn tag_list(&self) -> Result<Vec<TagInfo>, String> {
         Ok(parse_tags(&self.git_out(
-            "for-each-ref refs/tags --format='%(refname:short)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(taggername)\u{1f}%(taggeremail)\u{1f}%(taggerdate:unix)\u{1f}%(taggerdate:iso-strict-local)\u{1f}%(contents:subject)'",
+            "for-each-ref refs/tags --format='%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(taggername)\u{1f}%(taggeremail)\u{1f}%(taggerdate:unix)\u{1f}%(taggerdate:iso-strict-local)\u{1f}%(contents:subject)'",
         )?))
     }
 
@@ -1767,7 +1840,7 @@ impl RemoteGitEngine {
         let cmd = self.command(&args);
         let mut transfer = TransferProgress::default();
         let output = self
-            .block(self.session.exec_stream(
+            .exec_posix_stream(
                 &cmd,
                 LONG_EXEC_TIMEOUT,
                 || false,
@@ -1783,7 +1856,7 @@ impl RemoteGitEngine {
                     }
                     true
                 },
-            ))?
+            )?
             // A rejected `git push` (protected branch, declined delete, auth
             // failure) exits non-zero — without this check the delete resolved
             // Ok and the FE toasted success while nothing was deleted.
@@ -1806,7 +1879,7 @@ impl RemoteGitEngine {
         progress: &mut (dyn FnMut(FetchProgress) + Send),
     ) -> Result<(ExecOutput, TransferProgress), String> {
         let mut last = TransferProgress::default();
-        let output = self.block(self.session.exec_stream(
+        let output = self.exec_posix_stream(
             cmd,
             LONG_EXEC_TIMEOUT,
             || false,
@@ -1822,7 +1895,7 @@ impl RemoteGitEngine {
                 }
                 true
             },
-        ))?;
+        )?;
         Ok((output, last))
     }
 
@@ -2253,10 +2326,10 @@ impl RemoteGitEngine {
              printf '%s\\n' {script} > \"$t\"; \
              GIT_SEQUENCE_EDITOR=\"cp \\\"$t\\\"\" git -C {} rebase -i {base}; \
              rc=$?; rm -f \"$t\"; exit $rc",
-            shell_quote(&self.root)
+            quote_device_path(&self.root)
         );
         let output = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("rebase start")?;
         let _ = output;
         self.rebase_state()
@@ -2278,11 +2351,11 @@ impl RemoteGitEngine {
              printf '\\n___MYGITUI_SEP___\\n'; \
              {} 2>/dev/null || true; \
              exit 0",
-            shell_quote(gdir),
+            quote_device_path(gdir),
             self.command("ls-files --unmerged"),
         );
         let raw = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("rebase state")?
             .stdout_str();
         Ok(parse_rebase_state_compound(&raw))
@@ -2373,12 +2446,12 @@ impl RemoteGitEngine {
              printf '\\n___MYGITUI_SEP___\\n'; \
              [ -f \"$d/BISECT_START\" ] && cat \"$d/BISECT_START\"; \
              exit 0",
-            shell_quote(gdir),
+            quote_device_path(gdir),
             self.command("bisect log"),
             self.command("rev-parse -q --verify HEAD"),
         );
         let raw = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("bisect state")?
             .stdout_str();
         let mut state = parse_bisect_state_compound(&raw);
@@ -2424,13 +2497,13 @@ impl RemoteGitEngine {
              else \
                git -C {root} commit-tree \"$tree\" -m {msg}; \
              fi",
-            root = shell_quote(&self.root),
+            root = quote_device_path(&self.root),
             msg = shell_quote(&format!(
                 "checkpoint: {reason}\n\n{CHECKPOINT_MARKER}\nbranch: {branch_label}\nworktree: yes\n"
             )),
         );
         let out = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("checkpoint create")?;
         let sha = out.stdout_str().trim().to_string();
         if sha.is_empty() {
@@ -2480,10 +2553,10 @@ impl RemoteGitEngine {
         // force + recreate_missing + remove_untracked).
         let cmd = format!(
             "git -C {root} read-tree --reset -u {sha}^{{tree}} && git -C {root} clean -qfd",
-            root = shell_quote(&self.root),
+            root = quote_device_path(&self.root),
             sha = shell_quote(&sha)
         );
-        self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+        self.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("checkpoint restore")?;
         Ok(())
     }
@@ -2604,10 +2677,10 @@ impl RemoteGitEngine {
              [ -f \"$d/packed-refs\" ] && echo PACKED_REFS; \
              [ -f \"$d/gc.log\" ] && echo \"GC_TIME $(stat -c %Y \"$d/gc.log\" 2>/dev/null || stat -f %m \"$d/gc.log\" 2>/dev/null)\"; \
              exit 0",
-            root = shell_quote(&self.root)
+            root = quote_device_path(&self.root)
         );
         let out = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("health probe")?;
         let text = out.stdout_str();
         let (loose, _loose_bytes, packs, pack_bytes, _in_pack) = parse_count_objects(&text);
@@ -2804,10 +2877,10 @@ impl RemoteGitEngine {
                 "cd {} && {} | while IFS= read -r f; do \
                    [ -n \"$f\" ] && grep -h 'filter=lfs' -- \"$f\" 2>/dev/null || true; \
                  done; exit 0",
-                shell_quote(&self.root),
+                quote_device_path(&self.root),
                 self.command("ls-files -- '*.gitattributes'"),
             );
-            if let Ok(out) = self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT)) {
+            if let Ok(out) = self.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT) {
                 tracked = parse_lfs_tracked_patterns(&out.stdout_str());
             }
         }
@@ -2875,7 +2948,7 @@ impl RemoteGitEngine {
             args.push_str(&format!(" -b {}", shell_quote(nb)));
         }
         args.push(' ');
-        args.push_str(&shell_quote(path));
+        args.push_str(&quote_device_path(path));
         if let Some(b) = branch {
             args.push(' ');
             args.push_str(&shell_quote(b));
@@ -2903,7 +2976,7 @@ impl RemoteGitEngine {
             args.push_str(&format!(" --reason {}", shell_quote(reason)));
         }
         args.push(' ');
-        args.push_str(&shell_quote(path));
+        args.push_str(&quote_device_path(path));
         self.git_checked(&args, "worktree lock")?;
         Ok(())
     }
@@ -2911,7 +2984,7 @@ impl RemoteGitEngine {
     /// `git worktree unlock <path>` (Phase 5).
     pub fn worktree_unlock(&self, path: &str) -> Result<(), String> {
         self.git_checked(
-            &format!("worktree unlock {}", shell_quote(path)),
+            &format!("worktree unlock {}", quote_device_path(path)),
             "worktree unlock",
         )?;
         Ok(())
@@ -2920,7 +2993,7 @@ impl RemoteGitEngine {
     pub fn worktree_remove(&self, name: &str, force: bool) -> Result<(), String> {
         let flag = if force { " --force" } else { "" };
         self.git_checked(
-            &format!("worktree remove{} {}", flag, shell_quote(name)),
+            &format!("worktree remove{} {}", flag, quote_device_path(name)),
             "worktree remove",
         )?;
         Ok(())
@@ -2994,7 +3067,11 @@ impl RemoteGitEngine {
     /// submodule's HEAD without touching the superproject gitlink.
     pub fn submodule_checkout(&self, path: &str, sha: &str) -> Result<(), String> {
         self.git_checked(
-            &format!("-C {} checkout -q {}", shell_quote(path), shell_quote(sha)),
+            &format!(
+                "-C {} checkout -q {}",
+                quote_device_path(path),
+                shell_quote(sha)
+            ),
             "submodule checkout",
         )?;
         Ok(())
@@ -3079,7 +3156,7 @@ impl RemoteGitEngine {
             shell_quote(sha),
         );
         let raw = self
-            .block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+            .exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("commit notes")?
             .stdout_str();
         Ok(parse_commit_notes_compound(&raw))
@@ -3095,7 +3172,7 @@ impl RemoteGitEngine {
             .unwrap_or(crate::maintenance::DEFAULT_NOTES_REF);
         self.git_checked(
             &format!(
-                "notes add --ref={} -m {} {}",
+                "notes --ref={} add -m {} {}",
                 shell_quote(r),
                 shell_quote(text),
                 shell_quote(sha)
@@ -3112,7 +3189,7 @@ impl RemoteGitEngine {
             .filter(|r| !r.is_empty())
             .unwrap_or(crate::maintenance::DEFAULT_NOTES_REF);
         self.git_checked(
-            &format!("notes remove --ref={} {}", shell_quote(r), shell_quote(sha)),
+            &format!("notes --ref={} remove {}", shell_quote(r), shell_quote(sha)),
             "notes remove",
         )?;
         Ok(())
@@ -3313,11 +3390,11 @@ impl RemoteGitEngine {
         // Idempotent append: exact-line dedupe.
         let cmd = format!(
             "f={}; touch \"$f\"; grep -qxF {} \"$f\" || printf '%s\\n' {} >> \"$f\"",
-            shell_quote(&format!("{}/.gitignore", self.root)),
+            quote_device_path(&format!("{}/.gitignore", self.root)),
             shell_quote(pattern),
             shell_quote(pattern)
         );
-        self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))?
+        self.exec_posix(&cmd, DEFAULT_EXEC_TIMEOUT)?
             .checked("gitignore add")?;
         Ok(())
     }
@@ -3342,14 +3419,10 @@ impl RemoteGitEngine {
                [ -z \"$line\" ] && continue; \
                grep -qxF -- \"$line\" \"$f\" || printf '%s\\n' \"$line\" >> \"$f\" || exit $?; \
              done",
-            shell_quote(&format!("{}/.gitignore", self.root)),
+            quote_device_path(&format!("{}/.gitignore", self.root)),
         );
-        self.block(self.session.exec_with_stdin(
-            &cmd,
-            Some(payload.into_bytes()),
-            DEFAULT_EXEC_TIMEOUT,
-        ))?
-        .checked("gitignore append block")?;
+        self.exec_posix_with_stdin(&cmd, payload.into_bytes(), DEFAULT_EXEC_TIMEOUT)?
+            .checked("gitignore append block")?;
         Ok(())
     }
 
@@ -3381,6 +3454,18 @@ pub fn git_command(root: &str, args: &str) -> String {
     format!(
         "git --no-optional-locks -C {} {}",
         quote_path_for_exec(root),
+        args
+    )
+}
+
+/// Build a `git` command line for the POSIX lane (a POSIX device's login
+/// shell, or the Git Bash bridge on Windows): the root is POSIX-quoted,
+/// normalizing a Windows drive path to its native `C:/…` form. On POSIX
+/// devices the result is identical to [`git_command`].
+pub fn git_command_posix(root: &str, args: &str) -> String {
+    format!(
+        "git --no-optional-locks -C {} {}",
+        quote_device_path(root),
         args
     )
 }
@@ -3866,8 +3951,21 @@ pub fn author_date_matches(commit: &CommitInfo, filter: &LogFilter) -> bool {
     true
 }
 
+/// Cursor prefix for the remote log pagination token. Remote cursors are
+/// opaque skip offsets (`skip:<n>`); legacy-ish non-token cursors still go
+/// through the old `^<rev>` path in [`log_args`].
+const LOG_CURSOR_PREFIX: &str = "skip:";
+
+fn log_cursor_token(offset: usize) -> String {
+    format!("{LOG_CURSOR_PREFIX}{offset}")
+}
+
+fn log_cursor_offset(cursor: &str) -> Option<usize> {
+    cursor.strip_prefix(LOG_CURSOR_PREFIX)?.parse().ok()
+}
+
 /// Log args: format + filters + pagination (`limit` = page size; `after` =
-/// last sha of the previous page).
+/// cursor token from the previous page, or a legacy revision).
 pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String {
     let mut args = String::from(
         "log --format='%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%D%x00%s%x01'",
@@ -3939,7 +4037,13 @@ pub fn log_args(filter: &LogFilter, limit: usize, after: Option<&str>) -> String
         }
     }
     if let Some(cursor) = after {
-        args.push_str(&format!(" ^{}", shell_quote(cursor)));
+        if let Some(offset) = log_cursor_offset(cursor) {
+            // Skip-based resume: keeps walking OLDER commits from the same
+            // filtered, ordered stream (git applies `--skip` after filters).
+            args.push_str(&format!(" --skip {offset}"));
+        } else {
+            args.push_str(&format!(" ^{}", shell_quote(cursor)));
+        }
     }
     args.push_str(&format!(" -n {limit}"));
     // Multi-pathspec supersedes the single-path field when non-empty
@@ -4506,6 +4610,22 @@ mod tests {
     }
 
     #[test]
+    fn git_command_posix_quotes_roots_for_the_posix_lane() {
+        assert_eq!(
+            git_command_posix("/G:/Code/SimDeAcua", "status --porcelain -z"),
+            "git --no-optional-locks -C 'G:/Code/SimDeAcua' status --porcelain -z"
+        );
+        assert_eq!(
+            git_command_posix(r"C:\Code\X", "status --porcelain -z"),
+            "git --no-optional-locks -C 'C:/Code/X' status --porcelain -z"
+        );
+        assert_eq!(
+            git_command_posix("/home/u/repo", "status --porcelain -z"),
+            "git --no-optional-locks -C '/home/u/repo' status --porcelain -z"
+        );
+    }
+
+    #[test]
     fn git_command_quotes_windows_roots_natively() {
         assert_eq!(
             git_command("/G:/Code/SimDeAcua", "status --porcelain -z"),
@@ -4704,6 +4824,19 @@ mod tests {
         };
         let args = log_args(&plain, 100, None);
         assert!(args.contains("--since=@1650000000"), "{args}");
+    }
+
+    #[test]
+    fn log_args_skip_cursor_resumes_with_skip_offset() {
+        let args = log_args(&LogFilter::default(), 50, Some("skip:120"));
+        assert!(args.contains(" --skip 120"), "{args}");
+        assert!(!args.contains("^'skip:120'"), "{args}");
+        assert_eq!(log_cursor_offset("skip:120"), Some(120));
+        assert_eq!(log_cursor_token(7), "skip:7");
+        assert_eq!(log_cursor_offset("deadbeef"), None);
+        // Legacy non-token cursors keep the old revision-exclusion spelling.
+        let legacy = log_args(&LogFilter::default(), 50, Some("deadbeef"));
+        assert!(legacy.contains(" ^'deadbeef'"), "{legacy}");
     }
 
     #[test]

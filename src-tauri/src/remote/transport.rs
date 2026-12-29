@@ -21,7 +21,7 @@
 //! prompts the FE through [`prompts`], with an optional "remember" that
 //! writes back to the keyring.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -262,6 +262,53 @@ pub struct DeviceSession {
     reconnecting: AtomicBool,
     /// Cached SFTP home directory for this session.
     home_dir: tokio::sync::OnceCell<String>,
+    /// Cached POSIX-shell support (native shell vs Git Bash bridge).
+    posix_support: tokio::sync::OnceCell<PosixSupport>,
+}
+
+/// How POSIX shell command strings reach this device's login shell.
+#[derive(Clone)]
+enum PosixSupport {
+    /// The device's login shell parses POSIX shell syntax directly
+    /// (Linux/macOS SSH devices).
+    Native,
+    /// A Windows device with Git for Windows: OpenSSH's default shell is
+    /// usually cmd.exe or PowerShell, neither of which parses POSIX quoting
+    /// or compound commands, so POSIX commands run through the bundled Git
+    /// Bash (`bash.exe`).
+    Bridge(Arc<PosixBridge>),
+}
+
+/// Git Bash bridge state for a Windows SSH device.
+struct PosixBridge {
+    /// Space-free invocation path for Git Bash (`C:/PROGRA~1/Git/bin/bash.exe`):
+    /// parses identically in cmd.exe, PowerShell, and Git Bash.
+    bash: String,
+    /// SFTP spelling of the device temp directory (`/C:/Users/…/Temp`).
+    temp_sftp: String,
+    /// Space-free native spelling of the same directory used as the script
+    /// argument (`C:/Users/…/Temp`).
+    temp_native: String,
+    /// Per-bridge random token so concurrent app processes sharing the
+    /// device temp directory never collide.
+    tag: String,
+    /// Monotonic counter for unique script names.
+    seq: AtomicU64,
+}
+
+impl PosixBridge {
+    fn next_script_name(&self) -> String {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("mygitui-exec-{}-{seq}.sh", self.tag)
+    }
+
+    fn script_invocation(&self, name: &str) -> String {
+        format!("{} {}/{}", self.bash, self.temp_native, name)
+    }
+
+    fn stdin_invocation(&self) -> String {
+        format!("{} -s", self.bash)
+    }
 }
 
 /// Current time as unix millis (for the SFTP cooldown deadline).
@@ -310,6 +357,7 @@ impl DeviceSession {
             no_reconnect: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
             home_dir: tokio::sync::OnceCell::new(),
+            posix_support: tokio::sync::OnceCell::new(),
         });
         session.spawn_liveness_watchdog();
         session
@@ -837,6 +885,247 @@ impl DeviceSession {
         finish_exec_to_writer(exit_code, stderr)
     }
 
+    // ---------- POSIX command lane (Git Bash bridge on Windows) ----------
+
+    /// Run a POSIX shell command line on the device. POSIX devices receive
+    /// it unchanged; Windows devices run it through the bundled Git Bash
+    /// (see [`PosixSupport`]) so shell quoting and compound commands behave
+    /// like they do on Linux/macOS.
+    pub async fn exec_posix(&self, command: &str, timeout: Duration) -> Result<ExecOutput, String> {
+        match self.posix_support().await {
+            Some(PosixSupport::Bridge(bridge)) => {
+                // No payload: feed the script to `bash -s` over stdin — no
+                // temp file or SFTP round trip needed.
+                self.exec_with_stdin(
+                    &bridge.stdin_invocation(),
+                    Some(command.as_bytes().to_vec()),
+                    timeout,
+                )
+                .await
+            }
+            _ => self.exec(command, timeout).await,
+        }
+    }
+
+    /// POSIX command with a stdin payload for the wrapped command. On a
+    /// Windows bridge the script is written to a temp file over SFTP so
+    /// stdin stays free for the command inside the script (`git commit -F -`,
+    /// `git apply -`).
+    pub async fn exec_posix_with_stdin(
+        &self,
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, String> {
+        match self.posix_support().await {
+            Some(PosixSupport::Bridge(bridge)) => {
+                let (name, sftp_path) = self.write_bridge_script(&bridge, command).await?;
+                let invocation = bridge.script_invocation(&name);
+                let result = self.exec_with_stdin(&invocation, stdin, timeout).await;
+                self.remove_bridge_script(&sftp_path).await;
+                result
+            }
+            _ => self.exec_with_stdin(command, stdin, timeout).await,
+        }
+    }
+
+    /// Streaming variant of [`Self::exec_posix`] (fetch/push progress).
+    pub async fn exec_posix_stream(
+        &self,
+        command: &str,
+        timeout: Duration,
+        should_abort: impl Fn() -> bool + Send,
+        on_line: impl FnMut(bool, &str) -> bool + Send,
+    ) -> Result<ExecOutput, String> {
+        match self.posix_support().await {
+            Some(PosixSupport::Bridge(bridge)) => {
+                let (name, sftp_path) = self.write_bridge_script(&bridge, command).await?;
+                let invocation = bridge.script_invocation(&name);
+                let result = self
+                    .exec_stream(&invocation, timeout, should_abort, on_line)
+                    .await;
+                self.remove_bridge_script(&sftp_path).await;
+                result
+            }
+            _ => {
+                self.exec_stream(command, timeout, should_abort, on_line)
+                    .await
+            }
+        }
+    }
+
+    /// Raw-stdout writer variant of [`Self::exec_posix`] (archive/bundle).
+    pub async fn exec_posix_to_writer(
+        &self,
+        command: &str,
+        timeout: Duration,
+        on_chunk: impl FnMut(&[u8]) -> Result<(), String> + Send,
+    ) -> Result<(u32, Vec<u8>), String> {
+        match self.posix_support().await {
+            Some(PosixSupport::Bridge(bridge)) => {
+                let (name, sftp_path) = self.write_bridge_script(&bridge, command).await?;
+                let invocation = bridge.script_invocation(&name);
+                let result = self.exec_to_writer(&invocation, timeout, on_chunk).await;
+                self.remove_bridge_script(&sftp_path).await;
+                result
+            }
+            _ => self.exec_to_writer(command, timeout, on_chunk).await,
+        }
+    }
+
+    /// The device's POSIX shell support, probed once per session. A probe
+    /// transport failure is not cached (the next call retries) and falls
+    /// back to the plain login shell.
+    async fn posix_support(&self) -> Option<PosixSupport> {
+        match self
+            .posix_support
+            .get_or_try_init(|| self.resolve_posix_support())
+            .await
+        {
+            Ok(support) => Some(support.clone()),
+            Err(err) => {
+                tracing::warn!(
+                    device = %self.device_id,
+                    error = %err,
+                    "POSIX shell probe failed; using the login shell"
+                );
+                None
+            }
+        }
+    }
+
+    /// Decide whether this device needs the Git Bash bridge and resolve its
+    /// paths. Uses only shell-neutral probes: `git --exec-path` and a
+    /// PowerShell `-EncodedCommand` (a bare base64 token parses identically
+    /// through cmd.exe, PowerShell, and Git Bash).
+    async fn resolve_posix_support(&self) -> Result<PosixSupport, String> {
+        let out = self.exec("git --exec-path", DEFAULT_EXEC_TIMEOUT).await?;
+        if out.exit_code != 0 {
+            return Ok(PosixSupport::Native);
+        }
+        let raw = out.stdout_str().trim().to_string();
+        let Some(exec_path) = windows_native_path(&raw) else {
+            return Ok(PosixSupport::Native);
+        };
+        let candidates = posix_bridge_bash_candidates(&exec_path);
+        let sftp = self.sftp().await?;
+        let mut bash_long: Option<String> = None;
+        for candidate in candidates {
+            let Some(sftp_path) = windows_sftp_path(&candidate) else {
+                continue;
+            };
+            if let Ok(meta) = sftp.metadata(&sftp_path).await {
+                if !meta.file_type().is_dir() {
+                    bash_long = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let Some(bash_long) = bash_long else {
+            tracing::warn!(
+                device = %self.device_id,
+                exec_path = %exec_path,
+                "Git Bash not found on Windows device; POSIX remote commands will use the login shell"
+            );
+            return Ok(PosixSupport::Native);
+        };
+        let probe = self
+            .exec(
+                &windows_bridge_paths_probe(&bash_long),
+                DEFAULT_EXEC_TIMEOUT,
+            )
+            .await?;
+        if probe.exit_code != 0 {
+            tracing::warn!(
+                device = %self.device_id,
+                stderr = %probe.stderr_str().trim(),
+                "failed to resolve Git Bash short paths; using the login shell"
+            );
+            return Ok(PosixSupport::Native);
+        }
+        let probe_text = probe.stdout_str();
+        let mut lines = probe_text
+            .lines()
+            .map(|line| line.trim_start_matches('\u{feff}').trim().to_string())
+            .filter(|line| !line.is_empty());
+        let (Some(bash_short), Some(temp_short), Some(temp_long)) =
+            (lines.next(), lines.next(), lines.next())
+        else {
+            tracing::warn!(
+                device = %self.device_id,
+                "unexpected Git Bash path probe output; using the login shell"
+            );
+            return Ok(PosixSupport::Native);
+        };
+        let bash = normalize_bridge_path(&bash_short);
+        let temp_native = normalize_bridge_path(&temp_short);
+        let temp_long = normalize_bridge_path(&temp_long);
+        let Some(temp_sftp) = windows_sftp_path(&temp_long) else {
+            tracing::warn!(
+                device = %self.device_id,
+                temp = %temp_long,
+                "device temp directory is not a Windows drive path; using the login shell"
+            );
+            return Ok(PosixSupport::Native);
+        };
+        if !is_bridge_safe_path(&bash) || !is_bridge_safe_path(&temp_native) {
+            tracing::warn!(
+                device = %self.device_id,
+                bash = %bash,
+                temp = %temp_native,
+                "Git Bash or temp path contains spaces; using the login shell"
+            );
+            return Ok(PosixSupport::Native);
+        }
+        let tag: String = uuid::Uuid::new_v4()
+            .to_string()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .collect();
+        Ok(PosixSupport::Bridge(Arc::new(PosixBridge {
+            bash,
+            temp_sftp,
+            temp_native,
+            tag,
+            seq: AtomicU64::new(0),
+        })))
+    }
+
+    /// Write one bridge script into the device temp directory over SFTP
+    /// (the SFTP session is the same one the file browser uses).
+    async fn write_bridge_script(
+        &self,
+        bridge: &PosixBridge,
+        script: &str,
+    ) -> Result<(String, String), String> {
+        use tokio::io::AsyncWriteExt;
+        let sftp = self.sftp().await?;
+        let name = bridge.next_script_name();
+        let path = format!("{}/{name}", bridge.temp_sftp.trim_end_matches('/'));
+        let mut file = sftp
+            .create(&path)
+            .await
+            .map_err(|err| format!("write remote bridge script {name}: {err}"))?;
+        file.write_all(script.as_bytes())
+            .await
+            .map_err(|err| format!("write remote bridge script {name}: {err}"))?;
+        file.flush()
+            .await
+            .map_err(|err| format!("flush remote bridge script {name}: {err}"))?;
+        drop(file);
+        Ok((name, path))
+    }
+
+    /// Best-effort cleanup of a bridge script after its command completes.
+    /// (A failed remove — e.g. a timed-out bash still holding the file on
+    /// Windows — leaves a small temp script behind, never a failure.)
+    async fn remove_bridge_script(&self, sftp_path: &str) {
+        if let Ok(sftp) = self.sftp().await {
+            let _ = sftp.remove_file(sftp_path).await;
+        }
+    }
+
     /// Use the server's SFTP working directory. Shell HOME can refer to a
     /// different namespace (e.g. Git Bash), or be unavailable in cmd.exe.
     pub async fn home_dir(&self) -> Result<String, String> {
@@ -1321,6 +1610,95 @@ pub(super) fn windows_native_path(path: &str) -> Option<String> {
     windows_sftp_path(path).map(|sftp| sftp.strip_prefix('/').unwrap_or(&sftp).to_string())
 }
 
+/// Candidate Git Bash executables for a Windows device, derived from
+/// `git --exec-path` (e.g. `C:/Program Files/Git/ucrt64/libexec/git-core`)
+/// plus the standard Git for Windows install locations.
+fn posix_bridge_bash_candidates(exec_path: &str) -> Vec<String> {
+    let normalized = exec_path.replace('\\', "/");
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(prefix) = normalized.strip_suffix("/libexec/git-core") {
+        let mut base = prefix.trim_end_matches('/').to_string();
+        for sub in ["/ucrt64", "/mingw64", "/mingw32"] {
+            if let Some(stripped) = base.strip_suffix(sub) {
+                base = stripped.to_string();
+                break;
+            }
+        }
+        roots.push(base);
+    }
+    roots.push("C:/Program Files/Git".to_string());
+    roots.push("C:/Program Files (x86)/Git".to_string());
+    let mut out: Vec<String> = Vec::new();
+    for root in roots {
+        let root = root.trim_end_matches('/');
+        for rel in ["/bin/bash.exe", "/usr/bin/bash.exe"] {
+            let candidate = format!("{root}{rel}");
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+/// Build the shell-neutral probe that reports three lines: Git Bash's
+/// short path, the device temp directory's short path, and the temp
+/// directory's long path. `-EncodedCommand` carries the PowerShell script
+/// as a bare base64 token, which cmd.exe, PowerShell, and Git Bash all
+/// pass through unchanged.
+fn windows_bridge_paths_probe(bash_long: &str) -> String {
+    use base64::Engine as _;
+    let ps_bash = bash_long.replace('/', "\\").replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $fso = New-Object -ComObject Scripting.FileSystemObject; \
+         $fso.GetFile('{ps_bash}').ShortPath; \
+         $t = [System.IO.Path]::GetTempPath(); \
+         $fso.GetFolder($t).ShortPath; \
+         Write-Output $t"
+    );
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    format!("powershell -NoProfile -EncodedCommand {encoded}")
+}
+
+/// Normalize a path reported by the Windows probe to forward slashes and
+/// no trailing slash (`C:/PROGRA~1/Git/bin/bash.exe`).
+fn normalize_bridge_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Whether a path can appear unquoted in a command line that must parse
+/// identically under cmd.exe, PowerShell, and Git Bash.
+fn is_bridge_safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '`'
+                        | '$'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '%'
+                        | '!'
+                        | '^'
+                )
+        })
+}
+
 /// Check both Git execution and the SFTP home used by the device browser.
 pub async fn test_connect(
     profile: &DeviceProfile,
@@ -1469,6 +1847,76 @@ mod tests {
         assert_eq!(windows_native_path("/d:").as_deref(), Some("d:/"));
         assert_eq!(windows_native_path("/home/user"), None);
         assert_eq!(windows_native_path("C:relative"), None);
+    }
+
+    #[test]
+    fn posix_bridge_candidates_cover_git_install_layouts() {
+        let candidates =
+            posix_bridge_bash_candidates("C:/Program Files/Git/ucrt64/libexec/git-core");
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("C:/Program Files/Git/bin/bash.exe")
+        );
+        assert!(candidates.contains(&"C:/Program Files/Git/usr/bin/bash.exe".to_string()));
+
+        let legacy = posix_bridge_bash_candidates("C:/Program Files/Git/mingw64/libexec/git-core");
+        assert_eq!(
+            legacy.first().map(String::as_str),
+            Some("C:/Program Files/Git/bin/bash.exe")
+        );
+
+        let custom = posix_bridge_bash_candidates("D:/Tools/Git/libexec/git-core");
+        assert_eq!(
+            custom.first().map(String::as_str),
+            Some("D:/Tools/Git/bin/bash.exe")
+        );
+        assert!(posix_bridge_bash_candidates("/usr/libexec/git-core")
+            .contains(&"C:/Program Files/Git/bin/bash.exe".to_string()));
+    }
+
+    #[test]
+    fn bridge_paths_probe_is_encoded_and_shell_neutral() {
+        use base64::Engine as _;
+        let cmd = windows_bridge_paths_probe("C:/Program Files/Git/bin/bash.exe");
+        let encoded = cmd
+            .strip_prefix("powershell -NoProfile -EncodedCommand ")
+            .expect("encoded command prefix");
+        assert!(is_bridge_safe_path(encoded), "token safe: {encoded}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let script = String::from_utf16(&units).unwrap();
+        assert!(script.contains("ShortPath"), "{script}");
+        assert!(script.contains("GetTempPath"), "{script}");
+        assert!(
+            script.contains(r"C:\Program Files\Git\bin\bash.exe"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn bridge_path_helpers_normalize_and_gate() {
+        assert_eq!(
+            normalize_bridge_path(r"C:\PROGRA~1\Git\bin\bash.exe"),
+            "C:/PROGRA~1/Git/bin/bash.exe"
+        );
+        assert_eq!(
+            normalize_bridge_path(" C:/Users/raulshma/AppData/Local/Temp/ "),
+            "C:/Users/raulshma/AppData/Local/Temp"
+        );
+        assert!(is_bridge_safe_path("C:/PROGRA~1/Git/bin/bash.exe"));
+        assert!(is_bridge_safe_path("C:/Users/raulshma/AppData/Local/Temp"));
+        assert!(!is_bridge_safe_path("C:/Program Files/Git/bin/bash.exe"));
+        assert!(!is_bridge_safe_path("C:/tmp/a&b"));
+        assert!(!is_bridge_safe_path("C:/tmp/a;b"));
+        assert!(!is_bridge_safe_path("C:/tmp/\"x\""));
+        assert!(!is_bridge_safe_path(""));
     }
 
     #[test]

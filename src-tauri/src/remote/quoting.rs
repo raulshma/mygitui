@@ -46,6 +46,17 @@ pub fn quote_path_for_exec(path: &str) -> String {
     }
 }
 
+/// Quote a device path for a POSIX command line. A Windows drive path may
+/// arrive in any spelling (`/G:/Code`, `G:\Code`, `G:/Code`); normalize it to
+/// the native `G:/Code` form (which Git Bash and Windows git both resolve),
+/// then POSIX-quote it. POSIX and repo-relative paths are quoted unchanged.
+pub fn quote_device_path(path: &str) -> String {
+    match super::transport::windows_native_path(path) {
+        Some(native) => shell_quote(&native),
+        None => shell_quote(path),
+    }
+}
+
 /// Quote and join arguments with single spaces.
 pub fn shell_quote_all<I, S>(args: I) -> String
 where
@@ -143,6 +154,19 @@ mod tests {
         assert_eq!(quote_path_for_exec("/home/u/a b"), "'/home/u/a b'");
         // A drive-relative path is not absolute anywhere: POSIX quoting.
         assert_eq!(quote_path_for_exec("C:relative"), "'C:relative'");
+    }
+
+    #[test]
+    fn quote_device_path_normalizes_windows_drive_spellings() {
+        assert_eq!(
+            quote_device_path("/G:/Code/Sim DeAcua"),
+            "'G:/Code/Sim DeAcua'"
+        );
+        assert_eq!(quote_device_path(r"G:\Code\X"), "'G:/Code/X'");
+        assert_eq!(quote_device_path("g:/code"), "'g:/code'");
+        assert_eq!(quote_device_path("/home/u/a b"), "'/home/u/a b'");
+        assert_eq!(quote_device_path("src/main.rs"), "'src/main.rs'");
+        assert_eq!(quote_device_path("C:relative"), "'C:relative'");
     }
 
     #[test]
