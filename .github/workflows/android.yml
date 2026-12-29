@@ -245,10 +245,10 @@ jobs:
           path: src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
           if-no-files-found: error
 
-      # On a tag run the Release workflow owns the (draft) GitHub release;
+      # On a tag run the Release workflow owns the GitHub release;
       # attach the signed Android binaries to it once it exists. The two
       # workflows run in parallel and this job is usually the long pole,
-      # but a warm cache can finish first — wait briefly for the draft.
+      # but a warm cache can finish first — wait briefly for the release.
       - name: Attach signed arm64 APK to the GitHub release
         if: ${{ steps.signing.outputs.present == 'true' && github.ref_type == 'tag' }}
         env:
