@@ -1313,6 +1313,29 @@ fn binary_and_image_files_are_flagged() {
 }
 
 #[test]
+fn blame_keeps_blank_lines_and_unterminated_tail_across_hunks() {
+    let temp = TempRepo::new("blame-lines");
+    temp.write("doc.md", "first\r\n\r\nlast");
+    temp.add_all_and_commit("original");
+    let original = temp.head_sha();
+    temp.write("doc.md", "first\r\n\r\ninserted\r\nlast");
+    temp.add_all_and_commit("insert");
+    let inserted = temp.head_sha();
+    let lines = ENGINE
+        .blame(&temp, "doc.md", &BlameQuery::default())
+        .unwrap();
+    assert_eq!(
+        lines.iter().map(|l| (l.line_no, l.text.as_str(), &l.sha)).collect::<Vec<_>>(),
+        vec![
+            (1, "first", &original),
+            (2, "", &original),
+            (3, "inserted", &inserted),
+            (4, "last", &original),
+        ]
+    );
+}
+
+#[test]
 fn blame_defaults_to_head_state() {
     let temp = TempRepo::new("blame-evolve");
     temp.write("doc.md", "first\n");

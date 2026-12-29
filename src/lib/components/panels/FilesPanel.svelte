@@ -266,15 +266,20 @@
   const pendingPaths = $derived(new Set(pendingDestinationEntries.map((entry) => entry.path)));
 
   /** Rows on display: filter view or the flattened expanded tree (+ pending). */
+  const visibleRows = $derived(flattenVisible(tree));
   const rows = $derived.by(() => {
     if (filter.trim() !== "") return filterRows(tree, filter);
-    return insertPendingDestinationRows(tree, flattenVisible(tree), pendingDestinationEntries);
+    return insertPendingDestinationRows(tree, visibleRows, pendingDestinationEntries);
   });
 
-  /** Flat index of the selected row — hoisted so scrollerProps and keydown don't re-scan `rows`. */
-  const selectedIndex = $derived(
-    selectedPath !== "" ? rows.findIndex((r) => r.node.path === selectedPath) : -1,
-  );
+  // Keyboard navigation already knows the index. Recheck the path because
+  // expansion, filtering and incoming transfers can shift rows underneath it.
+  let selectionHint = $state(-1);
+  const selectedIndex = $derived.by(() => {
+    if (!selectedPath) return -1;
+    if (rows[selectionHint]?.node.path === selectedPath) return selectionHint;
+    return rows.findIndex((row) => row.node.path === selectedPath);
+  });
 
   // --- Viewport (virtualization) --------------------------------------------
   //
@@ -330,7 +335,7 @@
       dir.expanded = false;
     }
     fileTreePrefs.clearExpanded(root);
-    if (selectedPath !== "" && !rows.some((r) => r.node.path === selectedPath)) {
+    if (selectedPath !== "" && selectedIndex === -1) {
       selectedPath = "";
     }
   }
@@ -741,9 +746,11 @@
   });
 
   const activeTransfers = $derived(fileTransferStore.transfersFor(repoId));
-  const selectedNode = $derived(
-    selectedPath !== "" ? findNode(tree, selectedPath) : null,
-  );
+  const selectedNode = $derived.by(() => {
+    const row = rows[selectedIndex];
+    if (row) return row.pendingDestinationTransferId === undefined ? row.node : null;
+    return selectedPath ? findNode(tree, selectedPath) : null;
+  });
   const canCopySelected = $derived(
     selectedNode !== null && selectedNode.kind !== "submodule",
   );
@@ -1419,7 +1426,7 @@
 
   function startCreate(kind: "file" | "dir"): void {
     // Land in the selected dir (when a dir is selected) or its parent.
-    const selected = selectedPath !== "" ? findNode(tree, selectedPath) : null;
+    const selected = selectedNode;
     let dir = "";
     if (selected) {
       dir =
@@ -1773,8 +1780,8 @@
     const currentIndex = selectedIndex;
     const at = currentIndex === -1 ? 0 : currentIndex;
     const move = (index: number) => {
-      const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
-      if (row) selectAndScroll(row.node.path);
+      const target = Math.max(0, Math.min(rows.length - 1, index));
+      selectAndScroll(rows[target]!.node.path, target);
     };
     switch (event.key) {
       case "ArrowDown":
@@ -1841,9 +1848,10 @@
     event.preventDefault();
   }
 
-  function selectAndScroll(path: string): void {
+  function selectAndScroll(path: string, indexHint = -1): void {
+    selectionHint = indexHint;
     selectedPath = path;
-    const index = rows.findIndex((row) => row.node.path === path);
+    const index = selectedIndex;
     if (index !== -1) list?.scrollToIndex(index);
   }
 
@@ -2324,7 +2332,7 @@
       "aria-label": "Repository files",
       tabindex: 0,
       "aria-activedescendant":
-        selectedPath !== "" ? `files-row-${selectedIndex}` : undefined,
+        selectedIndex !== -1 ? `files-row-${selectedIndex}` : undefined,
       onkeydown: onTreeKeydown,
       oncontextmenu: treeAreaMenu,
     }}

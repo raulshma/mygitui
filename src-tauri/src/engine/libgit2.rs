@@ -140,30 +140,6 @@ fn blob_too_large(path: &str, bytes: u64) -> EngineError {
     ))
 }
 
-/// Per-line blame attribution (owned, so the ignore-revs pass can splice).
-#[derive(Debug, Clone)]
-struct BlameOrigin {
-    sha: String,
-    signature: GitSignature,
-    final_sha: String,
-    final_signature: GitSignature,
-    ignored: bool,
-}
-
-/// One blame hunk flattened into the model fields (the git2 hunk borrows the
-/// blame, so slices own the data and let the ignore-revs pass splice runs).
-struct BlameSlice {
-    /// First line of the hunk in the final file (1-based).
-    final_start: u32,
-    lines: usize,
-    /// Commit that introduced the content (what `.git-blame-ignore-revs`
-    /// lists and what the FE colors by).
-    sha: String,
-    signature: GitSignature,
-    final_sha: String,
-    final_signature: GitSignature,
-}
-
 /// Blame `path` as it existed at `newest` — the parent-side history run the
 /// ignore-revs re-attribution pass splices from.
 fn blame_at_newest<'r>(
@@ -174,18 +150,6 @@ fn blame_at_newest<'r>(
     let mut opts = BlameOptions::new();
     opts.newest_commit(newest);
     repo.blame_file(Path::new(path), Some(&mut opts))
-}
-
-/// Copy a blame hunk into an owned slice.
-fn blame_slice(hunk: git2::BlameHunk<'_>) -> BlameSlice {
-    BlameSlice {
-        final_start: hunk.final_start_line() as u32,
-        lines: hunk.lines_in_hunk(),
-        sha: hunk.orig_commit_id().to_string(),
-        signature: sig_opt_to_model(hunk.orig_signature()),
-        final_sha: hunk.final_commit_id().to_string(),
-        final_signature: sig_opt_to_model(hunk.final_signature()),
-    }
 }
 
 /// Full-length commit shas from `.git-blame-ignore-revs` at the workdir
@@ -2384,6 +2348,27 @@ fn topo_order(
 /// at 200 paths, so 500 leaves headroom while bounding a single diff pair.
 pub(crate) const STATUS_COUNTS_MAX_PATHS: usize = 500;
 
+/// Keep local and remote batches in first-request order. Bound storage even
+/// when the input contains far more paths than the diff can accept.
+pub(crate) fn status_count_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    let capacity = paths.len().min(STATUS_COUNTS_MAX_PATHS);
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut requested = Vec::with_capacity(capacity);
+    for path in paths {
+        let path = path.trim_end_matches(['/', '\\']);
+        if path.is_empty() || !seen.insert(path) {
+            continue;
+        }
+        if requested.len() == STATUS_COUNTS_MAX_PATHS {
+            return Err(format!(
+                "repo_status_counts accepts at most {STATUS_COUNTS_MAX_PATHS} paths; batch the request"
+            ));
+        }
+        requested.push(path.to_owned());
+    }
+    Ok(requested)
+}
+
 /// Running per-path counts while both diff sides are folded into one map.
 #[derive(Default)]
 struct PathCountsAcc {
@@ -2465,19 +2450,7 @@ impl Libgit2Engine {
         repo: &Repository,
         paths: &[String],
     ) -> EngineResult<Vec<FileCounts>> {
-        let mut requested: Vec<String> = Vec::new();
-        for path in paths {
-            let path = path.trim_end_matches(['/', '\\']);
-            if !path.is_empty() && !requested.iter().any(|seen| seen == path) {
-                requested.push(path.to_string());
-            }
-        }
-        if requested.len() > STATUS_COUNTS_MAX_PATHS {
-            return Err(EngineError::Invalid(format!(
-                "repo_status_counts accepts at most {STATUS_COUNTS_MAX_PATHS} paths (got {}); batch the request",
-                requested.len()
-            )));
-        }
+        let requested = status_count_paths(paths).map_err(EngineError::Invalid)?;
         if requested.is_empty() {
             return Ok(Vec::new());
         }
@@ -3089,57 +3062,50 @@ impl GitEngine for Libgit2Engine {
             }
         };
 
-        // One blame run over the file with the query's filters; `oldest_bound`
-        // overrides the query's bound (the ignore-revs pass re-runs with a
-        // deeper bound each pass). Slices keep the hunk shape so the
-        // ignore-revs pass can re-run and splice by final line range.
-        let run_blame = |oldest_bound: Option<Oid>| -> EngineResult<Vec<BlameSlice>> {
-            let mut opts = BlameOptions::new();
-            if let Some(oid) = newest {
-                opts.newest_commit(oid);
-            }
-            let bound = oldest_bound.or(oldest);
-            if let Some(oid) = bound {
-                opts.oldest_commit(oid);
-            }
-            if query.ignore_whitespace {
-                opts.ignore_whitespace(true);
-            }
-            if query.first_parent {
-                opts.first_parent(true);
-            }
-            let blame = repo.blame_file(Path::new(path), Some(&mut opts))?;
-            Ok(blame.iter().map(blame_slice).collect())
-        };
+        let mut opts = BlameOptions::new();
+        if let Some(oid) = newest {
+            opts.newest_commit(oid);
+        }
+        if let Some(bound) = oldest {
+            opts.oldest_commit(bound);
+        }
+        opts.ignore_whitespace(query.ignore_whitespace);
+        opts.first_parent(query.first_parent);
+        let blame = repo.blame_file(Path::new(path), Some(&mut opts))?;
 
-        // Decode once: the line count, the ignore-revs lookups and the
-        // output texts all share this lossy view of the blob bytes.
+        // Walk final-file hunks in order, consuming the text alongside them.
+        // Keep only the output lines, including for in-place ignore-revs edits.
         let decoded = String::from_utf8_lossy(&content);
-        let mut lines: Vec<&str> = decoded.split('\n').collect();
-        // `split('\n')` yields a trailing empty element for a
-        // newline-ended file; drop it so line numbers line up.
-        if content.ends_with(b"\n") {
-            lines.pop();
-        }
-        let total_lines = lines.len();
-
-        // Per-final-line attribution; filled from the first blame run, then
-        // spliced by the ignore-revs pass.
-        let mut origin: Vec<Option<BlameOrigin>> = vec![None; total_lines];
-        for slice in run_blame(None)? {
-            for i in 0..slice.lines {
-                let idx = slice.final_start as usize - 1 + i;
-                if let Some(slot) = origin.get_mut(idx) {
-                    *slot = Some(BlameOrigin {
-                        sha: slice.sha.clone(),
-                        signature: slice.signature.clone(),
-                        final_sha: slice.final_sha.clone(),
-                        final_signature: slice.final_signature.clone(),
-                        ignored: false,
-                    });
+        let mut lines = decoded.split_terminator('\n').enumerate().peekable();
+        let line_count = blame
+            .len()
+            .checked_sub(1)
+            .and_then(|last| blame.get_index(last))
+            .map_or(0, |hunk| hunk.final_start_line() - 1 + hunk.lines_in_hunk());
+        let mut out = Vec::with_capacity(line_count);
+        for hunk in blame.iter() {
+            let start = hunk.final_start_line();
+            let end = start + hunk.lines_in_hunk();
+            let sha = hunk.orig_commit_id().to_string();
+            let signature = sig_opt_to_model(hunk.orig_signature());
+            let final_sha = hunk.final_commit_id().to_string();
+            let final_signature = sig_opt_to_model(hunk.final_signature());
+            while let Some((idx, text)) = lines.next_if(|(idx, _)| idx + 1 < end) {
+                if idx + 1 < start {
+                    continue;
                 }
+                out.push(BlameLine {
+                    line_no: idx as u32 + 1,
+                    sha: sha.clone(),
+                    signature: signature.clone(),
+                    final_sha: final_sha.clone(),
+                    final_signature: final_signature.clone(),
+                    text: text.trim_end_matches('\r').to_owned(),
+                    ignored: false,
+                });
             }
         }
+        drop(blame);
 
         // Ignore-revs post-filter (libgit2 has no --ignore-revs-file, and
         // its oldest_commit floor cannot exclude a mid-history commit). For
@@ -3155,17 +3121,17 @@ impl GitEngine for Libgit2Engine {
         if query.ignore_revs {
             let ignore = blame_ignore_set(repo);
             for _ in 0..64 {
-                let Some(ignored_sha) = origin.iter().find_map(|o| {
-                    o.as_ref()
-                        .filter(|o| !o.ignored && ignore.contains(o.sha.as_str()))
-                        .map(|o| o.sha.clone())
-                }) else {
+                let Some(ignored_sha) = out
+                    .iter()
+                    .find(|line| !line.ignored && ignore.contains(&line.sha))
+                    .map(|line| line.sha.clone())
+                else {
                     break;
                 };
-                let mark = |origin: &mut Vec<Option<BlameOrigin>>| {
-                    for o in origin.iter_mut().flatten() {
-                        if o.sha == ignored_sha {
-                            o.ignored = true;
+                let mark = |lines: &mut [BlameLine]| {
+                    for line in lines {
+                        if line.sha == ignored_sha {
+                            line.ignored = true;
                         }
                     }
                 };
@@ -3176,13 +3142,13 @@ impl GitEngine for Libgit2Engine {
                     break; // listed but unreachable: keep the attribution
                 };
                 let Ok(parent_oid) = commit.parent_id(0) else {
-                    mark(&mut origin); // root commit listed: nothing earlier
+                    mark(&mut out); // root commit listed: nothing earlier
                     break;
                 };
                 let Ok(re_blame) = blame_at_newest(repo, path, parent_oid) else {
                     // path predates the parent's tree shape (added later):
                     // keep the attribution, flagged as ignored
-                    mark(&mut origin);
+                    mark(&mut out);
                     continue;
                 };
 
@@ -3192,46 +3158,20 @@ impl GitEngine for Libgit2Engine {
                 // the line does not exist in the parent's file (content
                 // the ignored commit genuinely added) — keep the
                 // attribution, flagged as ignored.
-                for (idx, slot) in origin.iter_mut().enumerate() {
-                    let owned = slot
-                        .as_ref()
-                        .is_some_and(|o| o.sha == ignored_sha && !o.ignored);
-                    if !owned {
+                for line in &mut out {
+                    if line.ignored || line.sha != ignored_sha {
                         continue;
                     }
-                    *slot = match re_blame.get_line(idx + 1) {
-                        Some(hunk) => Some(BlameOrigin {
-                            sha: hunk.orig_commit_id().to_string(),
-                            signature: sig_opt_to_model(hunk.orig_signature()),
-                            final_sha: hunk.final_commit_id().to_string(),
-                            final_signature: sig_opt_to_model(hunk.final_signature()),
-                            ignored: false,
-                        }),
-                        None => slot.clone().map(|mut o| {
-                            o.ignored = true;
-                            o
-                        }),
-                    };
+                    if let Some(hunk) = re_blame.get_line(line.line_no as usize) {
+                        line.sha = hunk.orig_commit_id().to_string();
+                        line.signature = sig_opt_to_model(hunk.orig_signature());
+                        line.final_sha = hunk.final_commit_id().to_string();
+                        line.final_signature = sig_opt_to_model(hunk.final_signature());
+                    } else {
+                        line.ignored = true;
+                    }
                 }
             }
-        }
-
-        // Consumed by move: the per-line attribution data was cloned once
-        // per line when filling `origin`; moving it here skips the second
-        // clone pass (line numbers ascend with the slots, so no sort).
-        let mut out = Vec::with_capacity(total_lines);
-        for (idx, origin_slot) in origin.into_iter().enumerate() {
-            let Some(o) = origin_slot else { continue };
-            let text = lines[idx].trim_end_matches('\r').to_owned();
-            out.push(BlameLine {
-                line_no: idx as u32 + 1,
-                sha: o.sha,
-                signature: o.signature,
-                final_sha: o.final_sha,
-                final_signature: o.final_signature,
-                text,
-                ignored: o.ignored,
-            });
         }
         Ok(out)
     }
@@ -5379,6 +5319,13 @@ mod status_counts_tests {
         let old = by_path(&counts, "old_name.txt");
         assert_eq!(old.index_additions, Some(0));
         assert_eq!(old.worktree_additions, Some(0));
+    }
+
+    #[test]
+    fn count_paths_normalize_before_dedup_and_limit() {
+        let mut paths = vec![String::from("z/"); super::STATUS_COUNTS_MAX_PATHS + 1];
+        paths.extend(["/", "a", "z", "a\\", ""].map(String::from));
+        assert_eq!(super::status_count_paths(&paths).unwrap(), ["z", "a"]);
     }
 
     #[test]

@@ -104,17 +104,8 @@ function stableStringify(value: unknown): string {
 }
 
 export class HistoryStore {
-  /**
-   * Released `LogPage`s — the source GraphCanvas renders from.
-   *
-   * `$state.raw` on both log fields: a 250k-commit log would otherwise be
-   * deep-proxied, and the canvas paint loop reads `row.lane` / `edge.from`
-   * through those proxies every scroll frame, re-collecting thousands of
-   * dependencies per frame. Reactivity is carried by the wholesale
-   * reassignment in `#release()` (and the resets), never by inner mutation,
-   * so raw arrays signal readers exactly the same way.
-   */
-  pages: LogPage[] = $state.raw([]);
+  /** Includes empty exhaustion pages. Only the flattened arrays stay live. */
+  releasedPageCount = 0;
   /**
    * Flattened commits + index-aligned graph rows (derived cache). Replaced by
    * a fresh wrapper object per release so rune readers re-run; the inner
@@ -136,7 +127,7 @@ export class HistoryStore {
    * current.
    */
   offlineStaleAt: number | null = $state(null);
-  /** Pages buffered but not yet released to `pages`/`flat`. */
+  /** Pages buffered but not yet released to `flat`. */
   pendingCount = $state(0);
   /**
    * Bumps whenever the stream restarts (filter edit, external ref move,
@@ -191,7 +182,7 @@ export class HistoryStore {
   #genSynced = false;
   /**
    * True between a restart and the new walk's first accepted page: the
-   * previous log stays rendered (#pages/#flat hold a detached snapshot) so
+   * previous log stays rendered (#flat holds a detached snapshot) so
    * a restart never blanks the list. Cleared in #onPage when the fresh
    * walk's first page swaps everything atomically.
    */
@@ -238,7 +229,7 @@ export class HistoryStore {
     return this.#repoId;
   }
 
-  /** Pages buffered but not yet released to `pages`/`flat`. */
+  /** Pages buffered but not yet released to `flat`. */
   get #bufferedPages(): number {
     return this.#pending.length - this.#pendingHead;
   }
@@ -423,13 +414,13 @@ export class HistoryStore {
     // #onPage swaps to the fresh walk atomically when its first page is
     // accepted. Untracked reads AND the #flat write:
     // `start()` runs inside a view `$effect`, and a tracked read of
-    // pages/#flat here would depend that effect on the very signals this
+    // #flat here would depend that effect on the very signals this
     // method writes — read → write → invalidate → re-run (cleanup destroys,
     // start re-begins) → `effect_update_depth_exceeded`, and the log never
     // loads. Same rule as the epoch bump and the filter snapshot below:
     // stream plumbing never enters the effect graph.
     untrack(() => {
-      this.#staleRender = this.pages.length > 0;
+      this.#staleRender = this.releasedPageCount > 0;
       this.flat = { commits: this.flat.commits, rows: this.flat.rows };
     });
     // Build the fresh walk into #nextIndex; #index keeps describing the
@@ -472,7 +463,8 @@ export class HistoryStore {
     // back to the cached walk, stale-marked. Collection is token-gated
     // so a superseded walk never overwrites the cache.
     const cacheKey = `log:${repoId}:${stableStringify(wireFilter)}`;
-    const collected: LogPage[] = [];
+    let collected: LogPage[] | null = [];
+    let collectedCommits = 0;
 
     try {
       streamLog(
@@ -480,9 +472,19 @@ export class HistoryStore {
         wireFilter,
         (page) => {
           if (token === this.#token) {
-            collected.push(page);
-            if (page.next_cursor === null) {
-              void this.#putCachedWalk(cacheKey, repoId, collected);
+            // An oversized walk can never be cached. Release its page
+            // arrays immediately and never cache a partial suffix.
+            if (collected) {
+              collectedCommits += page.commits.length;
+              if (collected.length >= OFFLINE_LOG_MAX_PAGES || collectedCommits > OFFLINE_LOG_MAX_COMMITS) {
+                collected = null;
+              } else {
+                collected.push(page);
+                if (page.next_cursor === null) {
+                  void this.#putCachedWalk(cacheKey, repoId, collected);
+                  collected = null;
+                }
+              }
             }
             // A fresh walk's first page re-baselines the generation gate
             // when the backend's counter is BEHIND the high-water mark.
@@ -584,7 +586,7 @@ export class HistoryStore {
       // First page of the new walk: retire the retained list in the same
       // tick the fresh content lands — no blank flash in between.
       this.#staleRender = false;
-      this.pages = [];
+      this.releasedPageCount = 0;
     }
     // Newest proof of walk progress (or exhaustion): kept at acceptance
     // time — pages may wait unreleased in `#pending`, but `#beginStream`'s
@@ -619,7 +621,7 @@ export class HistoryStore {
       this.#releasedCommits < this.#releaseCap
     ) {
       const page = this.#pending[this.#pendingHead++]!;
-      this.pages.push(page);
+      this.releasedPageCount++;
       this.#index.append(page);
       this.#releasedCommits += page.commits.length;
       released = true;
@@ -636,7 +638,6 @@ export class HistoryStore {
     }
     if (released) {
       // Cheap wrapper swap (same inner arrays) → rune readers re-run.
-      this.pages = this.pages.slice();
       this.flat = { commits: this.#index.commits, rows: this.#index.rows };
     }
   }
@@ -719,10 +720,6 @@ export class HistoryStore {
     repoId: RepoId,
     pages: LogPage[],
   ): Promise<void> {
-    if (pages.length === 0 || pages.length > OFFLINE_LOG_MAX_PAGES) return;
-    let commits = 0;
-    for (const page of pages) commits += page.commits.length;
-    if (commits > OFFLINE_LOG_MAX_COMMITS) return;
     try {
       await this.#cache().put(key, repoId, pages, OFFLINE_LOG_TTL_MS);
     } catch {
@@ -775,7 +772,7 @@ export class HistoryStore {
     this.#releasedCommits = 0;
     this.#releaseCap = RELEASE_CHUNK_COMMITS;
     this.#staleRender = false;
-    this.pages = [];
+    this.releasedPageCount = 0;
     this.flat = { commits: this.#index.commits, rows: this.#index.rows };
     this.loading = false;
     this.error = null;

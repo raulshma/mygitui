@@ -147,6 +147,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   import {
     countsFor as statusCountsFor,
     ensure as ensureStatusCounts,
+    evictStatusCounts,
     formatSideCounts,
   } from "./statusCounts.svelte";
   import {
@@ -275,7 +276,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   const shortcutsHintDismissed = $derived(shortcutsHintPrefs.dismissed || device.phone);
 
   /** Roving focus: key of the focused row (null → first visible row). */
-  let focusKey: string | null = $state(null);
+  let focused = $state.raw<{ key: string; index: number } | null>(null);
   /** Index (in visibleRows) of the selection anchor for Shift ranges. */
   let anchorIndex = 0;
   /** Row elements by key (roving-tabindex focus targets — plain non-reactive Map). */
@@ -985,26 +986,26 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
    */
   $effect(() => {
     void windowBounds;
+    // Filtering or reordering can replace rows without changing the bounds.
+    void mainDisplayBySection;
+    void subDisplayByKey;
     void status;
     void submodulesMap;
     untrack(() => {
-      const pathsByRepo = new Map<
+      const entriesByRepo = new Map<
         string,
-        { status: RepoStatus; paths: string[] }
+        { status: RepoStatus; entries: StatusEntry[] }
       >();
       walkTreeSections((boundsKey, items, _rowsTop, isCollapsed) => {
         if (isCollapsed) return;
-        const bounds = windowBounds.get(boundsKey);
-        const first = bounds ? Math.min(items.length, bounds.first) : 0;
-        const last = bounds
-          ? Math.max(first, Math.min(items.length, bounds.last))
-          : items.length;
-        const filePaths: string[] = [];
+        // Use the same bounded first-paint fallback as the rendered rows.
+        const { first, last } = displayBounds(items.length, boundsKey);
+        const fileEntries: StatusEntry[] = [];
         for (let i = first; i < last; i++) {
           const item = items[i];
-          if (item?.type === "file") filePaths.push(item.row.entry.path);
+          if (item?.type === "file") fileEntries.push(item.row.entry);
         }
-        if (filePaths.length === 0) return;
+        if (fileEntries.length === 0) return;
         let targetRepoId: string | null = repoId;
         let targetStatus: RepoStatus | null = status;
         if (boundsKey.startsWith("sub:")) {
@@ -1017,19 +1018,39 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
           targetStatus = sub?.status ?? null;
         }
         if (!targetRepoId || !targetStatus) return;
-        const existing = pathsByRepo.get(targetRepoId);
-        if (existing) existing.paths.push(...filePaths);
+        const existing = entriesByRepo.get(targetRepoId);
+        if (existing) existing.entries.push(...fileEntries);
         else
-          pathsByRepo.set(targetRepoId, {
+          entriesByRepo.set(targetRepoId, {
             status: targetStatus,
-            paths: [...filePaths],
+            entries: fileEntries,
           });
       });
-      for (const [targetRepoId, entry] of pathsByRepo) {
-        ensureStatusCounts(targetRepoId, entry.status, entry.paths);
+      for (const [targetRepoId, entry] of entriesByRepo) {
+        ensureStatusCounts(targetRepoId, entry.status, entry.entries);
       }
     });
   });
+
+  function displayBounds(length: number, boundsKey: string) {
+    const bounds = windowBounds.get(boundsKey);
+    const first = bounds ? Math.min(length, bounds.first) : 0;
+    // Missing bounds (first mount before the viewport action syncs, a
+    // brand-new section this frame): for a LARGE list, default to one
+    // viewport of rows instead of mounting the entire section for a
+    // frame — a 10k-row mount janked the first paint. The pre-render
+    // sync populates real bounds on the next flush. Small lists keep
+    // the render-everything fallback (their bounds are full-range).
+    const last = bounds
+      ? Math.max(first, Math.min(length, bounds.last))
+      : length > STATUS_VIRTUALIZE_THRESHOLD
+        ? Math.min(
+            length,
+            Math.ceil(treeViewportHeight / STATUS_ROW_HEIGHT) + STATUS_ROW_OVERSCAN * 2,
+          )
+        : length;
+    return { first, last };
+  }
 
   /** Slices one section's display items to its measured window. */
   function sliceDisplayWindow(
@@ -1040,22 +1061,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     if (isCollapsed) {
       return { first: 0, last: 0, total: items.length, items: [] };
     }
-    const bounds = windowBounds.get(boundsKey);
-    const first = bounds ? Math.min(items.length, bounds.first) : 0;
-    // Missing bounds (first mount before the viewport action syncs, a
-    // brand-new section this frame): for a LARGE list, default to one
-    // viewport of rows instead of mounting the entire section for a
-    // frame — a 10k-row mount janked the first paint. The pre-render
-    // sync populates real bounds on the next flush. Small lists keep
-    // the render-everything fallback (their bounds are full-range).
-    const last = bounds
-      ? Math.max(first, Math.min(items.length, bounds.last))
-      : items.length > STATUS_VIRTUALIZE_THRESHOLD
-        ? Math.min(
-            items.length,
-            Math.ceil(treeViewportHeight / STATUS_ROW_HEIGHT) + STATUS_ROW_OVERSCAN * 2,
-          )
-        : items.length;
+    const { first, last } = displayBounds(items.length, boundsKey);
     return {
       first,
       last,
@@ -1077,11 +1083,16 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   );
   /** The single tab-reachable row (falls back to the first visible row when
    *  the focused one is filtered out or collapsed away). */
-  const tabIndexKey = $derived(
-    focusKey !== null && visibleRows.some((r) => r.key === focusKey)
-      ? focusKey
-      : (visibleRows[0]?.key ?? null),
-  );
+  const focusedIndex = $derived.by(() => {
+    if (!focused) return -1;
+    // Keyboard navigation already knows the index. Re-resolve by key only
+    // when filtering, reordering or refreshing has moved the row.
+    const { key, index } = focused;
+    return visibleRows[index]?.key === key
+      ? index
+      : visibleRows.findIndex((row) => row.key === key);
+  });
+  const tabIndexKey = $derived(visibleRows[Math.max(0, focusedIndex)]?.key ?? null);
   /** Staging controls need a repo and no in-flight mutation. */
   const canMutate = $derived(repoId !== null && !mutating);
   /** At least one non-conflicted working-tree row can be staged. */
@@ -1195,6 +1206,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       if (!tabStore.tabs.some((t) => t.id === id)) {
         // Best-effort teardown: the handle may already be gone ("repo not
         // open") after a routine repo switch — never surface that rejection.
+        evictStatusCounts(id);
         void closeRepo(id).catch(() => {});
       }
     }
@@ -1331,17 +1343,17 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     return selectedSet.has(key);
   }
 
-  /** All live status rows across the main repository and all submodules. */
-  const allRows = $derived.by<StatusRow[]>(() => {
-    const list: StatusRow[] = [];
-    if (index) list.push(...index.rows);
+  // Selection changes reuse the same keys until a status index changes.
+  const liveKeys = $derived.by(() => {
+    const keys = new Set<string>();
+    if (index) for (const row of index.rows) keys.add(row.key);
     if (hasSubmodules) {
       for (const info of moduleList) {
         const sub = submodulesMap[info.path];
-        if (sub?.index) list.push(...sub.index.rows);
+        if (sub?.index) for (const row of sub.index.rows) keys.add(row.key);
       }
     }
-    return list;
+    return keys;
   });
 
   /**
@@ -1389,25 +1401,25 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
   // mutations, then drop keys whose rows vanished (discarded, committed
   // elsewhere, filtered out upstream).
   $effect(() => {
-    const rows = allRows;
     const applicable = pendingRemaps.filter((remap) => remap.ok === true);
     if (applicable.length > 0) {
       pendingRemaps = pendingRemaps.filter((remap) => remap.ok !== true);
     }
-    if (rows.length === 0 && applicable.length === 0) return;
+    if (selected.length === 0) return;
+    if (liveKeys.size === 0 && applicable.length === 0) return;
     let next = selected;
     for (const remap of applicable) {
-      next = remapSelection(next, remap.paths, remap.unstage, rows, remap.prefix);
+      next = remapSelection(next, remap.paths, remap.unstage, liveKeys, remap.prefix);
     }
-    next = pruneSelection(next, rows);
+    next = pruneSelection(next, liveKeys);
     const changed =
       next.length !== selected.length ||
       next.some((key, i) => key !== selected[i]);
     if (changed) selected = next;
   });
 
-  function focusRow(key: string): void {
-    focusKey = key;
+  function focusRow(key: string, index: number): void {
+    focused = { key, index };
     const mounted = rowEls.get(key);
     if (mounted?.isConnected) {
       mounted.focus({ preventScroll: true });
@@ -1694,7 +1706,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     if ((event.target as HTMLElement).closest(".row-actions, .ignore-wrap")) {
       return;
     }
-    focusKey = row.key;
+    focused = { key: row.key, index: rowIndex };
     if (event.shiftKey) {
       selected = rangeSelection(visibleRows, anchorIndex, rowIndex);
       return;
@@ -2027,7 +2039,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     selected = [row.key];
     const at = visibleRows.findIndex((r) => r.key === row.key);
     anchorIndex = at === -1 ? 0 : at;
-    focusKey = row.key;
+    focused = { key: row.key, index: at };
   }
 
   /**
@@ -2573,9 +2585,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
     if ((event.target as HTMLElement).closest(".ignore-wrap")) return;
     const rows = visibleRows;
     if (rows.length === 0) return;
-    const current =
-      focusKey !== null ? rows.findIndex((r) => r.key === focusKey) : -1;
-    const base = current === -1 ? 0 : current;
+    const base = Math.max(0, focusedIndex);
 
     const pageRows = Math.max(
       1,
@@ -2600,7 +2610,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
         selected = [row.key];
         anchorIndex = next;
       }
-      focusRow(row.key);
+      focusRow(row.key, next);
       return;
     }
 
@@ -2657,7 +2667,7 @@ import { fileIconPreferences } from "$lib/components/icons/fileIconPreferences.s
       const row = visibleRows[0]!;
       selected = [row.key];
       anchorIndex = 0;
-      focusRow(row.key);
+      focusRow(row.key, 0);
     }
   }
 

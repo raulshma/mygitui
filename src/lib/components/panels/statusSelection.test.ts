@@ -82,6 +82,10 @@ describe("rangeSelection", () => {
   });
 });
 
+function keys(list: StatusRow[]): Set<string> {
+  return new Set(allSelection(list));
+}
+
 describe("allSelection / pruneSelection", () => {
   it("selects every row key", () => {
     const list = rows([both("a"), entry("b", "unmodified", "modified")]);
@@ -90,7 +94,7 @@ describe("allSelection / pruneSelection", () => {
 
   it("drops keys whose rows vanished", () => {
     const list = rows([entry("a", "unmodified", "modified")]);
-    expect(pruneSelection(["changes:a", "changes:gone"], list)).toEqual([
+    expect(pruneSelection(["changes:a", "changes:gone"], keys(list))).toEqual([
       "changes:a",
     ]);
   });
@@ -106,19 +110,19 @@ describe("remapSelection", () => {
 
   it("moves a staged file's selection from Changes to Staged Changes", () => {
     expect(
-      remapSelection(["changes:a"], new Set(["a"]), false, afterStage),
+      remapSelection(["changes:a"], new Set(["a"]), false, keys(afterStage)),
     ).toEqual(["staged:a"]);
   });
 
   it("moves an unstaged file's selection back to Changes", () => {
     expect(
-      remapSelection(["staged:b"], new Set(["b"]), true, afterUnstage),
+      remapSelection(["staged:b"], new Set(["b"]), true, keys(afterUnstage)),
     ).toEqual(["changes:b"]);
   });
 
   it("keeps the old key when the counterpart has not appeared yet", () => {
     expect(
-      remapSelection(["changes:a"], new Set(["a"]), false, rows([])),
+      remapSelection(["changes:a"], new Set(["a"]), false, new Set()),
     ).toEqual(["changes:a"]);
   });
 
@@ -128,7 +132,7 @@ describe("remapSelection", () => {
         ["changes:c", "changes:gone", "staged:a"],
         new Set(["a"]),
         true,
-        afterUnstage,
+        keys(afterUnstage),
       ),
     ).toEqual(["changes:c", "changes:a"]);
   });
@@ -139,11 +143,11 @@ describe("remapSelection", () => {
       "sub-a",
     ).rows;
     expect(
-      remapSelection(["sub-a:changes:foo.txt"], new Set(["foo.txt"]), false, subRows),
+      remapSelection(["sub-a:changes:foo.txt"], new Set(["foo.txt"]), false, keys(subRows)),
     ).toEqual(["sub-a:staged:foo.txt"]);
 
     expect(
-      remapSelection(["sub-a:staged:foo.txt"], new Set(["foo.txt"]), true, subRows),
+      remapSelection(["sub-a:staged:foo.txt"], new Set(["foo.txt"]), true, keys(subRows)),
     ).toEqual(["sub-a:changes:foo.txt"]);
   });
 
@@ -157,7 +161,7 @@ describe("remapSelection", () => {
         ["changes:foo.txt", "sub-a:changes:foo.txt"],
         new Set(["foo.txt"]),
         false,
-        combinedRows,
+        keys(combinedRows),
         "sub-a",
       ),
     ).toEqual(["changes:foo.txt", "sub-a:staged:foo.txt"]);

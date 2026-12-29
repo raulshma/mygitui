@@ -155,6 +155,29 @@ describe("StatusPanel", () => {
     expect(document.activeElement).toBe(firstRow);
   });
 
+  it("follows the focused key when a refresh shifts its row index", async () => {
+    const props = {
+      repoId: "repo-1",
+      root: "/repo-1",
+      repoName: "repo-1",
+      status: makeStatus([makeEntry("b.ts"), makeEntry("c.ts"), makeEntry("d.ts")]),
+      selected: [],
+      onOpenDiff: vi.fn(),
+    };
+    const { container, rerender } = render(StatusPanel, { props });
+    const row = (name: string) =>
+      container.querySelector<HTMLElement>(`[data-row-key="changes:${name}.ts"]`)!;
+    await fireEvent.keyDown(row("b"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row("c"));
+
+    await rerender({
+      ...props,
+      status: makeStatus([makeEntry("a.ts"), ...props.status.entries]),
+    });
+    await fireEvent.keyDown(row("c"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row("d"));
+  });
+
   it("scrolls and focuses an unmounted virtualized row in plain mode", async () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {

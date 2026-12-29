@@ -190,7 +190,9 @@ fn verify_fingerprints(
 
 fn ranges_contain(ranges: &[LineRange], no: Option<u32>) -> bool {
     let Some(no) = no else { return false };
-    ranges.iter().any(|r| no >= r.start && no <= r.end)
+    // merge_subsets leaves disjoint ranges in ascending order.
+    let i = ranges.partition_point(|r| r.end < no);
+    ranges.get(i).is_some_and(|r| r.start <= no)
 }
 
 fn validate_ranges(ranges: &[LineRange]) -> EngineResult<()> {
@@ -409,11 +411,27 @@ fn merge_subsets(selections: &[Selection]) -> EngineResult<BTreeMap<u32, HunkSub
             _ => {}
         }
         match selection {
-            Selection::Hunk(_, _) => subset.whole = true,
+            Selection::Hunk(_, _) => {
+                subset.whole = true;
+                subset.ranges.clear();
+            }
             Selection::Lines(_, ranges, _) => {
-                subset.ranges.extend(ranges.iter().cloned());
+                if !subset.whole {
+                    subset.ranges.extend_from_slice(ranges);
+                }
             }
         }
+    }
+    for subset in subsets.values_mut() {
+        let ranges = &mut subset.ranges;
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start > prev.end.saturating_add(1) {
+                return false;
+            }
+            prev.end = prev.end.max(next.end);
+            true
+        });
     }
     Ok(subsets)
 }
@@ -881,6 +899,40 @@ fn empty_side_start(hunk: &RawHunk, unstage: bool, side_new: bool) -> u32 {
 /// File mode as an octal-printable u32 (`0o100644` etc.).
 fn side_mode(mode: git2::FileMode) -> u32 {
     i32::from(mode) as u32
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn merged_ranges_preserve_nested_overlapping_and_disjoint_selections() {
+        let range = |start, end| LineRange { start, end };
+        let subsets = merge_subsets(&[
+            Selection::Lines(0, vec![range(12, 14), range(2, 7), range(3, 4)], None),
+            Selection::Lines(0, vec![range(6, 8), range(9, 9), range(14, u32::MAX)], None),
+        ])
+        .unwrap();
+        let ranges = &subsets[&0].ranges;
+        assert_eq!(ranges.len(), 2);
+        for n in 1..=16 {
+            assert_eq!(
+                ranges_contain(ranges, Some(n)),
+                (2..=9).contains(&n) || n >= 12
+            );
+        }
+        assert!(ranges_contain(ranges, Some(u32::MAX)));
+        assert!(!ranges_contain(ranges, None));
+    }
+
+    #[test]
+    fn whole_hunk_still_validates_later_line_selections() {
+        assert!(merge_subsets(&[
+            Selection::Hunk(0, None),
+            Selection::Lines(0, vec![LineRange { start: 0, end: 1 }], None),
+        ])
+        .is_err());
+    }
 }
 
 #[cfg(test)]

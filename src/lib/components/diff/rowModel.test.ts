@@ -7,6 +7,8 @@
 import { describe, expect, it } from "vitest";
 import type { DiffHunk, DiffLine, FileDiff } from "$lib/ipc/types";
 import {
+  adjacentHeader,
+  matchesForRow,
   buildRowModel,
   fileChangeKind,
   fileKindLabel,
@@ -727,6 +729,40 @@ describe("filePatchText / hunkPatchText", () => {
 // ---------------------------------------------------------------------------
 // Find-in-diff
 // ---------------------------------------------------------------------------
+
+describe("diff navigation", () => {
+  it("indexes only rendered headers and keeps collapsed files in the picker", () => {
+    const model = buildRowModel([
+      file({ path: "ignored" }),
+      file({ path: "closed", hunks: [changeHunk()] }),
+      file({ path: "open", hunks: [changeHunk(), changeHunk()] }),
+    ], "split", new Set(["closed"]), { ignoreWhitespaceFiles: true });
+    expect(model.fileRows).toEqual([0, 1]);
+    expect(model.hunkRows).toEqual([2, 7]);
+  });
+
+  it("skips the current header and wraps in both directions", () => {
+    const headers = [2, 7, 10];
+    expect(adjacentHeader([], 0, true)).toBeUndefined();
+    expect(adjacentHeader(headers, 7, true)).toBe(10);
+    expect(adjacentHeader(headers, 7, false)).toBe(2);
+    expect(adjacentHeader(headers, 8, false)).toBe(7);
+    expect(adjacentHeader(headers, 8, true)).toBe(10);
+    expect(adjacentHeader(headers, 10, true)).toBe(2);
+    expect(adjacentHeader(headers, 0, false)).toBe(10);
+  });
+
+  it("returns original hits on both halves of a split row and skips empty rows", () => {
+    const model = buildRowModel([file({ hunks: [changeHunk()] })], "split", NO_COLLAPSE);
+    const hits = findMatches(model.rows, "2");
+    const found = matchesForRow(hits, 4);
+    expect(found?.map((hit) => hit.side)).toEqual(["left", "right"]);
+    expect(found?.[0]).toBe(hits[0]);
+    expect(matchesForRow(hits, 3)).toBeUndefined();
+    expect(matchesForRow(hits, 5)).toBeUndefined();
+    expect(matchesForRow([], 0)).toBeUndefined();
+  });
+});
 
 describe("findMatches", () => {
   it("matches case-insensitively across unified rows and reports ranges", () => {

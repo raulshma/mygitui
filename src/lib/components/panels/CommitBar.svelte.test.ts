@@ -315,7 +315,7 @@ describe("CommitBar commit-checked (task 1.2)", () => {
     // Counts are driven by StatusPanel's rendered windows now (the
     // lazy-window rule), not by CommitBar — simulate that fetch landing
     // for the staged row, which completes the totals gate.
-    ensureStatusCounts("r1", status, ["a.ts"]);
+    ensureStatusCounts("r1", status, status.entries);
 
     // Counts fetch is debounced (300ms) + batched inside the store.
     expect(await screen.findByText("+2 −1 staged", {}, { timeout: 3000 })).toBeTruthy();

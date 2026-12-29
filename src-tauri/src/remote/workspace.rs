@@ -1462,6 +1462,7 @@ pub(crate) fn search_from_grep_z(
     let mut files: Vec<SearchFileResult> = Vec::new();
     let mut file_index: HashMap<String, usize> = HashMap::new();
     let mut file_counts: Vec<usize> = Vec::new();
+    let mut included = Vec::new();
     let mut total_matches = 0usize;
     let mut truncated = false;
     let mut cancelled = false;
@@ -1517,14 +1518,13 @@ pub(crate) fn search_from_grep_z(
             continue;
         }
 
-        let found = matcher.find_all(&line);
+        let mut found = matcher.matches(&line).peekable();
         // git grep over-selects by design (ERE pre-filter); lines the
         // shared Rust matcher does not match are not results — no
         // synthesized occurrence, no phantom counts.
-        if found.is_empty() {
+        if found.peek().is_none() {
             continue;
         }
-        let matches: &[(usize, usize)] = &found;
 
         let idx = *file_index.entry(path.clone()).or_insert_with(|| {
             let i = files.len();
@@ -1538,7 +1538,9 @@ pub(crate) fn search_from_grep_z(
         });
         let per_file_rem = limits.max_matches_per_file.saturating_sub(file_counts[idx]);
         let total_rem = limits.max_total_matches.saturating_sub(total_matches);
-        let take = matches.len().min(per_file_rem).min(total_rem);
+        included.clear();
+        included.extend(found.by_ref().take(per_file_rem.min(total_rem)));
+        let take = included.len();
         if take == 0 {
             truncated = true;
             if total_rem == 0 {
@@ -1546,14 +1548,13 @@ pub(crate) fn search_from_grep_z(
             }
             continue;
         }
-        if take < matches.len() {
+        if found.next().is_some() {
             truncated = true;
             if take == total_rem && per_file_rem > total_rem {
                 stop = true;
             }
         }
-        let included = &matches[..take];
-        let (record, _) = build_line_record(line_no, &line, included, limits.preview_units);
+        let (record, _) = build_line_record(line_no, &line, &included, limits.preview_units);
         let rec: SearchLineMatch = record;
         files[idx].matches.push(rec);
         file_counts[idx] += take;

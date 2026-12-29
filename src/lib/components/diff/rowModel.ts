@@ -153,6 +153,9 @@ export type DiffRow =
   | RowHtmlPreview;
 
 export interface RowModel {
+  /** Sorted positions of rendered headers, including collapsed files. */
+  fileRows: number[];
+  hunkRows: number[];
   rows: DiffRow[];
   /** Parallel to `rows`: owning file's index (syntax highlighting, M11). */
   fileIndexes: number[];
@@ -585,6 +588,8 @@ export function buildRowModel(
   collapsedPaths: ReadonlySet<string>,
   options: RowModelOptions = {},
 ): RowModel {
+  const fileRows: number[] = [];
+  const hunkRows: number[] = [];
   const ignoreWsFiles = options.ignoreWhitespaceFiles === true;
   const hideWsRows = options.hideWhitespaceRows === true;
   const rows: DiffRow[] = [];
@@ -657,6 +662,7 @@ export function buildRowModel(
     }
 
     const collapsed = collapsedPaths.has(file.path);
+    fileRows.push(rows.length);
     rows.push({ kind: "file-header", file, fileIndex, collapsed });
     fileIndexes.push(fileIndex);
     if (collapsed) continue;
@@ -728,6 +734,7 @@ export function buildRowModel(
         ? hunk.lines.filter((_, i) => !hidden[i])
         : hunk.lines;
       const { oldCount, newCount } = hunkCounts({ lines: visibleLines });
+      hunkRows.push(rows.length);
       rows.push({
         kind: "hunk-header",
         fileIndex,
@@ -771,6 +778,8 @@ export function buildRowModel(
 
   return {
     rows,
+    fileRows,
+    hunkRows,
     fileIndexes,
     hasSplitRows,
     maxTextChars,
@@ -876,15 +885,39 @@ export interface FindMatch {
   end: number;
 }
 
-/**
- * Render-side find highlight handed to DiffRow: the matched char range of
- * one row half plus whether it is the currently navigated match.
- */
-export interface FindSpan {
-  side: "left" | "right" | null;
-  start: number;
-  end: number;
-  active: boolean;
+/** First header strictly past the current row in the requested direction. */
+export function adjacentHeader(
+  indices: readonly number[],
+  current: number,
+  forward: boolean,
+): number | undefined {
+  if (!indices.length) return undefined;
+  let lo = 0;
+  let hi = indices.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (indices[mid] < current || (forward && indices[mid] === current)) lo = mid + 1;
+    else hi = mid;
+  }
+  return forward ? indices[lo] ?? indices[0] : indices[lo - 1] ?? indices[indices.length - 1];
+}
+
+/** findMatches emits hits in row order. Only materialize the mounted row's slice. */
+export function matchesForRow(
+  matches: readonly FindMatch[],
+  rowIndex: number,
+): FindMatch[] | undefined {
+  let lo = 0;
+  let hi = matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (matches[mid].rowIndex < rowIndex) lo = mid + 1;
+    else hi = mid;
+  }
+  if (matches[lo]?.rowIndex !== rowIndex) return undefined;
+  let end = lo + 1;
+  while (matches[end]?.rowIndex === rowIndex) end++;
+  return matches.slice(lo, end);
 }
 
 function pushTextMatches(

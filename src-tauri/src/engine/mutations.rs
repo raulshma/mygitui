@@ -9,6 +9,7 @@
 //! `EngineError::Unsupported` and the IPC layer (lane C3) falls back to
 //! running system `git commit`, which runs hooks and GPG/SSH signing natively.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use git2::{IndexAddOption, Repository, Signature};
@@ -434,6 +435,19 @@ fn write_validated_workdir_bytes(
     }
 }
 
+/// Preserve first occurrence order so a batch still reports the same first failure.
+fn checked_paths<'a>(workdir: &Path, paths: &'a [String]) -> EngineResult<Vec<&'a str>> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut unique = Vec::with_capacity(paths.len());
+    for path in paths {
+        if seen.insert(path.as_str()) {
+            super::paths::validate_workdir_path(workdir, path)?;
+            unique.push(path.as_str());
+        }
+    }
+    Ok(unique)
+}
+
 impl Libgit2Engine {
     pub(crate) fn stage_impl(&self, repo: &Repository, req: &StageRequest) -> EngineResult<()> {
         // One call (one op-queue slot at the IPC layer): apply `targets` in
@@ -577,14 +591,7 @@ impl Libgit2Engine {
             // target N must not leave targets 1..N staged and the commit
             // half-prepared), and dedupe ("checked" selections can repeat
             // a path across sections).
-            let mut deduped: Vec<&str> = Vec::with_capacity(paths.len());
-            for path in paths {
-                super::paths::validate_workdir_path(workdir, path)?;
-                let path: &str = path.as_str();
-                if !deduped.contains(&path) {
-                    deduped.push(path);
-                }
-            }
+            let mut to_stage = checked_paths(workdir, paths)?;
             // Paths whose index entry already differs from HEAD are
             // already staged (possibly partially, via line/hunk staging).
             // Pre-staging them would overwrite the index content with the
@@ -592,23 +599,18 @@ impl Libgit2Engine {
             // `paths` contract ("paths already staged ride along").
             let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
             let index = repo.index()?;
-            let to_stage: Vec<&str> = deduped
-                .iter()
-                .copied()
-                .filter(|path| {
-                    let already_staged = match index.get_path(Path::new(path), 0) {
-                        Some(entry) => match &head_tree {
-                            Some(tree) => {
-                                tree.get_path(Path::new(path)).ok().map(|e| e.id())
-                                    != Some(entry.id)
-                            }
-                            None => true,
-                        },
-                        None => false,
-                    };
-                    !already_staged
-                })
-                .collect();
+            to_stage.retain(|path| {
+                let already_staged = match index.get_path(Path::new(path), 0) {
+                    Some(entry) => match &head_tree {
+                        Some(tree) => {
+                            tree.get_path(Path::new(path)).ok().map(|e| e.id()) != Some(entry.id)
+                        }
+                        None => true,
+                    },
+                    None => false,
+                };
+                !already_staged
+            });
             if let Err((failed_path, err)) = stage_files(repo, &to_stage, false) {
                 return Err(stage_failure(
                     0,
@@ -1139,6 +1141,15 @@ mod batch_and_hook_tests {
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_paths_preserve_order_across_repeated_sections() {
+        let paths = ["z", "a", "z", "b", "a"].map(String::from);
+        assert_eq!(
+            checked_paths(Path::new("."), &paths).unwrap(),
+            ["z", "a", "b"]
+        );
     }
 
     #[test]

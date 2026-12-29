@@ -955,13 +955,11 @@ import { appSettings } from "$lib/state/appSettings.svelte";
    * `history-logic`): first against the loaded log only (`refs: null`); a
    * `needsRefs` outcome fetches the ref list (`repoRefs` — fresh per
    * submit, since the field is always on screen and a cached list would
-   * miss branches created since) and retries. The loaded-sha list is
-   * materialized per submit (a user gesture, not a render path).
+   * miss branches created since). Retry only the ref phase after IPC.
    */
   async function jumpSubmit(): Promise<void> {
     const raw = jumpInputEl?.value ?? "";
-    const loadedShas = commits.map((c) => c.sha);
-    let resolution = resolveJumpTarget(raw, loadedShas, null);
+    let resolution = resolveJumpTarget(raw, commits, null);
     if (resolution.kind === "needsRefs") {
       let refs: Array<[string, string]> = [];
       try {
@@ -969,7 +967,7 @@ import { appSettings } from "$lib/state/appSettings.svelte";
       } catch {
         refs = []; // degrade: sha resolution still works
       }
-      resolution = resolveJumpTarget(raw, loadedShas, refs);
+      resolution = resolveJumpTarget(raw, [], refs);
     }
     if (resolution.kind === "error") {
       jumpError = resolution.message;
@@ -2576,7 +2574,8 @@ import { appSettings } from "$lib/state/appSettings.svelte";
           {#snippet b()}
             <div class="graphcol h-full min-h-0 border-l border-border bg-card">
               <GraphCanvas
-                pages={store.pages}
+                flat={store.flat}
+                indexOfSha={(sha) => store.indexOfSha(sha)}
                 rowHeight={ROW_HEIGHT}
                 onCommitClick={(sha) => select(sha)}
                 onReachEnd={() => store.loadMore()}

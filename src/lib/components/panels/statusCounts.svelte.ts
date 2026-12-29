@@ -6,10 +6,10 @@
  * only for the paths the panel actually renders, and caches them keyed by
  * (repoId, path, status generation):
  *
- * - `ensure(repoId, status, paths?)` is called by the Status panel for
+ * - `ensure(repoId, status, entries?)` is called by the Status panel for
  *   the rows in its current rendered windows (task 1.1 lazy-window rule):
  *   only those paths are queued — a full-status sweep would diff the
- *   whole tree behind a 10k-entry refresh. (No `paths` = every countable
+ *   whole tree behind a 10k-entry refresh. (No `entries` = every countable
  *   entry; tests and small callers use that.)
  *   A new status OBJECT bumps the repo's generation (in-flight fetch
  *   rounds computed against the old snapshot are discarded), but the
@@ -31,6 +31,8 @@
  * side ("+3 −1", "bin", or null while unloaded).
  */
 
+import { SvelteMap } from "svelte/reactivity";
+import { registerRepoEvictor } from "$lib/state/repoEvictors";
 import { repoStatusCounts } from "$lib/ipc/client";
 import type { FileCounts, RepoStatus, StatusEntry } from "$lib/ipc/types";
 
@@ -41,22 +43,29 @@ export const STATUS_COUNTS_DEBOUNCE_MS = 300;
 
 type CountsSide = "index" | "worktree";
 
-/** `${repoId}\0${path}` -> counts, for the repo's CURRENT generation. */
-let cache = $state<Record<string, FileCounts>>({});
+/** Per-repo maps let a tab release its counts without walking other tabs. */
+const cache = new SvelteMap<string, SvelteMap<string, FileCounts>>();
 /** Last status object seen per repo (identity change triggers the per-entry prune). */
 const lastStatusByRepo = new Map<string, RepoStatus>();
-/** Bumped whenever a repo's status object identity changes. */
-const generationByRepo = new Map<string, number>();
+/** Replaced whenever a repo's status object identity changes. */
+const generationByRepo = new Map<string, symbol>();
 /** Debounce timer (module-wide: repos debounce independently by key). */
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 /** Paths queued for the next fetch round, per repo. */
-const pendingByRepo = new Map<string, string[]>();
+const pendingByRepo = new Map<string, Set<string>>();
 /** Repos with a fetch round in flight (batches serialize per repo). */
 const fetchingByRepo = new Set<string>();
 
-function cacheKey(repoId: string, path: string): string {
-  return `${repoId}\0${path}`;
+export function evictStatusCounts(repoId: string): void {
+  clearTimeout(timers.get(repoId));
+  timers.delete(repoId);
+  pendingByRepo.delete(repoId);
+  generationByRepo.delete(repoId);
+  lastStatusByRepo.delete(repoId);
+  cache.delete(repoId);
 }
+
+registerRepoEvictor(evictStatusCounts);
 
 /** True when an entry's counts are worth asking the backend about. */
 export function isCountableEntry(entry: StatusEntry): boolean {
@@ -87,7 +96,7 @@ export function pathsForEntries(entries: readonly StatusEntry[]): string[] {
 
 /** Cached counts for one path (undefined until fetched for this generation). */
 export function countsFor(repoId: string, path: string): FileCounts | undefined {
-  return cache[cacheKey(repoId, path)];
+  return cache.get(repoId)?.get(path);
 }
 
 /**
@@ -148,7 +157,7 @@ function pruneChangedEntries(
   prev: RepoStatus | undefined,
   next: RepoStatus,
 ): void {
-  generationByRepo.set(repoId, (generationByRepo.get(repoId) ?? 0) + 1);
+  generationByRepo.set(repoId, Symbol());
   if (!prev) return;
   const prevEntries = Array.isArray(prev.entries) ? prev.entries : [];
   const nextEntries = Array.isArray(next.entries) ? next.entries : [];
@@ -166,23 +175,12 @@ function pruneChangedEntries(
   }
   if (dropped.size === 0) return;
 
-  let changed = false;
-  const nextCache = { ...cache };
-  for (const path of dropped) {
-    const key = cacheKey(repoId, path);
-    if (key in nextCache) {
-      delete nextCache[key];
-      changed = true;
-    }
-  }
-  if (changed) cache = nextCache;
-
   const queued = pendingByRepo.get(repoId);
-  if (queued) {
-    const kept = queued.filter((path) => !dropped.has(path));
-    if (kept.length > 0) pendingByRepo.set(repoId, kept);
-    else pendingByRepo.delete(repoId);
+  for (const path of dropped) {
+    cache.get(repoId)?.delete(path);
+    queued?.delete(path);
   }
+  if (queued?.size === 0) pendingByRepo.delete(repoId);
 }
 
 /**
@@ -208,13 +206,14 @@ async function runRound(repoId: string): Promise<void> {
     schedule(repoId);
     return;
   }
-  const queued = pendingByRepo.get(repoId) ?? [];
+  const queued = Array.from(pendingByRepo.get(repoId) ?? []);
   pendingByRepo.delete(repoId);
   if (queued.length === 0) return;
   fetchingByRepo.add(repoId);
-  const generation = generationByRepo.get(repoId) ?? 0;
+  const generation = generationByRepo.get(repoId);
   try {
     for (let i = 0; i < queued.length; i += STATUS_COUNTS_BATCH) {
+      if (generationByRepo.get(repoId) !== generation) return;
       const batch = queued.slice(i, i + STATUS_COUNTS_BATCH);
       let fetched: FileCounts[];
       try {
@@ -228,40 +227,37 @@ async function runRound(repoId: string): Promise<void> {
       // in e2e fixtures resolves null) degrades to "no counts" instead
       // of throwing mid-round as an unhandled rejection.
       const rows = Array.isArray(fetched) ? fetched : [];
-      if ((generationByRepo.get(repoId) ?? 0) !== generation) {
+      if (generationByRepo.get(repoId) !== generation) {
         return; // superseded mid-flight — discard, never cache stale rows
       }
       if (rows.length > 0) {
-        const next = { ...cache };
+        let counts = cache.get(repoId);
+        if (!counts) {
+          counts = new SvelteMap();
+          cache.set(repoId, counts);
+        }
         for (const row of rows) {
           if (row && typeof row.path === "string") {
-            next[cacheKey(repoId, row.path)] = row;
+            counts.set(row.path, row);
           }
         }
-        cache = next;
       }
     }
   } finally {
     fetchingByRepo.delete(repoId);
   }
   // Paths queued while this round ran get their own debounced round.
-  if ((pendingByRepo.get(repoId) ?? []).length > 0) schedule(repoId);
+  if (pendingByRepo.has(repoId)) schedule(repoId);
 }
 
 /**
- * Ensures counts for the countable entries of `status` named by `paths`
- * (task 1.1 windowed: the Status panel passes its rendered-window paths;
- * omitted `paths` = every countable entry). A new status OBJECT for this
- * repo prunes only the changed/removed entries' counts first (see the
- * module doc), then any wanted path not already cached (that the backend
- * hasn't already been asked about this generation) is queued for a
- * debounced, batched fetch. Cheap to call repeatedly: unchanged
- * generations with a warm cache queue nothing.
+ * Pass the visible entries directly so scrolling never searches the whole
+ * snapshot. Omitting the window requests all countable entries.
  */
 export function ensure(
   repoId: string,
   status: RepoStatus | null,
-  paths?: readonly string[],
+  entries?: readonly StatusEntry[],
 ): void {
   if (!repoId || !status) return;
   if (lastStatusByRepo.get(repoId) !== status) {
@@ -271,26 +267,21 @@ export function ensure(
   }
   // Defensive: mock-shaped snapshots without an entries array (e2e
   // fixtures) must never throw here (review wart: null-rows rejection).
-  const allEntries = Array.isArray(status.entries) ? status.entries : [];
-  const wanted = paths === undefined ? null : new Set(paths);
-  const entries =
-    wanted === null
-      ? allEntries
-      : allEntries.filter((entry) => wanted.has(entry.path));
-  const missing = pathsForEntries(entries).filter(
-    (path) => cache[cacheKey(repoId, path)] === undefined,
-  );
-  if (missing.length === 0) return;
-  const queued = pendingByRepo.get(repoId) ?? [];
-  const fresh = missing.filter((path) => !queued.includes(path));
-  if (fresh.length === 0) return;
-  pendingByRepo.set(repoId, [...queued, ...fresh]);
+  const window = entries ?? (Array.isArray(status.entries) ? status.entries : []);
+  const queued = pendingByRepo.get(repoId) ?? new Set<string>();
+  const counts = cache.get(repoId);
+  const before = queued.size;
+  for (const path of pathsForEntries(window)) {
+    if (!counts?.has(path)) queued.add(path);
+  }
+  if (queued.size === before) return;
+  pendingByRepo.set(repoId, queued);
   schedule(repoId);
 }
 
 /** Test hook: clears cache, generations, timers, and queues. */
 export function resetStatusCountsCache(): void {
-  cache = {};
+  cache.clear();
   lastStatusByRepo.clear();
   generationByRepo.clear();
   pendingByRepo.clear();

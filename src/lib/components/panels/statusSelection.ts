@@ -41,12 +41,11 @@ export function allSelection(rows: readonly StatusRow[]): string[] {
   return rows.map((row) => row.key);
 }
 
-/** Drops keys whose rows no longer exist in `rows`. */
+/** Drops keys whose rows no longer exist in the current status. */
 export function pruneSelection(
   selected: readonly string[],
-  rows: readonly StatusRow[],
+  live: ReadonlySet<string>,
 ): string[] {
-  const live = new Set(rows.map((row) => row.key));
   return selected.filter((key) => live.has(key));
 }
 
@@ -94,10 +93,9 @@ export function remapSelection(
   selected: readonly string[],
   paths: ReadonlySet<string>,
   unstage: boolean,
-  rows: readonly StatusRow[],
+  live: ReadonlySet<string>,
   prefix?: string,
 ): string[] {
-  const live = new Set(rows.map((row) => row.key));
   const out: string[] = [];
   for (const key of selected) {
     const parsed = parseRowKey(key);

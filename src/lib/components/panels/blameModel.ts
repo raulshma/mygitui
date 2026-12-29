@@ -9,7 +9,7 @@
  * `--primary`, so dark/light themes adapt for free. No runes, no DOM.
  */
 
-import type { BlameQuery } from "$lib/ipc/types";
+import type { BlameLine, BlameQuery } from "$lib/ipc/types";
 
 /** Blame age scale: accent share at ratio 1 (newest). */
 export const AGE_HEAT_MAX_PCT = 28;
@@ -27,24 +27,28 @@ export interface ShaTime {
  * ignored (first wins).
  */
 export function ageRatios(lines: readonly ShaTime[]): Map<string, number> {
-  const times = new Map<string, number>();
-  for (const line of lines) {
-    if (!times.has(line.sha)) times.set(line.sha, line.signature.time);
-  }
-  if (times.size === 0) return times;
+  return indexBlame(lines);
+}
+
+// Share the SHA comparison across the heat scale and group boundaries.
+function indexBlame(lines: readonly ShaTime[], headers?: number[]) {
+  const ratios = new Map<string, number>();
   let min = Infinity;
   let max = -Infinity;
-  for (const t of times.values()) {
-    if (t < min) min = t;
-    if (t > max) max = t;
+  let previous: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.sha === previous) continue;
+    previous = line.sha;
+    headers?.push(i + headers.length);
+    if (ratios.has(line.sha)) continue;
+    const time = line.signature.time;
+    ratios.set(line.sha, time);
+    if (time < min) min = time;
+    if (time > max) max = time;
   }
-  const ratios = new Map<string, number>();
-  if (max === min) {
-    for (const [sha] of times) ratios.set(sha, 1);
-    return ratios;
-  }
-  for (const [sha, t] of times) {
-    ratios.set(sha, (t - min) / (max - min));
+  for (const [sha, time] of ratios) {
+    ratios.set(sha, max === min ? 1 : (time - min) / (max - min));
   }
   return ratios;
 }
@@ -98,5 +102,45 @@ export function buildBlameQuery(
     ignore_whitespace: ignoreWhitespace,
     first_parent: firstParent,
     ignore_revs: ignoreRevs,
+  };
+}
+
+export interface BlameRow {
+  kind: "group" | "line";
+  sha: string;
+  line: BlameLine;
+  count?: number;
+}
+
+/** Store just the flat positions of headers. Every preceding header shifts
+ * the source line index back by one, even when the window starts mid-group. */
+export function blameRows(lines: readonly BlameLine[]) {
+  const headers: number[] = [];
+  const heat = indexBlame(lines, headers);
+  const length = lines.length + headers.length;
+  return {
+    length,
+    heat,
+    slice(start: number, end: number): BlameRow[] {
+      let group = 0;
+      let high = headers.length;
+      while (group < high) {
+        const mid = (group + high) >>> 1;
+        if (headers[mid] < start) group = mid + 1;
+        else high = mid;
+      }
+      const rows: BlameRow[] = [];
+      for (let i = start; i < Math.min(length, end); i++) {
+        const line = lines[i - group];
+        if (i === headers[group]) {
+          group++;
+          const count = (headers[group] ?? length) - i - 1;
+          rows.push({ kind: "group", sha: line.sha, count, line });
+        } else {
+          rows.push({ kind: "line", sha: line.sha, line });
+        }
+      }
+      return rows;
+    },
   };
 }

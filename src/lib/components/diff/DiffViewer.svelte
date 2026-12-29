@@ -51,7 +51,8 @@
     setAllCollapsed,
     type DiffMode,
     type DiffRow as DiffRowModel,
-    type FindSpan,
+    adjacentHeader,
+    matchesForRow,
     type LoadImageFn,
   } from "$lib/components/diff/rowModel";
   import type {
@@ -85,7 +86,6 @@
   import {
     lineOwnerAtRow,
     resolveActiveLineRow,
-    rowIndexForLine,
     selectedLineIndices,
     selectedLineTexts,
     selectedSet as toSelectedSet,
@@ -306,12 +306,13 @@
    * `revealFile` always finds its row). Toggling collapsed files still
    * renders their header, so the list is collapse-invariant.
    */
-  const pickerFiles = $derived.by(() => {
-    const seen = new Set<string>();
+  const picker = $derived.by(() => {
+    const byPath = new Map<string, number>();
     const out: { path: string; additions: number; deletions: number }[] = [];
-    for (const r of model.rows) {
-      if (r.kind === "file-header" && !seen.has(r.file.path)) {
-        seen.add(r.file.path);
+    for (const index of model.fileRows) {
+      const r = model.rows[index];
+      if (r.kind === "file-header" && !byPath.has(r.file.path)) {
+        byPath.set(r.file.path, index);
         out.push({
           path: r.file.path,
           additions: r.file.additions,
@@ -319,8 +320,9 @@
         });
       }
     }
-    return out;
+    return { files: out, byPath };
   });
+  const pickerFiles = $derived(picker.files);
   const collapsedCount = $derived(
     pickerFiles.filter((f) => collapsedSet.has(f.path)).length,
   );
@@ -530,43 +532,10 @@
   const activeFindIdx = $derived(
     matches.length === 0 ? -1 : Math.min(findIdx, matches.length - 1),
   );
-  /** Currently navigated match; tracked separately so stepping does not rebuild `findSpansByRow`. */
+  /** Currently navigated match; stepping leaves the search results unchanged. */
   const activeFindMatch = $derived(
     activeFindIdx >= 0 ? matches[activeFindIdx] : undefined,
   );
-
-  /** Per-row highlight spans for DiffRow (depends only on `matches`). */
-  const findSpansByRow = $derived.by(() => {
-    if (matches.length === 0) return null;
-    const map = new Map<number, FindSpan[]>();
-    for (let i = 0; i < matches.length; i++) {
-      const match = matches[i];
-      let spans = map.get(match.rowIndex);
-      if (spans === undefined) {
-        spans = [];
-        map.set(match.rowIndex, spans);
-      }
-      spans.push({
-        side: match.side,
-        start: match.start,
-        end: match.end,
-        active: false,
-      });
-    }
-    return map;
-  });
-
-  /** File/hunk header-row indexes for the jump navigation. */
-  const headerRows = $derived.by(() => {
-    const fileRows: number[] = [];
-    const hunkRows: number[] = [];
-    for (let i = 0; i < model.rows.length; i++) {
-      const kind = model.rows[i].kind;
-      if (kind === "file-header") fileRows.push(i);
-      else if (kind === "hunk-header") hunkRows.push(i);
-    }
-    return { fileRows, hunkRows };
-  });
 
   function openFind(): void {
     findOpen = true;
@@ -649,22 +618,12 @@
   function jumpHeaders(indices: readonly number[], forward: boolean): void {
     if (indices.length === 0) return;
     const current = firstVisibleRow(layout, scrollTop);
-    let target: number;
-    if (forward) {
-      target = indices.find((i) => i > current) ?? indices[0];
-    } else {
-      let previous = -1;
-      for (const i of indices) {
-        if (i >= current) break;
-        previous = i;
-      }
-      target = previous >= 0 ? previous : indices[indices.length - 1];
-    }
-    scrollToRow(target);
+    const target = adjacentHeader(indices, current, forward);
+    if (target !== undefined) scrollToRow(target);
   }
 
   function jumpFirstChange(): void {
-    const first = headerRows.hunkRows[0] ?? headerRows.fileRows[0];
+    const first = model.hunkRows[0] ?? model.fileRows[0];
     if (first !== undefined) scrollToRow(first);
   }
 
@@ -672,10 +631,10 @@
   $effect(() => {
     const unlisteners = [
       onUiEvent("diff-find", openFind),
-      onUiEvent("diff-next-hunk", () => jumpHeaders(headerRows.hunkRows, true)),
-      onUiEvent("diff-prev-hunk", () => jumpHeaders(headerRows.hunkRows, false)),
-      onUiEvent("diff-next-file", () => jumpHeaders(headerRows.fileRows, true)),
-      onUiEvent("diff-prev-file", () => jumpHeaders(headerRows.fileRows, false)),
+      onUiEvent("diff-next-hunk", () => jumpHeaders(model.hunkRows, true)),
+      onUiEvent("diff-prev-hunk", () => jumpHeaders(model.hunkRows, false)),
+      onUiEvent("diff-next-file", () => jumpHeaders(model.fileRows, true)),
+      onUiEvent("diff-prev-file", () => jumpHeaders(model.fileRows, false)),
       onUiEvent("diff-first-change", jumpFirstChange),
     ];
     return () => {
@@ -702,10 +661,8 @@
    * in the model (unknown path, or the diff is empty/binary-only).
    */
   export function revealFile(path: string): boolean {
-    const index = model.rows.findIndex(
-      (row) => row.kind === "file-header" && row.file.path === path,
-    );
-    if (index < 0) return false;
+    const index = picker.byPath.get(path);
+    if (index === undefined) return false;
     scrollToRow(index);
     return true;
   }
@@ -1405,10 +1362,10 @@
     hunkIndex: number,
     lineIndex: number,
     extend: boolean,
+    rowIndex: number,
   ): void {
     selectionCtl.gutterClick(fileIndex, hunkIndex, lineIndex, extend);
-    const rowIndex = rowIndexForLine(model.rows, fileIndex, hunkIndex, lineIndex);
-    if (rowIndex !== null) activeRow = rowIndex;
+    activeRow = rowIndex;
   }
 
   /** Scrolls just enough to show `rowIndex` (virtualized rows may be unmounted). */
@@ -1963,7 +1920,7 @@
                   : null}
                 syntaxRevision={syntaxTick}
                 wordHighlights={diffPrefs.wordHighlights}
-                findSpans={findSpansByRow?.get(slice.firstRow + i)}
+                findSpans={matchesForRow(matches, slice.firstRow + i)}
                 activeFindMatch={activeFindMatch?.rowIndex === slice.firstRow + i
                   ? activeFindMatch
                   : undefined}

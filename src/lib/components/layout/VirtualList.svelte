@@ -34,7 +34,8 @@
   import { visibleRange } from "$lib/components/graph/layout";
 
   interface Props {
-    items: T[];
+    /** Arrays or lazy sources that materialize only the requested window. */
+    items: { readonly length: number; slice(start: number, end: number): T[] };
     /** Uniform row height in px (spacer math and row boxes). */
     rowHeight: number;
     /** Rows rendered beyond each viewport edge (default 12). */

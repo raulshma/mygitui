@@ -67,11 +67,35 @@ export function fuzzyScore(
 ): number | null {
   if (query === "") return 0;
   if (lowerPath.length < query.length) return null; // no subsequence fits
-  let qi = 0;
-  let score = 0;
-  let streak = 0;
-  let boundary = true; // path start is a boundary
-  for (let pi = 0; pi < lowerPath.length && qi < query.length; pi++) {
+  return scoreFrom(query, lowerPath, basenameStart, 0, 0);
+}
+
+// Greedy subsequence matching never moves an earlier hit when the query
+// grows. Resume just after the last hit, where boundary is always false.
+function scoreFrom(
+  query: string, lowerPath: string, basenameStart: number,
+  prefix: number, state: number, states?: Uint32Array, slot = 0,
+): number | null {
+  let qi = state ? prefix : 0;
+  let next = state & 4095;
+  let streak = (state >>> 12) & 63;
+  let score = state >>> 18;
+  if (!state) {
+    const first = lowerPath.charCodeAt(0) === query.charCodeAt(0)
+      ? 0
+      : lowerPath.indexOf(query[0]!);
+    if (first < 0) return null;
+    next = first + 1;
+    qi = 1;
+    score = 6 + 10; // first character and path-start bonus
+    if (first >= basenameStart) score += 12;
+    if (first === basenameStart) score += 6;
+    streak = 1;
+  }
+  if (next + query.length - qi > lowerPath.length) return null;
+  let boundary = false;
+  for (; qi < query.length && next < lowerPath.length; next++) {
+    const pi = next;
     if (lowerPath.charCodeAt(pi) === query.charCodeAt(qi)) {
       streak++;
       score += 6 * streak;
@@ -86,6 +110,13 @@ export function fuzzyScore(
     }
   }
   if (qi < query.length) return null;
+  if (states) {
+    // 12 bits for the cursor, 6 for the streak, 14 for the raw score.
+    // Zero requests a full rescore for paths or scores outside these bounds.
+    states[slot] = next < 4096 && streak < 64 && score < 16384
+      ? next | (streak << 12) | (score << 18)
+      : 0;
+  }
   // Shorter paths (closer to the query) rank slightly higher.
   score -= Math.floor(lowerPath.length / 8);
   return score;
@@ -99,7 +130,7 @@ export interface QuickOpenHit {
 
 // -- bounded top-K selection ----------------------------------------------------
 //
-// Every candidate still gets scored (matching requires it), but instead of
+// Instead of
 // materializing all hits and fully sorting them, a fixed-size min-heap keeps
 // the best `limit` under the SAME total order as the old sort (score desc,
 // then shorter path, then lexicographic) and drops the rest.
@@ -168,7 +199,38 @@ export function searchPaths(
   query: string,
   limit = 200,
 ): QuickOpenHit[] {
-  const needle = query.toLowerCase();
+  return rankedPaths(index, query.toLowerCase(), limit);
+}
+
+interface Candidates {
+  needle: string;
+  ids: Uint32Array;
+  states: Uint32Array | undefined;
+  count: number;
+}
+
+/** One dialog, one immutable index. Keep every match (even below the heap
+ * cutoff) so a later character can promote a previously hidden path. */
+export function createPathSearch(index: PathIndex, limit = 200) {
+  let candidates: Candidates | undefined;
+  return (query: string): QuickOpenHit[] => {
+    const needle = query.toLowerCase();
+    if (needle && limit > 0) {
+      const n = index.paths.length;
+      candidates ??= {
+        needle: "", ids: new Uint32Array(n), states: undefined, count: 0,
+      };
+    }
+    return rankedPaths(index, needle, limit, candidates);
+  };
+}
+
+function rankedPaths(
+  index: PathIndex,
+  needle: string,
+  limit: number,
+  candidates?: Candidates,
+): QuickOpenHit[] {
   if (needle === "") {
     const hits: QuickOpenHit[] = [];
     for (let i = 0; i < index.paths.length && i < limit; i++) {
@@ -179,9 +241,28 @@ export function searchPaths(
   if (limit <= 0) return [];
   heapLen = 0;
   const { paths, lower, basenameStart } = index;
-  for (let i = 0; i < lower.length; i++) {
-    const score = fuzzyScore(needle, lower[i]!, basenameStart[i]!);
+  const previous = candidates?.needle &&
+    needle.startsWith(candidates.needle)
+    ? candidates
+    : undefined;
+  const count = previous ? previous.count : lower.length;
+  const prefix = previous?.needle.length ?? 0;
+  const priorStates = previous?.states;
+  let states: Uint32Array | undefined;
+  // Avoid a second buffer for short queries and small result sets.
+  // Both arrays compact in the same order, so each state follows its id.
+  if (candidates && needle.length >= 3 && count > limit) {
+    states = candidates.states && candidates.states.length >= count
+      ? candidates.states : new Uint32Array(count);
+  }
+  let matched = 0;
+  for (let pos = 0; pos < count; pos++) {
+    const i = count < lower.length ? previous!.ids[pos]! : pos;
+    const score = scoreFrom(needle, lower[i]!, basenameStart[i]!, prefix,
+      priorStates?.[pos] ?? 0, states, matched);
     if (score === null) continue;
+    // Compact in place: the write cursor never passes the read cursor.
+    if (candidates) candidates.ids[matched++] = i;
     const path = paths[i]!;
     if (heapLen < limit) {
       // Heap not full yet: admit and sift up.
@@ -195,6 +276,11 @@ export function searchPaths(
       heapScores[0] = score;
       heapSiftDown(0);
     }
+  }
+  if (candidates) {
+    candidates.needle = needle;
+    candidates.count = matched;
+    candidates.states = matched > limit ? states : undefined;
   }
   // Pop weakest-first into a reversed slot: the result lands best-first in
   // the exact full-sort order.

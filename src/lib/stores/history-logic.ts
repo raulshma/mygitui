@@ -629,7 +629,7 @@ export type JumpResolution =
  */
 export function resolveJumpTarget(
   rawInput: string,
-  loadedShas: readonly string[],
+  loaded: readonly (string | Pick<CommitInfo, "sha">)[],
   refs: ReadonlyArray<readonly [string, string]> | null,
 ): JumpResolution {
   const raw = rawInput.trim();
@@ -637,19 +637,23 @@ export function resolveJumpTarget(
     return { kind: "error", message: "Enter a sha, branch, or tag" };
   }
   const needle = raw.toLowerCase();
-  const exact = loadedShas.find((sha) => sha.toLowerCase() === needle);
-  if (exact !== undefined) return { kind: "resolved", sha: exact };
-  if (isShaLike(needle)) {
-    const prefixMatches = loadedShas.filter((sha) =>
-      sha.toLowerCase().startsWith(needle),
-    );
-    if (prefixMatches.length === 1) {
-      return { kind: "resolved", sha: prefixMatches[0] as string };
+  // Only hex IDs can match a Git commit. Count prefixes in one pass,
+  // keeping exact matches ahead of any earlier ambiguous prefixes.
+  if (isShaLike(needle) || /^[0-9a-f]{64}$/.test(needle)) {
+    let count = 0;
+    let match = "";
+    for (const entry of loaded) {
+      const sha = typeof entry === "string" ? entry : entry.sha;
+      if (sha.slice(0, needle.length).toLowerCase() !== needle) continue;
+      if (sha.length === needle.length) return { kind: "resolved", sha };
+      match = sha;
+      count++;
     }
-    if (prefixMatches.length > 1) {
+    if (count === 1) return { kind: "resolved", sha: match };
+    if (count > 1) {
       return {
         kind: "error",
-        message: `${prefixMatches.length} commits share this short sha — enter more characters`,
+        message: `${count} commits share this short sha — enter more characters`,
       };
     }
   }

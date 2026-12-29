@@ -32,7 +32,7 @@
     formatRelativeTime,
     hashHue,
   } from "$lib/git/format";
-  import { ageBackground, ageRatios, buildBlameQuery } from "./blameModel";
+  import { ageBackground, blameRows, buildBlameQuery, type BlameRow } from "./blameModel";
   import { blameQueryPrefs } from "./blameQuery.svelte";
   import Icon from "$lib/components/icons/Icon.svelte";
   import { appIcon } from "$lib/components/icons/library.svelte";
@@ -60,14 +60,6 @@
 
   const ROW_HEIGHT = 24;
   const OVERSCAN = 12;
-
-  /** One rendered row: either a group header or a blame line. */
-  interface BlameRow {
-    kind: "group" | "line";
-    sha: string;
-    line?: BlameLine;
-    count?: number;
-  }
 
   let lines = $state.raw<BlameLine[] | null>(null);
   let loading = $state(false);
@@ -201,24 +193,7 @@
     reblame = null;
   }
 
-  // Flat render list: group headers interleaved with their lines.
-  const rows = $derived.by(() => {
-    const ls = lines ?? [];
-    const out: BlameRow[] = [];
-    let i = 0;
-    while (i < ls.length) {
-      let j = i;
-      const sha = ls[i]?.sha ?? "";
-      while (j < ls.length && ls[j]?.sha === sha) j++;
-      out.push({ kind: "group", sha, count: j - i, line: ls[i] });
-      for (let k = i; k < j; k++) out.push({ kind: "line", sha, line: ls[k] });
-      i = j;
-    }
-    return out;
-  });
-
-  /** M12: per-sha freshness (1 = newest commit in this result). */
-  const heat = $derived(ageRatios(lines ?? []));
+  const rows = $derived(blameRows(lines ?? []));
 
   $effect(() => {
     const repo = repoId;
@@ -621,7 +596,7 @@
             : "text-foreground"}"
           role="listitem"
           aria-posinset={idx + 1}
-          style:background={ageBackground(heat.get(v.sha) ?? 0)}
+          style:background={ageBackground(rows.heat.get(v.sha) ?? 0)}
           onclick={() => lineClick(v.sha)}
           oncontextmenu={(e) => lineMenu(e, v)}
         >

@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runRepoEvictors } from "$lib/state/repoEvictors";
 import type { FileCounts, RepoStatus, StatusEntry } from "$lib/ipc/types";
 
 const mocks = vi.hoisted(() => ({
@@ -217,9 +218,9 @@ describe("ensure (fetch scheduling)", () => {
     expect(mocks.repoStatusCounts).not.toHaveBeenCalled();
   });
 
-  it("with explicit paths, only those entries are queued (windowed lazy rule)", async () => {
+  it("with explicit entries, only those entries are queued (windowed lazy rule)", async () => {
     const snap = status([entry("a.txt"), entry("b.txt"), entry("c.txt")]);
-    ensure("r1", snap, ["b.txt"]);
+    ensure("r1", snap, [snap.entries[1]!]);
     await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
     expect(mocks.repoStatusCounts).toHaveBeenCalledTimes(1);
     expect(mocks.repoStatusCounts).toHaveBeenCalledWith("r1", ["b.txt"]);
@@ -227,10 +228,47 @@ describe("ensure (fetch scheduling)", () => {
     expect(countsFor("r1", "a.txt")).toBeUndefined();
 
     // Widening the window queues the rest under the same generation.
-    ensure("r1", snap, ["a.txt", "b.txt", "c.txt"]);
+    ensure("r1", snap, snap.entries);
     await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
     expect(countsFor("r1", "a.txt")).toBeDefined();
     expect(countsFor("r1", "c.txt")).toBeDefined();
+  });
+
+  it("queues overlapping windows and rename sources once without scanning offscreen entries", async () => {
+    const readPath = vi.fn(() => "offscreen");
+    const offscreen = { ...entry("offscreen"), get path() { return readPath(); } };
+    const renamed = entry("new", "renamed", "unmodified", "old");
+    const visible = entry("visible");
+    const snap = status([offscreen, renamed, visible]);
+    ensure("r1", snap, [renamed]);
+    ensure("r1", snap, [renamed, visible]);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(readPath).not.toHaveBeenCalled();
+    expect(mocks.repoStatusCounts).toHaveBeenCalledExactlyOnceWith("r1", [
+      "new", "old", "visible",
+    ]);
+  });
+
+  it("releases closed repos and ignores late batches even when the id is reused", async () => {
+    const snap = status([entry("cached")]);
+    ensure("r1", snap);
+    ensure("r2", snap);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    const late = Promise.withResolvers<FileCounts[]>();
+    mocks.repoStatusCounts.mockReturnValueOnce(late.promise);
+    const pending = status([entry("cached"), entry("late"), entry("queued")]);
+    ensure("r1", pending, [pending.entries[1]!]);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    ensure("r1", pending, [pending.entries[2]!]);
+    runRepoEvictors("r1");
+    expect(countsFor("r1", "cached")).toBeUndefined();
+    expect(countsFor("r2", "cached")).toBeDefined();
+    ensure("r1", status([entry("fresh")]));
+    late.resolve([row("late")]);
+    await vi.advanceTimersByTimeAsync(STATUS_COUNTS_DEBOUNCE_MS);
+    expect(countsFor("r1", "late")).toBeUndefined();
+    expect(countsFor("r1", "queued")).toBeUndefined();
+    expect(countsFor("r1", "fresh")).toBeDefined();
   });
 
   it("a null counts resolution degrades to no counts instead of throwing", async () => {

@@ -143,7 +143,7 @@ describe("start + page append", () => {
     expect(store.loading).toBe(true);
 
     calls[0]!.deliver(makePage(0, 3, 0));
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
     expect(store.flat.commits).toHaveLength(3);
     expect(store.flat.rows).toHaveLength(3);
     expect(store.count).toBe(3);
@@ -195,7 +195,7 @@ describe("start + page append", () => {
 
     store.start("repo-2");
     expect(calls).toHaveLength(2);
-    expect(store.pages).toHaveLength(0);
+    expect(store.releasedPageCount).toBe(0);
     expect(store.flat.commits).toHaveLength(0);
     expect(store.generation).toBe(0);
 
@@ -218,18 +218,18 @@ describe("release window + loadMore", () => {
     calls[0]!.deliver(makePage(500, 500, 0));
     calls[0]!.deliver(makePage(1000, 500, 0));
 
-    expect(store.pages).toHaveLength(2);
+    expect(store.releasedPageCount).toBe(2);
     expect(store.flat.commits).toHaveLength(1_000);
     expect(store.hasMore).toBe(true);
     expect(store.pendingCount).toBe(1);
 
     store.loadMore();
-    expect(store.pages).toHaveLength(3);
+    expect(store.releasedPageCount).toBe(3);
     expect(store.flat.commits).toHaveLength(1_500);
     expect(store.hasMore).toBe(false);
 
     store.loadMore(); // no-op when nothing is buffered
-    expect(store.pages).toHaveLength(3);
+    expect(store.releasedPageCount).toBe(3);
   });
 
   it("revealSha releases buffered pages until the sha is present", () => {
@@ -280,13 +280,13 @@ describe("filter debounce", () => {
     });
     // The previous list stays rendered (stale retention) until the fresh
     // walk's first page swaps in — a restart must not blank the view.
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
     expect(store.flat.commits).toHaveLength(2);
     expect(store.loading).toBe(true);
 
     calls[1]!.deliver(makePage(10, 1, 0));
     // The stale page retired, fresh page swapped in atomically.
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
     expect(store.flat.commits.map((c) => c.summary)).toEqual(["commit 10"]);
   });
 
@@ -596,7 +596,7 @@ describe("repo-changed watcher", () => {
     expect(calls).toHaveLength(2);
     // Stale retention: the old list stays visible until the fresh walk's
     // first page swaps in.
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
     expect(store.flat.commits).toHaveLength(2);
 
     watcherHandlers[0]!({ repo_id: "other", paths: [], head_moved: true, full: false });
@@ -614,15 +614,15 @@ describe("repo-changed watcher", () => {
 
     watcherHandlers[0]!({ repo_id: "repo-1", paths: [".git/index"], head_moved: false, full: false });
     expect(calls).toHaveLength(1); // index churn → no restart
-    expect(store.pages).toHaveLength(1); // list untouched, no flash
+    expect(store.releasedPageCount).toBe(1); // list untouched, no flash
 
     watcherHandlers[0]!({ repo_id: "repo-1", paths: [], head_moved: false, full: true });
     expect(calls).toHaveLength(2); // watcher resync → restart
-    expect(store.pages).toHaveLength(1); // retained until the new walk's first page
+    expect(store.releasedPageCount).toBe(1); // retained until the new walk's first page
     expect(store.flat.commits).toHaveLength(2);
 
     calls[1]!.deliver(makePage(100, 2, 1));
-    expect(store.pages).toHaveLength(1); // stale page retired, fresh swapped
+    expect(store.releasedPageCount).toBe(1); // stale page retired, fresh swapped
     expect(store.flat.commits.map((c) => c.summary)).toEqual(["commit 100", "commit 101"]);
   });
 
@@ -644,7 +644,7 @@ describe("repo-changed watcher", () => {
       full: false,
     });
     expect(calls).toHaveLength(1); // churn → no restart
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
   });
 });
 
@@ -680,7 +680,7 @@ describe("destroy", () => {
     store.setFilter({ text: "soon-destroyed" });
     store.destroy();
 
-    expect(store.pages).toHaveLength(0);
+    expect(store.releasedPageCount).toBe(0);
     expect(store.repoId).toBeNull();
 
     // The store's listener is gone: watcher events no longer restart it
@@ -715,7 +715,7 @@ describe("destroy", () => {
     expect(calls).toHaveLength(3);
     // Stale retention: the retained list stays until the fresh walk's
     // first page swaps in.
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
     expect(store.flat.commits).toHaveLength(2);
     calls[2]!.deliver(makePage(50, 1, 1));
     expect(store.flat.commits.map((c) => c.summary)).toEqual(["commit 50"]);
@@ -883,7 +883,7 @@ describe("stream restart detach", () => {
       expect(store.flat.commits).not.toBe(detachedCommits);
       expect(store.flat.rows).not.toBe(detachedRows);
       expect(store.flat.commits).toHaveLength(2);
-      expect(store.pages).toHaveLength(1);
+      expect(store.releasedPageCount).toBe(1);
       expect(store.stale).toBe(false);
       expect(store.count).toBe(2);
     } finally {
@@ -906,7 +906,7 @@ describe("stream restart detach", () => {
     expect(store.flat.rows).toBe(detachedRows);
     expect(store.flat.commits).toHaveLength(3);
     expect(store.flat.rows).toHaveLength(3);
-    expect(store.pages).toHaveLength(1);
+    expect(store.releasedPageCount).toBe(1);
 
     // First page of the latest restart swaps cleanly onto fresh arrays.
     calls[2]!.deliver(makePage(10, 2, 0));
@@ -1022,6 +1022,25 @@ describe("HistoryStore offline cache (M6)", () => {
     expect(offline.count).toBe(4);
     offline.destroy();
   });
+
+  it.each([[10, 500, 1], [11, 1, 0], [2, 2501, 0]])(
+    "bounds offline collection for %i pages of %i commits",
+    (pages, size, writes) => {
+      const cache = new OfflineCache({ enabled: false, storage: createMemoryOfflineStorage() });
+      const put = vi.spyOn(cache, "put");
+      const store = new HistoryStore({ offlineCache: cache });
+      store.start("repo-1");
+      for (let i = 0; i < pages; i++) {
+        const page = makePage(i * size, size);
+        if (i < pages - 1) page.next_cursor = "more";
+        calls[0]!.deliver(page);
+      }
+      expect(put).toHaveBeenCalledTimes(writes);
+      while (store.hasMore) store.loadMore();
+      expect(store.count).toBe(pages * size);
+      store.destroy();
+    },
+  );
 
   it("surfaces the stream error when no cached walk exists", async () => {
     const cache = new OfflineCache({

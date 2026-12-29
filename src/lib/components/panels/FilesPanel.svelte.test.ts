@@ -204,6 +204,20 @@ afterEach(() => {
 });
 
 describe("FilesPanel filter, reveal scroll, and expand/collapse controls", () => {
+  it("keeps keyboard focus on the same path when expansion shifts its index", async () => {
+    const { container } = render(FilesPanel, { props: { repoId: "repo-1", root: "/repo" } });
+    await flush();
+    const tree = container.querySelector<HTMLElement>('[role="tree"]')!;
+    await fireEvent.keyDown(tree, { key: "Home" });
+    await fireEvent.keyDown(tree, { key: "ArrowDown" });
+    expect(tree.getAttribute("aria-activedescendant")).toBe("files-row-1");
+    await fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+    await flush();
+    expect(tree.getAttribute("aria-activedescendant")).toBe("files-row-4");
+    await fireEvent.keyDown(tree, { key: "ArrowUp" });
+    expect(tree.getAttribute("aria-activedescendant")).toBe("files-row-3");
+  });
+
   it("opens the filter input without throwing props_invalid_value", async () => {
     render(FilesPanel, {
       props: {

@@ -396,8 +396,8 @@ export function buildStatusIndex(
       total += 1;
     }
   }
-  const rows: StatusRow[] = [];
-  for (const section of SECTION_ORDER) rows.push(...bySection[section]);
+  // Spreading a large section into push can exceed the JS argument limit.
+  const rows = SECTION_ORDER.flatMap((section) => bySection[section]);
   return { rows, bySection, total };
 }
 

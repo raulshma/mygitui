@@ -16,7 +16,7 @@
     buildIndex,
     getCachedIndex,
     pathTokens,
-    searchPaths,
+    createPathSearch,
     setCachedIndex,
   } from "./quickOpenModel";
   import { fileIconForPath, fileIconColorForPath } from "$lib/components/icons/fileIcons";
@@ -57,12 +57,14 @@
   // always replaced immutably on fetch / cache hit).
   let index = $state.raw<PathIndex | null>(null);
 
-  const hits = $derived.by(() => (index ? searchPaths(index, query, SEARCH_LIMIT) : []));
+  const search = $derived(index ? createPathSearch(index, SEARCH_LIMIT) : null);
+  const hits = $derived(search?.(query) ?? []);
   /** Keep the selection anchored to a real hit. */
   const safeSelected = $derived(
     hits.length === 0 ? -1 : Math.min(selectedIndex, hits.length - 1),
   );
-  const visible = $derived(hits.slice(0, VISIBLE));
+  const start = $derived(Math.floor(Math.max(0, safeSelected) / VISIBLE) * VISIBLE);
+  const visible = $derived(hits.slice(start, start + VISIBLE));
   /**
    * Precomputed icon + highlighted path tokens for the visible slice so
    * moving `selectedIndex` with arrow keys or hover doesn't re-tokenize or
@@ -93,31 +95,30 @@
   });
 
   $effect(() => {
+    const id = repoId;
+    const cached = getCachedIndex(id, STALE_MS);
+    index = cached;
+    loading = cached === null;
+    errorText = "";
+    if (cached) return;
+
+    let active = true;
     void (async () => {
-      const cached = getCachedIndex(repoId, STALE_MS);
-      if (cached !== null) {
-        index = cached;
-        loading = false;
-        return;
-      }
-      loading = true;
-      errorText = "";
       try {
-        const result: { entries: FileIndexEntry[] } = await fileIndex(repoId);
+        const result: { entries: FileIndexEntry[] } = await fileIndex(id);
+        if (!active) return;
         const fresh = buildIndex(result.entries);
-        setCachedIndex(repoId, fresh);
-        // Only apply when still on the same repo dialog instance.
+        setCachedIndex(id, fresh);
         index = fresh;
       } catch (err) {
-        errorText = String(err);
+        if (active) errorText = String(err);
       } finally {
-        loading = false;
+        if (active) loading = false;
       }
     })();
-  });
-
-  $effect(() => {
-    selectedIndex = 0;
+    return () => {
+      active = false;
+    };
   });
 
   function pick(path: string): void {
@@ -194,6 +195,7 @@
       <input
         bind:this={inputEl}
         bind:value={query}
+        oninput={() => (selectedIndex = 0)}
         onkeydown={onKeydown}
         type="text"
         placeholder="Go to file…"
@@ -222,14 +224,14 @@
           <!-- svelte-ignore a11y_click_events_have_key_events -- the
                input owns all keyboard navigation (combobox pattern) -->
           <li
-            class="row flex cursor-pointer items-center gap-ui-45 rounded-sm px-2 py-0.5 text-ui-base text-foreground {i === safeSelected
+            class="row flex cursor-pointer items-center gap-ui-45 rounded-sm px-2 py-0.5 text-ui-base text-foreground {start + i === safeSelected
               ? 'bg-primary/15'
               : ''}"
-            class:sel={i === safeSelected}
+            class:sel={start + i === safeSelected}
             role="option"
-            aria-selected={i === safeSelected}
+            aria-selected={start + i === safeSelected}
             onclick={() => pick(row.path)}
-            onpointerenter={() => (selectedIndex = i)}
+            onpointerenter={() => (selectedIndex = start + i)}
           >
             <span
               class="ficon inline-flex flex-none"

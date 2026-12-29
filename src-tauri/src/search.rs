@@ -210,14 +210,14 @@ impl LineMatcher {
     }
 
     /// Non-empty matches on one line, as byte ranges (sorted, non-overlapping).
-    pub(crate) fn find_all(&self, line: &str) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for m in self.regex.find_iter(line) {
-            if m.end() > m.start() {
-                out.push((m.start(), m.end()));
-            }
-        }
-        out
+    pub(crate) fn matches<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.regex
+            .find_iter(line)
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.start(), m.end()))
     }
 }
 
@@ -225,32 +225,6 @@ impl LineMatcher {
 
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
-}
-
-fn utf16_offsets(line: &str, byte_positions: &[usize]) -> Vec<usize> {
-    let mut res = vec![0usize; byte_positions.len()];
-    let mut pi = 0usize;
-    let mut u16_pos = 0usize;
-    while pi < byte_positions.len() && byte_positions[pi] == 0 {
-        res[pi] = 0;
-        pi += 1;
-    }
-    for (b, ch) in line.char_indices() {
-        if pi >= byte_positions.len() {
-            break;
-        }
-        let next_b = b + ch.len_utf8();
-        while pi < byte_positions.len() && byte_positions[pi] < next_b {
-            res[pi] = u16_pos;
-            pi += 1;
-        }
-        u16_pos += ch.len_utf16();
-    }
-    while pi < byte_positions.len() {
-        res[pi] = u16_pos;
-        pi += 1;
-    }
-    res
 }
 
 /// Slice `line` to the UTF-16 window `[start, end)` at char boundaries,
@@ -297,18 +271,23 @@ pub(crate) fn build_line_record(
     preview_units: usize,
 ) -> (SearchLineMatch, usize) {
     let occurrences = byte_matches.len();
-    let positions: Vec<usize> = byte_matches.iter().flat_map(|&(s, e)| [s, e]).collect();
-    let mapped = utf16_offsets(line, &positions);
-    let utf16_ranges: Vec<(usize, usize)> = mapped
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[start, end]| (start, end))
-        .collect();
-    let (first_start, first_end) = utf16_ranges.first().copied().unwrap_or((0, 0));
-    let line_len = utf16_len(line);
     let window = preview_units.max(1);
-    let match_len = first_end.saturating_sub(first_start);
+    let (start, end) = byte_matches.first().copied().unwrap_or_default();
+    let first_start = utf16_len(&line[..start]);
+    let match_len = utf16_len(&line[start..end]);
+    let first_end = first_start + match_len;
+    // A UTF-16 unit accounts for at most three UTF-8 bytes. Once we
+    // know the tail exceeds a window, only the presence of a suffix
+    // matters, so avoid counting the rest of a long generated line.
+    // Allow one extra unit for rounding a surrogate pair outward,
+    // plus one to distinguish a cropped suffix from the end of line.
+    let tail = &line[end..];
+    let line_len = first_end
+        + if tail.len() > window.saturating_add(1).saturating_mul(3) {
+            window + 2
+        } else {
+            utf16_len(tail)
+        };
 
     let (win_start, win_end) = if line_len <= window {
         (0, line_len)
@@ -334,7 +313,11 @@ pub(crate) fn build_line_record(
         (start, end)
     };
 
-    let (raw_slice, actual_start, mut actual_end) = slice_utf16(line, win_start, win_end);
+    let (mut slice, actual_start, mut actual_end) = if line_len <= window {
+        (line, 0, line_len)
+    } else {
+        slice_utf16(line, win_start, win_end)
+    };
     let prefix = if actual_start > 0 { "…" } else { "" };
     let mut suffix = if actual_end < line_len { "…" } else { "" };
     let prefix_units = if prefix.is_empty() { 0 } else { 1 };
@@ -348,22 +331,37 @@ pub(crate) fn build_line_record(
         suffix = "";
         suffix_units = 0;
     }
-    let mut slice = raw_slice.to_string();
-    let mut slice_units = utf16_len(raw_slice);
     let budget = window.saturating_sub(prefix_units + suffix_units);
-    while slice_units > budget {
-        match slice.pop() {
-            Some(ch) => {
-                slice_units -= ch.len_utf16();
-                actual_end -= ch.len_utf16();
-            }
-            None => break,
-        }
+    while actual_end - actual_start > budget {
+        let Some(ch) = slice.chars().next_back() else {
+            break;
+        };
+        slice = &slice[..slice.len() - ch.len_utf8()];
+        actual_end -= ch.len_utf16();
     }
-    let text = format!("{prefix}{slice}{suffix}");
+    let text = [prefix, slice, suffix].concat();
 
-    let mut ranges = Vec::with_capacity(utf16_ranges.len());
-    for &(rs, re) in &utf16_ranges {
+    // Matches are ordered and disjoint. Convert only visible offsets,
+    // counting each gap once and reusing the first match's coordinates.
+    let mut ranges = Vec::with_capacity(occurrences.min(slice.len()));
+    let mut prev_byte = end;
+    let mut prev_units = first_end;
+    for (i, &(s, e)) in byte_matches.iter().enumerate() {
+        let (rs, re) = if i == 0 {
+            (first_start, first_end)
+        } else {
+            if prev_units >= actual_end || s - prev_byte > (actual_end - prev_units) * 3 {
+                break;
+            }
+            let rs = prev_units + utf16_len(&line[prev_byte..s]);
+            if rs >= actual_end {
+                break;
+            }
+            let re = rs + utf16_len(&line[s..e]);
+            prev_byte = e;
+            prev_units = re;
+            (rs, re)
+        };
         if re <= actual_start || rs >= actual_end {
             continue;
         }
@@ -563,6 +561,7 @@ pub(crate) fn search_impl_with_limits(
             let shared = Arc::clone(&shared);
             let total_claimed = Arc::clone(&total_claimed);
             let stop = Arc::clone(&stop);
+            let mut included = Vec::new();
             Box::new(move |entry| {
                 if stop.load(Ordering::Relaxed) {
                     return ignore::WalkState::Quit;
@@ -639,12 +638,8 @@ pub(crate) fn search_impl_with_limits(
                     if line.is_empty() {
                         continue;
                     }
-                    let matches = matcher.find_all(line);
-                    if matches.is_empty() {
-                        continue;
-                    }
-                    let mut included: Vec<(usize, usize)> = Vec::new();
-                    for m in matches {
+                    included.clear();
+                    for m in matcher.matches(line) {
                         if file_occurrences >= limits.max_matches_per_file {
                             hit_file_cap = true;
                             break;
@@ -975,6 +970,38 @@ mod tests {
         assert_eq!(resp.total_matches, 2);
         assert!(resp.truncated);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dense_line_only_truncates_when_an_extra_match_exists() {
+        let root = temp_root("dense");
+        for n in [MAX_MATCHES_PER_FILE, MAX_FILE_BYTES as usize] {
+            put(&root, "dense.txt", &vec![b'x'; n]);
+            let resp = run(&root, &query("x"));
+            assert_eq!(resp.truncated, n > MAX_MATCHES_PER_FILE);
+            assert_eq!(resp.total_matches as usize, MAX_MATCHES_PER_FILE);
+            let record = &resp.files[0].matches[0];
+            assert_eq!(record.ranges.len(), MAX_MATCHES_PER_FILE);
+            assert_eq!(record.text.ends_with('…'), resp.truncated);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_maps_unicode_gaps_and_counts_offscreen_matches() {
+        let line = format!("😀x界😀x{}x", "界".repeat(1000));
+        let matcher = LineMatcher::build(&query("x")).unwrap();
+        let found: Vec<_> = matcher.matches(&line).collect();
+        let (record, count) = build_line_record(1, &line, &found, 9);
+        assert_eq!(count, 3);
+        assert_eq!(record.text, "😀x界😀x界…");
+        assert_eq!(
+            record.ranges,
+            [
+                SearchRange { start: 2, end: 3 },
+                SearchRange { start: 6, end: 7 },
+            ]
+        );
     }
 
     #[test]

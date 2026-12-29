@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildIndex,
+  createPathSearch,
   fuzzyScore,
   matchRanges,
   pathTokens,
@@ -209,5 +210,51 @@ describe("perf gate", () => {
     // still fails any super-linear scoring regression (quadratic over 50k
     // paths would take seconds).
     expect(best).toBeLessThan(250);
+  });
+});
+
+describe("incremental path search", () => {
+  it("can promote matches outside the previous heap and recover after edits", () => {
+    const index = buildIndex(["a", "ab", "abc", "some/az.ts", "Ångström", "İstanbul"].map((p) => entry(p)));
+    const search = createPathSearch(index, 2);
+    for (const query of ["a", "AZ", "azx", "azxy", "a", "ab", "", "Å", "ång", "İ", "İst", "a"]) {
+      expect(search(query)).toEqual(searchPaths(index, query, 2));
+    }
+  });
+
+  it("resumes streaks and boundary bonuses through compaction, edits and pastes", () => {
+    const index = buildIndex([
+      "src/other", "src/app-name.ts", "src/abc", "src/app/nested", "src/app.new",
+      "src/xxapp_name", "src/app-n", "src/Ångström",
+    ].map((path) => entry(path)));
+    const search = createPathSearch(index, 2);
+    for (const query of ["src", "srca", "srcapp", "srcappn", "srcappn", "srcappne",
+      "src", "src/", "src/Å", "", "app", "appn", "appnew"]) {
+      expect(search(query)).toEqual(searchPaths(index, query, 2));
+    }
+  });
+
+  it("rescans when the cursor, streak or raw score exceeds its packed width", () => {
+    for (const [prefix, query] of [
+      ["x".repeat(4096), "abc"],
+      ["", "a".repeat(64)],
+      ["", "a".repeat(80)],
+    ] as const) {
+      const base = prefix + query;
+      const index = buildIndex([entry(base + "z"), entry(base + ".z"), entry(base + "x")]);
+      const search = createPathSearch(index, 1);
+      search(query);
+      expect(search(query + "z")).toEqual(searchPaths(index, query + "z", 1));
+    }
+  });
+
+  it("keeps independent candidate lists for dialogs sharing an index", () => {
+    const index = buildIndex([entry("one"), entry("two"), entry("three")]);
+    const first = createPathSearch(index);
+    const second = createPathSearch(index);
+    first("o");
+    second("t");
+    expect(first("on")).toEqual(searchPaths(index, "on"));
+    expect(second("th")).toEqual(searchPaths(index, "th"));
   });
 });

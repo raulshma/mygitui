@@ -338,21 +338,14 @@
   // lazy-window rule; review fix). Totals therefore show only once every
   // staged entry's counts have landed; a partial sum would silently
   // under-report.
-  const stagedTotals = $derived.by(() => {
-    if (!activeStatus) {
-      return { additions: 0, deletions: 0, binaries: 0, loaded: 0 };
-    }
-    const stagedSet = new Set(stagedPaths(activeStatus.entries));
-    return sumSideCounts(
-      activeStatus.entries
-        .filter((entry) => stagedSet.has(entry.path))
-        .map((entry) => statusCountsFor(activeRepoId, entry.path)),
+  const stagedFilePaths = $derived(activeStatus ? stagedPaths(activeStatus.entries) : []);
+  const stagedTotals = $derived(
+    sumSideCounts(
+      stagedFilePaths.map((path) => statusCountsFor(activeRepoId, path)),
       "index",
-    );
-  });
-  const stagedEntryCount = $derived(
-    activeStatus ? stagedPaths(activeStatus.entries).length : 0,
+    ),
   );
+  const stagedEntryCount = $derived(stagedFilePaths.length);
   const hasMessage = $derived(message.trim().length > 0);
   const canCommit = $derived(
     (amend || hasMessage) && !needsStaged && !commitBusy && !committing,

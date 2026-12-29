@@ -70,7 +70,6 @@
     rowHeight,
     type DiffRow,
     type FindMatch,
-    type FindSpan,
     type LoadImageFn,
   } from "$lib/components/diff/rowModel";
   import {
@@ -149,7 +148,7 @@
     wordHighlights = true,
     /** Find-in-diff spans for THIS row (viewer resolves; undefined = none). */
     findSpans = undefined,
-    /** Active find match when it lands on THIS row (avoids rebuilding findSpansByRow on step). */
+    /** Active find match when it lands on THIS row. */
     activeFindMatch = undefined,
     /** Row context menu (copy line / hunk patch / file patch / path). */
     onRowMenu = undefined,
@@ -215,7 +214,7 @@
     highlightLang?: SupportedLang | null;
     syntaxRevision?: number;
     wordHighlights?: boolean;
-    findSpans?: readonly FindSpan[] | undefined;
+    findSpans?: readonly FindMatch[] | undefined;
     activeFindMatch?: FindMatch | undefined;
     onRowMenu?: ((event: MouseEvent, row: DiffRow) => void) | undefined;
     stageLabel?: string;
@@ -223,7 +222,7 @@
       | ((fileIndex: number, hunkIndex: number, lineIndex: number | null) => boolean)
       | undefined;
     onGutterClick?:
-      | ((fileIndex: number, hunkIndex: number, lineIndex: number, extend: boolean) => void)
+      | ((fileIndex: number, hunkIndex: number, lineIndex: number, extend: boolean, rowIndex: number) => void)
       | undefined;
     selectionCount?: number;
     selectionStageLabel?: string;
@@ -272,8 +271,8 @@
 
   /** M12: gutter click → selection start/extend (rows carry their owner). */
   function gutter(fileIndex: number, hunkIndex: number, lineIndex: number, event: MouseEvent): void {
-    if (!onGutterClick) return;
-    onGutterClick(fileIndex, hunkIndex, lineIndex, event.shiftKey);
+    if (!onGutterClick || rowIndex === undefined) return;
+    onGutterClick(fileIndex, hunkIndex, lineIndex, event.shiftKey, rowIndex);
   }
 
   /** M12: membership check bound to this row's hunk. */
@@ -287,20 +286,11 @@
    * Find spans for one half of the row (pair rows address their halves;
    * whole-text rows use null). Undefined when nothing matches that half.
    */
-  function findFor(side: "left" | "right" | null): readonly FindSpan[] | undefined {
+  function findFor(side: "left" | "right" | null): readonly FindMatch[] | undefined {
     if (findSpans === undefined || findSpans.length === 0) return undefined;
+    if (side === null) return findSpans;
     const hits = findSpans.filter((span) => span.side === side);
     return hits.length > 0 ? hits : undefined;
-  }
-
-  function isSpanActive(span: FindSpan): boolean {
-    if (span.active) return true;
-    return (
-      activeFindMatch !== undefined &&
-      activeFindMatch.side === span.side &&
-      activeFindMatch.start === span.start &&
-      activeFindMatch.end === span.end
-    );
   }
 
   /**
@@ -399,10 +389,10 @@
      highlights (gated by the `wordHighlights` preference). Kept on one
      line: the cells are white-space:pre, so stray template whitespace
      would render as spaces. -->
-{#snippet text(line: DiffLine, spans?: readonly FindSpan[])}
+{#snippet text(line: DiffLine, spans?: readonly FindMatch[])}
   {@const tokens = syntax(line)}
   {#if spans !== undefined && spans.length > 0}
-    {#each spans as span, i}{#if i === 0 && span.start > 0}{line.text.slice(0, span.start)}{/if}{#if i > 0}{line.text.slice(spans[i - 1]?.end ?? 0, span.start)}{/if}<span class="hl rounded-[2px] {isSpanActive(span) ? "bg-[var(--diff-find-active-bg)]" : "bg-[var(--diff-find-bg)]"}">{line.text.slice(span.start, span.end)}</span>{#if i === spans.length - 1 && span.end < line.text.length}{line.text.slice(span.end)}{/if}{/each}
+    {#each spans as span, i}{#if i === 0 && span.start > 0}{line.text.slice(0, span.start)}{/if}{#if i > 0}{line.text.slice(spans[i - 1]?.end ?? 0, span.start)}{/if}<span class="hl rounded-[2px] {span === activeFindMatch ? "bg-[var(--diff-find-active-bg)]" : "bg-[var(--diff-find-bg)]"}">{line.text.slice(span.start, span.end)}</span>{#if i === spans.length - 1 && span.end < line.text.length}{line.text.slice(span.end)}{/if}{/each}
   {:else if tokens !== null}
     {#each tokens as token}{#if token.color}<span style:color={token.color}>{token.text}</span>{:else}{token.text}{/if}{/each}
   {:else if wordHighlights && line.highlights.length > 0}

@@ -253,6 +253,21 @@ describe("DiffViewer keyboard active line (task 1.10)", () => {
     expect(activeRowIndex(container)).toBe(5);
   });
 
+  it("moves the active highlight across mounted hits when stepping through search", async () => {
+    const { container } = mountViewer();
+    await tick();
+    emitUiEvent("diff-find");
+    await tick();
+    const input = container.querySelector<HTMLInputElement>(".findbar input")!;
+    await fireEvent.input(input, { target: { value: "new" } });
+    const active = () => container.querySelectorAll('.hl[class*="diff-find-active-bg"]');
+    expect(active()).toHaveLength(1);
+    expect(active()[0].closest("[data-row-index]")?.getAttribute("data-row-index")).toBe("4");
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(active()).toHaveLength(1);
+    expect(active()[0].closest("[data-row-index]")?.getAttribute("data-row-index")).toBe("5");
+  });
+
   it("keys are inert while the find bar is open", async () => {
     const { container } = mountViewer();
     await tick();

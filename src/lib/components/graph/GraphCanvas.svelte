@@ -9,7 +9,8 @@
    * visible rows ± `overscan`, so cost per frame is independent of the total
    * commit count (250k-commit repos scroll at 60fps).
    *
-   * Props contract (B2, additive-optional beyond the required four):
+   * Supply either flat or pages:
+   *   flat                shared history snapshot and its SHA lookup
    *   pages               cumulative LogPage[] — flattened incrementally,
    *                       never re-flattened per scroll frame (see rows.ts)
    *   rowHeight           fixed row height in CSS px (default 24)
@@ -60,10 +61,13 @@
   import { hitTest, type HitResult } from "./hitTest";
   import { FALLBACK_THEME, readTheme, type ThemeColors } from "./palette";
   import { drawGraph } from "./render";
+  import type { FlatLog } from "$lib/stores/history-logic";
   import { RowCache } from "./rows";
 
-  interface Props {
-    pages: LogPage[];
+  type Props = (
+    | { flat: FlatLog; indexOfSha: (sha: string) => number; pages?: never }
+    | { pages: LogPage[]; flat?: never; indexOfSha?: never }
+  ) & {
     rowHeight?: number;
     onCommitClick: (sha: string) => void;
     onReachEnd: () => void;
@@ -89,6 +93,8 @@
 
   let {
     pages,
+    flat,
+    indexOfSha,
     rowHeight = 24,
     onCommitClick,
     onReachEnd,
@@ -108,25 +114,22 @@
   // State
   // ---------------------------------------------------------------------------
 
-  const cache = new RowCache();
+  // History already deduplicates page boundaries and aligns graph rows.
+  // Only standalone page consumers need a second flattening cache.
+  const pageCache = new RowCache();
+  const data = $derived.by(() => {
+    if (flat) return flat;
+    pageCache.update(pages!);
+    // A fresh wrapper invalidates paint even for same-length replacements.
+    return { rows: pageCache.rows, commits: pageCache.commits };
+  });
 
   let canvasEl: HTMLCanvasElement | undefined = $state();
   const canvasCtx = $derived(canvasEl ? canvasEl.getContext("2d") : null);
   let viewport = $state({ w: 0, h: 0 });
   let dpr = $state(1);
   let scrollTop = $state(0);
-  let rowCount = $state(0);
-  /**
-   * Monotonic bump on every accepted data change. `RowCache` mutates
-   * its arrays in place, so a swap that keeps the row count identical
-   * (one new commit landed, same release window) leaves `rowCount`
-   * equal — and Svelte's primitive equality would suppress every
-   * downstream invalidation, leaving the canvas painting the OLD
-   * topology until the next scroll. Reading this version in the paint
-   * effect (and the deriveds that index into the cache) makes each
-   * accepted swap repaint exactly once.
-   */
-  let dataVersion = $state(0);
+  const rowCount = $derived(data.rows.length);
   let focusRow = $state(0);
   let hasFocus = $state(false);
   /** Row/lane under the pointer (drives cursor + redraw); null when off-rows. */
@@ -137,19 +140,15 @@
 
   const totalHeight = $derived(rowCount * rowHeight);
   const visible = $derived(visibleRange(scrollTop, viewport.h, rowCount, rowHeight, overscan));
-  // Reading `rowCount` makes these recompute after every data sync; the
-  // `dataVersion` read additionally covers same-count swaps (see above).
   const headRow = $derived.by(() => {
-    void dataVersion;
-    return headSha && rowCount > 0 ? cache.indexOfSha(headSha) : -1;
+    if (!headSha || !data.rows.length) return -1;
+    return indexOfSha ? indexOfSha(headSha) : pageCache.indexOfSha(headSha);
   });
   const safeFocusRow = $derived(rowCount === 0 ? -1 : Math.min(focusRow, rowCount - 1));
 
   const tip = $derived.by(() => {
     if (!hover || hover.row < 0) return null;
-    void rowCount; // invalidate when the flattened list changes
-    void dataVersion; // …including same-count swaps
-    const commit = cache.commitAt(hover.row);
+    const commit = data.commits[hover.row];
     if (!commit) return null;
     const x = Math.min(Math.max(8, tipPos.x + 14), Math.max(8, viewport.w - 268));
     const y = Math.min(Math.max(4, tipPos.y + 18), Math.max(4, viewport.h - 48));
@@ -159,14 +158,6 @@
   // ---------------------------------------------------------------------------
   // Data / notifications
   // ---------------------------------------------------------------------------
-
-  /** Flatten incrementally; `rowCount` bumps trigger every dependent effect. */
-  $effect(() => {
-    if (cache.update(pages)) {
-      rowCount = cache.length;
-      dataVersion += 1;
-    }
-  });
 
   /** Parent (HistoryView) syncs its DOM commit list to this window. */
   $effect(() => {
@@ -303,7 +294,6 @@
   // ---------------------------------------------------------------------------
 
   $effect(() => {
-    void dataVersion; // repaint on same-count data swaps (see declaration)
     const canvas = canvasEl;
     const ctx = canvasCtx;
     if (!canvas) return;
@@ -325,14 +315,14 @@
     if (branchColors) {
       colorOverrides = new Map();
       for (let i = first; i < last; i += 1) {
-        const commit = cache.commitAt(i);
+        const commit = data.commits[i];
         if (!commit || commit.refs.length === 0) continue;
         const hit = branchColors(commit.refs);
         if (hit) colorOverrides.set(i, hit);
       }
     }
     drawGraph(ctx, {
-      rows: cache.rows,
+      rows: data.rows,
       first,
       last,
       scrollTop,
@@ -399,7 +389,7 @@
   let pendingClient: { clientX: number; clientY: number } | null = null;
 
   function applyHover(local: { x: number; y: number }): void {
-    if (!cache.length) {
+    if (!rowCount) {
       if (hover) hover = null;
       return;
     }
@@ -407,7 +397,7 @@
       x: local.x,
       y: local.y,
       scrollTop: scrollEl?.scrollTop ?? scrollTop,
-      rows: cache.rows,
+      rows: data.rows,
       rowHeight,
       laneWidth,
       padding,
@@ -472,7 +462,7 @@
       x: event.clientX - rect.left,
       y: event.clientY - rect.top,
       scrollTop: scrollEl?.scrollTop ?? 0,
-      rows: cache.rows,
+      rows: data.rows,
       rowHeight,
       laneWidth,
       padding,
@@ -488,7 +478,7 @@
     focusRow = hit.row;
     canvas.focus();
     if (hit.lane !== null) {
-      const sha = cache.rows[hit.row]?.sha;
+      const sha = data.rows[hit.row]?.sha;
       if (sha) onCommitClick(sha);
     }
   }
@@ -502,7 +492,7 @@
   function onContextMenu(event: MouseEvent): void {
     const hit = hitAtClient(event);
     if (hit.row < 0) return;
-    const sha = cache.rows[hit.row]?.sha;
+    const sha = data.rows[hit.row]?.sha;
     if (!sha) return;
     event.preventDefault();
     emitUiEvent("graph-open-context-menu", {
@@ -528,7 +518,7 @@
       if (top < el.scrollTop) el.scrollTop = top;
       else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
     } else if (event.key === "Enter") {
-      const sha = safeFocusRow >= 0 ? cache.rows[safeFocusRow]?.sha : undefined;
+      const sha = safeFocusRow >= 0 ? data.rows[safeFocusRow]?.sha : undefined;
       if (sha) onCommitClick(sha);
     }
   }
@@ -541,7 +531,7 @@
   export function scrollToRow(index: number): void {
     const el = scrollEl;
     if (!el) return;
-    const target = scrollToRowTarget(index, cache.length, rowHeight, el.clientHeight);
+    const target = scrollToRowTarget(index, rowCount, rowHeight, el.clientHeight);
     if (el.scrollTop !== target) el.scrollTop = target;
   }
 

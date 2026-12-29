@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   ageBackground,
   ageRatios,
+  blameRows,
   AGE_HEAT_MAX_PCT,
   buildBlameQuery,
 } from "$lib/components/panels/blameModel";
@@ -133,5 +134,28 @@ describe("buildBlameQuery", () => {
 
   it("accepts branch-ish oldest values verbatim (plain pass-through)", () => {
     expect(buildBlameQuery({ oldest: "release-1.2"})?.oldest).toBe("release-1.2");
+  });
+});
+
+describe("blameRows", () => {
+  it("preserves group sizes and original lines across every window boundary", () => {
+    const lines = [..."aaabaa"].map((sha, i) => blameLine(sha, i));
+    const rows = blameRows(lines);
+    const expected = [
+      { kind: "group", line: lines[0], sha: "a", count: 3 },
+      ...lines.slice(0, 3).map((line) => ({ kind: "line", line, sha: "a" })),
+      { kind: "group", line: lines[3], sha: "b", count: 1 },
+      { kind: "line", line: lines[3], sha: "b" },
+      { kind: "group", line: lines[4], sha: "a", count: 2 },
+      ...lines.slice(4).map((line) => ({ kind: "line", line, sha: "a" })),
+    ];
+    expect(rows.length).toBe(expected.length);
+    expect(rows.heat).toEqual(ageRatios(lines));
+    for (let start = 0; start <= rows.length; start++) {
+      for (let end = start; end <= rows.length + 1; end++) {
+        expect(rows.slice(start, end)).toEqual(expected.slice(start, end));
+      }
+    }
+    expect(blameRows([]).slice(0, 10)).toEqual([]);
   });
 });

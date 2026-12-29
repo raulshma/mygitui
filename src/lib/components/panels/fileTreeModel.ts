@@ -108,11 +108,11 @@ function kindRank(kind: FileEntryKind): number {
 
 /** Sort one sibling list in place (dirs first, then natural by name). */
 export function sortSiblings(children: FileNode[]): FileNode[] {
-  children.sort((a, b) => {
-    const rank = kindRank(a.kind) - kindRank(b.kind);
-    return rank !== 0 ? rank : compareNames(a.name, b.name);
-  });
-  return children;
+  return children.sort(compareSiblings);
+}
+
+function compareSiblings(a: FileNode, b: FileNode): number {
+  return kindRank(a.kind) - kindRank(b.kind) || compareNames(a.name, b.name);
 }
 
 // ---------------------------------------------------------------------------
@@ -373,55 +373,69 @@ export function insertPendingDestinationRows(
   pending: PendingDestinationEntry[],
 ): FlatRow[] {
   if (pending.length === 0) return rows;
-  const out = rows.slice();
-  const byPath = pending.slice().sort((a, b) => {
-    const da = a.path.split("/").length;
-    const db = b.path.split("/").length;
-    return da - db || compareNames(a.path, b.path);
-  });
-  for (const entry of byPath) {
-    if (findNode(root, entry.path) !== null) continue; // real node arrived
-    const cut = entry.path.lastIndexOf("/");
-    const parentPath = cut === -1 ? "" : entry.path.slice(0, cut);
-    const name = cut === -1 ? entry.path : entry.path.slice(cut + 1);
-    if (name === "") continue;
-    const parent = parentPath === "" ? root : findNode(root, parentPath);
-    if (!parent || parent.children === null) continue; // parent not listed
-    let parentIndex = -1;
-    let depth = 0;
-    if (parentPath !== "") {
-      parentIndex = out.findIndex((row) => row.node.path === parentPath);
-      if (parentIndex === -1) continue; // parent not visible (collapsed)
-      depth = out[parentIndex]!.depth + 1;
+  // Real rows win even when the planned kind differs from the listing.
+  // Only index incoming paths, which are typically much fewer than rows.
+  const missing = new Map<string, PendingDestinationEntry>();
+  for (const entry of pending) missing.set(entry.path, entry);
+  for (const row of rows) missing.delete(row.node.path);
+  if (missing.size === 0) return rows;
+
+  const groups = new Map<string, FlatRow[]>();
+  for (const { path, kind, transferId } of missing.values()) {
+    const cut = path.lastIndexOf("/");
+    const parent = cut === -1 ? "" : path.slice(0, cut);
+    const name = path.slice(cut + 1);
+    if (!name) continue;
+    let group = groups.get(parent);
+    if (!group) {
+      group = [];
+      groups.set(parent, group);
     }
-    const node: FileNode = {
-      name,
-      path: entry.path,
-      kind: entry.kind,
-      size: entry.kind === "file" ? 0 : null,
-      children: entry.kind === "dir" ? [] : null,
-      expanded: false,
-      truncated: false,
-    };
-    // End of this sibling run: first row after the parent that is NOT a
-    // descendant of the parent (depth < sibling depth) or a later sibling.
-    const start = parentIndex + 1;
-    let end = start;
-    while (end < out.length && out[end]!.depth >= depth) end++;
-    let insertAt = end;
-    for (let i = start; i < end; i++) {
-      const sibling = out[i]!;
-      if (sibling.depth !== depth) continue;
-      const rank = kindRank(node.kind) - kindRank(sibling.node.kind);
-      const cmp = rank !== 0 ? rank : compareNames(node.name, sibling.node.name);
-      if (cmp < 0) {
-        insertAt = i;
-        break;
+    group.push({
+      node: {
+        name,
+        path,
+        kind,
+        size: kind === "file" ? 0 : null,
+        children: kind === "dir" ? [] : null,
+        expanded: false,
+        truncated: false,
+      },
+      depth: 0,
+      pendingDestinationTransferId: transferId,
+    });
+  }
+
+  // Merge sorted sibling runs in one walk, keeping each subtree together.
+  const out: FlatRow[] = [];
+  let cursor = 0;
+  merge(root, 0);
+  return out;
+
+  function merge(parent: FileNode, depth: number): void {
+    const group = groups.get(parent.path);
+    if (group && parent.children !== null && parent.expanded) {
+      group.sort((a, b) => compareSiblings(a.node, b.node));
+      for (const placeholder of group) {
+        while (
+          cursor < rows.length &&
+          rows[cursor]!.depth === depth &&
+          compareSiblings(rows[cursor]!.node, placeholder.node) <= 0
+        ) {
+          appendSubtree();
+        }
+        placeholder.depth = depth;
+        out.push(placeholder);
       }
     }
-    out.splice(insertAt, 0, { node, depth, pendingDestinationTransferId: entry.transferId });
+    while (cursor < rows.length && rows[cursor]!.depth === depth) appendSubtree();
   }
-  return out;
+
+  function appendSubtree(): void {
+    const row = rows[cursor++]!;
+    out.push(row);
+    if (row.node.kind === "dir") merge(row.node, row.depth + 1);
+  }
 }
 
 /**
@@ -540,7 +554,7 @@ function badgeOfKind(kind: ChangeKind): BadgeKind | null {
  */
 export function buildStatusBadges(entries: StatusEntry[]): Map<string, BadgeKind> {
   const byPath = new Map<string, BadgeKind>();
-  const dirs = new Map<string, Set<BadgeKind>>();
+  const dirs = new Map<string, BadgeKind>();
   for (const entry of entries) {
     // Index-side change wins over worktree-side (what a commit would take);
     // ignored/unmodified sides carry no badge and never roll up (contract:
@@ -554,20 +568,17 @@ export function buildStatusBadges(entries: StatusEntry[]): Map<string, BadgeKind
     if (!byPath.has(entry.path) || byPath.get(entry.path) === "untracked") {
       byPath.set(entry.path, badge);
     }
-    // Ancestors accumulate (a/b/c.txt marks a/, a/b/).
-    const segments = entry.path.split("/");
-    for (let i = 1; i < segments.length; i++) {
-      const dir = segments.slice(0, i).join("/");
-      let set = dirs.get(dir);
-      if (!set) {
-        set = new Set();
-        dirs.set(dir, set);
-      }
-      set.add(badge);
+    // Walk up from the leaf. Once a directory already has this severity
+    // or worse, its ancestors have already received it too.
+    let dir = entry.path;
+    for (let cut = dir.lastIndexOf("/"); cut >= 0; cut = dir.lastIndexOf("/")) {
+      dir = dir.slice(0, cut);
+      const previous = dirs.get(dir);
+      if (previous && BADGE_SEVERITY.indexOf(previous) <= BADGE_SEVERITY.indexOf(badge)) break;
+      dirs.set(dir, badge);
     }
   }
-  for (const [dir, badges] of dirs) {
-    const worst = BADGE_SEVERITY.find((b) => badges.has(b)) ?? "modified";
+  for (const [dir, worst] of dirs) {
     const existing = byPath.get(dir);
     if (!existing || BADGE_SEVERITY.indexOf(worst) < BADGE_SEVERITY.indexOf(existing)) {
       byPath.set(dir, worst);

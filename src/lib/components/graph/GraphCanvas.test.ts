@@ -137,6 +137,25 @@ describe("GraphCanvas", () => {
     expect(rendered.getByRole("img").getAttribute("aria-label")).toBe("Commit graph, 5 commits");
   });
 
+  it("uses shared history rows through appends and same-size replacements", async () => {
+    const onCommitClick = vi.fn();
+    const flat = pageOf(1);
+    const rendered = render(GraphCanvas, {
+      props: { flat, indexOfSha: () => -1, onCommitClick, onReachEnd: () => {} },
+    });
+    const next = pageOf(1, 1, 1);
+    flat.commits.push(...next.commits);
+    flat.rows.push(...next.rows);
+    await rendered.rerender({ flat: { ...flat } });
+    const canvas = rendered.getByRole("img");
+    expect(canvas.getAttribute("aria-label")).toBe("Commit graph, 2 commits");
+    await fireEvent.click(canvas, { clientX: 10, clientY: 36 });
+    expect(onCommitClick).toHaveBeenLastCalledWith("sha-1-1");
+    await rendered.rerender({ flat: pageOf(2, 2) });
+    await fireEvent.click(canvas, { clientX: 24, clientY: 36 });
+    expect(onCommitClick).toHaveBeenLastCalledWith("sha-2-1");
+  });
+
   it("reports the visible window and fires onReachEnd while the buffer is thin", async () => {
     const onVisibleRowsChange = vi.fn();
     const onReachEnd = vi.fn();

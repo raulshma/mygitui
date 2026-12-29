@@ -154,22 +154,7 @@ fn remote_status_counts(
 ) -> Result<Vec<FileCounts>, String> {
     use std::collections::HashMap;
 
-    // Same cap as the local engine (500) so one call stays one pair of
-    // SSH diffs, not an unbounded numstat sweep.
-    let mut requested: Vec<String> = Vec::new();
-    for path in paths {
-        let path = path.trim_end_matches(['/', '\\']);
-        if !path.is_empty() && !requested.iter().any(|seen| seen == path) {
-            requested.push(path.to_string());
-        }
-    }
-    if requested.len() > crate::engine::libgit2::STATUS_COUNTS_MAX_PATHS {
-        return Err(format!(
-            "repo_status_counts accepts at most {} paths (got {}); batch the request",
-            crate::engine::libgit2::STATUS_COUNTS_MAX_PATHS,
-            requested.len()
-        ));
-    }
+    let requested = crate::engine::libgit2::status_count_paths(paths)?;
     if requested.is_empty() {
         return Ok(Vec::new());
     }

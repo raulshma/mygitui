@@ -542,6 +542,15 @@ describe("resolveJumpTarget", () => {
     });
   });
 
+  it("skips commit reads for branch names and preserves exact match precedence", () => {
+    const unread = { get sha(): string { throw new Error("unexpected SHA read"); } };
+    expect(resolveJumpTarget("main", [unread], refs)).toEqual({ kind: "resolved", sha: sha(0) });
+    const entries = [{ sha: "abcd1" }, { sha: "abcd2" }, { sha: "ABCD" }];
+    expect(resolveJumpTarget("abcd", entries, null)).toEqual({ kind: "resolved", sha: "ABCD" });
+    const long = "A".repeat(64);
+    expect(resolveJumpTarget(long, [{ sha: long }], null)).toEqual({ kind: "resolved", sha: long });
+  });
+
   it("resolves a unique short-sha prefix among loaded commits", () => {
     // sha(1) ends …001 while sha(0) ends …000? — zero-padded: use a
     // distinguishing prefix from distinct loaded shas instead.

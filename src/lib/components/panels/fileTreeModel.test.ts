@@ -96,6 +96,25 @@ describe("insertPendingDestinationRows", () => {
     expect(rows.map((r) => r.node.path)).toEqual(["src", "src/main.rs", "README.md"]);
   });
 
+  it("merges nested batches without exposing collapsed children or duplicating real paths", () => {
+    const root = setup();
+    insertListing(root, listing("src", [["lib", "dir"], ["main.rs", "file"]]));
+    insertListing(root, listing("src/lib", [["real", "file"]]));
+    const base = flattenVisible(root);
+    const rows = insertPendingDestinationRows(root, base, [
+      { path: "src/lib/hidden", kind: "file", transferId: "t" },
+      { path: "src/f10", kind: "file", transferId: "t" },
+      { path: "src/main.rs", kind: "dir", transferId: "t" },
+      { path: "src/f2", kind: "file", transferId: "t" },
+      { path: "z", kind: "dir", transferId: "t" },
+    ]);
+    expect(rows.map((r) => r.node.path)).toEqual([
+      "src", "src/lib", "src/f2", "src/f10", "src/main.rs", "z", "README.md",
+    ]);
+    expect(rows[4]).toBe(base[2]);
+    expect(base).toHaveLength(4);
+  });
+
   it("empty pending list returns the rows unchanged", () => {
     const root = setup();
     const base = flattenVisible(root);
