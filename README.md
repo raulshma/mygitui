@@ -161,9 +161,11 @@ AppImage installations use the installed file as the base. Other desktop
 installations keep one package (up to 256 MiB) in the app cache as
 `updater-base`. Deleting it is safe and makes the next update a full download.
 
-Tagged builds run `scripts/release-deltas.py` after the platform builds.
-The script tests each zstd patch and adds it to the draft and `latest.json`
-only when it saves at least 10%. Older clients ignore the extra metadata.
+Tagged builds publish each platform as its build finishes, so a slow
+platform queue never holds up the others. After all builds, tagged runs
+execute `scripts/release-deltas.py`: it tests each zstd patch and adds
+qualifying patches and their entries in `latest.json` to the release,
+only when they save at least 10%. Older clients ignore the extra metadata.
 
 ## Roadmap
 

@@ -1,4 +1,4 @@
-"""Add optional signed zstd patches to the draft after all Tauri builds finish."""
+"""Add optional signed zstd patches to the release after all Tauri builds finish."""
 import hashlib
 import json
 import os
@@ -41,10 +41,11 @@ def make_patch(base, target, patch, version):
 
 
 def publish(directory, tag):
-    previous = subprocess.check_output(
-        ["gh", "release", "list", "--json", "tagName,isLatest",
-         "--jq", ".[] | select(.isLatest) | .tagName"],
-        text=True).strip()
+    # The current tag may already be published (and thus "latest") by
+    # the time this runs; the base is the newest OTHER release.
+    releases = json.loads(subprocess.check_output(
+        ["gh", "release", "list", "--json", "tagName"], text=True))
+    previous = next((r["tagName"] for r in releases if r["tagName"] != tag), None)
     if not previous or previous == tag:
         return
     assets = subprocess.check_output(
