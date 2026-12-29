@@ -12,4 +12,4 @@ jobs:
       - name: Try creating a draft release with GITHUB_TOKEN
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "probe-${{ github.run_id }}" --draft --title "token probe" --notes "temporary diagnostic"
+        run: gh api "repos/${{ github.repository }}/releases" -X POST -f "tag_name=probe-${{ github.run_id }}" -F draft=true -f name="token probe" -f body="temporary diagnostic" --jq .html_url
