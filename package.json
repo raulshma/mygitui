@@ -1,7 +1,7 @@
 {
   "name": "mygitui",
   "private": true,
-  "version": "0.8.13",
+  "version": "0.8.14",
   "description": "Fast, configurable Git GUI with AI-assisted workflows",
   "type": "module",
   "scripts": {
