@@ -109,7 +109,7 @@ describe("CloneOnTargetDialog", () => {
     await waitFor(() => expect(screen.getByText(".env")).toBeTruthy());
     expect(screen.queryByText("debug.log")).toBeNull();
 
-    await fireEvent.click(screen.getByRole("button", { name: "Clone to laptop" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Add to laptop" }));
 
     await waitFor(() => expect(hostCloneCheckoutMock).toHaveBeenCalledTimes(1));
     const args = hostCloneCheckoutMock.mock.calls[0]!;
@@ -149,7 +149,7 @@ describe("CloneOnTargetDialog", () => {
     await tick();
     await waitFor(() => expect(screen.getByText(".env")).toBeTruthy());
 
-    await fireEvent.click(screen.getByRole("button", { name: "Clone to laptop" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Add to laptop" }));
     await waitFor(() => expect(hostCloneCheckoutMock).toHaveBeenCalledTimes(1));
     const runId = hostCloneCheckoutMock.mock.calls[0]![1].runId as string;
 
@@ -168,12 +168,29 @@ describe("CloneOnTargetDialog", () => {
     expect(switchTabHostMock).not.toHaveBeenCalled();
   });
 
+  it("passes a pasted checkout path unchanged for identity verification", async () => {
+    renderDialog();
+    await fireEvent.input(await screen.findByLabelText("Destination on laptop"), {
+      target: { value: " /srv/custom checkout " },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Add to laptop" }));
+    await waitFor(() => expect(hostCloneCheckoutMock).toHaveBeenCalledWith(
+      "host_b", expect.objectContaining({
+        destination: "/srv/custom checkout",
+        repositoryKey: SOURCE.repositoryKey,
+      }),
+    ));
+    settleClone?.reject(new Error("different repository"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(switchTabHostMock).not.toHaveBeenCalled();
+  });
+
   it("adopted replies are reported as adopted, not cloned", async () => {
     renderDialog();
     await tick();
     await waitFor(() => expect(screen.getByText(".env")).toBeTruthy());
 
-    await fireEvent.click(screen.getByRole("button", { name: "Clone to laptop" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Add to laptop" }));
     await waitFor(() => expect(hostCloneCheckoutMock).toHaveBeenCalledTimes(1));
     settleClone?.resolve({
       path: "/home/u/jellyplay",
@@ -230,7 +247,7 @@ describe("CloneOnTargetDialog", () => {
     await tick();
     await waitFor(() => expect(screen.getByText(".env")).toBeTruthy());
 
-    await fireEvent.click(screen.getByRole("button", { name: "Clone to oldserver" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Add to oldserver" }));
 
     await waitFor(() => expect(cloneArgs.length).toBe(1));
     const args = cloneArgs[0]!;

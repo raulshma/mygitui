@@ -167,6 +167,35 @@ describe("DeviceBrowser tabs", () => {
     expect(screen.getByRole("button", { name: "code" })).toBeTruthy();
   });
 
+  it("opens repositories outside the home scan and keeps folder navigation available", async () => {
+    setTransport(async (command, args) => {
+      if (command === "device_scan_repos") {
+        return args?.shallow && args.root === "/srv"
+          ? [{ name: "feature", path: "/srv/feature" }]
+          : [];
+      }
+      if (command === "device_browse_dir") {
+        if (args?.path === "/srv/feature") {
+          return { path: "/srv/feature", entries: [
+            { name: ".git", path: "/srv/feature/.git", kind: "file", size: 24 },
+          ] };
+        }
+        return { path: "/srv", entries: [
+          { name: "feature", path: "/srv/feature", kind: "dir", size: null },
+          { name: "docs", path: "/srv/docs", kind: "dir", size: null },
+        ] };
+      }
+    });
+    render(DeviceBrowser, { deviceId: DEVICE });
+    await fireEvent.click(screen.getByRole("tab", { name: "Browse files" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Open repository feature" }));
+    expect(openRemoteTab).toHaveBeenCalledWith(DEVICE, "/srv/feature");
+    expect(screen.queryByRole("button", { name: "Open repository docs" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "feature" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Open this repository" }));
+    expect(openRemoteTab).toHaveBeenCalledTimes(2);
+  });
+
   it("returns to repos without re-scanning (results are kept)", async () => {
     const scan = vi.fn();
     const transport: Transport = async (command) => {

@@ -57,9 +57,31 @@
   let candidates = $state<DeviceRepoCandidate[] | null>(null);
   let scanError = $state("");
 
+  // A home scan is bounded and may miss deep paths or other volumes.
+  // Keep browsed roots separate so the home count stays accurate.
+  let browsedRoots = $state<string[]>([]);
+  const repoRoots = $derived(new Set([
+    ...(candidates ?? []).map((repo) => repo.path),
+    ...browsedRoots,
+  ]));
+
+  $effect(() => {
+    if (activeTab !== "browse" || loading || !listing) return;
+    const dir = listing.path;
+    if (!listing.entries.some((entry) => entry.kind === "dir" && entry.name !== ".git")) return;
+    let stale = false;
+    void deviceScanRepos(deviceId, dir, true).then((found) => {
+      if (!stale) browsedRoots = [...new Set([...browsedRoots, ...found.map((repo) => repo.path)])];
+    }).catch(() => {
+      // The SFTP listing stays usable even when shell access is unavailable.
+    });
+    return () => { stale = true; };
+  });
+
   /** Breadcrumb trail: home plus every absolute-path segment so far. */
   const crumbs = $derived.by(() => {
     const trail = [{ label: "Home", target: "" }];
+    if (path === "/") trail.push({ label: "Root", target: "/" });
     let prefix = "";
     for (const segment of path.split("/").filter(Boolean)) {
       prefix += `/${segment}`;
@@ -91,6 +113,9 @@
       const result = await deviceBrowseDir(deviceId, target);
       if (token !== browseToken) return;
       listing = result;
+      if (result.entries.some((entry) => entry.name === ".git")) {
+        browsedRoots = [...new Set([...browsedRoots, result.path])];
+      }
     } catch (err) {
       if (token !== browseToken) return;
       listing = null;
@@ -107,27 +132,20 @@
   }
 
   async function scanHome(): Promise<void> {
+    const requestedDevice = deviceId;
     scanning = true;
     scanError = "";
     try {
-      candidates = await deviceScanRepos(deviceId, null);
+      const found = await deviceScanRepos(requestedDevice, null);
+      if (requestedDevice === deviceId) candidates = found;
     } catch (err) {
+      if (requestedDevice !== deviceId) return;
       candidates = null;
       scanError = describeError(err);
     } finally {
-      scanning = false;
+      if (requestedDevice === deviceId) scanning = false;
     }
   }
-
-  // Auto-scan the first time the Repositories tab is shown (the device
-  // reset below clears `candidates`, so this fires once per device; a
-  // failed scan leaves `scanError` set, which keeps the effect from
-  // re-triggering in a loop — the user retries manually).
-  $effect(() => {
-    if (activeTab === "repos" && candidates === null && !scanning && !scanError) {
-      void scanHome();
-    }
-  });
 
   /** Opens a scanned (or browsed) directory as a remote project tab. */
   async function openProject(repoPath: string): Promise<void> {
@@ -167,14 +185,14 @@
           uri.startsWith(`${tab.root}/`),
       )
       .sort((a, b) => b.root.length - a.root.length)[0] ?? null;
-    const scanned = (candidates ?? [])
-      .filter((candidate) => candidate.path !== "" && entryPath.startsWith(`${candidate.path}/`))
-      .sort((a, b) => b.path.length - a.path.length)[0] ?? null;
-    const root = open?.root ?? (scanned !== null ? sshUri(deviceId, scanned.path) : null);
+    const scanned = [...repoRoots]
+      .filter((path) => path !== "" && entryPath.startsWith(`${path}/`))
+      .sort((a, b) => b.length - a.length)[0] ?? null;
+    const root = open?.root ?? (scanned !== null ? sshUri(deviceId, scanned) : null);
     const relative = open !== null
       ? uri.slice(open.root.length + 1)
       : scanned !== null
-        ? entryPath.slice(scanned.path.length + 1)
+        ? entryPath.slice(scanned.length + 1)
         : null;
     if (root === null || relative === null || relative === "") {
       toast("Open the repository containing this file to edit its files.", {
@@ -195,7 +213,7 @@
     if (open !== null) {
       setActive(open.id);
     } else {
-      await openProject(scanned!.path);
+      await openProject(scanned!);
     }
   }
 
@@ -203,8 +221,10 @@
   $effect(() => {
     void deviceId;
     activeTab = "repos";
+    browsedRoots = [];
     candidates = null;
     scanError = "";
+    void scanHome();
     void browse("");
   });
 </script>
@@ -352,20 +372,31 @@
           Loading…
         </p>
       {:else if listing}
+        {#if repoRoots.has(listing.path)}
+          <Button variant="outline" size="sm" onclick={() => listing && void openProject(listing.path)}>
+            <Icon icon={iconRepo} size={16} /> Open this repository
+          </Button>
+        {/if}
         <ul class="rows m-0 flex list-none flex-col gap-1 p-0" aria-label="Directory contents">
           {#each entries as entry (entry.path)}
             <li class="row-wrapper hover:border-border flex items-center gap-1.5 rounded-xl border border-transparent bg-card">
               {#if entry.kind === "dir"}
+                {@const isRepo = repoRoots.has(entry.path)}
                 <button
                   class="row text-foreground flex w-full min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent px-2.5 py-1.5 text-left"
                   type="button"
                   onclick={() => void browse(entry.path)}
                 >
                   <span class="row-icon inline-flex flex-none text-primary-ink" aria-hidden="true">
-                    <Icon icon={iconDir} size={18} />
+                    <Icon icon={isRepo ? iconRepo : iconDir} size={18} />
                   </span>
                   <span class="row-name truncate min-w-0 text-sm">{entry.name}</span>
                 </button>
+                {#if isRepo}
+                  <Button variant="outline" size="xs" aria-label={`Open repository ${entry.name}`} onclick={() => void openProject(entry.path)}>
+                    Open repository
+                  </Button>
+                {/if}
               {:else}
                 <button
                   class="row text-foreground flex w-full min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent px-2.5 py-1.5 text-left"

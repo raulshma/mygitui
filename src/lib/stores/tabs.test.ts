@@ -2108,6 +2108,12 @@ describe("legacy Device grouping (ADR 0009 Phase 2)", () => {
     expect(store.tabs).toHaveLength(1);
     expect(tab.deviceId).toBe("dev-1");
     expect(tab.root).toBe(DEV_URI);
+    await vi.waitFor(() => expect(repositoryIdentityCache.keyFor(DEV_URI)).toBe(JELLYPLAY_KEY));
+    await store.switchTabHost(tab.id, { hostId: null, path: ALPHA.root });
+    expect(repositoryIdentityCache.keyFor(DEV_URI)).toBe(JELLYPLAY_KEY);
+    const reopened = await store.openRemoteTab("dev-1", "/srv/jellyplay");
+    expect(reopened.root).toBe(DEV_URI);
+    expect(store.tabs).toHaveLength(1);
   });
 
   it("learns the identity from device remotes and merges into the local tab", async () => {

@@ -82,8 +82,8 @@
         return {
           path: listing.path,
           entries: listing.entries
-            .filter((entry) => entry.kind === "dir")
-            .map((entry) => ({ path: entry.path, isDir: true })),
+            .filter((entry) => entry.kind === "dir" || entry.name === ".git")
+            .map((entry) => ({ path: entry.path, isDir: entry.kind === "dir" })),
         };
       }
     : undefined;
@@ -106,7 +106,7 @@
   const STALL_AFTER_MS = 45_000;
 
   const canClone = $derived(
-    destination.trim() !== "" && !cloning && !cancelling,
+    destination.trim() !== "" && !browseOpen && !cloning && !cancelling,
   );
   const percent = $derived(
     progress && progress.total > 0
@@ -237,7 +237,7 @@
       const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
       toast(
         result.adopted
-          ? `Already on ${targetLabel} — adopted ${result.path}${suffix}`
+          ? `Already on ${targetLabel} — linked ${result.path}${suffix}`
           : `Cloned to ${targetLabel}: ${result.path}${suffix}`,
         { kind: "success" },
       );
@@ -258,7 +258,7 @@
           });
         } catch (err) {
           toast(
-            `Cloned to ${result.path}, but switching failed: ${describeError(err)}`,
+            `${result.adopted ? "Linked" : "Cloned"} ${result.path}, but switching failed: ${describeError(err)}`,
             { kind: "error" },
           );
         }
@@ -269,7 +269,7 @@
         toast("Clone cancelled", { kind: "info" });
       } else {
         error = message;
-        toast(`Clone failed: ${message}`, { kind: "error" });
+        toast(`Add failed: ${message}`, { kind: "error" });
       }
     } finally {
       cloning = false;
@@ -320,7 +320,7 @@
     >
       <Dialog.Header class="title-row">
         <Dialog.Title id="clone-target-title" class="title flex-1">
-          Clone to {targetLabel}
+          Add to {targetLabel}
         </Dialog.Title>
       </Dialog.Header>
 
@@ -366,9 +366,10 @@
           <HostPathPicker
             hostId={targetHostId ?? ""}
             listDir={deviceLister}
+            detectCheckout
             {targetLabel}
             startPath={destination.trim() || suggestedDestination}
-            leafName={basenameOfHostPath(suggestedDestination)}
+            leafName={basenameOfHostPath(destination.trim() || suggestedDestination)}
             onPick={(path) => {
               destination = path;
               browseOpen = false;
@@ -377,8 +378,8 @@
           />
         {/if}
         <p class="hint text-xs text-muted-foreground">
-          If a clone of this repository already sits there, it is adopted
-          instead; unrelated folders are refused.
+          Paste a path or browse for a folder. A matching repository will be linked.
+          An empty or missing folder will be used for a new clone.
         </p>
 
         <Label class="check flex cursor-pointer items-center gap-2 text-sm font-normal">
@@ -455,7 +456,7 @@
             </Button>
           {/if}
           <Button class="primary" type="submit" disabled={!canClone}>
-            {cloning ? (cancelling ? "Cancelling…" : "Cloning…") : `Clone to ${targetLabel}`}
+            {cloning ? (cancelling ? "Cancelling…" : "Adding…") : `Add to ${targetLabel}`}
           </Button>
         </div>
       </form>

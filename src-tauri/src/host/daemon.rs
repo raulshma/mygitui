@@ -2173,6 +2173,8 @@ async fn dispatch(
             match ws.list_dir_absolute(Path::new(&abs)) {
                 Ok(entries) => Response::ok(json!({
                     "path": abs,
+                    // The listing may be capped before the .git entry.
+                    "isCheckout": Path::new(&abs).join(".git").exists(),
                     "entries": entries.iter().map(|(path, is_dir)| json!({"path": path, "isDir": is_dir})).collect::<Vec<_>>(),
                 })),
                 Err(e) => Response::err("invalid", e),
@@ -6528,6 +6530,14 @@ fn classify_clone_destination(
     // same-repo unmanaged clone the user made by hand). Anything else
     // — a different repo, a non-repo tree, a repo whose remotes don't
     // normalize — is refused rather than merged into.
+    // Identity discovery walks ancestors. Only adopt a checkout root,
+    // including a linked worktree whose .git marker is a file.
+    if !dest.join(".git").exists() {
+        return Err(format!(
+            "clone destination `{}` already exists and is not empty",
+            dest.display()
+        ));
+    }
     match super::repository_identity::compute_identity(dest) {
         Some(identity) => {
             let key = identity.grouping_key().to_string();
@@ -6854,6 +6864,10 @@ mod clone_target_tests {
                 .unwrap_err()
                 .contains("different repository")
         );
+        let child = repo_dir.join("src");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("main.rs"), "").unwrap();
+        assert!(classify_clone_destination(&child, Some(key)).is_err());
         assert!(classify_clone_destination(&repo_dir, None)
             .unwrap_err()
             .contains("already exists"));

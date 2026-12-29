@@ -375,8 +375,11 @@ async fn resolve_browse_path(
     path: &str,
 ) -> Result<String, String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "~" || trimmed == "/" {
+    if trimmed.is_empty() || trimmed == "~" {
         return session.home_dir().await;
+    }
+    if trimmed == "/" {
+        return Ok("/".to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
         let home = session.home_dir().await?;
@@ -391,6 +394,7 @@ async fn resolve_browse_path(
 pub async fn device_scan_repos(
     device_id: String,
     root: Option<String>,
+    shallow: Option<bool>,
     app: tauri::AppHandle,
     registry: State<'_, DeviceRegistry>,
 ) -> Result<Vec<DeviceRepoCandidate>, String> {
@@ -400,31 +404,47 @@ pub async fn device_scan_repos(
     let session = registry
         .session_for(&profile, &host_key_store(&app))
         .await?;
-    scan_repos(&session, root.as_deref()).await
+    scan_repos_at_depth(&session, root.as_deref(), shallow.unwrap_or(false)).await
 }
 
 pub async fn scan_repos(
     session: &super::transport::DeviceSession,
     root: Option<&str>,
 ) -> Result<Vec<DeviceRepoCandidate>, String> {
-    let base = match root.map(str::trim) {
-        Some("/") => "/".to_string(),
-        other => resolve_browse_path(session, other.unwrap_or_default()).await?,
-    };
+    scan_repos_at_depth(session, root, false).await
+}
+
+// Browse only needs the current directory and its immediate children.
+// Include .git files as well as directories for linked worktrees.
+async fn scan_repos_at_depth(
+    session: &super::transport::DeviceSession,
+    root: Option<&str>,
+    shallow: bool,
+) -> Result<Vec<DeviceRepoCandidate>, String> {
+    let base = resolve_browse_path(session, root.unwrap_or_default()).await?;
     if windows_sftp_path(&base).is_some() {
         return tokio::time::timeout(
             super::transport::LONG_EXEC_TIMEOUT,
-            scan_windows_repos(session, base),
+            scan_windows_repos(session, base, shallow),
         )
         .await
         .map_err(|_| "device repository scan timed out".to_string())?;
     }
-    let cmd = format!(
-        "find {} -xdev -maxdepth 4 \
+    let cmd = if shallow {
+        // Probe just the markers in one round trip. Reading every child
+        // directory's contents can be expensive (e.g. node_modules).
+        format!(
+            r#"for d in {0}/* {0}/.[!.]* {0}/..?*; do if [ -e "$d/.git" ]; then printf '%s\n' "$d/.git"; fi; done"#,
+            super::quoting::shell_quote(base.trim_end_matches('/'))
+        )
+    } else {
+        format!(
+            "find {} -xdev -maxdepth 4 \
          \\( -name node_modules -o -name target -o -name dist -o -name build -o -name .cache \\) -prune \
-         -o -type d -name .git -print -prune 2>/dev/null | head -200",
-        super::quoting::shell_quote(&base)
-    );
+         -o -name .git -print -prune 2>/dev/null | head -200",
+            super::quoting::shell_quote(&base)
+        )
+    };
     let out = session
         .exec(&cmd, super::transport::LONG_EXEC_TIMEOUT)
         .await?;
@@ -437,10 +457,12 @@ pub async fn scan_repos(
 async fn scan_windows_repos(
     session: &super::transport::DeviceSession,
     base: String,
+    shallow: bool,
 ) -> Result<Vec<DeviceRepoCandidate>, String> {
     use russh_sftp::client::error::Error;
 
     let sftp = session.sftp().await?;
+    let max_depth = if shallow { 1 } else { 3 };
     let mut pending = vec![(base, 0)];
     let mut repos = Vec::new();
     while let Some((dir, depth)) = pending.pop() {
@@ -467,15 +489,16 @@ async fn scan_windows_repos(
                     name: parent.rsplit('/').next().unwrap_or(parent).to_string(),
                     path: dir.clone(),
                 });
-                if repos.len() == 200 {
+                if !shallow && repos.len() == 200 {
                     return Ok(repos);
                 }
-            } else if depth < 3
+            } else if depth < max_depth
                 && entry.file_type().is_dir()
-                && !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "node_modules" | "target" | "dist" | "build" | ".cache"
-                )
+                && (shallow
+                    || !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "node_modules" | "target" | "dist" | "build" | ".cache"
+                    ))
             {
                 pending.push((format!("{parent}/{name}"), depth + 1));
             }
@@ -967,13 +990,14 @@ enum DeviceCloneProbe {
     File,
 }
 
-fn parse_device_clone_probe(stdout: &str) -> DeviceCloneProbe {
-    match stdout.trim() {
+fn parse_device_clone_probe(stdout: &str) -> Result<DeviceCloneProbe, String> {
+    Ok(match stdout.trim() {
         "EMPTY" => DeviceCloneProbe::EmptyDir,
         "FULL" => DeviceCloneProbe::FullDir,
         "FILE" => DeviceCloneProbe::File,
-        _ => DeviceCloneProbe::Missing,
-    }
+        "MISSING" => DeviceCloneProbe::Missing,
+        _ => return Err("could not verify the destination on the device".to_string()),
+    })
 }
 
 /// What to do about a `device_clone_checkout` destination (mirrors
@@ -1176,19 +1200,22 @@ pub async fn device_clone_checkout(
     }
     let quoted_dest = super::quoting::shell_quote(&dest);
     let probe_cmd = format!(
-        "if [ -d {q} ]; then if [ -z \"$(ls -A {q} 2>/dev/null)\" ]; then echo EMPTY; else echo FULL; fi; elif [ -e {q} ]; then echo FILE; else echo MISSING; fi",
+        r#"if [ -e {q}/.git ]; then echo FULL; elif [ -d {q} ]; then entries=$(ls -A {q}) || exit 1; if [ -z "$entries" ]; then echo EMPTY; else echo FULL; fi; elif [ -e {q} ]; then echo FILE; else echo MISSING; fi"#,
         q = quoted_dest
     );
     let probe_out = session
         .exec(&probe_cmd, super::transport::LONG_EXEC_TIMEOUT)
-        .await?;
-    let probe = parse_device_clone_probe(&probe_out.stdout_str());
+        .await?
+        .checked("check destination")?;
+    let probe = parse_device_clone_probe(&probe_out.stdout_str())?;
     let identity_key = if probe == DeviceCloneProbe::FullDir {
+        // git config otherwise walks up and can adopt an ordinary subfolder.
+        let check_root = format!(
+            "test -e {quoted_dest}/.git && {}",
+            device_remotes_command(&dest)
+        );
         let out = session
-            .exec(
-                &device_remotes_command(&dest),
-                super::transport::LONG_EXEC_TIMEOUT,
-            )
+            .exec(&check_root, super::transport::LONG_EXEC_TIMEOUT)
             .await?;
         let remotes: Vec<(String, String)> = if out.exit_code == 0 {
             parse_device_remotes(&out.stdout_str())
@@ -1269,12 +1296,22 @@ mod clone_tests {
     #[test]
     fn probe_parsing_and_plan_matrix() {
         assert_eq!(
-            parse_device_clone_probe("EMPTY\n"),
+            parse_device_clone_probe("EMPTY\n").unwrap(),
             DeviceCloneProbe::EmptyDir
         );
-        assert_eq!(parse_device_clone_probe("FULL"), DeviceCloneProbe::FullDir);
-        assert_eq!(parse_device_clone_probe("FILE"), DeviceCloneProbe::File);
-        assert_eq!(parse_device_clone_probe("junk"), DeviceCloneProbe::Missing);
+        assert_eq!(
+            parse_device_clone_probe("FULL").unwrap(),
+            DeviceCloneProbe::FullDir
+        );
+        assert_eq!(
+            parse_device_clone_probe("FILE").unwrap(),
+            DeviceCloneProbe::File
+        );
+        assert_eq!(
+            parse_device_clone_probe("MISSING").unwrap(),
+            DeviceCloneProbe::Missing
+        );
+        assert!(parse_device_clone_probe("junk").is_err());
 
         let dest = "/srv/repo";
         assert_eq!(

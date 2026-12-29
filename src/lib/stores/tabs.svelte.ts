@@ -659,13 +659,16 @@ export class TabStore {
         this.#applyTabIdentity(tab, cached);
         return;
       }
-      if (tab.repositoryKey) return;
+      // Switching machines carries the group key, but this new device
+      // path still needs its own cache record to remain a switch target.
+      if (tab.repositoryKey && !tab.deviceId) return;
       const identity = tab.deviceId
         ? await this.#deviceTabIdentity(tab)
         : await this.#localTabIdentity(tab);
-      if (!identity || tab.repositoryKey || !unchanged()) return;
+      if (!identity || !unchanged()) return;
+      if (tab.repositoryKey && tab.repositoryKey !== groupingKeyOf(identity)) return;
       repositoryIdentityCache.record(tab.root, identity);
-      this.#applyTabIdentity(tab, identity);
+      if (!tab.repositoryKey) this.#applyTabIdentity(tab, identity);
     } catch (err) {
       // Grouping identity is best-effort; the tab works ungrouped.
     }

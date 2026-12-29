@@ -93,6 +93,22 @@ describe("HostPathPicker", () => {
     expect(onPick).toHaveBeenCalledWith("/home/u/projects/jellyplay");
   });
 
+  it.each([true, false])("uses the exact checkout root for .git (directory=%s)", async (isDir) => {
+    const onPick = vi.fn();
+    render(HostPathPicker, {
+      hostId: "host_b", targetLabel: "laptop", startPath: "/home/u/jellyplay",
+      leafName: "jellyplay", detectCheckout: true, onPick, onCancel: vi.fn(),
+    });
+    const projects = await screen.findByText("projects");
+    hostListDirMock.mockResolvedValueOnce({
+      path: "/home/u/projects", entries: [{ path: "/home/u/projects/.git", isDir }],
+    });
+    await fireEvent.click(projects);
+    await screen.findByText(/Git checkout found/);
+    await fireEvent.click(screen.getByRole("button", { name: "Use this folder" }));
+    expect(onPick).toHaveBeenCalledWith("/home/u/projects");
+  });
+
   it("multi-segment suffix resolves under the picked folder", async () => {
     const onPick = renderPicker();
     await tick();

@@ -45,6 +45,7 @@
     startPath,
     leafName,
     suffixMode = "folder-path",
+    detectCheckout = false,
     listDir,
     createDir,
     onPick,
@@ -72,6 +73,8 @@
      * picked directory itself.
      */
     suffixMode?: HostDestinationSuffixMode;
+    /** Add to machine uses the exact checkout root, even for a renamed clone. */
+    detectCheckout?: boolean;
     /**
      * Listing override (defaults to `hostListDir(hostId, …)`): the
      * clone dialog supplies a Device listing adapter for Device
@@ -79,7 +82,7 @@
      */
     listDir?: (
       path: string,
-    ) => Promise<{ path: string; entries: HostListDirEntry[] }>;
+    ) => Promise<{ path: string; entries: HostListDirEntry[]; isCheckout?: boolean }>;
     /**
      * Folder-creation override (defaults to `hostCreateDir(hostId, …)`
      * when `hostId` is set). When neither is available the "New
@@ -114,15 +117,17 @@
 
   const parent = $derived(currentPath ? parentHostPath(currentPath) : null);
   const suffixSegments = $derived(relativeSuffixSegments(suffix));
+  let checkout = $state(false);
+  const exactFolder = $derived(checkout || suffixMode === "existing-folder");
   const suffixValid = $derived(
-    suffixMode === "existing-folder" ||
+    exactFolder ||
       (suffixSegments !== null &&
         (suffixMode === "folder-path" || suffixSegments.length === 1)),
   );
   const preview = $derived(
     !currentPath
       ? ""
-      : suffixMode === "existing-folder"
+      : exactFolder
         ? currentPath
         : suffixValid
           ? destinationFromPickedDir(currentPath, suffix)
@@ -139,6 +144,8 @@
       currentPath = listing.path;
       pathInput = listing.path;
       entries = listing.entries;
+      checkout = detectCheckout && (listing.isCheckout ??
+        entries.some((entry) => basenameOfHostPath(entry.path) === ".git"));
       loading = false;
     } catch (err) {
       if (gen !== navGen) return;
@@ -148,6 +155,8 @@
         return;
       }
       error = describeError(err);
+      currentPath = "";
+      checkout = false;
       entries = [];
       loading = false;
     }
@@ -311,7 +320,9 @@
     {/if}
   {/if}
 
-  {#if suffixMode !== "existing-folder"}
+  {#if checkout}
+    <p class="text-xs text-muted-foreground">Git checkout found. Its remote will be checked before linking.</p>
+  {:else if !exactFolder}
     <div class="flex items-center gap-2">
       <span class="shrink-0 text-xs text-muted-foreground">Folder path under picked folder</span>
       <Input

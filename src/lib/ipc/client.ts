@@ -4934,8 +4934,10 @@ export function deviceCloneCheckout(
 export function deviceScanRepos(
   deviceId: string,
   root: string | null,
+  shallow = false,
 ): Promise<DeviceRepoCandidate[]> {
   return call<DeviceRepoCandidate[]>("device_scan_repos", {
+    ...(shallow ? { shallow } : {}),
     device_id: deviceId,
     root,
   });

@@ -555,12 +555,13 @@ export interface HostListDirEntry {
 export async function hostListDir(
   hostId: string,
   path: string,
-): Promise<{ path: string; entries: HostListDirEntry[] }> {
+): Promise<{ path: string; entries: HostListDirEntry[]; isCheckout?: boolean }> {
   const result = (await protocolRequest(hostId, "host.listDir", {
     path,
-  })) as { path: string; entries: HostListDirEntry[] } | null;
+  })) as { path: string; entries: HostListDirEntry[]; isCheckout?: boolean } | null;
   return {
     path: result?.path ?? path,
+    isCheckout: result?.isCheckout,
     entries: Array.isArray(result?.entries) ? result.entries : [],
   };
 }
