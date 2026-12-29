@@ -22,6 +22,8 @@
 //! (network, signature verification, config) all render readably via
 //! `Display`.
 
+mod delta;
+
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -166,12 +168,34 @@ pub async fn updater_check(
 /// macOS/Linux the app keeps running until [`updater_relaunch`].
 #[tauri::command(rename_all = "snake_case")]
 pub async fn updater_download_and_install(
+    app: AppHandle,
     pending: State<'_, PendingUpdate>,
     on_progress: Channel<UpdateProgress>,
 ) -> Result<(), String> {
     let Some(update) = pending.take() else {
         return Err("no pending update: run updater_check first".into());
     };
+    let base = delta::Base::locate(&app);
+    let patched = match &base {
+        Some(base) => base.try_patch(&app, &update, &on_progress).await,
+        None => None,
+    };
+    let bytes = match patched {
+        Some(bytes) => bytes,
+        None => download(&update, &on_progress)
+            .await
+            .map_err(|err| err.to_string())?,
+    };
+    if let Some(base) = base {
+        let _ = base.cache(&bytes);
+    }
+    update.install(bytes).map_err(|err| err.to_string())
+}
+
+async fn download(
+    update: &tauri_plugin_updater::Update,
+    on_progress: &Channel<UpdateProgress>,
+) -> tauri_plugin_updater::Result<Vec<u8>> {
     let downloaded = Arc::new(AtomicU64::new(0));
     // The finish callback runs after the chunk callback is done with its
     // state, but both need the byte count — hence the atomic rather than a
@@ -183,7 +207,7 @@ pub async fn updater_download_and_install(
     // shared handle).
     let on_finish = on_progress.clone();
     update
-        .download_and_install(
+        .download(
             move |chunk, total| {
                 let done = forward.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
                 if let Some(progress) = throttle.gate(done, total) {
@@ -203,8 +227,6 @@ pub async fn updater_download_and_install(
             },
         )
         .await
-        .map_err(|err| err.to_string())?;
-    Ok(())
 }
 
 /// Exits and relaunches the process (`AppHandle::restart` diverges — the

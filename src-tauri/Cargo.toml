@@ -38,6 +38,9 @@ serde_json = "1"
 tauri-plugin-single-instance = "2.5.2"
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
 tauri-plugin-updater = "2.13.1"
+zstd = { version = "0.13", default-features = false }
+minisign-verify = "0.2.5"
+tempfile = "3"
 tauri-plugin-process = "2.4.0"
 # `default = []` since git2 0.19: without `https`, libgit2 compiles with no
 # TLS backend and every push/pull fails with "there is no TLS stream

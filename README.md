@@ -150,6 +150,21 @@ generated output — do not commit it.
   restore), Playwright smoke flows, criterion benches with nightly
   baseline comparison, watcher soak with RSS gate, 3-OS CI matrix
 
+## Desktop updates
+
+The updater tries a signed binary patch from the previous published release
+when the local package matches its SHA-256 digest. It verifies the rebuilt
+package against the full release signature and version before installing.
+Missing or invalid patches fall back to the full signed download.
+
+AppImage installations use the installed file as the base. Other desktop
+installations keep one package (up to 256 MiB) in the app cache as
+`updater-base`. Deleting it is safe and makes the next update a full download.
+
+Tagged builds run `scripts/release-deltas.py` after the platform builds.
+The script tests each zstd patch and adds it to the draft and `latest.json`
+only when it saves at least 10%. Older clients ignore the extra metadata.
+
 ## Roadmap
 
 M0 scaffold → M1 read core → M2 mutations → M3 power + safety →
