@@ -27,7 +27,9 @@ use super::parsers::{
     parse_tree_entry, parse_updated_refs, parse_worktrees, split_patch, RawRow, StatusHeader,
     TransferProgress,
 };
-use super::quoting::{quote_device_path, quote_path_for_exec, shell_quote, shell_quote_all};
+use super::quoting::{
+    quote_device_path, quote_path_for_exec, shell_quote, shell_quote_all, windows_quote,
+};
 use super::transport::{
     windows_sftp_path, DeviceSession, ExecOutput, DEFAULT_EXEC_TIMEOUT, LONG_EXEC_TIMEOUT,
 };
@@ -1690,6 +1692,56 @@ impl RemoteGitEngine {
             }
         }
         Ok(out)
+    }
+
+    /// Record the SSH host key presented by `host:port` in the device
+    /// user's `known_hosts` (first use only) — the device-side twin of the
+    /// local `ssh_trust_host_key` recovery. `accept-new` still refuses a
+    /// changed key, and the follow-up strict probe verifies the key
+    /// landed before reporting success.
+    pub fn trust_ssh_host_key(
+        &self,
+        host: &str,
+        port: u16,
+        user: Option<&str>,
+    ) -> Result<(), String> {
+        let destination = crate::remote::quoting::ssh_destination(host, port, user)?;
+        let use_posix = self.net_use_posix();
+        let probe = |checking: &str| -> Result<ExecOutput, String> {
+            let port_arg = if port != 22 {
+                format!(" -p {port}")
+            } else {
+                String::new()
+            };
+            let base = format!(
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking={checking} \
+                 -o ConnectTimeout=10 -o ConnectionAttempts=1 -T{port_arg}"
+            );
+            if use_posix {
+                self.exec_posix(
+                    &format!("{base} {}", shell_quote(&destination)),
+                    DEFAULT_EXEC_TIMEOUT,
+                )
+            } else {
+                let cmd = format!("{base} {}", windows_quote(&destination));
+                self.block(self.session.exec(&cmd, DEFAULT_EXEC_TIMEOUT))
+            }
+        };
+        // Auth may fail (no authorized key yet); only the host-key verdict
+        // in the strict probe's stderr decides success.
+        let _ = probe("accept-new")?;
+        let verified = probe("yes")?;
+        let stderr = verified.stderr_str();
+        if crate::engine::failure::is_host_key_error(&stderr) {
+            let first = stderr
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("host key verification failed");
+            return Err(format!(
+                "ssh still does not trust the host key for {destination}: {first}"
+            ));
+        }
+        Ok(())
     }
 
     pub fn remote_add(&self, name: &str, url: &str) -> Result<(), String> {
@@ -3535,14 +3587,31 @@ pub(crate) fn checked_net(output: ExecOutput, what: &str) -> Result<ExecOutput, 
 }
 
 /// Append actionable guidance when Windows Credential Manager (`wincredman`)
-/// fails inside a non-interactive SSH session. Uses the single sentinel
-/// predicate in `engine::failure`.
+/// fails inside a non-interactive SSH session, or when ssh refuses the
+/// remote's host key. Uses the single sentinel predicates in
+/// `engine::failure`. The host-key annotations repeat the classification
+/// anchor phrases so the diagnosis still classifies when `checked`
+/// truncated the leading ssh lines from `err`.
 pub fn annotate_remote_net_error(err: String, full_stderr: &str) -> String {
     if crate::engine::failure::is_wincredman_ssh_error(full_stderr) {
         format!(
             "{err} — Windows Credential Manager ('wincredman') is unavailable in non-interactive SSH sessions. \
              Switch the remote URL to SSH, or configure a credential store that works in non-interactive SSH \
              sessions on the remote Windows machine (note: DPAPI also fails under public-key S4U logons)."
+        )
+    } else if crate::engine::failure::is_host_key_changed(full_stderr) {
+        format!(
+            "{err} — remote host identification has changed: the SSH host key presented by the remote \
+             differs from the one pinned in known_hosts on this machine, so it was not auto-trusted. \
+             Verify the new key out-of-band (e.g. with `ssh -v` in a terminal on this machine) before \
+             replacing the pinned key."
+        )
+    } else if crate::engine::failure::is_host_key_error(full_stderr) {
+        format!(
+            "{err} — host key verification failed: the remote's SSH host key is not trusted on this \
+             machine (no entry in known_hosts, and a non-interactive session cannot answer ssh's \
+             first-contact prompt). Trust it on this machine (e.g. `ssh -o StrictHostKeyChecking=accept-new \
+             <remote>`) or use the recovery action that records it and retries."
         )
     } else {
         err
@@ -5346,5 +5415,35 @@ mod tests {
 
         let other = "push failed (exit 1): non-fast-forward".to_string();
         assert_eq!(annotate_remote_net_error(other.clone(), &other), other);
+    }
+
+    #[test]
+    fn annotate_remote_net_error_explains_untrusted_and_changed_host_keys() {
+        // Unknown host key (the first-connection case): the annotation
+        // names the known_hosts fix and keeps the classification anchor
+        // even when the leading ssh line was truncated away.
+        let unknown_full = format!(
+            "Host key verification failed.\nfatal: Could not read from remote repository.\n{}",
+            "x".repeat(500)
+        );
+        let truncated = format!("fetch failed (exit 128): …{}", "x".repeat(400));
+        let annotated = annotate_remote_net_error(truncated, &unknown_full);
+        assert!(
+            annotated.contains("host key verification failed"),
+            "{annotated}"
+        );
+        assert!(annotated.contains("known_hosts"), "{annotated}");
+        assert!(annotated.contains("not trusted"), "{annotated}");
+
+        // Changed host key: warn and refuse to suggest auto-trust.
+        let changed =
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed."
+                .to_string();
+        let annotated = annotate_remote_net_error(changed.clone(), &changed);
+        assert!(
+            annotated.contains("remote host identification has changed"),
+            "{annotated}"
+        );
+        assert!(annotated.contains("not auto-trusted"), "{annotated}");
     }
 }

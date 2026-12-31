@@ -301,7 +301,18 @@ export class AutofetchStore {
         }
       } catch (err: unknown) {
         if (this.#startToken.get(repoId) !== token) return;
-        toast(`Auto-fetch failed: ${describeError(err)}`, { kind: "error" });
+        // A diagnosed failure already surfaced through the recovery
+        // presenter (its toast carries the fix actions, e.g. trusting an
+        // unknown SSH host key); a second plain auto-fetch toast would
+        // only duplicate it.
+        const diagnosed =
+          typeof err === "object" &&
+          err !== null &&
+          "recovery" in err &&
+          (err as { recovery?: unknown }).recovery !== undefined;
+        if (!diagnosed) {
+          toast(`Auto-fetch failed: ${describeError(err)}`, { kind: "error" });
+        }
         // Re-throw so the scheduler lane backs off after repeated failures.
         throw err;
       } finally {

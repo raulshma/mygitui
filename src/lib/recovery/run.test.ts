@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   rebaseAbort: vi.fn(),
   sequencerAbort: vi.fn(),
   bisectReset: vi.fn(),
+  remotes: vi.fn(),
+  sshTrustHostKey: vi.fn(),
 }));
 
 vi.mock("$lib/ipc/client", () => mocks);
@@ -264,6 +266,76 @@ describe("direct recovery actions", () => {
       depth: null,
       unshallow: true,
     });
+  });
+
+  it("trusts an unknown SSH host key from the remote URL, then replays", async () => {
+    mocks.remotes.mockResolvedValue([
+      {
+        name: "origin",
+        url: "ssh://git@192.168.1.170:2222/owner/repo.git",
+        push_url: null,
+      },
+    ]);
+    mocks.sshTrustHostKey.mockResolvedValue(undefined);
+    const out = await executeRecoveryAction(
+      { trust_ssh_host_and_retry: { remote: "origin" } },
+      ctx({
+        command: "fetch",
+        args: {
+          repo_id: "repo-1",
+          options: { remote: "origin", prune: true, refs: [], depth: null },
+        },
+      }),
+      hooks(),
+    );
+    expect(mocks.sshTrustHostKey).toHaveBeenCalledWith(
+      "repo-1",
+      "192.168.1.170",
+      2222,
+      "git",
+    );
+    // Trust lands before the replayed fetch, never after.
+    expect(mocks.sshTrustHostKey.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.repoCommand.mock.invocationCallOrder[0]!,
+    );
+    expect(mocks.repoCommand).toHaveBeenCalledWith("fetch", {
+      repo_id: "repo-1",
+      options: { remote: "origin", prune: true, refs: [], depth: null },
+    });
+    expect(out.message).toContain("192.168.1.170");
+  });
+
+  it("parses scp-like SSH URLs with the default port", async () => {
+    mocks.remotes.mockResolvedValue([
+      { name: "origin", url: "git@github.com:owner/repo.git", push_url: null },
+    ]);
+    mocks.sshTrustHostKey.mockResolvedValue(undefined);
+    await executeRecoveryAction(
+      { trust_ssh_host_and_retry: { remote: "origin" } },
+      ctx({ command: "fetch", args: { repo_id: "repo-1", options: {} } }),
+      hooks(),
+    );
+    expect(mocks.sshTrustHostKey).toHaveBeenCalledWith(
+      "repo-1",
+      "github.com",
+      22,
+      "git",
+    );
+  });
+
+  it("refuses to trust when the remote is not SSH", async () => {
+    mocks.remotes.mockResolvedValue([
+      { name: "origin", url: "https://host/owner/repo.git", push_url: null },
+    ]);
+    await expect(
+      executeRecoveryAction(
+        { trust_ssh_host_and_retry: { remote: "origin" } },
+        ctx({ command: "fetch", args: { repo_id: "repo-1", options: {} } }),
+        hooks(),
+      ),
+    ).rejects.toThrow(/not an SSH remote/);
+    expect(mocks.sshTrustHostKey).not.toHaveBeenCalled();
+    expect(mocks.repoCommand).not.toHaveBeenCalled();
   });
 
   it("removes stale locks and aborts in-progress operations", async () => {

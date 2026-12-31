@@ -2633,7 +2633,7 @@ async fn dispatch(
             .await;
             daemon.unregister_op(&op_id);
             if let Some(error) = &mut resp.error {
-                attach_git_recovery(other, error);
+                attach_git_recovery(other, p, error);
             }
             if emit_progress {
                 if let Some(sid) = &eff_sid {
@@ -3363,7 +3363,7 @@ fn vstr(p: &Value, key: &str) -> Vec<String> {
 
 // Keep the MGP code and readable message for older clients. New clients
 // receive the same envelope as direct IPC in the optional detail field.
-fn attach_git_recovery(op: &str, error: &mut crate::mgp::ResponseErr) {
+fn attach_git_recovery(op: &str, params: &Value, error: &mut crate::mgp::ResponseErr) {
     use crate::engine::failure::{diagnose_text, FailureKind, OpSubject};
     use crate::engine::types::{ErrCode, IpcErrorEnvelope};
     if error.detail.is_some() || !matches!(error.code.as_str(), "engine" | "cli") {
@@ -3375,8 +3375,21 @@ fn attach_git_recovery(op: &str, error: &mut crate::mgp::ResponseErr) {
         };
         envelope
     } else {
-        let Some(plan) = diagnose_text(git_op_kind(op), &error.message, &OpSubject::default())
-        else {
+        // Name the op's remote in the subject when the params carry one
+        // (fetch/pull/push options), so plans that act on a remote (the
+        // SSH host-key trust step, fetch-and-retry, …) can be built.
+        let remote = params
+            .pointer("/options/remote")
+            .or_else(|| params.pointer("/opts/remote"))
+            .or_else(|| params.get("remote"))
+            .and_then(Value::as_str)
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_owned);
+        let subject = OpSubject {
+            remote,
+            branch: None,
+        };
+        let Some(plan) = diagnose_text(git_op_kind(op), &error.message, &subject) else {
             return;
         };
         if plan.kind == FailureKind::Unknown {
@@ -4812,6 +4825,22 @@ async fn dispatch_engine_op2(
                     } else {
                         crate::maintenance::lfs_track(&handle.root, &paths).map(Value::String)
                     }
+                }) {
+                    Ok(value) => Response::ok(value),
+                    Err(e) => Response::err("engine", e),
+                },
+            )
+        }
+        "ssh_trust_host_key" => {
+            let host = sp(p, "host");
+            let user = sp_opt(p, "user");
+            let port_raw = uparam(p, "port", 22);
+            Some(
+                match run_blocking(move || {
+                    let port = u16::try_from(port_raw)
+                        .map_err(|_| format!("invalid ssh port {port_raw}"))?;
+                    crate::ipc::health::trust_ssh_host_key_at(&host, port, user.as_deref())?;
+                    Ok(Value::Null)
                 }) {
                     Ok(value) => Response::ok(value),
                     Err(e) => Response::err("engine", e),

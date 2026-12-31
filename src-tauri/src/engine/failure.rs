@@ -47,6 +47,25 @@ pub(crate) fn is_wincredman_ssh_error(text: &str) -> bool {
     lower.contains("wincredman") && lower.contains("unable to persist credentials")
 }
 
+/// Single sentinel check for OpenSSH refusing a git remote's host key:
+/// either the key is unknown (no `known_hosts` entry, so a non-interactive
+/// session cannot answer the first-contact prompt) or it changed since it
+/// was pinned. Shared by failure diagnosis and remote error annotation so
+/// the substring literals live in one place.
+pub(crate) fn is_host_key_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+}
+
+/// The changed-key half of [`is_host_key_error`]: the presented key differs
+/// from the pinned one. Unlike the unknown case this is never auto-trusted
+/// (the plan offers a terminal for out-of-band verification instead).
+pub(crate) fn is_host_key_changed(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("remote host identification has changed")
+}
+
 /// What went wrong, in terms the UI can act on. Coarse on purpose: the
 /// kind picks the explanation and the candidate actions, the plan carries
 /// the concrete parameters.
@@ -285,6 +304,12 @@ pub enum RecoveryAction {
     Fetch { remote: String },
     /// Fetch `remote`, then re-run the op that failed.
     FetchAndRetry { remote: String },
+    /// Record the SSH host key presented by `remote`'s SSH server in
+    /// `known_hosts` on the machine running git (first use only), then
+    /// re-run the op that failed. Offered only when the key is unknown —
+    /// a changed key is never auto-trusted. Marked destructive: trusting
+    /// a new host key needs the user's explicit confirmation.
+    TrustSshHostAndRetry { remote: String },
     /// Delete the stale `*.lock` file (git-dir relative) and re-run the op.
     RemoveLock { path: String },
     /// Abort the in-progress operation.
@@ -1124,6 +1149,7 @@ fn build(kind: FailureKind, facts: &Facts<'_>) -> RecoveryPlan {
         FailureKind::PushStaleLease
         | FailureKind::RemoteRefExists
         | FailureKind::ShallowClone
+        | FailureKind::HostKeyUntrusted
         | FailureKind::RepositoryCorrupt => (facts.remote(), None),
         _ => (None, None),
     };
@@ -1339,10 +1365,30 @@ fn build(kind: FailureKind, facts: &Facts<'_>) -> RecoveryPlan {
                 paths: large_file_paths(message),
             }));
         }
+        // Unknown host key: a non-interactive session cannot answer ssh's
+        // first-contact prompt, so offer to record the presented key
+        // (TOFU, confirmed like a destructive step) and retry. A changed
+        // key is different in kind — it may be a rebuilt host or a MITM —
+        // so it is never auto-trusted: verify it in a terminal first.
+        FailureKind::HostKeyUntrusted => {
+            if is_host_key_changed(message) {
+                plan.evidence.push(
+                    "the remote presented a different SSH host key than the pinned one".to_owned(),
+                );
+                plan.actions.push(safe(A::OpenSection {
+                    section: S::Terminal,
+                }));
+            } else if let Some(remote) = remote.clone() {
+                plan.evidence
+                    .push(format!("SSH host key for `{remote}` is not in known_hosts"));
+                plan.actions
+                    .push(destructive(A::TrustSshHostAndRetry { remote }));
+            }
+            plan.actions.push(safe(A::Retry));
+        }
         FailureKind::AuthFailed
         | FailureKind::Network
         | FailureKind::TlsVerifyFailed
-        | FailureKind::HostKeyUntrusted
         | FailureKind::PermissionDenied => plan.actions.push(safe(A::Retry)),
         FailureKind::IdentityMissing => plan.actions.push(safe(A::SetIdentity {
             name: None,

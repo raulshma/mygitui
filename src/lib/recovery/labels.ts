@@ -254,6 +254,9 @@ export function actionLabel(action: RecoveryAction): string {
   if ("push_set_upstream" in action) return "Push and set upstream";
   if ("fetch" in action) return `Fetch ${action.fetch.remote}`;
   if ("fetch_and_retry" in action) return "Fetch and retry";
+  if ("trust_ssh_host_and_retry" in action) {
+    return `Trust ${action.trust_ssh_host_and_retry.remote} SSH host and retry`;
+  }
   if ("remove_lock" in action) return "Remove stale lock";
   if ("abort_operation" in action) {
     return `Abort ${abortLabel(action.abort_operation.op)}`;
@@ -329,6 +332,9 @@ export function actionDescription(action: RecoveryAction): string {
   }
   if ("fetch_and_retry" in action) {
     return `Fetch from ${action.fetch_and_retry.remote}, then run the failed operation again.`;
+  }
+  if ("trust_ssh_host_and_retry" in action) {
+    return `Record the SSH host key presented by ${action.trust_ssh_host_and_retry.remote} in known_hosts on the machine running git (first use only), then run the failed operation again. Only continue if you expected to connect to that host — the key it presents now will be trusted.`;
   }
   if ("remove_lock" in action) {
     return `Delete the stale lock file ${action.remove_lock.path}. Only do this if no other Git process is running.`;

@@ -309,7 +309,8 @@ function isRecoveryAction(value: unknown): value is RecoveryAction {
       (data.strategy === "rebase" || data.strategy === "merge");
     case "push_with_lease": return text("remote") && text("branch") && input("expected");
     case "push_set_upstream": return text("remote") && text("branch");
-    case "fetch": case "fetch_and_retry": case "unshallow": return text("remote");
+    case "fetch": case "fetch_and_retry": case "unshallow":
+    case "trust_ssh_host_and_retry": return text("remote");
     case "remove_lock": case "open_worktree": return text("path");
     case "abort_operation": return ["merge", "rebase", "cherry_pick", "revert", "bisect"].includes(String(data.op));
     case "resolve_with": return data.resolution === "ours" || data.resolution === "theirs";
@@ -352,6 +353,7 @@ function parseRecoveryPlan(raw: unknown): RecoveryPlan | undefined {
         "push_with_lease" in action || "remove_lock" in action ||
         "abort_operation" in action || "resolve_with" in action ||
         "force_delete_branch" in action ||
+        "trust_ssh_host_and_retry" in action ||
         ("retry_with" in action && action.retry_with.overrides.force === true)
       ));
     actions.push({ action, destructive: step.destructive || needsConfirmation });
@@ -1724,6 +1726,21 @@ export function lfsTrack(repoId: RepoId, paths: string[]): Promise<string> {
  */
 export function removeGitLock(repoId: RepoId, path: string): Promise<void> {
   return call<void>("remove_git_lock", { repo_id: repoId, path });
+}
+
+/**
+ * Records the SSH host key presented by `host:port` in `known_hosts` on
+ * the machine running git for this repo (the recovery action for an
+ * unknown-host-key fetch/pull/push failure). First use only — a changed
+ * key is refused by the backend, never overwritten.
+ */
+export function sshTrustHostKey(
+  repoId: RepoId,
+  host: string,
+  port: number,
+  user: string | null,
+): Promise<void> {
+  return call<void>("ssh_trust_host_key", { repo_id: repoId, host, port, user });
 }
 
 /**

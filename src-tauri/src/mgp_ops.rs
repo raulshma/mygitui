@@ -269,6 +269,7 @@ pub const ALL_OPS: &[&str] = &[
     "signing_info",
     "sparse_apply",
     "sparse_info",
+    "ssh_trust_host_key",
     "stage",
     "stage_all",
     "staging_cleanup_dir",

@@ -441,6 +441,7 @@ pub fn run() {
             ipc::health::lfs_unlock,
             ipc::health::lfs_track,
             ipc::health::remove_git_lock,
+            ipc::health::ssh_trust_host_key,
             ipc::net::clone_blobless,
             ipc::stash::stash_list,
             ipc::stash::stash_push,

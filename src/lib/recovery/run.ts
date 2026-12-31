@@ -23,10 +23,12 @@ import {
   pullRepo,
   pushRepo,
   rebaseAbort,
+  remotes,
   removeGitLock,
   repoCommand,
   sequencerAbort,
   setGitIdentity,
+  sshTrustHostKey,
   stashApply,
   stashList,
   stashPush,
@@ -199,6 +201,44 @@ function openSection(
   }
 }
 
+/** SSH endpoint parsed from a remote URL for host-key trust. */
+interface SshTarget {
+  host: string;
+  port: number;
+  user: string | null;
+}
+
+/**
+ * Parse the SSH endpoint of a git remote URL: `ssh://[user@]host[:port]/…`
+ * (also `git+ssh://` / `ssh+git://`) or the scp-like `[user@]host:path`
+ * form (default port 22). `null` for anything else (HTTPS, local paths).
+ */
+function parseSshTarget(rawUrl: string): SshTarget | null {
+  const url = rawUrl.trim();
+  // A Windows drive path (`C:/…`) would otherwise parse as host "C".
+  if (/^[A-Za-z]:[\\/]/.test(url)) return null;
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url);
+  if (scheme) {
+    if (!["ssh", "git+ssh", "ssh+git"].includes(scheme[1]!.toLowerCase())) {
+      return null;
+    }
+    try {
+      const parsed = new URL(url);
+      if (!parsed.hostname) return null;
+      return {
+        host: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : 22,
+        user: parsed.username ? decodeURIComponent(parsed.username) : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const scp = /^(?:([^@/:]+)@)?([^/:]+):.+$/s.exec(url);
+  if (!scp) return null;
+  return { host: scp[2]!, port: 22, user: scp[1] ?? null };
+}
+
 /** Runs `action` against the failing call's captured context. */
 export async function executeRecoveryAction(
   action: RecoveryAction,
@@ -289,6 +329,33 @@ export async function executeRecoveryAction(
     await fetchRepo(repoId, fetchOptions(action.fetch_and_retry.remote, false));
     await replay(ctx.command, args);
     return { message: `Fetched ${action.fetch_and_retry.remote} and retried` };
+  }
+
+  if ("trust_ssh_host_and_retry" in action) {
+    const repoId = requireRepo(ctx);
+    const { remote } = action.trust_ssh_host_and_retry;
+    // Resolve the endpoint at execution time from the live remote config
+    // (the push URL for a push, the fetch URL otherwise) — the plan only
+    // names the remote, so a URL fixed since the failure is honored.
+    const info = (await remotes(repoId)).find((candidate) => candidate.name === remote);
+    if (!info) {
+      throw new Error(
+        `Remote '${remote}' was not found, so its SSH host cannot be trusted.`,
+      );
+    }
+    const url = ctx.command === "push" ? (info.push_url ?? info.url) : info.url;
+    const target = parseSshTarget(url);
+    if (!target) {
+      throw new Error(
+        `Remote '${remote}' is not an SSH remote, so there is no host key to trust.`,
+      );
+    }
+    await sshTrustHostKey(repoId, target.host, target.port, target.user);
+    if (ctx.args !== undefined) {
+      await replay(ctx.command, ctx.args);
+      return { message: `Trusted SSH host ${target.host} and retried` };
+    }
+    return { message: `Trusted SSH host ${target.host}` };
   }
 
   if ("remove_lock" in action) {

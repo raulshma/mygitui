@@ -950,6 +950,62 @@ fn stale_lease_fetches_without_automatically_overwriting_remote_work() {
 }
 
 #[test]
+fn unknown_host_key_offers_trust_and_retry_for_the_subject_remote() {
+    let subject = OpSubject::net("origin", "");
+    let plan = diagnose_text_as(
+        "fetch",
+        "Host key verification failed.\nfatal: Could not read from remote repository.",
+        &subject,
+    )
+    .unwrap();
+    assert_eq!(plan.kind, FailureKind::HostKeyUntrusted);
+    assert_eq!(
+        plan_actions(&plan),
+        vec![
+            &RecoveryAction::TrustSshHostAndRetry {
+                remote: "origin".into()
+            },
+            &RecoveryAction::Retry,
+        ]
+    );
+    // Trusting a first-use key is a security decision: destructive, so the
+    // dialog confirms it before anything is written to known_hosts.
+    assert!(plan.actions[0].destructive);
+    // Without a known remote there is nothing to resolve a host from.
+    let plan = diagnose_text(
+        "fetch",
+        "Host key verification failed.\nfatal: Could not read from remote repository.",
+    )
+    .unwrap();
+    assert_eq!(plan_actions(&plan), vec![&RecoveryAction::Retry]);
+}
+
+#[test]
+fn changed_host_key_is_never_auto_trusted() {
+    let subject = OpSubject::net("origin", "");
+    let plan = diagnose_text_as(
+        "fetch",
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+         @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         Host key verification failed.\nfatal: Could not read from remote repository.",
+        &subject,
+    )
+    .unwrap();
+    assert_eq!(plan.kind, FailureKind::HostKeyUntrusted);
+    assert_eq!(
+        plan_actions(&plan),
+        vec![
+            &RecoveryAction::OpenSection {
+                section: RecoverySection::Terminal,
+            },
+            &RecoveryAction::Retry,
+        ]
+    );
+    assert!(plan.actions.iter().all(|s| !s.destructive));
+}
+
+#[test]
 fn unmerged_paths_offers_conflict_tools() {
     let plan = diagnose_text(
         "merge",

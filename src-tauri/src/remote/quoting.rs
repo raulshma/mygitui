@@ -57,6 +57,39 @@ pub fn quote_device_path(path: &str) -> String {
     }
 }
 
+/// Build (and validate) an `ssh` destination operand `user@host` from its
+/// parts, for the host-key trust recovery. The host/user arrive over IPC
+/// (parsed from the repository's remote URL in the UI), so both are treated
+/// as untrusted: only `[A-Za-z0-9._-]` tokens are accepted (the host also
+/// allows `:` for bare IPv6), a leading `-` is rejected (it would parse as
+/// an ssh option), and port 0 is meaningless. Anything else fails closed
+/// before a local process is spawned or a shell command string is built.
+pub fn ssh_destination(host: &str, port: u16, user: Option<&str>) -> Result<String, String> {
+    if port == 0 {
+        return Err("invalid ssh port 0".to_string());
+    }
+    if !ssh_token_ok(host, true) {
+        return Err(format!("invalid ssh host `{host}`"));
+    }
+    match user {
+        Some(user) => {
+            if !ssh_token_ok(user, false) {
+                return Err(format!("invalid ssh user `{user}`"));
+            }
+            Ok(format!("{user}@{host}"))
+        }
+        None => Ok(host.to_string()),
+    }
+}
+
+fn ssh_token_ok(token: &str, allow_colon: bool) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (allow_colon && c == ':')
+        })
+}
+
 /// Quote and join arguments with single spaces.
 pub fn shell_quote_all<I, S>(args: I) -> String
 where
@@ -173,6 +206,43 @@ mod tests {
     fn windows_quote_wraps_and_escapes_double_quotes() {
         assert_eq!(windows_quote("G:/a b"), "\"G:/a b\"");
         assert_eq!(windows_quote("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn ssh_destination_composes_user_and_host() {
+        assert_eq!(
+            ssh_destination("192.168.1.170", 2222, Some("git")).unwrap(),
+            "git@192.168.1.170"
+        );
+        assert_eq!(
+            ssh_destination("github.com", 22, None).unwrap(),
+            "github.com"
+        );
+        // Bare IPv6 is a legitimate SSH host (ssh takes it unbracketed as
+        // the destination operand after -p).
+        assert_eq!(ssh_destination("::1", 22, Some("git")).unwrap(), "git@::1");
+    }
+
+    #[test]
+    fn ssh_destination_rejects_injection_shapes() {
+        // A leading dash would be parsed as an ssh option, metacharacters
+        // or whitespace would break out of a shell command string, and
+        // port 0 is meaningless — all fail closed before any spawn.
+        for (host, port, user) in [
+            ("-oProxyCommand=evil", 22, None),
+            ("host;rm -rf ~", 22, None),
+            ("host name", 22, None),
+            ("", 22, None),
+            ("host", 0, None),
+            ("host", 22, Some("-lroot")),
+            ("host", 22, Some("a@b")),
+            ("ho/st", 22, None),
+        ] {
+            assert!(
+                ssh_destination(host, port, user).is_err(),
+                "host={host:?} port={port} user={user:?}"
+            );
+        }
     }
 
     #[test]

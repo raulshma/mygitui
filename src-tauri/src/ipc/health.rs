@@ -587,6 +587,122 @@ pub(crate) fn remove_git_lock_at(git_dir: &std::path::Path, relative: &str) -> R
         .map_err(|e| format!("cannot remove lock file `{relative}`: {e}"))
 }
 
+/// Bound for one `ssh` host-key probe (connect timeout is 10s; this only
+/// guards a wedged auth exchange).
+const SSH_HOST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One non-interactive `ssh -T` probe against `destination` with the given
+/// `StrictHostKeyChecking` mode; the exit status is the probe's (auth will
+/// normally fail — only the host-key verdict in stderr matters here).
+fn run_ssh_probe(
+    destination: &str,
+    port: u16,
+    checking: &str,
+) -> Result<std::process::Output, String> {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ConnectTimeout=10",
+        "-T",
+    ]);
+    cmd.arg("-o")
+        .arg(format!("StrictHostKeyChecking={checking}"));
+    if port != 22 {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    cmd.arg(destination)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run ssh: {e}"))?;
+    let deadline = std::time::Instant::now() + SSH_HOST_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "ssh to {destination} timed out trusting its host key"
+                ));
+            }
+            Err(e) => {
+                return Err(format!("ssh to {destination} failed while probing: {e}"));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("ssh to {destination} failed while probing: {e}"))
+}
+
+/// Record `host`'s presented SSH host key in this user's `known_hosts`
+/// (first use only) — the recovery action for an unknown-host-key remote
+/// failure, i.e. what answering ssh's first-contact prompt by hand does.
+/// `accept-new` still refuses a *changed* key, and the follow-up strict
+/// probe verifies the key landed before reporting success.
+pub(crate) fn trust_ssh_host_key_at(
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+) -> Result<(), String> {
+    let destination = crate::remote::quoting::ssh_destination(host, port, user)?;
+    let _ = run_ssh_probe(&destination, port, "accept-new")?;
+    let probe = run_ssh_probe(&destination, port, "yes")?;
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    if crate::engine::failure::is_host_key_error(&stderr) {
+        let first = stderr
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("host key verification failed");
+        return Err(format!(
+            "ssh still does not trust the host key for {destination}: {first}"
+        ));
+    }
+    Ok(())
+}
+
+/// Trusts (records) the SSH host key presented by `host:port` in the
+/// `known_hosts` of the account git runs as — locally, or on the device
+/// for a remote repository — so the next fetch/pull/push passes host-key
+/// verification. First use only: a changed key is refused, never
+/// overwritten (the recovery plan only offers this for unknown keys).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ssh_trust_host_key(
+    repo_id: RepoId,
+    host: String,
+    port: u16,
+    user: Option<String>,
+    state: State<'_, RepoManager>,
+) -> Result<(), String> {
+    let handle = get_handle(&state, &repo_id)?;
+    // Validate before either lane spawns anything (the device lane
+    // validates again on the far side; shell quoting is per-lane there).
+    crate::remote::quoting::ssh_destination(&host, port, user.as_deref())?;
+    if let Some(remote) = handle.remote() {
+        let remote = std::sync::Arc::clone(remote);
+        return tauri::async_runtime::spawn_blocking(move || {
+            remote
+                .git()
+                .trust_ssh_host_key(&host, port, user.as_deref())
+        })
+        .await
+        .map_err(|e| format!("ssh_trust_host_key task failed: {e}"))?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        trust_ssh_host_key_at(&host, port, user.as_deref())
+    })
+    .await
+    .map_err(|e| format!("ssh_trust_host_key task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;

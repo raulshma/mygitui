@@ -179,6 +179,45 @@ describe("AutofetchStore", () => {
     store.stopAll();
   });
 
+  it("suppresses its plain error toast when the failure carries a recovery plan", async () => {
+    const storage = memStorage({
+      "mygitui.autofetch": JSON.stringify({ [ROOT]: 1 }),
+    });
+    const store = new AutofetchStore(storage);
+    await store.start(REPO_ID, ROOT);
+
+    const before = errorToasts();
+    const idsBefore = new Set(getToasts().map((t) => t.id));
+    // A diagnosed failure (e.g. an untrusted SSH host key) already produced
+    // the recovery toast with its fix action via the IPC failure listener;
+    // a second plain auto-fetch toast would only duplicate it.
+    const diagnosed = Object.assign(new Error("Host key verification failed."), {
+      recovery: {
+        kind: "host_key_untrusted",
+        evidence: [],
+        actions: [
+          {
+            action: { trust_ssh_host_and_retry: { remote: "origin" } },
+            destructive: true,
+          },
+        ],
+      },
+    });
+    mockFetchRepo.mockRejectedValueOnce(diagnosed as never);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(errorToasts()).toBe(before);
+    // No NEW toast carries the plain auto-fetch failure line (older toasts
+    // from earlier tests may still be lingering in the store).
+    expect(
+      getToasts()
+        .filter((t) => !idsBefore.has(t.id))
+        .some((t) => t.message.includes("Auto-fetch failed")),
+    ).toBe(false);
+
+    store.stopAll();
+  });
+
   it("falls back to the first remote when origin is absent", async () => {
     mockRemotes.mockResolvedValue([
       { name: "upstream", url: "https://host/u.git", push_url: null },
